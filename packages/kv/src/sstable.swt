@@ -1,0 +1,832 @@
+@forbid(unsafe)
+module kv.sstable
+
+use std.compress (crc32c)
+use std.fs (Directory)
+use std.io (BufReader)
+use std.pqc (Blake3Hasher, blake3_256, blake3_file_mapped, ct_bytes_eq)
+use std.rt (to_int, to_u8, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul)
+use kv.codec (
+  KvError, KvRecord,
+  bytes_cmp, bytes_starts_with, slice_cmp_bytes,
+  put_u16_le, put_u32_le, put_u64_le,
+  get_u16_le, get_u32_le, get_u64_le,
+  usize_checked_add, u64_to_usize_checked
+)
+use kv.fs_safe (atomic_write_in_dir, map_io_err, open_regular_reader_in_dir)
+
+const SST_HEADER_LEN: USize = 16usize
+const SST_FOOTER_LEN: USize = 88usize
+const SST_MAX_FILE_BYTES: USize = 268435456usize
+const SST_MAX_BLOOM_BYTES: USize = 33554432usize
+const SST_VERIFY_CHUNK_BYTES: USize = 65536usize
+
+/// Compact serializable Bloom filter embedded in every SSTable.
+pub(pkg) struct SstBloom {
+  bits: Bytes
+  num_bits: U32
+  num_hashes: U32
+}
+
+fn bloom_mix64(x0: U64) -> U64 {
+  var z = wrapping_add(x0, 0x9e3779b97f4a7c15u64)
+  z = wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+  z = wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+  z ^ (z >> 31u64)
+}
+
+fn bloom_hash_pair(ref key: Bytes) -> (U64, U64) {
+  var h1: U64 = 0xcbf29ce484222325u64
+  var h2: U64 = 0x84222325cbf29ce4u64
+  let n = key.len()
+  var i: USize = 0usize
+  while i < n {
+    let b = to_u64(key[i])
+    h1 = wrapping_mul(h1 ^ b, 0x100000001b3u64)
+    h2 = wrapping_mul(wrapping_add(h2, b ^ 0xa5u64), 0x9e3779b97f4a7c15u64)
+    i += 1usize
+  }
+  let a = bloom_mix64(h1 ^ to_u64(n))
+  var b = bloom_mix64(h2 ^ wrapping_mul(to_u64(n), 0x517cc1b727220a95u64))
+  if b == 0u64 { b = 0x9e3779b97f4a7c15u64 }
+  (a, b)
+}
+
+impl SstBloom {
+  pub fn build(ref records: List[KvRecord], bits_per_key: USize) -> SstBloom {
+    let bpk = if bits_per_key < 4usize { 4usize } else if bits_per_key > 32usize { 32usize } else { bits_per_key }
+    let max_bits = SST_MAX_BLOOM_BYTES * 8usize
+    let raw_bits = if records.len() > max_bits / bpk { max_bits } else { records.len() * bpk }
+    var nbits = if raw_bits < 64usize { 64usize } else { raw_bits }
+    // Round up to multiple of 64 bits (8 bytes) without exceeding max_bits.
+    let rem = nbits % 64usize
+    if rem != 0usize && nbits <= max_bits - (64usize - rem) { nbits += 64usize - rem }
+    let nbytes = nbits / 8usize
+    var bits = Bytes.filled(nbytes, 0u8)
+    // Optimal hash count k ~= ln(2) * bits_per_key ~= 0.693 * bpk, clamped to [3, 12].
+    var k: U32 = to_u32((bpk * 7usize) / 10usize)
+    if k < 3u32 { k = 3u32 }
+    if k > 12u32 { k = 12u32 }
+    let m = to_u64(nbits)
+    for rec in records {
+      let (h1, h2) = bloom_hash_pair(rec.key)
+      var hi: U32 = 0u32
+      while hi < k {
+        let bit = to_usize(wrapping_add(h1, wrapping_mul(to_u64(hi), h2)) % m)
+        let byte_idx = bit >> 3usize
+        let mask = 1u8 << to_u8(bit & 7usize)
+        bits[byte_idx] = bits[byte_idx] | mask
+        hi += 1u32
+      }
+    }
+    SstBloom(bits: bits, num_bits: to_u32(nbits), num_hashes: k)
+  }
+
+  pub fn may_contain(ref self, ref key: Bytes) -> Bool {
+    if self.num_bits == 0u32 || self.bits.is_empty() { return true }
+    let (h1, h2) = bloom_hash_pair(key)
+    let m = to_u64(self.num_bits)
+    var hi: U32 = 0u32
+    while hi < self.num_hashes {
+      let bit = to_usize(wrapping_add(h1, wrapping_mul(to_u64(hi), h2)) % m)
+      let byte_idx = bit >> 3usize
+      let mask = 1u8 << to_u8(bit & 7usize)
+      if (self.bits[byte_idx] & mask) == 0u8 { return false }
+      hi += 1u32
+    }
+    true
+  }
+
+  pub fn encode(ref self) -> Bytes {
+    var out = Bytes.with_capacity(8usize + self.bits.len())
+    put_u32_le(inout out, self.num_bits)
+    put_u32_le(inout out, self.num_hashes)
+    (inout out).extend(self.bits)
+    out
+  }
+
+  pub fn decode(ref data: Bytes) fails KvError -> SstBloom {
+    if data.len() < 8usize {
+      fail KvError.corrupt(message: "SSTable bloom block truncated")
+    }
+    let nbits = get_u32_le(data, 0usize)
+    let nhashes = get_u32_le(data, 4usize)
+    if nbits == 0u32 || (nbits % 8u32) != 0u32 || nhashes == 0u32 || nhashes > 32u32 {
+      fail KvError.corrupt(message: "SSTable bloom metadata invalid")
+    }
+    let expected_bytes = to_usize(nbits / 8u32)
+    if expected_bytes > SST_MAX_BLOOM_BYTES || data.len() != 8usize + expected_bytes {
+      fail KvError.corrupt(message: "SSTable bloom length mismatch")
+    }
+    SstBloom(bits: data.copy_range(8usize, expected_bytes), num_bits: nbits, num_hashes: nhashes)
+  }
+}
+
+/// One data block's bounds and file location in the SSTable index block.
+pub(pkg) struct SstIndexEntry {
+  pub block_offset: U64
+  pub block_len: U32
+  pub first_key: Bytes
+  pub last_key: Bytes
+}
+
+/// Metadata produced when writing a new immutable SSTable.
+pub(pkg) struct SstMeta {
+  pub sst_id: U64
+  pub level: U32
+  pub min_seq: U64
+  pub max_seq: U64
+  pub entry_count: U64
+  pub live_count: U64
+  pub file_size: U64
+  pub file_blake3: Bytes
+}
+
+fn encode_data_block(ref records: List[KvRecord], start_idx: USize, end_idx: USize) -> Bytes {
+  let count = end_idx - start_idx
+  var offsets: List[U32] = List.with_capacity(count)
+  var entries_buf = Bytes.with_capacity(4096usize)
+  for i in start_idx..end_idx {
+    let rec = records[i]
+    (inout offsets).push(to_u32(entries_buf.len()))
+    let flags: U8 = if rec.is_tombstone { 1u8 } else { 0u8 }
+    (inout entries_buf).push(flags)
+    put_u64_le(inout entries_buf, rec.seq)
+    put_u64_le(inout entries_buf, rec.expires_at_ms)
+    put_u32_le(inout entries_buf, to_u32(rec.key.len()))
+    put_u32_le(inout entries_buf, to_u32(rec.value.len()))
+    (inout entries_buf).extend(rec.key)
+    (inout entries_buf).extend(rec.value)
+  }
+  let body_len = 4usize + count * 4usize + entries_buf.len()
+  var block = Bytes.with_capacity(body_len + 4usize)
+  put_u32_le(inout block, to_u32(count))
+  for off in offsets {
+    put_u32_le(inout block, off)
+  }
+  (inout block).extend(entries_buf)
+  let csum = crc32c(block)
+  put_u32_le(inout block, csum)
+  block
+}
+
+/// Write a strictly-sorted list of `KvRecord`s into an immutable `SWKV\x01` SSTable file,
+/// atomically published in `dir` with fsync + directory sync.
+pub(pkg) fn write_sstable(
+  ref dir: Directory,
+  sst_id: U64,
+  level: U32,
+  filename: String,
+  ref records: List[KvRecord],
+  block_target: USize,
+  bloom_bits_per_key: USize,
+) io fails KvError -> SstMeta {
+  if records.is_empty() {
+    fail KvError.invalid_arg(message: "cannot write empty SSTable")
+  }
+  let btarget = if block_target < 256usize { 256usize } else if block_target > 16777216usize { 16777216usize } else { block_target }
+  var out = Bytes.with_capacity(records.len() * 48usize + 256usize)
+
+  // 16-byte header: magic "SWKV\x01" + flags(0) + version(1u16) + entry_count(u64)
+  (inout out).extend(b"SWKV")
+  (inout out).push(1u8)
+  (inout out).push(0u8)
+  put_u16_le(inout out, 1u16)
+  put_u64_le(inout out, to_u64(records.len()))
+
+  var index_entries: List[SstIndexEntry] = List.empty()
+  var min_seq: U64 = records[0usize].seq
+  var max_seq: U64 = records[0usize].seq
+  var live_count: U64 = 0u64
+
+  var i: USize = 0usize
+  let n = records.len()
+  while i < n {
+    let block_start = i
+    var approx_bytes: USize = 8usize
+    while i < n {
+      let r = records[i]
+      if r.seq < min_seq { min_seq = r.seq }
+      if r.seq > max_seq { max_seq = r.seq }
+      if !r.is_tombstone { live_count += 1u64 }
+      let rec_bytes = 29usize + r.key.len() + r.value.len()
+      if i > block_start && approx_bytes + rec_bytes > btarget {
+        // Undo live_count increment for the record deferred to next block.
+        if !r.is_tombstone { live_count -= 1u64 }
+        break
+      }
+      approx_bytes += rec_bytes
+      i += 1usize
+    }
+    let blk_off = to_u64(out.len())
+    let blk = encode_data_block(records, block_start, i)
+    let blk_len = to_u32(blk.len())
+    (inout out).extend(blk)
+    (inout index_entries).push(SstIndexEntry(
+      block_offset: blk_off,
+      block_len: blk_len,
+      first_key: records[block_start].key,
+      last_key: records[i - 1usize].key,
+    ))
+  }
+
+  // Index block
+  let index_offset = to_u64(out.len())
+  put_u32_le(inout out, to_u32(index_entries.len()))
+  for ie in index_entries {
+    put_u64_le(inout out, ie.block_offset)
+    put_u32_le(inout out, ie.block_len)
+    put_u32_le(inout out, to_u32(ie.first_key.len()))
+    (inout out).extend(ie.first_key)
+    put_u32_le(inout out, to_u32(ie.last_key.len()))
+    (inout out).extend(ie.last_key)
+  }
+  let index_len = to_u64(out.len()) - index_offset
+
+  // Bloom filter block
+  let bloom_offset = to_u64(out.len())
+  let bloom = SstBloom.build(records, bloom_bits_per_key)
+  let bloom_bytes = bloom.encode()
+  (inout out).extend(bloom_bytes)
+  let bloom_len = to_u64(bloom_bytes.len())
+
+  // Footer (88 bytes total: 56 bytes metadata + 32 bytes BLAKE3-256 over [0..file_size-32])
+  put_u64_le(inout out, index_offset)
+  put_u64_le(inout out, index_len)
+  put_u64_le(inout out, bloom_offset)
+  put_u64_le(inout out, bloom_len)
+  put_u64_le(inout out, min_seq)
+  put_u64_le(inout out, max_seq)
+  (inout out).extend(b"SWKVFTR1")
+
+  let footer_checksum = blake3_256(out)
+  (inout out).extend(footer_checksum)
+  let whole_file_hash = blake3_256(out)
+
+  atomic_write_in_dir(dir, filename, out)?
+  SstMeta(
+    sst_id: sst_id,
+    level: level,
+    min_seq: min_seq,
+    max_seq: max_seq,
+    entry_count: to_u64(records.len()),
+    live_count: live_count,
+    file_size: to_u64(out.len()),
+    file_blake3: whole_file_hash,
+  )
+}
+
+/// Verified read-only handle to an immutable SSTable.
+/// Keeps the Bloom filter and binary-search index in RAM and reads data blocks
+/// via positional `pread64` (`BufReader.read_exact_at`) with per-block CRC32C verification.
+pub(pkg) struct SstReader {
+  pub sst_id: U64
+  pub level: U32
+  pub filename: String
+  pub file_size: U64
+  pub entry_count: U64
+  pub min_seq: U64
+  pub max_seq: U64
+  pub file_blake3: Bytes
+  pub mmap_verified: Bool
+  bloom: SstBloom
+  index: List[SstIndexEntry]
+  reader: BufReader
+}
+
+fn decode_index_block(ref buf: Bytes, data_end: U64) fails KvError -> List[SstIndexEntry] {
+  if buf.len() < 4usize {
+    fail KvError.corrupt(message: "SSTable index block truncated")
+  }
+  let count = to_usize(get_u32_le(buf, 0usize))
+  if count == 0usize {
+    fail KvError.corrupt(message: "SSTable index block has zero blocks")
+  }
+  // Each index entry requires at least 20 bytes; reject crafted count OOM bombs before allocating.
+  if count > (buf.len() - 4usize) / 20usize {
+    fail KvError.corrupt(message: "SSTable index block count exceeds byte bounds")
+  }
+  var pos: USize = 4usize
+  var entries: List[SstIndexEntry] = List.with_capacity(count)
+  for i in 0usize..count {
+    let hdr_end = usize_checked_add(pos, 16usize)?
+    if hdr_end > buf.len() {
+      fail KvError.corrupt(message: "SSTable index entry header truncated")
+    }
+    let blk_off = get_u64_le(buf, pos)
+    let blk_len = get_u32_le(buf, pos + 8usize)
+    let fk_len = to_usize(get_u32_le(buf, pos + 12usize))
+    let fk_end = usize_checked_add(hdr_end, fk_len)?
+    let lk_hdr_end = usize_checked_add(fk_end, 4usize)?
+    if lk_hdr_end > buf.len() {
+      fail KvError.corrupt(message: "SSTable index first_key truncated")
+    }
+    let lk_len = to_usize(get_u32_le(buf, fk_end))
+    let lk_end = usize_checked_add(lk_hdr_end, lk_len)?
+    if lk_end > buf.len() {
+      fail KvError.corrupt(message: "SSTable index last_key truncated")
+    }
+    if blk_off < to_u64(SST_HEADER_LEN) || to_u64(blk_len) < 8u64 || blk_off > data_end || to_u64(blk_len) > data_end - blk_off {
+      fail KvError.corrupt(message: "SSTable index block span out of bounds")
+    }
+    let fk = buf.copy_range(hdr_end, fk_len)
+    let lk = buf.copy_range(lk_hdr_end, lk_len)
+    if bytes_cmp(fk, lk) > 0 {
+      fail KvError.corrupt(message: "SSTable index block keys out of order")
+    }
+    if i > 0usize && bytes_cmp(entries[i - 1usize].last_key, fk) >= 0 {
+      fail KvError.corrupt(message: "SSTable index blocks overlap or are unsorted")
+    }
+    (inout entries).push(SstIndexEntry(
+      block_offset: blk_off,
+      block_len: blk_len,
+      first_key: fk,
+      last_key: lk,
+    ))
+    pos = lk_end
+  }
+  if pos != buf.len() {
+    fail KvError.corrupt(message: "SSTable index trailing bytes")
+  }
+  entries
+}
+
+fn verify_block_crc(ref blk: Bytes) fails KvError -> USize {
+  if blk.len() < 8usize {
+    fail KvError.corrupt(message: "SSTable data block too small")
+  }
+  let payload_len = blk.len() - 4usize
+  let expected_crc = get_u32_le(blk, payload_len)
+  let payload = blk.copy_range(0usize, payload_len)
+  let actual_crc = crc32c(payload)
+  if actual_crc != expected_crc {
+    fail KvError.corrupt(message: "SSTable data block CRC32C mismatch")
+  }
+  payload_len
+}
+
+fn decode_entry_at(ref blk: Bytes, entries_base: USize, payload_len: USize, rel_off: USize) fails KvError -> (USize, USize, U8, U64, U64, USize, USize) {
+  let epos = usize_checked_add(entries_base, rel_off)?
+  let ehdr_end = usize_checked_add(epos, 25usize)?
+  if ehdr_end > payload_len {
+    fail KvError.corrupt(message: "SSTable entry header out of bounds")
+  }
+  let flags = blk[epos]
+  if flags != 0u8 && flags != 1u8 {
+    fail KvError.corrupt(message: "SSTable entry invalid flags")
+  }
+  let seq = get_u64_le(blk, epos + 1usize)
+  let expires_at_ms = get_u64_le(blk, epos + 9usize)
+  let klen = to_usize(get_u32_le(blk, epos + 17usize))
+  let vlen = to_usize(get_u32_le(blk, epos + 21usize))
+  let kend = usize_checked_add(ehdr_end, klen)?
+  let vend = usize_checked_add(kend, vlen)?
+  if vend > payload_len {
+    fail KvError.corrupt(message: "SSTable entry key/value out of bounds")
+  }
+  (ehdr_end, klen, flags, seq, expires_at_ms, kend, vlen)
+}
+
+fn search_block_for_key(ref blk: Bytes, ref target: Bytes) fails KvError -> Option[KvRecord] {
+  let payload_len = verify_block_crc(blk)?
+  let count = to_usize(get_u32_le(blk, 0usize))
+  if count == 0usize { return Option.none }
+  let entries_base = usize_checked_add(4usize, count * 4usize)?
+  if entries_base > payload_len {
+    fail KvError.corrupt(message: "SSTable block offset table exceeds block size")
+  }
+  var lo: USize = 0usize
+  var hi: USize = count
+  while lo < hi {
+    let mid = lo + ((hi - lo) >> 1usize)
+    let rel_off = to_usize(get_u32_le(blk, 4usize + mid * 4usize))
+    let (k_off, k_len, flags, seq, expires_at_ms, v_off, v_len) = decode_entry_at(blk, entries_base, payload_len, rel_off)?
+    let cmp = slice_cmp_bytes(blk, k_off, k_len, target)
+    if cmp == 0 {
+      let key_copy = blk.copy_range(k_off, k_len)
+      let val_copy = if v_len > 0usize { blk.copy_range(v_off, v_len) } else { Bytes.empty() }
+      return Option.some(KvRecord(
+        key: key_copy,
+        value: val_copy,
+        seq: seq,
+        expires_at_ms: expires_at_ms,
+        is_tombstone: flags == 1u8,
+      ))
+    }
+    if cmp < 0 { lo = mid + 1usize } else { hi = mid }
+  }
+  Option.none
+}
+
+fn decode_all_block_records(ref blk: Bytes, inout out: List[KvRecord]) fails KvError -> Unit {
+  let payload_len = verify_block_crc(blk)?
+  let count = to_usize(get_u32_le(blk, 0usize))
+  let entries_base = usize_checked_add(4usize, count * 4usize)?
+  if entries_base > payload_len {
+    fail KvError.corrupt(message: "SSTable block offset table exceeds block size")
+  }
+  for i in 0usize..count {
+    let rel_off = to_usize(get_u32_le(blk, 4usize + i * 4usize))
+    let (k_off, k_len, flags, seq, expires_at_ms, v_off, v_len) = decode_entry_at(blk, entries_base, payload_len, rel_off)?
+    let key_copy = blk.copy_range(k_off, k_len)
+    let val_copy = if v_len > 0usize { blk.copy_range(v_off, v_len) } else { Bytes.empty() }
+    (inout out).push(KvRecord(
+      key: key_copy,
+      value: val_copy,
+      seq: seq,
+      expires_at_ms: expires_at_ms,
+      is_tombstone: flags == 1u8,
+    ))
+  }
+}
+
+impl SstReader {
+  /// Open and cryptographically verify an immutable SSTable inside `dir`.
+  /// Uses zero-copy Linux `mmap` whole-file BLAKE3 verification (`blake3_file_mapped`)
+  /// when the SSTable is >= 64 KiB and `expected_file_blake3` is supplied, falling back
+  /// seamlessly to streaming BLAKE3 verification via `pread64` on smaller files or non-Linux targets.
+  pub fn open(
+    ref dir: Directory,
+    ref db_dir_norm: String,
+    sst_id: U64,
+    level: U32,
+    filename: String,
+    expected_file_blake3: Bytes,
+  ) io fails KvError -> SstReader {
+    let reader = open_regular_reader_in_dir(dir, filename)?
+    let stamp = match reader.file_stamp() {
+      .ok(s) { s }
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail map_io_err(e, "cannot stat SSTable " + filename)
+      }
+    }
+    let fsize = stamp.size
+    let min_size = to_u64(SST_HEADER_LEN + SST_FOOTER_LEN)
+    if fsize < min_size || fsize > to_u64(SST_MAX_FILE_BYTES) {
+      var r_close = reader
+      (inout r_close).close()
+      fail KvError.corrupt(message: "SSTable file size out of valid bounds: " + filename)
+    }
+
+    // Read 16-byte header and 88-byte footer via pread64.
+    var hdr = Bytes.filled(SST_HEADER_LEN, 0u8)
+    match reader.read_exact_at(0u64, inout hdr) {
+      .ok(_) {}
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail map_io_err(e, "cannot read SSTable header " + filename)
+      }
+    }
+    if hdr[0usize] != 83u8 || hdr[1usize] != 87u8 || hdr[2usize] != 75u8 ||
+       hdr[3usize] != 86u8 || hdr[4usize] != 1u8 {
+      var r_close = reader
+      (inout r_close).close()
+      fail KvError.corrupt(message: "SSTable magic mismatch (expected SWKV\\x01) in " + filename)
+    }
+    let ver = get_u16_le(hdr, 6usize)
+    if ver != 1u16 {
+      var r_close = reader
+      (inout r_close).close()
+      fail KvError.corrupt(message: "SSTable unsupported version in " + filename)
+    }
+    let entry_count = get_u64_le(hdr, 8usize)
+    if entry_count == 0u64 || entry_count > fsize / 25u64 {
+      var r_close = reader
+      (inout r_close).close()
+      fail KvError.corrupt(message: "SSTable entry_count out of bounds in " + filename)
+    }
+
+    var ftr = Bytes.filled(SST_FOOTER_LEN, 0u8)
+    match reader.read_exact_at(fsize - to_u64(SST_FOOTER_LEN), inout ftr) {
+      .ok(_) {}
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail map_io_err(e, "cannot read SSTable footer " + filename)
+      }
+    }
+    if ftr[48usize] != 83u8 || ftr[49usize] != 87u8 || ftr[50usize] != 75u8 ||
+       ftr[51usize] != 86u8 || ftr[52usize] != 70u8 || ftr[53usize] != 84u8 ||
+       ftr[54usize] != 82u8 || ftr[55usize] != 49u8 {
+      var r_close = reader
+      (inout r_close).close()
+      fail KvError.corrupt(message: "SSTable footer magic mismatch in " + filename)
+    }
+
+    let index_offset = get_u64_le(ftr, 0usize)
+    let index_len = get_u64_le(ftr, 8usize)
+    let bloom_offset = get_u64_le(ftr, 16usize)
+    let bloom_len = get_u64_le(ftr, 24usize)
+    let min_seq = get_u64_le(ftr, 32usize)
+    let max_seq = get_u64_le(ftr, 40usize)
+    let stored_footer_hash = ftr.copy_range(56usize, 32usize)
+    let footer_start = fsize - to_u64(SST_FOOTER_LEN)
+
+    if index_offset < to_u64(SST_HEADER_LEN) || index_offset > footer_start ||
+       index_len == 0u64 || index_len > footer_start - index_offset ||
+       bloom_offset < index_offset + index_len || bloom_offset > footer_start ||
+       bloom_len == 0u64 || bloom_len > footer_start - bloom_offset {
+      var r_close = reader
+      (inout r_close).close()
+      fail KvError.corrupt(message: "SSTable footer section bounds invalid in " + filename)
+    }
+
+    // Fast path: Linux zero-copy mmap whole-file BLAKE3 verification via the already-pinned
+    // descriptor (/proc/self/fd/<fd>) so no path/symlink race is possible, with automatic
+    // streaming pread64 fallback for files < 64 KiB or environments without procfs/mmap.
+    let _ = db_dir_norm
+    var mmap_verified = false
+    var computed_whole_hash = Bytes.empty()
+    if !expected_file_blake3.is_empty() && fsize >= 65536u64 {
+      let rfd = reader.as_raw_fd()
+      if rfd >= 0i32 {
+        let fd_path = "/proc/self/fd/" + String.from_int(to_int(rfd))
+        match blake3_file_mapped(fd_path, 2usize) {
+          .ok(opt_digest) {
+            match opt_digest {
+              .some(dig) {
+                if !ct_bytes_eq(dig, expected_file_blake3) {
+                  var r_close = reader
+                  (inout r_close).close()
+                  fail KvError.corrupt(message: "SSTable mmap BLAKE3 mismatch in " + filename)
+                }
+                mmap_verified = true
+                computed_whole_hash = dig
+              }
+              .none {}
+            }
+          }
+          .err(_) {}
+        }
+      }
+    }
+
+    // Streaming pread64 BLAKE3 verification over [0..fsize-32] (verifies footer checksum + whole-file hash on fallback).
+    if !mmap_verified {
+      var hasher = Blake3Hasher.new()
+      let body_end = fsize - 32u64
+      var off: U64 = 0u64
+      var chunk = Bytes.filled(SST_VERIFY_CHUNK_BYTES, 0u8)
+      while off < body_end {
+        let left = body_end - off
+        let take = if left < to_u64(SST_VERIFY_CHUNK_BYTES) { to_usize(left) } else { SST_VERIFY_CHUNK_BYTES }
+        if take != chunk.len() {
+          chunk = Bytes.filled(take, 0u8)
+        }
+        match reader.read_exact_at(off, inout chunk) {
+          .ok(_) {}
+          .err(e) {
+            var r_close = reader
+            (inout r_close).close()
+            fail map_io_err(e, "SSTable integrity read failed in " + filename)
+          }
+        }
+        (inout hasher).update(chunk)
+        off += to_u64(take)
+      }
+      let actual_footer_hash = hasher.finalize()
+      if !ct_bytes_eq(actual_footer_hash, stored_footer_hash) {
+        var r_close = reader
+        (inout r_close).close()
+        fail KvError.corrupt(message: "SSTable footer BLAKE3 checksum mismatch in " + filename)
+      }
+      (inout hasher).update(stored_footer_hash)
+      computed_whole_hash = hasher.finalize()
+      if !expected_file_blake3.is_empty() && !ct_bytes_eq(computed_whole_hash, expected_file_blake3) {
+        var r_close = reader
+        (inout r_close).close()
+        fail KvError.corrupt(message: "SSTable manifest BLAKE3 mismatch in " + filename)
+      }
+    }
+
+    // Load index block & bloom filter into RAM.
+    let idx_sz = u64_to_usize_checked(index_len)?
+    var idx_buf = Bytes.filled(idx_sz, 0u8)
+    match reader.read_exact_at(index_offset, inout idx_buf) {
+      .ok(_) {}
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail map_io_err(e, "cannot read SSTable index " + filename)
+      }
+    }
+    let index = match decode_index_block(idx_buf, index_offset) {
+      .ok(v) { v }
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail e
+      }
+    }
+
+    let bloom_sz = u64_to_usize_checked(bloom_len)?
+    var bloom_buf = Bytes.filled(bloom_sz, 0u8)
+    match reader.read_exact_at(bloom_offset, inout bloom_buf) {
+      .ok(_) {}
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail map_io_err(e, "cannot read SSTable bloom " + filename)
+      }
+    }
+    let bloom = match SstBloom.decode(bloom_buf) {
+      .ok(v) { v }
+      .err(e) {
+        var r_close = reader
+        (inout r_close).close()
+        fail e
+      }
+    }
+
+    SstReader(
+      sst_id: sst_id,
+      level: level,
+      filename: filename,
+      file_size: fsize,
+      entry_count: entry_count,
+      min_seq: min_seq,
+      max_seq: max_seq,
+      file_blake3: computed_whole_hash,
+      mmap_verified: mmap_verified,
+      bloom: bloom,
+      index: index,
+      reader: reader,
+    )
+  }
+
+  /// Clone this reader by opening an independent regular-file descriptor for consistent snapshots.
+  /// Shares the verified index & bloom metadata (CoW) with zero re-parsing.
+  pub fn clone_for_snapshot(ref self, ref dir: Directory) io fails KvError -> SstReader {
+    let dup_reader = open_regular_reader_in_dir(dir, self.filename)?
+    SstReader(
+      sst_id: self.sst_id,
+      level: self.level,
+      filename: self.filename,
+      file_size: self.file_size,
+      entry_count: self.entry_count,
+      min_seq: self.min_seq,
+      max_seq: self.max_seq,
+      file_blake3: self.file_blake3,
+      mmap_verified: self.mmap_verified,
+      bloom: self.bloom,
+      index: self.index,
+      reader: dup_reader,
+    )
+  }
+
+  pub fn may_contain(ref self, ref key: Bytes) -> Bool {
+    let n = self.index.len()
+    if n == 0usize { return false }
+    if bytes_cmp(key, self.index[0usize].first_key) < 0 { return false }
+    if bytes_cmp(key, self.index[n - 1usize].last_key) > 0 { return false }
+    self.bloom.may_contain(key)
+  }
+
+  /// Fast Bloom-only test (used to report accurate Bloom-filter rejection stats).
+  pub fn bloom_may_contain(ref self, ref key: Bytes) -> Bool {
+    self.bloom.may_contain(key)
+  }
+
+  pub fn in_key_bounds(ref self, ref key: Bytes) -> Bool {
+    let n = self.index.len()
+    if n == 0usize { return false }
+    bytes_cmp(key, self.index[0usize].first_key) >= 0 && bytes_cmp(key, self.index[n - 1usize].last_key) <= 0
+  }
+
+  /// Binary-search the index block and read at most ONE 4 KiB data block via pread64.
+  pub fn lookup(ref self, ref key: Bytes) io fails KvError -> (Option[KvRecord], Bool) {
+    let n = self.index.len()
+    if n == 0usize { return (Option.none, false) }
+    var lo: USize = 0usize
+    var hi: USize = n
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1usize)
+      if bytes_cmp(self.index[mid].last_key, key) < 0 {
+        lo = mid + 1usize
+      } else {
+        hi = mid
+      }
+    }
+    if lo >= n { return (Option.none, false) }
+    let ie = self.index[lo]
+    if bytes_cmp(key, ie.first_key) < 0 { return (Option.none, false) }
+    var blk = Bytes.filled(to_usize(ie.block_len), 0u8)
+    match self.reader.read_exact_at(ie.block_offset, inout blk) {
+      .ok(_) {}
+      .err(e) { fail map_io_err(e, "SSTable block pread failed in " + self.filename) }
+    }
+    let hit = search_block_for_key(blk, key)?
+    (hit, true)
+  }
+
+  /// Stream all records overlapping `[start, end)` (empty `start` = unbounded low, empty `end` = unbounded high).
+  pub fn scan_range_into(ref self, ref start: Bytes, ref end: Bytes, inout out: List[KvRecord]) io fails KvError -> Unit {
+    let n = self.index.len()
+    if n == 0usize { return }
+    let has_start = !start.is_empty()
+    let has_end = !end.is_empty()
+    if has_start && bytes_cmp(self.index[n - 1usize].last_key, start) < 0 { return }
+    if has_end && bytes_cmp(self.index[0usize].first_key, end) >= 0 { return }
+
+    // Binary search for the first block whose last_key >= start.
+    var lo: USize = 0usize
+    if has_start {
+      var hi: USize = n
+      while lo < hi {
+        let mid = lo + ((hi - lo) >> 1usize)
+        if bytes_cmp(self.index[mid].last_key, start) < 0 {
+          lo = mid + 1usize
+        } else {
+          hi = mid
+        }
+      }
+    }
+
+    var bi = lo
+    while bi < n {
+      let ie = self.index[bi]
+      if has_end && bytes_cmp(ie.first_key, end) >= 0 { break }
+      var blk = Bytes.filled(to_usize(ie.block_len), 0u8)
+      match self.reader.read_exact_at(ie.block_offset, inout blk) {
+        .ok(_) {}
+        .err(e) { fail map_io_err(e, "SSTable scan block read failed in " + self.filename) }
+      }
+      var blk_recs: List[KvRecord] = List.empty()
+      decode_all_block_records(blk, inout blk_recs)?
+      for rec in blk_recs {
+        if has_start && bytes_cmp(rec.key, start) < 0 { continue }
+        if has_end && bytes_cmp(rec.key, end) >= 0 { break }
+        (inout out).push(rec)
+      }
+      bi += 1usize
+    }
+  }
+
+  /// Read all records from this SSTable (used during compaction).
+  pub fn read_all_records(ref self) io fails KvError -> List[KvRecord] {
+    let init_cap = if self.entry_count > 65536u64 { 65536usize } else { to_usize(self.entry_count) }
+    var out: List[KvRecord] = List.with_capacity(init_cap)
+    let empty_b = Bytes.empty()
+    self.scan_range_into(empty_b, empty_b, inout out)?
+    out
+  }
+
+  /// Re-verify the entire on-disk file's BLAKE3 checksum from the held file descriptor.
+  pub fn verify_disk_blake3(ref self) io fails KvError -> Unit {
+    let fsize = self.file_size
+    if fsize < to_u64(SST_HEADER_LEN + SST_FOOTER_LEN) {
+      fail KvError.corrupt(message: "SSTable file size invalid")
+    }
+    var hasher = Blake3Hasher.new()
+    let body_end = fsize - 32u64
+    var off: U64 = 0u64
+    var chunk = Bytes.filled(SST_VERIFY_CHUNK_BYTES, 0u8)
+    while off < body_end {
+      let left = body_end - off
+      let take = if left < to_u64(SST_VERIFY_CHUNK_BYTES) { to_usize(left) } else { SST_VERIFY_CHUNK_BYTES }
+      if take != chunk.len() { chunk = Bytes.filled(take, 0u8) }
+      match self.reader.read_exact_at(off, inout chunk) {
+        .ok(_) {}
+        .err(e) { fail map_io_err(e, "SSTable verify read failed in " + self.filename) }
+      }
+      (inout hasher).update(chunk)
+      off += to_u64(take)
+    }
+    var stored = Bytes.filled(32usize, 0u8)
+    match self.reader.read_exact_at(body_end, inout stored) {
+      .ok(_) {}
+      .err(e) { fail map_io_err(e, "SSTable verify footer read failed in " + self.filename) }
+    }
+    let actual_ftr = hasher.finalize()
+    if !ct_bytes_eq(actual_ftr, stored) {
+      fail KvError.corrupt(message: "SSTable footer BLAKE3 verification failed in " + self.filename)
+    }
+    (inout hasher).update(stored)
+    let actual_whole = hasher.finalize()
+    if !ct_bytes_eq(actual_whole, self.file_blake3) {
+      fail KvError.corrupt(message: "SSTable whole-file BLAKE3 changed on disk: " + self.filename)
+    }
+  }
+
+  /// Convenience prefix scan helper.
+  pub fn scan_prefix_into(ref self, ref prefix: Bytes, ref upper_opt: Option[Bytes], inout out: List[KvRecord]) io fails KvError -> Unit {
+    let end_b = match upper_opt {
+      .some(u) { u }
+      .none { Bytes.empty() }
+    }
+    var raw: List[KvRecord] = List.empty()
+    self.scan_range_into(prefix, end_b, inout raw)?
+    for rec in raw {
+      if bytes_starts_with(rec.key, prefix) {
+        (inout out).push(rec)
+      }
+    }
+  }
+
+  pub fn close(inout self) io -> Unit {
+    (inout self.reader).close()
+  }
+}

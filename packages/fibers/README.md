@@ -1,75 +1,62 @@
-# Waiting for I/O with fibers
+# Multi-Core Async Fiber Runtime (`fibers`)
 
-Use `fibers` on Linux x86-64 or ARM64 when many tasks spend most of
-their time waiting. Each `run` starts a fixed group on the main thread.
-All tasks in the group share one epoll instance. When every task is
-parked, the driver sleeps in the kernel. A worker pool is optional.
+`fibers` is Sweat's zero-libc, `@forbid(unsafe)`-clean multi-core async fiber runtime for Linux x86-64 and AArch64.
 
-Add `"fibers": {"path": "../packages/fibers"}` to the `dependencies`
-in your `sweat.json`, adjusting the path to the SDK. This example waits
-for a delayed message and collects results in spawn order:
+## Key Capabilities
+
+- **Thread-per-Core Multi-Core `Runtime`** (`Runtime.new()`, `Runtime.with_workers(n)`, `Runtime.with_config(cfg)`):
+  - Each worker OS thread runs its own lock-free per-TID fiber scheduler (`BSS_SCHED_TLS`), 64-stack guarded freelist, chunked unlimited task slab, reusable idle fiber pool, least-loaded P2C task placement with idle work-stealing, and `io_uring` backend with automatic `epoll` fallback (including seccomp-blocked containers).
+  - Plain `fn main() io` can drive async workloads via `rt.block_on(...)` or `block_on_value(ref rt, ...)` — no `async` required on `main`.
+- **Zero-FD 4-Level Hierarchical Timing Wheel**:
+  - `Fiber.sleep_ms` and `timeout_ms` use **zero** file descriptors per sleeping task (at most 1 `timerfd` per `io_uring` worker core and 0 `timerfd`s on `epoll`), enabling 100,000+ concurrent sleeping fibers inside a tiny FD footprint (`<= 3 * workers + 16`).
+- **Multi-Core `SO_REUSEPORT` Networking**:
+  - `FiberListener.bind_ipv4` binds a nonblocking `SO_REUSEPORT` TCP listener (supporting one listener per worker core on the same port).
+  - `FiberStream` supports nonblocking `connect_ipv4`, `adopt`, `read`, `read_exact`, `write`, `write_all`, `set_nodelay`, and `shutdown`.
+- **Zero-FD Async Sync Primitives & Structured Combinators**:
+  - `Notify` (single stored permit + cancellation permit handoff)
+  - `Semaphore` + RAII `SemaphorePermit` (fair FIFO, `Drop` returns permits)
+  - `WatchSender[T]` / `WatchReceiver[T]` (`watch_channel`)
+  - `BroadcastSender[T]` / `BroadcastReceiver[T]` (`broadcast_channel`, `BroadcastRecvError.lagged(U64)`)
+  - `AsyncChannel[T]` / `AsyncSender[T]` / `AsyncReceiver[T]` (`async_channel`, bounded MPMC with direct same-core unpark fast path)
+  - `Either[A, B]`, `select2`, `race`, `timeout_ms`, `join2`, `try_join2` (structured loser cancellation + mandatory drain/join, zero orphan fibers)
+  - Instant cross-thread cancellation wake via `std.uring.CancelSource` / `CancelToken` (`fiber.with_cancel(tok)`).
+- **Deterministic Seeded Mode**:
+  - `Runtime.new_deterministic(seed)` runs a single-threaded reproducible scheduler with a virtual clock (60 s virtual sleeps finish in < 1 ms) and rolling `schedule_trace_hash()`.
+- **100% Backwards Compatible**:
+  - Existing single-threaded `run`, `run_until`, `Fiber`, `FiberStream`, `Mailbox`, and `blocking` APIs continue to work identically (with `Fiber.sleep_ms` upgraded to the zero-FD timing wheel).
+
+## Quick Example
 
 ```sweat
-module notify.main
+module app.main
 
-use fibers (Fiber, Mailbox, run_until)
+@forbid(unsafe)
+
+use fibers (Fiber, Runtime, async_channel, select2, timeout_ms)
 use std.io (println)
-use std.time (monotonic_ms)
 
-fn main() async io {
-  let inbox = Mailbox.new.[Int](1usize) else panic("mailbox unavailable")
-  let results = run_until(2usize, monotonic_ms() + 1000u64, fn(task: Fiber) -> Int {
-    if task.id() == 0usize {
-      let item = inbox.recv(ref task) else { return -1 }
-      return item
-    }
-    let _ = task.sleep_ms(5u64) else { return -1 }
-    if !inbox.try_send(42) { return -1 }
-    0
-  }) else panic("group failed or timed out")
-  assert results[0usize] == 42 && results[1usize] == 0
-  println("received {results[0usize]}")
+fn main() io {
+  let rt = Runtime.with_workers(4usize) else panic("runtime")
+  let ans = rt.block_on(fn(f: Fiber) async io -> Int {
+    let (tx, rx) = async_channel.[Int](16usize) else panic("chan")
+    let h = f.spawn_int(fn(f2: Fiber) async io -> Int {
+      let _ = f2.sleep_ms(5u64)
+      let _ = tx.send(ref f2, 42)
+      1
+    }) else panic("spawn")
+    let v = timeout_ms(ref f, 1000u64, fn(f3: Fiber) async io fails IoError -> Int {
+      rx.recv(ref f3)?
+    }) else panic("timeout")
+    let _ = h.join(ref f)
+    v
+  }) else panic("block_on")
+  println("received {ans}")
 }
 ```
 
-## Waits, cancellation and ownership
-
-- `run(count, body)` has no timeout. `run_until` takes an **absolute**
-  monotonic deadline in milliseconds; zero disables the deadline. The
-  limit is 16,384 tasks per group. A timeout requests cancellation,
-  waits for callbacks to return and then reports `IoError` 110.
-- `task.cancel(index)` requests cancellation once. A parked task wakes
-  and its wait reports error 125. Check `task.cancelled()` in CPU work
-  and call `task.yield_now()` regularly. A callback that blocks or
-  never yields can hold up the group, including deadline handling.
-- `FiberStream.adopt(stream)` takes ownership of a connected
-  `std.net.TcpStream`, invalidates its old aliases and sets nonblocking
-  mode. `read(ref task, inout bytes, offset, length)` and
-  `write(ref task, ref bytes, offset, length)` return a byte count.
-  Handle short transfers. Dropping the stream closes the descriptor.
-- For other nonblocking descriptors, use `task.readable(fd)` or
-  `task.writable(fd)` and retry the operation on readiness. Keep the
-  descriptor open until the wait returns. Only one wait per descriptor
-  can be active in a group. A second registration fails. The package
-  does not intercept calls to `std.net`'s existing async methods.
-- `Mailbox` supports one waiting receiver and multiple producers.
-  `try_send` returns false when full. Capacity is 1 to 65,536 values.
-  Use a deadline or an explicit end message if producers can stop.
-- `blocking(ref task, ref pool, job)` submits a synchronous function
-  returning `Int` to a `std.thread.TaskPool`. A full or stopped pool
-  returns error 11. An accepted job can finish after the caller is
-  cancelled. Shut down the pool outside the group.
-
-Each fiber reserves 64 KiB of stack plus a guard (4 KiB on x86-64,
-64 KiB on ARM64). Large locals and deep recursion can exhaust this
-stack. Each active timer uses one timerfd and each mailbox one eventfd.
-Account for these in the process's file descriptor limit.
-
 ## Verification
 
-`python3 tests/test_fibers.py --compiler build/sweat-stage2 --stress`
-uses 10,000 connected Unix socket pairs. It verifies the kernel's
-registration count, measures resident and virtual memory and idle CPU,
-then wakes every reader and checks each response. The stress harness
-needs at least 20,016 open descriptors. The default run uses 96 pairs.
-When available, QEMU runs the ARM64 functional tests and 32 socket waits.
+- Legacy & 10,000-socket stress suite (x86-64 + AArch64 QEMU):
+  `python3 tests/test_fibers.py --compiler build/sweat-stage2 --stress`
+- Multi-core runtime, 100k sleeping tasks, `SO_REUSEPORT` TCP/HTTP scaling, sync primitives, deterministic replay, seccomp `epoll` fallback, `--check-leaks`, `--hardened`, `@forbid(unsafe)`, and AArch64 QEMU parity:
+  `python3 tests/test_async_runtime.py --compiler build/sweat-stage2`

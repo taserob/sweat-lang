@@ -2,7 +2,7 @@
 
 ## SDK command index
 
-The [full SDKs](https://sweat.sh/downloads/) include the same 70 native
+The [full SDKs](https://sweat.sh/downloads/) include the same 71 native
 commands on Linux x86-64, Linux ARM64, macOS ARM64 and Windows x64.
 Windows executables have an additional `.exe` suffix. See
 [desktop compatibility](../docs/DESKTOP.md#sdk-parity) for permissions,
@@ -75,6 +75,7 @@ Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-
 | [spack](../apps/spack/) | Build Linux OCI images from executables or Dockerfiles. |
 | [sprof](../apps/sprof/) | Profile commands and compare timing, memory and I/O. |
 | [sps](../apps/sps/) | List running processes. |
+| [sreq](../apps/sreq/) | Zero-libc API workbench, SCFG collection runner, exporter, and local UI. |
 | [sstat](../apps/sstat/) | Inspect file metadata. |
 | [stail](../apps/stail/) | Read the end of a stream or follow a log. |
 | [star](../apps/star/) | Create, list and extract tar archives. |

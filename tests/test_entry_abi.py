@@ -640,8 +640,8 @@ def test_entry_status(compiler, work):
     """Entry tags returned in registers and via a hidden result pointer."""
     for i, (ty, failure) in enumerate([
         ("[U8; 1]", "[255u8; 1]"),
-        ("[U8; 12]", "[255u8; 12]"),
-        ("[U8; 13]", "[255u8; 13]"),
+        ("[U8; 15]", "[255u8; 15]"),
+        ("[U8; 16]", "[255u8; 16]"),
         ("String", "arg.to_string()"),
         ("IoError", "IoError(code: 7, message: arg.to_string())"),
     ]):
@@ -665,7 +665,7 @@ fn main() io fails {ty} {{
                 ops = x64_instructions(exe, "_start")
                 if ops is not None:
                     assert sum(ins[0] == "syscall" for ins in ops) == 1, ops
-                    test = ["test", "%eax,%eax"] if i < 2 else ["cmpl", "$0x0,(%rsp)"]
+                    test = ["cmp", "$0x0,%al"] if i < 2 else ["cmpb", "$0x0,(%rsp)"]
                     assert test in ops, (ty, ops)
                 if Path("/dev/full").exists():
                     # A failed best-effort diagnostic must still preserve exit(1).

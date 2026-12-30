@@ -1,0 +1,342 @@
+module tensor.safetensors
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.json (J_ARR, J_OBJ, parse_unique_bounded)
+use std.rt (checked_add, to_u64, to_usize)
+use std.strings (Builder)
+use std.unicode (is_valid_utf8)
+use tensor.core (MAX_TENSOR_RANK, Tensor, checked_numel, contiguous_strides)
+use tensor.dtype (
+  DType, checked_dtype_bytes, copy_bytes_range, dtype_from_name, dtype_name,
+  push_f32_le, push_u64_le, read_u64_le
+)
+
+/// Default maximum Safetensors JSON header size in bytes (100 MiB).
+pub const MAX_SAFETENSORS_HEADER_BYTES: USize = 100000000usize
+
+/// Default maximum JSON AST nodes permitted in a Safetensors header.
+pub const MAX_SAFETENSORS_JSON_NODES: USize = 1048576usize
+
+/// Reflected metadata entry for one tensor stored inside a Safetensors file.
+pub struct SafetensorsEntry {
+  pub name: String
+  pub dtype: DType
+  pub shape: List[USize]
+  pub data_start: USize
+  pub data_end: USize
+}
+
+/// Parsed zero-libc Safetensors container holding CoW backing bytes for zero-copy tensor extraction.
+pub struct SafetensorsFile {
+  raw: Bytes
+  payload_offset: USize
+  entries: List[SafetensorsEntry]
+  entry_by_name: Map[String, USize]
+  meta: Map[String, String]
+}
+
+fn has_nul_byte(ref s: String) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    if s.byte_at(i) == 0u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+struct ByteSpan {
+  start: USize
+  end: USize
+}
+
+fn validate_non_overlapping_spans(ref spans: List[ByteSpan]) fails String -> Unit {
+  if spans.len() <= 1usize { return }
+  var sorted = spans
+  var i = 1usize
+  while i < sorted.len() {
+    let cur = sorted[i]
+    var j = i
+    while j > 0usize && sorted[j - 1usize].start > cur.start {
+      sorted[j] = sorted[j - 1usize]
+      j -= 1usize
+    }
+    sorted[j] = cur
+    i += 1usize
+  }
+  i = 1usize
+  while i < sorted.len() {
+    if sorted[i - 1usize].end > sorted[i].start {
+      fail "safetensors: overlapping tensor byte ranges [{sorted[i - 1usize].start}, {sorted[i - 1usize].end}) and [{sorted[i].start}, {sorted[i].end})"
+    }
+    i += 1usize
+  }
+}
+
+impl SafetensorsFile {
+  /// Parse and strictly validate a Safetensors binary buffer with default header limits.
+  pub fn parse(data: Bytes) fails String -> SafetensorsFile {
+    SafetensorsFile.parse_bounded(data, MAX_SAFETENSORS_HEADER_BYTES, MAX_SAFETENSORS_JSON_NODES)?
+  }
+
+  /// Parse and strictly validate a Safetensors binary buffer with explicit header byte and JSON node caps.
+  pub fn parse_bounded(
+    data: Bytes,
+    max_header_bytes: USize,
+    max_json_nodes: USize
+  ) fails String -> SafetensorsFile {
+    let total_len = data.len()
+    if total_len < 8usize {
+      fail "safetensors: file too short ({total_len} B < 8 B header length prefix)"
+    }
+    let header_len_u64 = read_u64_le(data, 0usize)?
+    if header_len_u64 == 0u64 {
+      fail "safetensors: empty JSON header"
+    }
+    if header_len_u64 > to_u64(max_header_bytes) {
+      fail "safetensors: header length ({header_len_u64} B) exceeds cap ({max_header_bytes} B)"
+    }
+    let header_len = to_usize(header_len_u64)
+    let payload_off = checked_add(8usize, header_len) else {
+      fail "safetensors: header offset integer overflow"
+    }
+    if payload_off > total_len {
+      fail "safetensors: header extends past EOF ({payload_off} > {total_len})"
+    }
+    let payload_len = total_len - payload_off
+
+    let hdr_bytes = copy_bytes_range(data, 8usize, payload_off)?
+    if !is_valid_utf8(hdr_bytes) {
+      fail "safetensors: JSON header is not valid UTF-8"
+    }
+    let hdr_str = String.from_bytes(hdr_bytes)
+    let doc = parse_unique_bounded(hdr_str, max_json_nodes)?
+    let keys = doc.obj_keys(0) else { fail "safetensors: JSON header root must be an object" }
+
+    var entries: List[SafetensorsEntry] = List.empty()
+    var entry_by_name: Map[String, USize] = Map.empty()
+    var meta: Map[String, String] = Map.empty()
+    var spans: List[ByteSpan] = List.empty()
+
+    var ki = 0usize
+    while ki < keys.len() {
+      let k = keys[ki]
+      if has_nul_byte(k) { fail "safetensors: key contains embedded NUL byte" }
+      let val_id = doc.obj_get(0, k) else { fail "safetensors: missing value for key '{k}'" }
+      if k == "__metadata__" {
+        let mkeys = doc.obj_keys(val_id) else { fail "safetensors: __metadata__ must be a JSON object" }
+        var mi = 0usize
+        while mi < mkeys.len() {
+          let mk = mkeys[mi]
+          if has_nul_byte(mk) { fail "safetensors: metadata key contains embedded NUL byte" }
+          let mv_id = doc.obj_get(val_id, mk) else { fail "safetensors: missing metadata value" }
+          let mv = doc.as_str(mv_id) else { fail "safetensors: __metadata__['{mk}'] must be a string" }
+          meta.set(mk, mv)
+          mi += 1usize
+        }
+      } else {
+        // Parse tensor descriptor object: { dtype, shape, data_offsets }
+        if doc.nodes[to_usize(val_id)].kind != J_OBJ {
+          fail "safetensors: tensor '{k}' descriptor must be a JSON object"
+        }
+        let dt_id = doc.obj_get(val_id, "dtype") else { fail "safetensors: tensor '{k}' missing 'dtype'" }
+        let dt_str = doc.as_str(dt_id) else { fail "safetensors: tensor '{k}' dtype must be string" }
+        let dt = dtype_from_name(dt_str)?
+        if dt != DType.f32 && dt != DType.f16 && dt != DType.i8 && dt != DType.u8 {
+          fail "safetensors: unsupported dtype '{dt_str}' for tensor '{k}'"
+        }
+
+        let sh_id = doc.obj_get(val_id, "shape") else { fail "safetensors: tensor '{k}' missing 'shape'" }
+        if doc.nodes[to_usize(sh_id)].kind != J_ARR {
+          fail "safetensors: tensor '{k}' shape must be a JSON array"
+        }
+        let rank = doc.arr_len(sh_id)
+        if rank > MAX_TENSOR_RANK {
+          fail "safetensors: tensor '{k}' rank ({rank}) exceeds limit ({MAX_TENSOR_RANK})"
+        }
+        var shape: List[USize] = List.with_capacity(rank)
+        var di = 0usize
+        while di < rank {
+          let dim_node = doc.arr_get(sh_id, di) else { fail "safetensors: tensor '{k}' malformed shape" }
+          let dim_i = doc.as_int(dim_node) else { fail "safetensors: tensor '{k}' shape dim must be integer" }
+          if dim_i < 0 { fail "safetensors: tensor '{k}' negative shape dimension {dim_i}" }
+          shape.push(to_usize(dim_i))
+          di += 1usize
+        }
+        let numel = checked_numel(shape)?
+        let _ = contiguous_strides(shape)?
+        let expected_bytes = checked_dtype_bytes(dt, numel)?
+
+        let off_id = doc.obj_get(val_id, "data_offsets") else {
+          fail "safetensors: tensor '{k}' missing 'data_offsets'"
+        }
+        if doc.nodes[to_usize(off_id)].kind != J_ARR || doc.arr_len(off_id) != 2usize {
+          fail "safetensors: tensor '{k}' data_offsets must be an array of length 2"
+        }
+        let s_node = doc.arr_get(off_id, 0usize) else { fail "safetensors: malformed start offset" }
+        let e_node = doc.arr_get(off_id, 1usize) else { fail "safetensors: malformed end offset" }
+        let s_u64 = doc.as_u64(s_node) else { fail "safetensors: tensor '{k}' start offset must be non-negative integer" }
+        let e_u64 = doc.as_u64(e_node) else { fail "safetensors: tensor '{k}' end offset must be non-negative integer" }
+        if s_u64 > e_u64 {
+          fail "safetensors: tensor '{k}' inverted data_offsets [{s_u64}, {e_u64}]"
+        }
+        if e_u64 > to_u64(payload_len) {
+          fail "safetensors: tensor '{k}' data_offsets end ({e_u64}) exceeds payload size ({payload_len})"
+        }
+        let start = to_usize(s_u64)
+        let end = to_usize(e_u64)
+        if end - start != expected_bytes {
+          fail "safetensors: tensor '{k}' byte span ({end - start}) != expected ({expected_bytes})"
+        }
+        let _ = checked_add(payload_off, end) else { fail "safetensors: file byte offset overflow" }
+        if end > start {
+          spans.push(ByteSpan(start: start, end: end))
+        }
+
+        let eidx = entries.len()
+        entries.push(SafetensorsEntry(
+          name: k,
+          dtype: dt,
+          shape: shape,
+          data_start: start,
+          data_end: end
+        ))
+        entry_by_name.set(k, eidx)
+      }
+      ki += 1usize
+    }
+
+    validate_non_overlapping_spans(spans)?
+
+    SafetensorsFile(
+      raw: data,
+      payload_offset: payload_off,
+      entries: entries,
+      entry_by_name: entry_by_name,
+      meta: meta
+    )
+  }
+
+  /// Return the number of tensors stored in the file.
+  pub fn tensor_count(ref self) -> USize { self.entries.len() }
+
+  /// Return all tensor names in header order.
+  pub fn tensor_names(ref self) -> List[String] {
+    var out: List[String] = List.with_capacity(self.entries.len())
+    var i = 0usize
+    while i < self.entries.len() {
+      out.push(self.entries[i].name)
+      i += 1usize
+    }
+    out
+  }
+
+  /// Look up a `__metadata__` string entry by key.
+  pub fn metadata_get(ref self, key: String) -> Option[String] {
+    self.meta.get(key)
+  }
+
+  /// Look up reflected metadata for tensor `name`.
+  pub fn entry(ref self, name: String) -> Option[SafetensorsEntry] {
+    match self.entry_by_name.get(name) {
+      .some(idx) { Option.some(self.entries[idx]) }
+      .none { Option.none }
+    }
+  }
+
+  /// Extract tensor `name` via zero-copy slice reference into the file buffer.
+  pub fn load_tensor(ref self, name: String) fails String -> Tensor {
+    let idx = match self.entry_by_name.get(name) {
+      .some(i) { i }
+      .none { fail "safetensors: tensor '{name}' not found" }
+    }
+    let e = self.entries[idx]
+    let file_off = checked_add(self.payload_offset, e.data_start) else {
+      fail "safetensors: offset overflow"
+    }
+    Tensor.from_raw_slice(e.dtype, e.shape, self.raw, file_off)?
+  }
+}
+
+/// Named tensor input for `encode_safetensors`.
+pub struct NamedTensor {
+  pub name: String
+  pub tensor: Tensor
+}
+
+/// Serialize a list of `NamedTensor` entries (`F32`, `F16`, `I8`, `U8`) into valid Safetensors bytes.
+pub fn encode_safetensors(ref items: List[NamedTensor], ref metadata: Map[String, String]) fails String -> Bytes {
+  var payload = Bytes.empty()
+  var b = Builder.with_capacity(256usize)
+  b.push_str("{")
+  var first = true
+
+  // Write optional __metadata__ if non-empty
+  let mkeys = metadata.keys()
+  if mkeys.len() > 0usize {
+    first = false
+    b.push_str("\"__metadata__\":{")
+    var mi = 0usize
+    while mi < mkeys.len() {
+      if mi > 0usize { b.push_str(",") }
+      let mk = mkeys[mi]
+      let mv = metadata.get(mk) else ""
+      b.append_json_quoted(mk)
+      b.push_str(":")
+      b.append_json_quoted(mv)
+      mi += 1usize
+    }
+    b.push_str("}")
+  }
+
+  var i = 0usize
+  while i < items.len() {
+    let item = items[i]
+    let t = item.tensor.contiguous()?
+    if t.dtype != DType.f32 && t.dtype != DType.f16 && t.dtype != DType.i8 && t.dtype != DType.u8 {
+      fail "encode_safetensors: unsupported dtype {dtype_name(t.dtype)}"
+    }
+    let start = payload.len()
+    if t.dtype == DType.f32 {
+      var fi = 0usize
+      while fi < t.numel {
+        push_f32_le(inout payload, t.f32_data[fi])
+        fi += 1usize
+      }
+    } else {
+      let need = checked_dtype_bytes(t.dtype, t.numel)?
+      var bi = 0usize
+      while bi < need {
+        payload.push(t.raw_data[t.raw_byte_offset + bi])
+        bi += 1usize
+      }
+    }
+    let end = payload.len()
+    if !first { b.push_str(",") }
+    first = false
+    b.append_json_quoted(item.name)
+    b.push_str(":{\"dtype\":")
+    b.append_json_quoted(dtype_name(t.dtype))
+    b.push_str(",\"shape\":[")
+    var di = 0usize
+    while di < t.shape.len() {
+      if di > 0usize { b.push_str(",") }
+      b.append_u64(to_u64(t.shape[di]))
+      di += 1usize
+    }
+    b.push_str("],\"data_offsets\":[")
+    b.append_u64(to_u64(start))
+    b.push_str(",")
+    b.append_u64(to_u64(end))
+    b.push_str("]}")
+    i += 1usize
+  }
+  b.push_str("}")
+  let hdr_str = b.as_string()
+  var out = Bytes.with_capacity(8usize + hdr_str.len() + payload.len())
+  push_u64_le(inout out, to_u64(hdr_str.len()))
+  out.extend(hdr_str)
+  out.extend(payload)
+  out
+}

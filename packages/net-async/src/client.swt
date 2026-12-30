@@ -1,0 +1,1810 @@
+module net_async.client
+
+@forbid(unsafe)
+
+// Pooled Keep-Alive Async HTTP/1.1 & HTTP/2 Client (`AsyncHttpClient`) over `fibers`.
+//
+// Features:
+// - Per-origin (`scheme://host:port`) bounded keep-alive connection pool with
+//   `max_conns_per_host`, `max_total_conns`, `idle_timeout_ms`, and automatic
+//   eviction of expired or peer-closed idle sockets.
+// - Automatic HTTP/1.1 and HTTP/2 (ALPN `"h2"` / optional h2c) protocol selection
+//   with multiplexed HTTP/2 connection sharing per origin.
+// - Streaming HTTP/1.1 (`Content-Length` & `Transfer-Encoding: chunked`) and HTTP/2
+//   response delivery with strict `max_response_bytes` enforcement during reads.
+// - Bounded retries with exponential backoff + jitter (idempotent methods only by default).
+// - Full `CancelToken` and `DeadlineScope` timeout propagation across DNS, connect,
+//   TLS handshake, request/response I/O, and retry backoff sleeps.
+// - `std.safe.SafeUrl` SSRF & CRLF protection enabled by default (including resolved IP
+//   verification via `SafeUrl.verify_ip`) and mandatory cross-origin `Authorization` /
+//   `Proxy-Authorization` / `Cookie` stripping on HTTP redirects.
+
+use fibers (Fiber)
+use net_async.dns (AsyncDnsResolver)
+use net_async.h2 (H2Client, H2Config, H2Header, H2Request)
+use net_async.tls (AsyncStream)
+use std.dns (parse_ipv4)
+use std.rt (to_u64, to_usize, wrapping_mul, zeroed_bytes)
+use std.safe (SafeUrl)
+use std.thread (AtomicInt, SyncChannel, SyncMutex)
+use std.time (monotonic_ms, monotonic_ns)
+use std.tls (TlsConfig)
+use std.uring (CancelToken, current_deadline_ns)
+use std.url (parse_url)
+
+// ============================================================================
+// Public Types: Version, Headers, Request, Response, Config, PoolStats
+// ============================================================================
+
+/// Negotiated HTTP protocol version.
+@derive(Debug, Eq)
+pub enum HttpVersion {
+  http11
+  http2
+}
+
+/// Single HTTP header pair.
+pub struct HttpHeader {
+  pub name: String
+  pub value: String
+}
+
+/// Outgoing asynchronous HTTP request.
+pub struct AsyncHttpRequest {
+  pub method: String
+  pub url: String
+  pub headers: List[HttpHeader]
+  pub body: Bytes
+  pub cancel_token: Option[CancelToken]
+  pub timeout_ms: U64
+  pub max_response_bytes: USize
+}
+
+impl AsyncHttpRequest {
+  pub fn new(method: String, url: String) -> AsyncHttpRequest {
+    let no_tok: Option[CancelToken] = Option.none
+    AsyncHttpRequest(
+      method: method,
+      url: url,
+      headers: List.empty(),
+      body: Bytes.empty(),
+      cancel_token: no_tok,
+      timeout_ms: 0u64,
+      max_response_bytes: 0usize
+    )
+  }
+
+  pub fn get(url: String) -> AsyncHttpRequest {
+    AsyncHttpRequest.new("GET", url)
+  }
+
+  pub fn post(url: String, body: Bytes) -> AsyncHttpRequest {
+    var r = AsyncHttpRequest.new("POST", url)
+    r.body = body
+    r
+  }
+
+  pub fn with_header(self, name: String, value: String) -> AsyncHttpRequest {
+    var r = self
+    (inout r.headers).push(HttpHeader(name: name, value: value))
+    r
+  }
+
+  pub fn with_body(self, body: Bytes) -> AsyncHttpRequest {
+    var r = self
+    r.body = body
+    r
+  }
+
+  pub fn with_cancel(self, tok: CancelToken) -> AsyncHttpRequest {
+    var r = self
+    r.cancel_token = Option.some(tok)
+    r
+  }
+
+  pub fn with_timeout_ms(self, timeout_ms: U64) -> AsyncHttpRequest {
+    var r = self
+    r.timeout_ms = timeout_ms
+    r
+  }
+
+  pub fn with_max_response_bytes(self, max_bytes: USize) -> AsyncHttpRequest {
+    var r = self
+    r.max_response_bytes = max_bytes
+    r
+  }
+}
+
+/// Completed HTTP response returned by `AsyncHttpClient`.
+pub struct AsyncHttpResponse {
+  pub status: Int
+  pub version: HttpVersion
+  pub headers: List[HttpHeader]
+  pub body: Bytes
+  pub final_url: String
+}
+
+impl AsyncHttpResponse {
+  pub fn header(ref self, name: String) -> Option[String] {
+    let target = name.to_lower()
+    var i: USize = 0usize
+    while i < self.headers.len() {
+      if self.headers[i].name.to_lower() == target {
+        return Option.some(self.headers[i].value)
+      }
+      i += 1usize
+    }
+    Option.none
+  }
+
+  pub fn body_string(ref self) -> String {
+    String.from_bytes(self.body)
+  }
+}
+
+/// Configuration for `AsyncHttpClient` pooling, retries, timeouts, TLS, DNS, and SSRF policy.
+pub struct AsyncHttpClientConfig {
+  pub max_conns_per_host: USize
+  pub max_total_conns: USize
+  pub idle_timeout_ms: U64
+  pub connect_timeout_ms: U64
+  pub request_timeout_ms: U64
+  pub max_response_bytes: USize
+  pub max_redirects: USize
+  pub max_retries: USize
+  pub retry_base_ms: U64
+  pub retry_max_ms: U64
+  pub retry_non_idempotent: Bool
+  pub allow_private_ips: Bool
+  pub prefer_http2: Bool
+  pub force_h2c: Bool
+  pub tls_config: Option[TlsConfig]
+  pub dns_resolver: Option[AsyncDnsResolver]
+}
+
+impl AsyncHttpClientConfig {
+  pub fn default() -> AsyncHttpClientConfig {
+    let no_tls: Option[TlsConfig] = Option.none
+    let no_dns: Option[AsyncDnsResolver] = Option.none
+    AsyncHttpClientConfig(
+      max_conns_per_host: 6usize,
+      max_total_conns: 64usize,
+      idle_timeout_ms: 30000u64,
+      connect_timeout_ms: 10000u64,
+      request_timeout_ms: 30000u64,
+      max_response_bytes: 10485760usize,
+      max_redirects: 10usize,
+      max_retries: 2usize,
+      retry_base_ms: 25u64,
+      retry_max_ms: 2000u64,
+      retry_non_idempotent: false,
+      allow_private_ips: false,
+      prefer_http2: true,
+      force_h2c: false,
+      tls_config: no_tls,
+      dns_resolver: no_dns
+    )
+  }
+}
+
+/// Connection pool and request telemetry counters for observability and testing.
+pub struct PoolStats {
+  pub connections_created: Int
+  pub connections_reused: Int
+  pub connections_evicted: Int
+  pub h2_connections_created: Int
+  pub h2_requests_multiplexed: Int
+  pub retries_performed: Int
+  pub idle_connections: USize
+}
+
+// ============================================================================
+// Security & URL Validation Helpers (SSRF, CRLF, Origin, Redirect Stripping)
+// ============================================================================
+
+struct ParsedTarget {
+  raw: String
+  scheme: String
+  host: String
+  port: U32
+  path_and_query: String
+  origin: String
+  host_header: String
+}
+
+fn has_crlf_or_nul(ref s: String) -> Bool {
+  var i: USize = 0usize
+  while i < s.len() {
+    let c = s.byte_at(i)
+    if c == 0u8 || c == 10u8 || c == 13u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn is_valid_http_method(ref m: String) -> Bool {
+  if m.len() == 0usize || m.len() > 24usize { return false }
+  var i: USize = 0usize
+  while i < m.len() {
+    let c = m.byte_at(i)
+    let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8
+    if !ok { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn is_idempotent_method(ref m: String) -> Bool {
+  let u = m.to_upper()
+  u == "GET" || u == "HEAD" || u == "PUT" || u == "DELETE" || u == "OPTIONS" || u == "TRACE"
+}
+
+fn is_retryable_status(status: Int) -> Bool {
+  status == 429 || status == 502 || status == 503 || status == 504
+}
+
+fn format_origin(scheme: String, host: String, port: U32) -> String {
+  let h = host.to_lower()
+  "{scheme}://{h}:{port}"
+}
+
+fn format_host_header(scheme: String, host: String, port: U32) -> String {
+  let is_def = (scheme == "http" && port == 80u32) || (scheme == "https" && port == 443u32)
+  if is_def { host } else { "{host}:{port}" }
+}
+
+fn normalize_request_target(raw_pq: String) -> String {
+  var pq = raw_pq
+  if let hash_idx = pq.index_of("#") {
+    pq = pq.slice(0usize, hash_idx)
+  }
+  if pq.len() == 0usize {
+    return "/"
+  }
+  if pq.byte_at(0usize) != 47u8 {
+    return "/" + pq
+  }
+  pq
+}
+
+fn location_has_scheme(ref loc: String) -> Bool {
+  var i: USize = 0usize
+  while i < loc.len() {
+    let c = loc.byte_at(i)
+    if c == 58u8 { return i > 0usize }
+    if c == 47u8 || c == 63u8 || c == 35u8 { return false }
+    let ok = (c >= 65u8 && c <= 90u8)
+      || (c >= 97u8 && c <= 122u8)
+      || (i > 0usize && ((c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8))
+    if !ok { return false }
+    i += 1usize
+  }
+  false
+}
+
+fn is_http_token_byte(c: U8) -> Bool {
+  (c >= 65u8 && c <= 90u8)
+    || (c >= 97u8 && c <= 122u8)
+    || (c >= 48u8 && c <= 57u8)
+    || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8
+    || c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8
+    || c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8
+}
+
+fn validate_and_parse_target(raw_url: String, allow_private: Bool) fails IoError -> ParsedTarget {
+  if has_crlf_or_nul(ref raw_url) {
+    fail IoError(code: 22, message: "http client: CRLF or NUL rejected in URL")
+  }
+  if !allow_private {
+    let safe = match SafeUrl.parse_public(raw_url) {
+      .ok(u) { u }
+      .err(msg) { fail IoError(code: 13, message: msg) }
+    }
+    let sc = safe.scheme().to_lower()
+    let ho = safe.host().to_lower()
+    let po = safe.port()
+    if ho.len() == 0usize || po == 0u32 {
+      fail IoError(code: 22, message: "http client: invalid host or port in URL")
+    }
+    let pq = normalize_request_target(safe.path())
+    return ParsedTarget(
+      raw: safe.as_str(),
+      scheme: sc,
+      host: ho,
+      port: po,
+      path_and_query: pq,
+      origin: format_origin(sc, ho, po),
+      host_header: format_host_header(sc, ho, po)
+    )
+  }
+  // Private/loopback mode: still strictly enforce http/https, no embedded userinfo, no control chars.
+  var i: USize = 0usize
+  while i < raw_url.len() {
+    let c = raw_url.byte_at(i)
+    if c <= 32u8 || c == 127u8 || c == 92u8 {
+      fail IoError(code: 22, message: "http client: control char or backslash rejected in URL")
+    }
+    i += 1usize
+  }
+  // Normalize scheme to lowercase before parse_url so HTTP:// / HTTPS:// work consistently
+  var norm_url = raw_url
+  if let sep = raw_url.index_of("://") {
+    norm_url = raw_url.slice(0usize, sep).to_lower() + raw_url.slice(sep, raw_url.len())
+  }
+  let u = match parse_url(norm_url) {
+    .some(parsed) { parsed }
+    .none { fail IoError(code: 22, message: "http client: malformed URL") }
+  }
+  let scheme_lc = u.scheme.to_lower()
+  if scheme_lc != "http" && scheme_lc != "https" {
+    fail IoError(code: 22, message: "http client: only http and https schemes allowed")
+  }
+  if u.host.len() == 0usize {
+    fail IoError(code: 22, message: "http client: empty host in URL")
+  }
+  if u.has_port && u.port == 0u32 {
+    fail IoError(code: 22, message: "http client: explicit port 0 is invalid")
+  }
+  // Reject embedded credentials in authority (`@` before first `/`, `?`, `#`)
+  if let sep = norm_url.index_of("://") {
+    var k = sep + 3usize
+    while k < norm_url.len() {
+      let c = norm_url.byte_at(k)
+      if c == 47u8 || c == 63u8 || c == 35u8 { break }
+      if c == 64u8 { fail IoError(code: 22, message: "http client: embedded credentials forbidden in URL") }
+      k += 1usize
+    }
+  }
+  let eff_port = if u.has_port {
+    u.port
+  } else if scheme_lc == "https" {
+    443u32
+  } else {
+    80u32
+  }
+  let host_lc = u.host.to_lower()
+  let pq = normalize_request_target(u.request_target())
+  ParsedTarget(
+    raw: norm_url,
+    scheme: scheme_lc,
+    host: host_lc,
+    port: eff_port,
+    path_and_query: pq,
+    origin: format_origin(scheme_lc, host_lc, eff_port),
+    host_header: format_host_header(scheme_lc, host_lc, eff_port)
+  )
+}
+
+fn resolve_redirect_target(ref base: ParsedTarget, location: String, allow_private: Bool) fails IoError -> ParsedTarget {
+  if location.len() == 0usize || location.len() > 8192usize || has_crlf_or_nul(ref location) {
+    fail IoError(code: 22, message: "http client: invalid Location header")
+  }
+  if !allow_private {
+    let base_safe = match SafeUrl.parse_public(base.raw) {
+      .ok(s) { s }
+      .err(msg) { fail IoError(code: 13, message: msg) }
+    }
+    let next_safe = match base_safe.resolve_redirect(location) {
+      .ok(s) { s }
+      .err(msg) { fail IoError(code: 13, message: msg) }
+    }
+    let sc = next_safe.scheme().to_lower()
+    let ho = next_safe.host().to_lower()
+    let po = next_safe.port()
+    return ParsedTarget(
+      raw: next_safe.as_str(),
+      scheme: sc,
+      host: ho,
+      port: po,
+      path_and_query: normalize_request_target(next_safe.path()),
+      origin: format_origin(sc, ho, po),
+      host_header: format_host_header(sc, ho, po)
+    )
+  }
+  // Resolve relative or absolute Location in private-IP-allowed mode; never rewrite non-http(s) schemes!
+  let next_raw = if location_has_scheme(ref location) {
+    location
+  } else if location.starts_with("//") {
+    base.scheme + ":" + location
+  } else if location.starts_with("/") {
+    base.scheme + "://" + base.host_header + location
+  } else if location.starts_with("?") {
+    let base_path = match base.path_and_query.index_of("?") {
+      .some(qi) { base.path_and_query.slice(0usize, qi) }
+      .none { base.path_and_query }
+    }
+    base.scheme + "://" + base.host_header + base_path + location
+  } else {
+    base.scheme + "://" + base.host_header + "/" + location
+  }
+  validate_and_parse_target(next_raw, true)?
+}
+
+/// Strip sensitive cross-origin headers (`Authorization`, `Proxy-Authorization`, `Cookie`,
+/// `Host`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`) when redirecting across origins.
+pub fn strip_cross_origin_headers(ref headers: List[HttpHeader], same_origin: Bool) -> List[HttpHeader] {
+  if same_origin { return headers }
+  var out: List[HttpHeader] = List.with_capacity(headers.len())
+  var i: USize = 0usize
+  while i < headers.len() {
+    let h = headers[i]
+    let lc = h.name.to_lower()
+    if lc != "authorization" && lc != "proxy-authorization" && lc != "cookie"
+        && lc != "host" && lc != "x-api-key" && lc != "api-key" && lc != "x-auth-token" {
+      (inout out).push(h)
+    }
+    i += 1usize
+  }
+  out
+}
+
+fn strip_body_headers(ref headers: List[HttpHeader]) -> List[HttpHeader] {
+  var out: List[HttpHeader] = List.with_capacity(headers.len())
+  var i: USize = 0usize
+  while i < headers.len() {
+    let h = headers[i]
+    let lc = h.name.to_lower()
+    if lc != "content-length" && lc != "content-type" && lc != "transfer-encoding"
+        && lc != "content-encoding" && lc != "content-language" && lc != "content-location" {
+      (inout out).push(h)
+    }
+    i += 1usize
+  }
+  out
+}
+
+fn validate_request_headers(ref headers: List[HttpHeader]) fails IoError -> Unit {
+  var has_cl = false
+  var has_te = false
+  var i: USize = 0usize
+  while i < headers.len() {
+    let h = headers[i]
+    if h.name.len() == 0usize {
+      fail IoError(code: 22, message: "http client: empty header name")
+    }
+    var j: USize = 0usize
+    while j < h.name.len() {
+      if !is_http_token_byte(h.name.byte_at(j)) {
+        fail IoError(code: 22, message: "http client: forbidden byte in header name")
+      }
+      j += 1usize
+    }
+    j = 0usize
+    while j < h.value.len() {
+      let c = h.value.byte_at(j)
+      if c <= 8u8 || (c >= 10u8 && c <= 31u8) || c == 127u8 {
+        fail IoError(code: 22, message: "http client: control char or CRLF/NUL rejected in header value")
+      }
+      j += 1usize
+    }
+    let lc = h.name.to_lower()
+    if lc == "content-length" { has_cl = true }
+    if lc == "transfer-encoding" { has_te = true }
+    i += 1usize
+  }
+  if has_cl && has_te {
+    fail IoError(code: 22, message: "http client: cannot combine Content-Length and Transfer-Encoding")
+  }
+}
+
+// ============================================================================
+// Connection Pool State (Bounded HTTP/1.1 Keep-Alive Slots + Shared H2Clients)
+// ============================================================================
+
+struct IdleH1Entry {
+  origin: String
+  last_used_ms: U64
+  slot: SyncChannel[AsyncStream]
+}
+
+struct ActiveH2Entry {
+  origin: String
+  client: H2Client
+}
+
+struct PoolState {
+  h1_idle: List[IdleH1Entry]
+  h2_active: List[ActiveH2Entry]
+}
+
+impl PoolState {
+  fn new() -> PoolState {
+    PoolState(h1_idle: List.empty(), h2_active: List.empty())
+  }
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Framing & Streaming Reader
+// ============================================================================
+
+fn find_header_end_from(ref buf: Bytes, start: USize) -> Option[USize] {
+  if buf.len() < 4usize || start + 3usize >= buf.len() { return Option.none }
+  var i = start
+  while i + 3usize < buf.len() {
+    if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+      return Option.some(i)
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn find_header_end(ref buf: Bytes) -> Option[USize] {
+  find_header_end_from(ref buf, 0usize)
+}
+
+fn is_redirect_with_location(status: Int, ref headers: List[HttpHeader]) -> Bool {
+  if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 {
+    return false
+  }
+  var i: USize = 0usize
+  while i < headers.len() {
+    if headers[i].name.to_lower() == "location" && headers[i].value.len() > 0usize {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn find_crlf(ref buf: Bytes, start: USize) -> Option[USize] {
+  if start + 1usize >= buf.len() { return Option.none }
+  var i = start
+  while i + 1usize < buf.len() {
+    if buf[i] == 13u8 && buf[i + 1usize] == 10u8 {
+      return Option.some(i)
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn parse_hex_usize(s: String) -> Option[USize] {
+  let trimmed = s.trim()
+  let part = match trimmed.split_once(";") {
+    .some(p) { p.0.trim() }
+    .none { trimmed }
+  }
+  if part.len() == 0usize || part.len() > 16usize { return Option.none }
+  var val: USize = 0usize
+  var i: USize = 0usize
+  while i < part.len() {
+    let c = part.byte_at(i)
+    let digit: USize = if c >= 48u8 && c <= 57u8 {
+      to_usize(c - 48u8)
+    } else if c >= 65u8 && c <= 70u8 {
+      to_usize(c - 55u8)
+    } else if c >= 97u8 && c <= 102u8 {
+      to_usize(c - 87u8)
+    } else {
+      return Option.none
+    }
+    if val > (0xffffffffffffffffusize >> 4usize) { return Option.none }
+    val = (val << 4usize) | digit
+    i += 1usize
+  }
+  Option.some(val)
+}
+
+fn build_h1_request_bytes(
+  ref method: String,
+  ref target: ParsedTarget,
+  ref headers: List[HttpHeader],
+  ref body: Bytes
+) -> Bytes {
+  var req = Bytes.with_capacity(256usize + body.len())
+  (inout req).extend(method.as_bytes())
+  (inout req).push(32u8)
+  (inout req).extend(target.path_and_query.as_bytes())
+  (inout req).extend(b" HTTP/1.1\r\n")
+
+  var has_host = false
+  var has_conn = false
+  var has_cl = false
+  var i: USize = 0usize
+  while i < headers.len() {
+    let lc = headers[i].name.to_lower()
+    if lc == "host" { has_host = true }
+    if lc == "connection" { has_conn = true }
+    if lc == "content-length" { has_cl = true }
+    i += 1usize
+  }
+  if !has_host {
+    (inout req).extend(b"Host: ")
+    (inout req).extend(target.host_header.as_bytes())
+    (inout req).extend(b"\r\n")
+  }
+  if !has_conn {
+    (inout req).extend(b"Connection: keep-alive\r\n")
+  }
+  if !has_cl && (body.len() > 0usize || method == "POST" || method == "PUT" || method == "PATCH") {
+    let cl_line = "Content-Length: {body.len()}\r\n"
+    (inout req).extend(cl_line.as_bytes())
+  }
+  i = 0usize
+  while i < headers.len() {
+    (inout req).extend(headers[i].name.as_bytes())
+    (inout req).extend(b": ")
+    (inout req).extend(headers[i].value.as_bytes())
+    (inout req).extend(b"\r\n")
+    i += 1usize
+  }
+  (inout req).extend(b"\r\n")
+  if body.len() > 0usize {
+    (inout req).extend(body)
+  }
+  req
+}
+
+struct H1ParsedHead {
+  status: Int
+  headers: List[HttpHeader]
+  content_length: Option[USize]
+  chunked: Bool
+  keep_alive: Bool
+}
+
+fn parse_h1_response_head(ref raw_head: Bytes) fails IoError -> H1ParsedHead {
+  let head_str = String.from_bytes(raw_head)
+  let lines = head_str.split("\r\n")
+  if lines.len() == 0usize {
+    fail IoError(code: 71, message: "http/1.1 empty response")
+  }
+  let status_line = lines[0usize]
+  if !status_line.starts_with("HTTP/1.") || status_line.len() < 12usize {
+    fail IoError(code: 71, message: "http/1.1 invalid status line")
+  }
+  let is_http10 = status_line.starts_with("HTTP/1.0")
+  let code_str = status_line.slice(9usize, 12usize)
+  let status = match code_str.parse_int() {
+    .some(c) {
+      if c < 100 || c > 599 { fail IoError(code: 71, message: "http/1.1 status code out of range") }
+      c
+    }
+    .none { fail IoError(code: 71, message: "http/1.1 non-numeric status code") }
+  }
+  var headers: List[HttpHeader] = List.empty()
+  var cl_opt: Option[USize] = Option.none
+  var has_te = false
+  var te_codings: List[String] = List.empty()
+  var conn_close = false
+  var conn_keep = false
+
+  var i: USize = 1usize
+  while i < lines.len() {
+    let ln = lines[i]
+    if ln.len() > 0usize {
+      let pair = match ln.split_once(":") {
+        .some(p) { p }
+        .none { fail IoError(code: 71, message: "http/1.1 malformed header line") }
+      }
+      let name = pair.0.trim()
+      let val = pair.1.trim()
+      let lc = name.to_lower()
+      if lc == "content-length" {
+        match val.parse_int() {
+          .some(v) {
+            if v < 0 { fail IoError(code: 71, message: "http/1.1 negative Content-Length") }
+            let uv = to_usize(v)
+            if let prev = cl_opt {
+              if prev != uv { fail IoError(code: 71, message: "http/1.1 conflicting Content-Length headers") }
+            }
+            cl_opt = Option.some(uv)
+          }
+          .none { fail IoError(code: 71, message: "http/1.1 invalid Content-Length") }
+        }
+      } else if lc == "transfer-encoding" {
+        has_te = true
+        let parts = val.split(",")
+        var pi: USize = 0usize
+        while pi < parts.len() {
+          let tok = parts[pi].trim().to_lower()
+          if tok.len() > 0usize {
+            (inout te_codings).push(tok)
+          }
+          pi += 1usize
+        }
+      } else if lc == "connection" {
+        let vlc = val.to_lower()
+        if vlc.contains("close") { conn_close = true }
+        if vlc.contains("keep-alive") { conn_keep = true }
+      }
+      (inout headers).push(HttpHeader(name: name, value: val))
+    }
+    i += 1usize
+  }
+
+  var chunked = false
+  var te_forces_close = false
+  if has_te {
+    // RFC 9112 §6.3: reject response containing both Transfer-Encoding and Content-Length
+    if cl_opt.is_some() {
+      fail IoError(code: 71, message: "http/1.1 response has both Transfer-Encoding and Content-Length")
+    }
+    if te_codings.len() == 0usize {
+      fail IoError(code: 71, message: "http/1.1 empty Transfer-Encoding header")
+    }
+    var ti: USize = 0usize
+    while ti + 1usize < te_codings.len() {
+      if te_codings[ti] == "chunked" {
+        fail IoError(code: 71, message: "http/1.1 chunked must be final Transfer-Encoding")
+      }
+      ti += 1usize
+    }
+    if te_codings[te_codings.len() - 1usize] == "chunked" {
+      chunked = true
+    } else {
+      // Non-chunked Transfer-Encoding is EOF-delimited; never pool the socket
+      te_forces_close = true
+    }
+  }
+
+  let keep_alive = if conn_close || te_forces_close {
+    false
+  } else if is_http10 {
+    conn_keep
+  } else {
+    true
+  }
+  H1ParsedHead(status: status, headers: headers, content_length: cl_opt, chunked: chunked, keep_alive: keep_alive)
+}
+
+fn h1_exchange_streaming(
+  inout stream: AsyncStream,
+  ref fiber: Fiber,
+  ref method: String,
+  ref target: ParsedTarget,
+  ref headers: List[HttpHeader],
+  ref req_body: Bytes,
+  max_resp_bytes: USize,
+  suppress_redirect_body: Bool,
+  on_chunk: fn(Bytes) fails IoError -> Unit
+) async io fails IoError -> (Int, List[HttpHeader], Bool) {
+  let wire = build_h1_request_bytes(ref method, ref target, ref headers, ref req_body)
+  (inout stream).write_all(ref fiber, ref wire, 0usize, wire.len())?
+
+  // Read response header block(s), skipping interim 1xx responses (RFC 9110 §15.2) except 101
+  var rx = Bytes.empty()
+  var interim_count: USize = 0usize
+  var head = H1ParsedHead(
+    status: 0,
+    headers: List.empty(),
+    content_length: Option.none,
+    chunked: false,
+    keep_alive: false
+  )
+  var body_buf = Bytes.empty()
+  loop {
+    var head_end: USize = 0usize
+    loop {
+      if let he = find_header_end(ref rx) {
+        head_end = he
+        break
+      }
+      if rx.len() > 65536usize {
+        fail IoError(code: 71, message: "http/1.1 response headers exceed 64 KiB")
+      }
+      var tmp = zeroed_bytes(4096usize)
+      let n = (inout stream).read(ref fiber, inout tmp, 0usize, tmp.len())?
+      if n == 0usize {
+        fail IoError(code: 104, message: "http/1.1 peer closed before response headers completed")
+      }
+      (inout tmp).truncate(n)
+      (inout rx).extend(tmp)
+    }
+    let head_bytes = rx.copy_range(0usize, head_end)
+    let parsed = parse_h1_response_head(ref head_bytes)?
+    let rem_rx = rx.copy_range(head_end + 4usize, rx.len() - (head_end + 4usize))
+    if parsed.status >= 100 && parsed.status < 200 && parsed.status != 101 {
+      interim_count += 1usize
+      if interim_count > 8usize {
+        fail IoError(code: 71, message: "http/1.1 too many 1xx interim responses")
+      }
+      rx = rem_rx
+      continue
+    }
+    if parsed.status == 101 {
+      // 101 Switching Protocols must NEVER be returned to the HTTP/1.1 keep-alive pool
+      return (101, parsed.headers, false)
+    }
+    head = parsed
+    body_buf = rem_rx
+    break
+  }
+
+  var total_body: USize = 0usize
+  let skip_chunks = suppress_redirect_body && is_redirect_with_location(head.status, ref head.headers)
+
+  // No-body responses (HEAD, 204, 304)
+  if method == "HEAD" || head.status == 204 || head.status == 304 {
+    return (head.status, head.headers, head.keep_alive && body_buf.len() == 0usize)
+  }
+
+  if head.chunked {
+    var pos: USize = 0usize
+    loop {
+      // Ensure chunk-size line ending in \r\n is buffered
+      var line_end: USize = 0usize
+      loop {
+        if let le = find_crlf(ref body_buf, pos) {
+          line_end = le
+          break
+        }
+        if body_buf.len() - pos > 1024usize {
+          fail IoError(code: 71, message: "http/1.1 oversized chunk size line")
+        }
+        var tmp = zeroed_bytes(4096usize)
+        let n = (inout stream).read(ref fiber, inout tmp, 0usize, tmp.len())?
+        if n == 0usize { fail IoError(code: 104, message: "http/1.1 EOF reading chunk size") }
+        (inout tmp).truncate(n)
+        (inout body_buf).extend(tmp)
+      }
+      let size_str = String.from_bytes(body_buf.copy_range(pos, line_end - pos))
+      let chunk_len = match parse_hex_usize(size_str) {
+        .some(sz) { sz }
+        .none { fail IoError(code: 71, message: "http/1.1 invalid hex chunk size") }
+      }
+      pos = line_end + 2usize
+      if chunk_len == 0usize {
+        // Consume final CRLF (or trailer section ending in CRLFCRLF) strictly starting from `pos`!
+        let trailer_start = pos
+        loop {
+          if trailer_start + 2usize <= body_buf.len()
+              && body_buf[trailer_start] == 13u8
+              && body_buf[trailer_start + 1usize] == 10u8 {
+            let end_pos = trailer_start + 2usize
+            return (head.status, head.headers, head.keep_alive && end_pos == body_buf.len())
+          }
+          if let tend = find_header_end_from(ref body_buf, trailer_start) {
+            let end_pos = tend + 4usize
+            return (head.status, head.headers, head.keep_alive && end_pos == body_buf.len())
+          }
+          if body_buf.len() - trailer_start > 16384usize {
+            fail IoError(code: 71, message: "http/1.1 chunked trailers exceed 16 KiB")
+          }
+          var tmp = zeroed_bytes(1024usize)
+          let n = (inout stream).read(ref fiber, inout tmp, 0usize, tmp.len())?
+          if n == 0usize { fail IoError(code: 104, message: "http/1.1 EOF before final chunk terminator") }
+          (inout tmp).truncate(n)
+          (inout body_buf).extend(tmp)
+        }
+      }
+      if chunk_len > max_resp_bytes || total_body > max_resp_bytes - chunk_len {
+        fail IoError(code: 27, message: "http/1.1 response exceeds max_response_bytes")
+      }
+      // Stream chunk payload bytes
+      var remaining = chunk_len
+      while remaining > 0usize {
+        let avail = body_buf.len() - pos
+        if avail > 0usize {
+          let take = if avail < remaining { avail } else { remaining }
+          if !skip_chunks {
+            let piece = body_buf.copy_range(pos, take)
+            on_chunk(piece)?
+          }
+          total_body += take
+          pos += take
+          remaining -= take
+        } else {
+          body_buf = Bytes.empty()
+          pos = 0usize
+          let want = if remaining > 16384usize { 16384usize } else { remaining }
+          var tmp = zeroed_bytes(want)
+          let n = (inout stream).read(ref fiber, inout tmp, 0usize, want)?
+          if n == 0usize { fail IoError(code: 104, message: "http/1.1 EOF mid-chunk") }
+          (inout tmp).truncate(n)
+          if !skip_chunks {
+            on_chunk(tmp)?
+          }
+          total_body += n
+          remaining -= n
+        }
+      }
+      // Consume trailing CRLF after chunk payload
+      while body_buf.len() - pos < 2usize {
+        var tmp = zeroed_bytes(64usize)
+        let n = (inout stream).read(ref fiber, inout tmp, 0usize, tmp.len())?
+        if n == 0usize { fail IoError(code: 104, message: "http/1.1 EOF before chunk CRLF") }
+        (inout tmp).truncate(n)
+        (inout body_buf).extend(tmp)
+      }
+      if body_buf[pos] != 13u8 || body_buf[pos + 1usize] != 10u8 {
+        fail IoError(code: 71, message: "http/1.1 missing CRLF after chunk")
+      }
+      pos += 2usize
+      if pos >= 8192usize && pos * 2usize >= body_buf.len() {
+        let rem = body_buf.len() - pos
+        if rem == 0usize {
+          body_buf = Bytes.empty()
+        } else {
+          let _ = (inout body_buf).try_copy_within(pos, rem, 0usize)
+          (inout body_buf).truncate(rem)
+        }
+        pos = 0usize
+      }
+    }
+  }
+
+  if let cl = head.content_length {
+    if cl > max_resp_bytes {
+      fail IoError(code: 27, message: "http/1.1 Content-Length exceeds max_response_bytes")
+    }
+    let has_trailing_bytes = body_buf.len() > cl
+    var remaining = cl
+    if body_buf.len() > 0usize {
+      let take = if body_buf.len() < remaining { body_buf.len() } else { remaining }
+      if !skip_chunks && take > 0usize {
+        let piece = body_buf.copy_range(0usize, take)
+        on_chunk(piece)?
+      }
+      total_body += take
+      remaining -= take
+    }
+    while remaining > 0usize {
+      let want = if remaining > 16384usize { 16384usize } else { remaining }
+      var tmp = zeroed_bytes(want)
+      let n = (inout stream).read(ref fiber, inout tmp, 0usize, want)?
+      if n == 0usize { fail IoError(code: 104, message: "http/1.1 EOF before Content-Length satisfied") }
+      (inout tmp).truncate(n)
+      if !skip_chunks {
+        on_chunk(tmp)?
+      }
+      total_body += n
+      remaining -= n
+    }
+    // Never pool a socket that already had unconsumed extra bytes past Content-Length
+    return (head.status, head.headers, head.keep_alive && !has_trailing_bytes)
+  }
+
+  // EOF-delimited body (connection cannot be reused)
+  if body_buf.len() > 0usize {
+    if body_buf.len() > max_resp_bytes {
+      fail IoError(code: 27, message: "http/1.1 response exceeds max_response_bytes")
+    }
+    if !skip_chunks {
+      on_chunk(body_buf)?
+    }
+    total_body += body_buf.len()
+  }
+  loop {
+    var tmp = zeroed_bytes(16384usize)
+    let n = (inout stream).read(ref fiber, inout tmp, 0usize, tmp.len())?
+    if n == 0usize { break }
+    if n > max_resp_bytes - total_body {
+      fail IoError(code: 27, message: "http/1.1 response exceeds max_response_bytes")
+    }
+    (inout tmp).truncate(n)
+    if !skip_chunks {
+      on_chunk(tmp)?
+    }
+    total_body += n
+  }
+  (head.status, head.headers, false)
+}
+
+// ============================================================================
+// AsyncHttpClient
+// ============================================================================
+
+/// Pooled, keep-alive, SSRF-hardened async HTTP/1.1 & HTTP/2 client running on `fibers`.
+pub struct AsyncHttpClient {
+  cfg: AsyncHttpClientConfig
+  pool: SyncMutex[PoolState]
+  conns_created: AtomicInt
+  conns_reused: AtomicInt
+  conns_evicted: AtomicInt
+  h2_created: AtomicInt
+  h2_mux_reqs: AtomicInt
+  retries_cnt: AtomicInt
+}
+
+impl AsyncHttpClient {
+  pub fn new(cfg: AsyncHttpClientConfig) -> AsyncHttpClient {
+    AsyncHttpClient(
+      cfg: cfg,
+      pool: SyncMutex.new(PoolState.new()),
+      conns_created: AtomicInt.new(0),
+      conns_reused: AtomicInt.new(0),
+      conns_evicted: AtomicInt.new(0),
+      h2_created: AtomicInt.new(0),
+      h2_mux_reqs: AtomicInt.new(0),
+      retries_cnt: AtomicInt.new(0)
+    )
+  }
+
+  pub fn default() -> AsyncHttpClient {
+    AsyncHttpClient.new(AsyncHttpClientConfig.default())
+  }
+
+  pub fn stats(ref self) io -> PoolStats {
+    self.pool.lock()
+    let idle = self.pool.get().h1_idle.len()
+    self.pool.unlock()
+    PoolStats(
+      connections_created: self.conns_created.load(),
+      connections_reused: self.conns_reused.load(),
+      connections_evicted: self.conns_evicted.load(),
+      h2_connections_created: self.h2_created.load(),
+      h2_requests_multiplexed: self.h2_mux_reqs.load(),
+      retries_performed: self.retries_cnt.load(),
+      idle_connections: idle
+    )
+  }
+
+  /// Close all idle HTTP/1.1 sockets and active HTTP/2 connections cleanly (0 leaks).
+  pub fn close(ref self, ref fiber: Fiber) async io -> Unit {
+    self.pool.lock()
+    let st = self.pool.get()
+    self.pool.set(PoolState.new())
+    self.pool.unlock()
+    var i: USize = 0usize
+    while i < st.h1_idle.len() {
+      if let s = st.h1_idle[i].slot.try_recv() {
+        var s_mut = s
+        (inout s_mut).close(ref fiber)
+      }
+      i += 1usize
+    }
+    i = 0usize
+    while i < st.h2_active.len() {
+      st.h2_active[i].client.close(ref fiber)
+      i += 1usize
+    }
+  }
+
+  fn get_active_h2(ref self, ref origin: String) io -> Option[H2Client] {
+    self.pool.lock()
+    var st = self.pool.get()
+    self.pool.set(PoolState.new())
+    var found: Option[H2Client] = Option.none
+    var kept: List[ActiveH2Entry] = List.with_capacity(st.h2_active.len())
+    var i: USize = 0usize
+    while i < st.h2_active.len() {
+      let e = st.h2_active[i]
+      if e.client.is_alive() {
+        if e.origin == origin && found.is_none() {
+          found = Option.some(e.client)
+        }
+        (inout kept).push(e)
+      }
+      i += 1usize
+    }
+    st.h2_active = kept
+    self.pool.set(st)
+    self.pool.unlock()
+    found
+  }
+
+  fn register_h2(ref self, ref fiber: Fiber, origin: String, client: H2Client) async io -> Unit {
+    if self.cfg.max_total_conns == 0usize { return }
+    var evicted: List[H2Client] = List.empty()
+    self.pool.lock()
+    var st = self.pool.get()
+    self.pool.set(PoolState.new())
+    var kept: List[ActiveH2Entry] = List.with_capacity(st.h2_active.len() + 1usize)
+    var i: USize = 0usize
+    while i < st.h2_active.len() {
+      if st.h2_active[i].client.is_alive() {
+        (inout kept).push(st.h2_active[i])
+      } else {
+        (inout evicted).push(st.h2_active[i].client)
+      }
+      i += 1usize
+    }
+    while kept.len() >= self.cfg.max_total_conns {
+      (inout evicted).push(kept[0usize].client)
+      let _ = self.conns_evicted.fetch_add(1)
+      var trimmed: List[ActiveH2Entry] = List.with_capacity(kept.len())
+      var j: USize = 1usize
+      while j < kept.len() { (inout trimmed).push(kept[j]); j += 1usize }
+      kept = trimmed
+    }
+    (inout kept).push(ActiveH2Entry(origin: origin, client: client))
+    st.h2_active = kept
+    self.pool.set(st)
+    self.pool.unlock()
+
+    var ei: USize = 0usize
+    while ei < evicted.len() {
+      evicted[ei].close(ref fiber)
+      ei += 1usize
+    }
+  }
+
+  fn checkout_h1(ref self, ref fiber: Fiber, ref origin: String) async io -> Option[AsyncStream] {
+    let now = monotonic_ms()
+    self.pool.lock()
+    var st = self.pool.get()
+    self.pool.set(PoolState.new())
+    var picked: Option[SyncChannel[AsyncStream]] = Option.none
+    var expired: List[SyncChannel[AsyncStream]] = List.empty()
+    var kept: List[IdleH1Entry] = List.with_capacity(st.h1_idle.len())
+    // Scan LIFO (most recently used connection first) for best keep-alive hit rate
+    var i = st.h1_idle.len()
+    while i > 0usize {
+      i -= 1usize
+      let e = st.h1_idle[i]
+      let age = if now >= e.last_used_ms { now - e.last_used_ms } else { 0u64 }
+      if self.cfg.idle_timeout_ms > 0u64 && age > self.cfg.idle_timeout_ms {
+        (inout expired).push(e.slot)
+        let _ = self.conns_evicted.fetch_add(1)
+      } else if e.origin == origin && picked.is_none() {
+        picked = Option.some(e.slot)
+      } else {
+        (inout kept).push(e)
+      }
+    }
+    // Reverse kept back to chronological order
+    var ordered: List[IdleH1Entry] = List.with_capacity(kept.len())
+    var k = kept.len()
+    while k > 0usize {
+      k -= 1usize
+      (inout ordered).push(kept[k])
+    }
+    st.h1_idle = ordered
+    self.pool.set(st)
+    self.pool.unlock()
+
+    var ei: USize = 0usize
+    while ei < expired.len() {
+      if let s = expired[ei].try_recv() {
+        var sm = s
+        (inout sm).close(ref fiber)
+      }
+      ei += 1usize
+    }
+
+    if let ch = picked {
+      return ch.try_recv()
+    }
+    Option.none
+  }
+
+  fn checkin_h1(ref self, ref fiber: Fiber, origin: String, stream: AsyncStream) async io -> Unit {
+    if self.cfg.max_conns_per_host == 0usize || self.cfg.max_total_conns == 0usize {
+      var sm = stream
+      (inout sm).close(ref fiber)
+      return
+    }
+    let ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
+    let _ = ch.try_send(stream)
+    let now = monotonic_ms()
+    var evicted: List[SyncChannel[AsyncStream]] = List.empty()
+
+    self.pool.lock()
+    var st = self.pool.get()
+    self.pool.set(PoolState.new())
+    var live: List[IdleH1Entry] = List.with_capacity(st.h1_idle.len() + 1usize)
+    var host_cnt: USize = 0usize
+    var i: USize = 0usize
+    while i < st.h1_idle.len() {
+      let e = st.h1_idle[i]
+      let age = if now >= e.last_used_ms { now - e.last_used_ms } else { 0u64 }
+      if self.cfg.idle_timeout_ms > 0u64 && age > self.cfg.idle_timeout_ms {
+        (inout evicted).push(e.slot)
+        let _ = self.conns_evicted.fetch_add(1)
+      } else {
+        if e.origin == origin { host_cnt += 1usize }
+        (inout live).push(e)
+      }
+      i += 1usize
+    }
+    // Enforce max_conns_per_host by evicting oldest entry for this origin
+    if host_cnt >= self.cfg.max_conns_per_host {
+      var trimmed: List[IdleH1Entry] = List.with_capacity(live.len())
+      var dropped_one = false
+      i = 0usize
+      while i < live.len() {
+        if !dropped_one && live[i].origin == origin {
+          (inout evicted).push(live[i].slot)
+          let _ = self.conns_evicted.fetch_add(1)
+          dropped_one = true
+        } else {
+          (inout trimmed).push(live[i])
+        }
+        i += 1usize
+      }
+      live = trimmed
+    }
+    // Enforce max_total_conns by evicting global oldest idle entry
+    if live.len() >= self.cfg.max_total_conns {
+      (inout evicted).push(live[0usize].slot)
+      let _ = self.conns_evicted.fetch_add(1)
+      var trimmed: List[IdleH1Entry] = List.with_capacity(live.len())
+      i = 1usize
+      while i < live.len() {
+        (inout trimmed).push(live[i])
+        i += 1usize
+      }
+      live = trimmed
+    }
+    (inout live).push(IdleH1Entry(origin: origin, last_used_ms: now, slot: ch))
+    st.h1_idle = live
+    self.pool.set(st)
+    self.pool.unlock()
+
+    var ei: USize = 0usize
+    while ei < evicted.len() {
+      if let s = evicted[ei].try_recv() {
+        var sm = s
+        (inout sm).close(ref fiber)
+      }
+      ei += 1usize
+    }
+  }
+
+  fn resolve_connect_ipv4(ref self, ref fiber: Fiber, ref host: String) async io fails IoError -> (U8, U8, U8, U8) {
+    if let ip4 = parse_ipv4(host) {
+      let ip_s = ip4.to_string()
+      if !self.cfg.allow_private_ips && !SafeUrl.verify_ip(ip_s) {
+        fail IoError(code: 13, message: "SafeUrl SSRF guard: private/loopback IP rejected: {ip_s}")
+      }
+      return (ip4.a, ip4.b, ip4.c, ip4.d)
+    }
+    let resolver = match self.cfg.dns_resolver {
+      .some(r) { r }
+      .none { AsyncDnsResolver.system() }
+    }
+    let ip4 = resolver.resolve_first_ipv4(ref fiber, host)?
+    let ip_s = ip4.to_string()
+    if !self.cfg.allow_private_ips && !SafeUrl.verify_ip(ip_s) {
+      fail IoError(code: 13, message: "SafeUrl SSRF guard: DNS resolved to non-public IP: {ip_s}")
+    }
+    (ip4.a, ip4.b, ip4.c, ip4.d)
+  }
+
+  fn open_connection(ref self, ref fiber: Fiber, ref target: ParsedTarget, is_redirected: Bool) async io fails IoError -> AsyncStream {
+    let conn_f = if self.cfg.connect_timeout_ms > 0u64 {
+      fiber.with_timeout_ms(self.cfg.connect_timeout_ms)
+    } else {
+      fiber
+    }
+    let (a, b, c, d) = self.resolve_connect_ipv4(ref conn_f, ref target.host)?
+    let _ = self.conns_created.fetch_add(1)
+    if target.scheme == "https" {
+      var tcfg = match self.cfg.tls_config {
+        .some(tc) { tc }
+        .none {
+          TlsConfig(
+            server_name: target.host,
+            verify: true,
+            insecure_skip_verify: false,
+            ca_certs_der: List.empty(),
+            enable_mlkem1024: false,
+            enable_hybrid_mlkem1024: false,
+            alpn_protocols: List.empty(),
+            spki_pins: List.empty()
+          )
+        }
+      }
+      if tcfg.server_name.len() == 0usize || is_redirected {
+        tcfg.server_name = target.host
+      }
+      if tcfg.alpn_protocols.len() == 0usize {
+        if self.cfg.prefer_http2 {
+          (inout tcfg.alpn_protocols).push("h2")
+        }
+        (inout tcfg.alpn_protocols).push("http/1.1")
+      }
+      return AsyncStream.connect_tls_ipv4(ref conn_f, a, b, c, d, target.port, tcfg)?
+    }
+    AsyncStream.connect_tcp_ipv4(ref conn_f, a, b, c, d, target.port)?
+  }
+
+  fn execute_single_hop_streaming(
+    ref self,
+    ref fiber: Fiber,
+    ref method: String,
+    ref target: ParsedTarget,
+    ref headers: List[HttpHeader],
+    ref body: Bytes,
+    max_resp_bytes: USize,
+    is_redirected: Bool,
+    suppress_redirect_body: Bool,
+    on_chunk: fn(Bytes) fails IoError -> Unit
+  ) async io fails IoError -> (Int, HttpVersion, List[HttpHeader]) {
+    // 1. Reuse active HTTP/2 multiplexed connection if present for this origin
+    if let h2 = self.get_active_h2(ref target.origin) {
+      let _ = self.h2_mux_reqs.fetch_add(1)
+      let _ = self.conns_reused.fetch_add(1)
+      return self.run_h2_request(ref h2, ref fiber, ref method, ref target, ref headers, ref body, max_resp_bytes, suppress_redirect_body, on_chunk)?
+    }
+
+    // 2. Try an idle HTTP/1.1 keep-alive connection from the pool
+    if let pooled = self.checkout_h1(ref fiber, ref target.origin) {
+      var s = pooled
+      let _ = self.conns_reused.fetch_add(1)
+      match h1_exchange_streaming(inout s, ref fiber, ref method, ref target, ref headers, ref body, max_resp_bytes, suppress_redirect_body, on_chunk) {
+        .ok(res) {
+          let (st, rheaders, keep) = res
+          if keep {
+            self.checkin_h1(ref fiber, target.origin, s)
+          } else {
+            (inout s).close(ref fiber)
+          }
+          return (st, HttpVersion.http11, rheaders)
+        }
+        .err(e) {
+          // Stale/dead pooled socket: evict cleanly and fall through to open a fresh connection
+          (inout s).close(ref fiber)
+          let _ = self.conns_evicted.fetch_add(1)
+          if !is_idempotent_method(ref method) || e.code == 27 || e.code == 125 || e.code == 110 {
+            fail e
+          }
+        }
+      }
+    }
+
+    // 3. Dial a fresh TCP or TLS connection
+    var fresh = self.open_connection(ref fiber, ref target, is_redirected)?
+    let use_h2 = (fresh.is_encrypted() && fresh.alpn() == "h2")
+      || (!fresh.is_encrypted() && self.cfg.force_h2c)
+    if use_h2 {
+      var h2_cfg = H2Config.default()
+      if self.cfg.max_response_bytes > 0usize {
+        h2_cfg.max_body_bytes = self.cfg.max_response_bytes
+      }
+      let h2 = H2Client.from_stream(ref fiber, fresh, h2_cfg)?
+      let _ = self.h2_created.fetch_add(1)
+      if self.cfg.max_total_conns > 0usize {
+        self.register_h2(ref fiber, target.origin, h2)
+        return self.run_h2_request(ref h2, ref fiber, ref method, ref target, ref headers, ref body, max_resp_bytes, suppress_redirect_body, on_chunk)?
+      }
+      let h2_res = self.run_h2_request(ref h2, ref fiber, ref method, ref target, ref headers, ref body, max_resp_bytes, suppress_redirect_body, on_chunk)
+      h2.close(ref fiber)
+      return h2_res?
+    }
+
+    match h1_exchange_streaming(inout fresh, ref fiber, ref method, ref target, ref headers, ref body, max_resp_bytes, suppress_redirect_body, on_chunk) {
+      .ok(res) {
+        let (st, rheaders, keep) = res
+        if keep {
+          self.checkin_h1(ref fiber, target.origin, fresh)
+        } else {
+          (inout fresh).close(ref fiber)
+        }
+        (st, HttpVersion.http11, rheaders)
+      }
+      .err(e) {
+        (inout fresh).close(ref fiber)
+        fail e
+      }
+    }
+  }
+
+  fn run_h2_request(
+    ref self,
+    ref h2: H2Client,
+    ref fiber: Fiber,
+    ref method: String,
+    ref target: ParsedTarget,
+    ref headers: List[HttpHeader],
+    ref body: Bytes,
+    max_resp_bytes: USize,
+    suppress_redirect_body: Bool,
+    on_chunk: fn(Bytes) fails IoError -> Unit
+  ) async io fails IoError -> (Int, HttpVersion, List[HttpHeader]) {
+    let _ = self
+    var h2_hs: List[H2Header] = List.with_capacity(headers.len())
+    var i: USize = 0usize
+    while i < headers.len() {
+      let lc = headers[i].name.to_lower()
+      if lc != "host" && lc != "connection" && lc != "transfer-encoding" {
+        (inout h2_hs).push(H2Header(name: lc, value: headers[i].value.trim()))
+      }
+      i += 1usize
+    }
+    let req = H2Request(
+      method: method,
+      scheme: target.scheme,
+      authority: target.host_header,
+      path: target.path_and_query,
+      headers: h2_hs,
+      body: body
+    )
+    let resp = h2.request_with_max_bytes(ref fiber, req, max_resp_bytes)?
+    if resp.body.len() > max_resp_bytes {
+      fail IoError(code: 27, message: "h2 response exceeds max_response_bytes")
+    }
+    var out_hs: List[HttpHeader] = List.with_capacity(resp.headers.len())
+    i = 0usize
+    while i < resp.headers.len() {
+      (inout out_hs).push(HttpHeader(name: resp.headers[i].name, value: resp.headers[i].value))
+      i += 1usize
+    }
+    let skip_chunks = suppress_redirect_body && is_redirect_with_location(resp.status, ref out_hs)
+    if !skip_chunks && resp.body.len() > 0usize {
+      on_chunk(resp.body)?
+    }
+    (resp.status, HttpVersion.http2, out_hs)
+  }
+
+  fn scope_fiber_for_request(ref self, ref fiber: Fiber, ref req: AsyncHttpRequest) io fails IoError -> Fiber {
+    var f = fiber
+    if let tok = req.cancel_token {
+      f = f.with_cancel(tok)
+    }
+    if f.cancelled() {
+      fail IoError(code: 125, message: "http client: request cancelled")
+    }
+    let eff_timeout = if req.timeout_ms > 0u64 { req.timeout_ms } else { self.cfg.request_timeout_ms }
+    if eff_timeout > 0u64 {
+      f = f.with_timeout_ms(eff_timeout)
+    }
+    // Propagate any enclosing std.uring.DeadlineScope deadline automatically
+    let scope_dl_ns = current_deadline_ns()
+    if scope_dl_ns != 0u64 {
+      let now_ns = monotonic_ns()
+      if now_ns >= scope_dl_ns {
+        fail IoError(code: 110, message: "http client: DeadlineScope already expired")
+      }
+      let rem_ms = (scope_dl_ns - now_ns + 999999u64) / 1000000u64
+      f = f.with_timeout_ms(rem_ms)
+    }
+    f
+  }
+
+  fn compute_backoff_ms(ref self, attempt: USize) io -> U64 {
+    if self.cfg.retry_base_ms == 0u64 { return 0u64 }
+    var base = self.cfg.retry_base_ms
+    var step: USize = 0usize
+    while step < attempt && base < self.cfg.retry_max_ms {
+      if base > (self.cfg.retry_max_ms >> 1u64) {
+        base = self.cfg.retry_max_ms
+        break
+      }
+      base = base << 1u64
+      step += 1usize
+    }
+    if base > self.cfg.retry_max_ms { base = self.cfg.retry_max_ms }
+    // Equal jitter: [base/2 .. base]
+    let half = base >> 1u64
+    let span = base - half
+    if span == 0u64 { return half }
+    let rnd = wrapping_mul(monotonic_ns() ^ to_u64(attempt + 1usize), 0x9e3779b97f4a7c15u64)
+    half + (rnd % (span + 1u64))
+  }
+
+  /// Send an HTTP request and stream response body chunks into `on_chunk`.
+  /// Enforces redirects (with cross-origin credential stripping), SSRF/CRLF guards,
+  /// bounded retries with jitter, `max_response_bytes`, `CancelToken`, and `DeadlineScope`.
+  pub fn send_streaming(
+    ref self,
+    ref fiber: Fiber,
+    req: AsyncHttpRequest,
+    on_chunk: fn(Bytes) fails IoError -> Unit
+  ) async io fails IoError -> AsyncHttpResponse {
+    if !is_valid_http_method(ref req.method) {
+      fail IoError(code: 22, message: "http client: invalid HTTP method")
+    }
+    validate_request_headers(ref req.headers)?
+    let max_bytes = if req.max_response_bytes > 0usize { req.max_response_bytes } else { self.cfg.max_response_bytes }
+    let scoped = self.scope_fiber_for_request(ref fiber, ref req)?
+
+    var cur_method = req.method.to_upper()
+    var cur_target = validate_and_parse_target(req.url, self.cfg.allow_private_ips)?
+    var cur_headers = req.headers
+    var cur_body = req.body
+    var redirects: USize = 0usize
+
+    loop {
+      let can_retry = self.cfg.retry_non_idempotent || is_idempotent_method(ref cur_method)
+      let max_attempts: USize = if can_retry { self.cfg.max_retries + 1usize } else { 1usize }
+      var attempt: USize = 0usize
+      var hop_status: Int = 0
+      var hop_ver = HttpVersion.http11
+      var hop_headers: List[HttpHeader] = List.empty()
+      let suppress_redir_body = self.cfg.max_redirects > 0usize && redirects < self.cfg.max_redirects
+
+      loop {
+        let mut_chunks_seen = AtomicInt.new(0)
+        let res = self.execute_single_hop_streaming(
+          ref scoped,
+          ref cur_method,
+          ref cur_target,
+          ref cur_headers,
+          ref cur_body,
+          max_bytes,
+          redirects > 0usize,
+          suppress_redir_body,
+          fn(ch: Bytes) fails IoError -> Unit {
+            let _ = mut_chunks_seen.fetch_add(1)
+            on_chunk(ch)?
+          }
+        )
+        match res {
+          .ok(triple) {
+            let (st, ver, hs) = triple
+            if is_retryable_status(st) && attempt + 1usize < max_attempts && mut_chunks_seen.load() == 0 {
+              let delay = self.compute_backoff_ms(attempt)
+              let _ = self.retries_cnt.fetch_add(1)
+              if delay > 0u64 {
+                scoped.sleep_ms(delay)?
+              }
+              attempt += 1usize
+              continue
+            }
+            hop_status = st
+            hop_ver = ver
+            hop_headers = hs
+            break
+          }
+          .err(e) {
+            let non_retryable = e.code == 13 || e.code == 22 || e.code == 27 || e.code == 125 || e.code == 110
+            if non_retryable || attempt + 1usize >= max_attempts || mut_chunks_seen.load() > 0 {
+              fail e
+            }
+            let delay = self.compute_backoff_ms(attempt)
+            let _ = self.retries_cnt.fetch_add(1)
+            if delay > 0u64 {
+              scoped.sleep_ms(delay)?
+            }
+            attempt += 1usize
+          }
+        }
+      }
+
+      // Check redirect status (301, 302, 303, 307, 308)
+      let is_redir = hop_status == 301 || hop_status == 302 || hop_status == 303 || hop_status == 307 || hop_status == 308
+      if is_redir && self.cfg.max_redirects > 0usize {
+        var loc = ""
+        var hi: USize = 0usize
+        while hi < hop_headers.len() {
+          if hop_headers[hi].name.to_lower() == "location" {
+            loc = hop_headers[hi].value
+            break
+          }
+          hi += 1usize
+        }
+        if loc.len() > 0usize {
+          if redirects >= self.cfg.max_redirects {
+            fail IoError(code: 40, message: "http client: maximum redirect count exceeded")
+          }
+          let next_target = resolve_redirect_target(ref cur_target, loc, self.cfg.allow_private_ips)?
+          let same_orig = cur_target.origin == next_target.origin
+          cur_headers = strip_cross_origin_headers(ref cur_headers, same_orig)
+          if (hop_status == 303 && cur_method != "HEAD") || ((hop_status == 301 || hop_status == 302) && cur_method == "POST") {
+            cur_method = "GET"
+            cur_body = Bytes.empty()
+            cur_headers = strip_body_headers(ref cur_headers)
+          }
+          cur_target = next_target
+          redirects += 1usize
+          continue
+        }
+      }
+
+      return AsyncHttpResponse(
+        status: hop_status,
+        version: hop_ver,
+        headers: hop_headers,
+        body: Bytes.empty(),
+        final_url: cur_target.raw
+      )
+    }
+  }
+
+  /// Send an HTTP request and collect the bounded response body into `AsyncHttpResponse.body`.
+  pub fn send(ref self, ref fiber: Fiber, req: AsyncHttpRequest) async io fails IoError -> AsyncHttpResponse {
+    if !is_valid_http_method(ref req.method) {
+      fail IoError(code: 22, message: "http client: invalid HTTP method")
+    }
+    validate_request_headers(ref req.headers)?
+    let max_bytes = if req.max_response_bytes > 0usize { req.max_response_bytes } else { self.cfg.max_response_bytes }
+    let scoped = self.scope_fiber_for_request(ref fiber, ref req)?
+
+    var cur_method = req.method.to_upper()
+    var cur_target = validate_and_parse_target(req.url, self.cfg.allow_private_ips)?
+    var cur_headers = req.headers
+    var cur_body = req.body
+    var redirects: USize = 0usize
+
+    loop {
+      let can_retry = self.cfg.retry_non_idempotent || is_idempotent_method(ref cur_method)
+      let max_attempts: USize = if can_retry { self.cfg.max_retries + 1usize } else { 1usize }
+      var attempt: USize = 0usize
+      var hop_status: Int = 0
+      var hop_ver = HttpVersion.http11
+      var hop_headers: List[HttpHeader] = List.empty()
+      var hop_body = Bytes.empty()
+      let suppress_redir_body = self.cfg.max_redirects > 0usize && redirects < self.cfg.max_redirects
+
+      loop {
+        let collected = SyncMutex.new(Bytes.empty())
+        let res = self.execute_single_hop_streaming(
+          ref scoped,
+          ref cur_method,
+          ref cur_target,
+          ref cur_headers,
+          ref cur_body,
+          max_bytes,
+          redirects > 0usize,
+          suppress_redir_body,
+          fn(ch: Bytes) fails IoError -> Unit {
+            collected.lock()
+            var acc = collected.get()
+            collected.set(Bytes.empty())
+            if acc.len() + ch.len() > max_bytes {
+              collected.set(acc)
+              collected.unlock()
+              fail IoError(code: 27, message: "http client: response body exceeds max_response_bytes")
+            }
+            (inout acc).extend(ch)
+            collected.set(acc)
+            collected.unlock()
+          }
+        )
+        match res {
+          .ok(triple) {
+            let (st, ver, hs) = triple
+            if is_retryable_status(st) && attempt + 1usize < max_attempts {
+              let delay = self.compute_backoff_ms(attempt)
+              let _ = self.retries_cnt.fetch_add(1)
+              if delay > 0u64 {
+                scoped.sleep_ms(delay)?
+              }
+              attempt += 1usize
+              continue
+            }
+            collected.lock()
+            hop_body = collected.get()
+            collected.set(Bytes.empty())
+            collected.unlock()
+            hop_status = st
+            hop_ver = ver
+            hop_headers = hs
+            break
+          }
+          .err(e) {
+            let non_retryable = e.code == 13 || e.code == 22 || e.code == 27 || e.code == 125 || e.code == 110
+            if non_retryable || attempt + 1usize >= max_attempts {
+              fail e
+            }
+            let delay = self.compute_backoff_ms(attempt)
+            let _ = self.retries_cnt.fetch_add(1)
+            if delay > 0u64 {
+              scoped.sleep_ms(delay)?
+            }
+            attempt += 1usize
+          }
+        }
+      }
+
+      let is_redir = hop_status == 301 || hop_status == 302 || hop_status == 303 || hop_status == 307 || hop_status == 308
+      if is_redir && self.cfg.max_redirects > 0usize {
+        var loc = ""
+        var hi: USize = 0usize
+        while hi < hop_headers.len() {
+          if hop_headers[hi].name.to_lower() == "location" {
+            loc = hop_headers[hi].value
+            break
+          }
+          hi += 1usize
+        }
+        if loc.len() > 0usize {
+          if redirects >= self.cfg.max_redirects {
+            fail IoError(code: 40, message: "http client: maximum redirect count exceeded")
+          }
+          let next_target = resolve_redirect_target(ref cur_target, loc, self.cfg.allow_private_ips)?
+          let same_orig = cur_target.origin == next_target.origin
+          cur_headers = strip_cross_origin_headers(ref cur_headers, same_orig)
+          if (hop_status == 303 && cur_method != "HEAD") || ((hop_status == 301 || hop_status == 302) && cur_method == "POST") {
+            cur_method = "GET"
+            cur_body = Bytes.empty()
+            cur_headers = strip_body_headers(ref cur_headers)
+          }
+          cur_target = next_target
+          redirects += 1usize
+          continue
+        }
+      }
+
+      return AsyncHttpResponse(
+        status: hop_status,
+        version: hop_ver,
+        headers: hop_headers,
+        body: hop_body,
+        final_url: cur_target.raw
+      )
+    }
+  }
+
+  /// Convenience async `GET` helper.
+  pub fn get(ref self, ref fiber: Fiber, url: String) async io fails IoError -> AsyncHttpResponse {
+    self.send(ref fiber, AsyncHttpRequest.get(url))?
+  }
+
+  /// Convenience async `POST` helper.
+  pub fn post(ref self, ref fiber: Fiber, url: String, body: Bytes) async io fails IoError -> AsyncHttpResponse {
+    self.send(ref fiber, AsyncHttpRequest.post(url, body))?
+  }
+}
+
+// ============================================================================
+// Inline Unit Tests (SSRF, CRLF, Cross-Origin Credential Stripping, Chunked)
+// ============================================================================
+
+test "client SSRF guard rejects loopback, IMDS, CRLF, and embedded credentials" {
+  // Default public policy rejects loopback, metadata IP, RFC1918, non-http schemes, CRLF, userinfo
+  assert validate_and_parse_target("http://127.0.0.1:8080/admin", false).is_err()
+  assert validate_and_parse_target("http://169.254.169.254/latest/meta-data/", false).is_err()
+  assert validate_and_parse_target("http://10.0.0.1/secret", false).is_err()
+  assert validate_and_parse_target("http://localhost/secret", false).is_err()
+  assert validate_and_parse_target("file:///etc/passwd", false).is_err()
+  assert validate_and_parse_target("https://user:pass@example.com/", false).is_err()
+  assert validate_and_parse_target("https://example.com/ok\r\nX-Injected: 1", false).is_err()
+
+  // Public HTTPS URL succeeds
+  let pub_t = validate_and_parse_target("https://api.example.com/v1/test", false) else {
+    assert false
+    return
+  }
+  assert pub_t.scheme == "https" && pub_t.host == "api.example.com" && pub_t.port == 443u32
+
+  // Even when allow_private_ips is true, CRLF and credentials remain forbidden
+  assert validate_and_parse_target("http://127.0.0.1:9000/ok", true).is_ok()
+  assert validate_and_parse_target("http://127.0.0.1:9000/bad\r\nHost: evil", true).is_err()
+  assert validate_and_parse_target("http://user:pw@127.0.0.1:9000/", true).is_err()
+}
+
+test "client cross-origin redirect strips Authorization and Cookie" {
+  var hs: List[HttpHeader] = List.empty()
+  (inout hs).push(HttpHeader(name: "Authorization", value: "Bearer top-secret"))
+  (inout hs).push(HttpHeader(name: "Cookie", value: "sid=xyz"))
+  (inout hs).push(HttpHeader(name: "Proxy-Authorization", value: "Basic abc"))
+  (inout hs).push(HttpHeader(name: "X-Trace-Id", value: "trace-42"))
+
+  let same = strip_cross_origin_headers(ref hs, true)
+  assert same.len() == 4usize
+
+  let cross = strip_cross_origin_headers(ref hs, false)
+  assert cross.len() == 1usize
+  assert cross[0usize].name == "X-Trace-Id"
+  assert cross[0usize].value == "trace-42"
+}
+
+test "client URL normalization, redirect hardening, and HTTP/1.1 framing checks" {
+  // ?query#frag normalizes to /?query with no #fragment
+  let qf = validate_and_parse_target("https://example.com?a=1#frag", false) else {
+    assert false
+    return
+  }
+  assert qf.path_and_query == "/?a=1"
+
+  // allow_private_ips mode rejects port 0, empty host, non-http redirect schemes; accepts uppercase HTTP://
+  assert validate_and_parse_target("http://127.0.0.1:0/bad", true).is_err()
+  assert validate_and_parse_target("http:///empty-host", true).is_err()
+  let up = validate_and_parse_target("HTTP://127.0.0.1:8080?k=v#frag", true) else {
+    assert false
+    return
+  }
+  assert up.scheme == "http" && up.path_and_query == "/?k=v"
+  assert resolve_redirect_target(ref up, "file:///etc/passwd", true).is_err()
+  assert resolve_redirect_target(ref up, "javascript:alert(1)", true).is_err()
+
+  // Cross-origin strips Host & custom API keys; body-header strip removes Content-Length/Type/TE
+  var rhs: List[HttpHeader] = List.empty()
+  (inout rhs).push(HttpHeader(name: "Host", value: "origin-a.test"))
+  (inout rhs).push(HttpHeader(name: "X-Api-Key", value: "k1"))
+  (inout rhs).push(HttpHeader(name: "Content-Length", value: "5"))
+  (inout rhs).push(HttpHeader(name: "X-Safe", value: "ok"))
+  let x1 = strip_cross_origin_headers(ref rhs, false)
+  assert x1.len() == 2usize
+  let x2 = strip_body_headers(ref x1)
+  assert x2.len() == 1usize && x2[0usize].name == "X-Safe"
+
+  // Request header validation rejects CTLs and simultaneous CL + TE
+  var ctl_hs: List[HttpHeader] = List.empty()
+  (inout ctl_hs).push(HttpHeader(name: "X-Bad", value: "val\x07"))
+  assert validate_request_headers(ref ctl_hs).is_err()
+  var smug_hs: List[HttpHeader] = List.empty()
+  (inout smug_hs).push(HttpHeader(name: "Content-Length", value: "5"))
+  (inout smug_hs).push(HttpHeader(name: "Transfer-Encoding", value: "chunked"))
+  assert validate_request_headers(ref smug_hs).is_err()
+
+  // Response head parser rejects simultaneous TE + CL and non-final chunked
+  let bad_te_cl = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5"
+  assert parse_h1_response_head(ref bad_te_cl).is_err()
+  let bad_te_ord = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip"
+  assert parse_h1_response_head(ref bad_te_ord).is_err()
+}

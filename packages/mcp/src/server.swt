@@ -1,0 +1,559 @@
+module mcp.server
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use mcp.jsonrpc (
+  ERR_RESOURCE_NOT_FOUND, ERR_SERVER_NOT_INITIALIZED, ERR_TASK_NOT_FOUND,
+  RpcError, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+  encode_response_batch, json_is_object, json_opt_str, json_req_str,
+  parse_json_safe, parse_rpc_frame
+)
+use mcp.protocol (
+  ImplementationInfo, InitializeParams, InitializeResult, MCP_PROTOCOL_VERSION,
+  ProgressNotification, ProgressSink, PromptDef, PromptGetResult, ResourceContent,
+  ResourceDef, ServerCapabilities, TaskState, TaskStatus, ToolCallResult, ToolDef,
+  is_supported_protocol_version
+)
+use std.strings (Builder)
+
+struct ToolEntry {
+  def: ToolDef
+  handler: fn(String, ProgressSink) fails RpcError -> ToolCallResult
+}
+
+struct ResourceEntry {
+  def: ResourceDef
+  reader: fn(String) fails RpcError -> List[ResourceContent]
+}
+
+struct PromptEntry {
+  def: PromptDef
+  provider: fn(Map[String, String]) fails RpcError -> PromptGetResult
+}
+
+struct McpServerState {
+  info: ImplementationInfo
+  instructions: String
+  initialized: Bool
+  client_ready: Bool
+  negotiated_version: String
+  client_info: Option[ImplementationInfo]
+  tools: List[ToolEntry]
+  resources: List[ResourceEntry]
+  prompts: List[PromptEntry]
+  tasks: List[TaskStatus]
+  outbound_notifications: List[RpcNotification]
+  received_progress: List[ProgressNotification]
+}
+
+/// Typed, transport-agnostic Model Context Protocol (MCP) server.
+///
+/// Manages lifecycle negotiation (`initialize`, `notifications/initialized`, `ping`),
+/// typed tools (`tools/list`, `tools/call`), resources (`resources/list`, `resources/read`),
+/// prompts (`prompts/list`, `prompts/get`), structured progress notifications
+/// (`notifications/progress`), and task status tracking (`tasks/list`, `tasks/get`,
+/// `tasks/cancel`). Handles both single JSON-RPC 2.0 messages and batch frames.
+pub struct McpServer {
+  state: Box[McpServerState]
+}
+
+impl McpServer {
+  /// Create a new `McpServer` with `name` and `version`.
+  pub fn new(name: String, version: String) -> McpServer {
+    McpServer.with_info(ImplementationInfo.new(name, version), "")
+  }
+
+  /// Create a new `McpServer` with full `ImplementationInfo` and server `instructions`.
+  pub fn with_info(info: ImplementationInfo, instructions: String) -> McpServer {
+    McpServer(state: Box.new(McpServerState(
+      info: info,
+      instructions: instructions,
+      initialized: false,
+      client_ready: false,
+      negotiated_version: MCP_PROTOCOL_VERSION,
+      client_info: Option.none,
+      tools: List.empty(),
+      resources: List.empty(),
+      prompts: List.empty(),
+      tasks: List.empty(),
+      outbound_notifications: List.empty(),
+      received_progress: List.empty()
+    )))
+  }
+
+  /// Register a typed tool definition and its dispatch callback receiving
+  /// `(arguments_json, progress_sink)`.
+  pub fn register_tool(ref self, def: ToolDef, handler: fn(String, ProgressSink) fails RpcError -> ToolCallResult) -> Unit {
+    var s = self.state.get()
+    for i in 0usize..s.tools.len() {
+      if s.tools[i].def.name == def.name {
+        s.tools[i] = ToolEntry(def: def, handler: handler)
+        self.state.set(s)
+        return
+      }
+    }
+    s.tools.push(ToolEntry(def: def, handler: handler))
+    self.state.set(s)
+  }
+
+  /// Register a typed resource descriptor and its content reader callback.
+  pub fn register_resource(ref self, def: ResourceDef, reader: fn(String) fails RpcError -> List[ResourceContent]) -> Unit {
+    var s = self.state.get()
+    for i in 0usize..s.resources.len() {
+      if s.resources[i].def.uri == def.uri {
+        s.resources[i] = ResourceEntry(def: def, reader: reader)
+        self.state.set(s)
+        return
+      }
+    }
+    s.resources.push(ResourceEntry(def: def, reader: reader))
+    self.state.set(s)
+  }
+
+  /// Register a typed prompt template definition and its rendering callback.
+  pub fn register_prompt(ref self, def: PromptDef, provider: fn(Map[String, String]) fails RpcError -> PromptGetResult) -> Unit {
+    var s = self.state.get()
+    for i in 0usize..s.prompts.len() {
+      if s.prompts[i].def.name == def.name {
+        s.prompts[i] = PromptEntry(def: def, provider: provider)
+        self.state.set(s)
+        return
+      }
+    }
+    s.prompts.push(PromptEntry(def: def, provider: provider))
+    self.state.set(s)
+  }
+
+  /// Insert or update a structured task status envelope tracked by this server.
+  pub fn upsert_task(ref self, status: TaskStatus) -> Unit {
+    var s = self.state.get()
+    for i in 0usize..s.tasks.len() {
+      if s.tasks[i].task_id == status.task_id {
+        s.tasks[i] = status
+        self.state.set(s)
+        return
+      }
+    }
+    s.tasks.push(status)
+    self.state.set(s)
+  }
+
+  /// Queue an outbound `notifications/progress` notification to be delivered by the active transport.
+  pub fn emit_progress(ref self, notif: ProgressNotification) -> Unit {
+    var s = self.state.get()
+    s.outbound_notifications.push(RpcNotification.new(
+      "notifications/progress",
+      Option.some(notif.to_json())
+    ))
+    self.state.set(s)
+  }
+
+  /// Drain all queued outbound server notifications (consumed by transports such as SSE or loopback).
+  pub fn drain_notifications(ref self) -> List[RpcNotification] {
+    var s = self.state.get()
+    let out = s.outbound_notifications
+    s.outbound_notifications = List.empty()
+    self.state.set(s)
+    out
+  }
+
+  /// Inspect all `notifications/progress` envelopes received from clients.
+  pub fn received_progress(ref self) -> List[ProgressNotification] {
+    self.state.get().received_progress
+  }
+
+  /// Returns `true` after `initialize` has succeeded.
+  pub fn is_initialized(ref self) -> Bool { self.state.get().initialized }
+
+  /// Returns `true` after the client sent `notifications/initialized`.
+  pub fn is_client_ready(ref self) -> Bool { self.state.get().client_ready }
+
+  /// Negotiated MCP protocol version string.
+  pub fn negotiated_version(ref self) -> String { self.state.get().negotiated_version }
+
+  /// Client implementation metadata observed during `initialize`.
+  pub fn client_info(ref self) -> Option[ImplementationInfo] { self.state.get().client_info }
+
+  /// Compute the advertised `ServerCapabilities` based on registered handlers.
+  pub fn capabilities(ref self) -> ServerCapabilities {
+    let s = self.state.get()
+    ServerCapabilities(
+      tools: s.tools.len() > 0usize,
+      tools_list_changed: false,
+      resources: s.resources.len() > 0usize,
+      resources_subscribe: false,
+      prompts: s.prompts.len() > 0usize,
+      prompts_list_changed: false,
+      logging: true,
+      tasks: true
+    )
+  }
+
+  fn handle_initialize(ref self, ref params_json: Option[String]) fails RpcError -> String {
+    let raw = params_json else {
+      fail RpcError.invalid_params("initialize requires params object")
+    }
+    let init = InitializeParams.from_json(raw)?
+    let version = if is_supported_protocol_version(init.protocol_version) {
+      init.protocol_version
+    } else {
+      MCP_PROTOCOL_VERSION
+    }
+    let caps = self.capabilities()
+    var s = self.state.get()
+    s.initialized = true
+    s.negotiated_version = version
+    s.client_info = Option.some(init.client_info)
+    let res = InitializeResult(
+      protocol_version: version,
+      capabilities: caps,
+      server_info: s.info,
+      instructions: s.instructions
+    )
+    self.state.set(s)
+    res.to_json()
+  }
+
+  fn handle_tools_list(ref self) -> String {
+    let s = self.state.get()
+    var b = Builder.with_capacity(64usize + s.tools.len() * 128usize)
+    let head = "{\"tools\":["
+    let comma = ","
+    let tail = "]}"
+    b.push_str(head)
+    for i in 0usize..s.tools.len() {
+      if i > 0usize { b.push_str(comma) }
+      let tj = s.tools[i].def.to_json()
+      b.push_str(tj)
+    }
+    b.push_str(tail)
+    b.as_string()
+  }
+
+  fn handle_tools_call(ref self, ref params_json: Option[String]) fails RpcError -> String {
+    let raw = params_json else {
+      fail RpcError.invalid_params("tools/call requires params")
+    }
+    let doc = parse_json_safe(raw)?
+    if !json_is_object(doc, doc.root) {
+      fail RpcError.invalid_params("tools/call params must be an object")
+    }
+    let name = json_req_str(doc, doc.root, "name")?
+    let args_json = match doc.obj_get(doc.root, "arguments") {
+      .some(an) {
+        if !json_is_object(doc, an) {
+          fail RpcError.invalid_params("tools/call arguments must be a JSON object")
+        }
+        doc.serialize_node(an)
+      }
+      .none { "{}" }
+    }
+    let s = self.state.get()
+    for i in 0usize..s.tools.len() {
+      if s.tools[i].def.name == name {
+        let handler = s.tools[i].handler
+        let sink = ProgressSink.new()
+        let call_res = handler(args_json, sink)?
+        let emitted = sink.take()
+        for pi in 0usize..emitted.len() {
+          self.emit_progress(emitted[pi])
+        }
+        return call_res.to_json()
+      }
+    }
+    fail RpcError.invalid_params("unknown tool: {name}")
+  }
+
+  fn handle_resources_list(ref self) -> String {
+    let s = self.state.get()
+    var b = Builder.with_capacity(64usize + s.resources.len() * 96usize)
+    let head = "{\"resources\":["
+    let comma = ","
+    let tail = "]}"
+    b.push_str(head)
+    for i in 0usize..s.resources.len() {
+      if i > 0usize { b.push_str(comma) }
+      let rj = s.resources[i].def.to_json()
+      b.push_str(rj)
+    }
+    b.push_str(tail)
+    b.as_string()
+  }
+
+  fn handle_resources_read(ref self, ref params_json: Option[String]) fails RpcError -> String {
+    let raw = params_json else {
+      fail RpcError.invalid_params("resources/read requires params")
+    }
+    let doc = parse_json_safe(raw)?
+    if !json_is_object(doc, doc.root) {
+      fail RpcError.invalid_params("resources/read params must be an object")
+    }
+    let uri = json_req_str(doc, doc.root, "uri")?
+    let s = self.state.get()
+    for i in 0usize..s.resources.len() {
+      if s.resources[i].def.uri == uri {
+        let reader = s.resources[i].reader
+        let contents = reader(uri)?
+        var b = Builder.with_capacity(64usize + contents.len() * 96usize)
+        let head = "{\"contents\":["
+        let comma = ","
+        let tail = "]}"
+        b.push_str(head)
+        for j in 0usize..contents.len() {
+          if j > 0usize { b.push_str(comma) }
+          let cj = contents[j].to_json()
+          b.push_str(cj)
+        }
+        b.push_str(tail)
+        return b.as_string()
+      }
+    }
+    fail RpcError.new(ERR_RESOURCE_NOT_FOUND, "resource not found: {uri}")
+  }
+
+  fn handle_prompts_list(ref self) -> String {
+    let s = self.state.get()
+    var b = Builder.with_capacity(64usize + s.prompts.len() * 96usize)
+    let head = "{\"prompts\":["
+    let comma = ","
+    let tail = "]}"
+    b.push_str(head)
+    for i in 0usize..s.prompts.len() {
+      if i > 0usize { b.push_str(comma) }
+      let pj = s.prompts[i].def.to_json()
+      b.push_str(pj)
+    }
+    b.push_str(tail)
+    b.as_string()
+  }
+
+  fn handle_prompts_get(ref self, ref params_json: Option[String]) fails RpcError -> String {
+    let raw = params_json else {
+      fail RpcError.invalid_params("prompts/get requires params")
+    }
+    let doc = parse_json_safe(raw)?
+    if !json_is_object(doc, doc.root) {
+      fail RpcError.invalid_params("prompts/get params must be an object")
+    }
+    let name = json_req_str(doc, doc.root, "name")?
+    var arg_map: Map[String, String] = Map.empty()
+    match doc.obj_get(doc.root, "arguments") {
+      .some(an) {
+        if !json_is_object(doc, an) {
+          fail RpcError.invalid_params("prompts/get arguments must be an object")
+        }
+        match doc.obj_keys(an) {
+          .some(keys) {
+            for ki in 0usize..keys.len() {
+              let k = keys[ki]
+              let v = (json_opt_str(doc, an, k)?).unwrap_or("")
+              arg_map.set(k, v)
+            }
+          }
+          .none {}
+        }
+      }
+      .none {}
+    }
+    let s = self.state.get()
+    for i in 0usize..s.prompts.len() {
+      if s.prompts[i].def.name == name {
+        // Verify required prompt arguments are present
+        let pdef = s.prompts[i].def
+        for ai in 0usize..pdef.arguments.len() {
+          let arg = pdef.arguments[ai]
+          if arg.required && arg_map.get(arg.name).is_none() {
+            fail RpcError.invalid_params("missing required prompt argument: {arg.name}")
+          }
+        }
+        let provider = s.prompts[i].provider
+        let prompt_res = provider(arg_map)?
+        return prompt_res.to_json()
+      }
+    }
+    fail RpcError.invalid_params("unknown prompt: {name}")
+  }
+
+  fn handle_tasks_list(ref self) -> String {
+    let s = self.state.get()
+    var b = Builder.with_capacity(64usize + s.tasks.len() * 128usize)
+    let head = "{\"tasks\":["
+    let comma = ","
+    let tail = "]}"
+    b.push_str(head)
+    for i in 0usize..s.tasks.len() {
+      if i > 0usize { b.push_str(comma) }
+      let tj = s.tasks[i].to_json()
+      b.push_str(tj)
+    }
+    b.push_str(tail)
+    b.as_string()
+  }
+
+  fn handle_tasks_get(ref self, ref params_json: Option[String]) fails RpcError -> String {
+    let raw = params_json else { fail RpcError.invalid_params("tasks/get requires params") }
+    let doc = parse_json_safe(raw)?
+    let tid = json_req_str(doc, doc.root, "taskId")?
+    let s = self.state.get()
+    for i in 0usize..s.tasks.len() {
+      if s.tasks[i].task_id == tid {
+        return s.tasks[i].to_json()
+      }
+    }
+    fail RpcError.new(ERR_TASK_NOT_FOUND, "task not found: {tid}")
+  }
+
+  fn handle_tasks_cancel(ref self, ref params_json: Option[String]) fails RpcError -> String {
+    let raw = params_json else { fail RpcError.invalid_params("tasks/cancel requires params") }
+    let doc = parse_json_safe(raw)?
+    let tid = json_req_str(doc, doc.root, "taskId")?
+    var s = self.state.get()
+    for i in 0usize..s.tasks.len() {
+      if s.tasks[i].task_id == tid {
+        var task = s.tasks[i]
+        task.state = TaskState.cancelled
+        task.message = "cancelled by client"
+        s.tasks[i] = task
+        self.state.set(s)
+        return task.to_json()
+      }
+    }
+    fail RpcError.new(ERR_TASK_NOT_FOUND, "task not found: {tid}")
+  }
+
+  /// Dispatch one parsed JSON-RPC 2.0 request and return its `RpcResponse`.
+  pub fn dispatch_request(ref self, ref req: RpcRequest) -> RpcResponse {
+    if req.method == "ping" {
+      return RpcResponse.ok(req.id, "{}")
+    }
+    if req.method == "initialize" {
+      return match self.handle_initialize(req.params_json) {
+        .ok(rj) { RpcResponse.ok(req.id, rj) }
+        .err(e) { RpcResponse.err(req.id, e) }
+      }
+    }
+    if !self.state.get().initialized {
+      return RpcResponse.err(
+        req.id,
+        RpcError.new(ERR_SERVER_NOT_INITIALIZED, "server not initialized; call initialize first")
+      )
+    }
+    if req.method == "tools/list" {
+      return RpcResponse.ok(req.id, self.handle_tools_list())
+    }
+    if req.method == "tools/call" {
+      return match self.handle_tools_call(req.params_json) {
+        .ok(rj) { RpcResponse.ok(req.id, rj) }
+        .err(e) { RpcResponse.err(req.id, e) }
+      }
+    }
+    if req.method == "resources/list" {
+      return RpcResponse.ok(req.id, self.handle_resources_list())
+    }
+    if req.method == "resources/read" {
+      return match self.handle_resources_read(req.params_json) {
+        .ok(rj) { RpcResponse.ok(req.id, rj) }
+        .err(e) { RpcResponse.err(req.id, e) }
+      }
+    }
+    if req.method == "prompts/list" {
+      return RpcResponse.ok(req.id, self.handle_prompts_list())
+    }
+    if req.method == "prompts/get" {
+      return match self.handle_prompts_get(req.params_json) {
+        .ok(rj) { RpcResponse.ok(req.id, rj) }
+        .err(e) { RpcResponse.err(req.id, e) }
+      }
+    }
+    if req.method == "tasks/list" {
+      return RpcResponse.ok(req.id, self.handle_tasks_list())
+    }
+    if req.method == "tasks/get" {
+      return match self.handle_tasks_get(req.params_json) {
+        .ok(rj) { RpcResponse.ok(req.id, rj) }
+        .err(e) { RpcResponse.err(req.id, e) }
+      }
+    }
+    if req.method == "tasks/cancel" {
+      return match self.handle_tasks_cancel(req.params_json) {
+        .ok(rj) { RpcResponse.ok(req.id, rj) }
+        .err(e) { RpcResponse.err(req.id, e) }
+      }
+    }
+    RpcResponse.err(req.id, RpcError.method_not_found(req.method))
+  }
+
+  /// Process a JSON-RPC 2.0 notification (produces no response).
+  pub fn handle_notification(ref self, ref notif: RpcNotification) -> Unit {
+    if notif.method == "notifications/initialized" {
+      var s = self.state.get()
+      if s.initialized {
+        s.client_ready = true
+        self.state.set(s)
+      }
+      return
+    }
+    if notif.method == "notifications/progress" {
+      match notif.params_json {
+        .some(pj) {
+          match ProgressNotification.from_json(pj) {
+            .ok(p) {
+              var s = self.state.get()
+              s.received_progress.push(p)
+              self.state.set(s)
+            }
+            .err(_) {}
+          }
+        }
+        .none {}
+      }
+    }
+  }
+
+  /// Dispatch a decoded `RpcMessage`. Returns `Option.some(RpcResponse)` for requests,
+  /// and `Option.none` for notifications.
+  pub fn handle_message(ref self, ref msg: RpcMessage) -> Option[RpcResponse] {
+    match msg {
+      .request(req) { Option.some(self.dispatch_request(req)) }
+      .notification(n) {
+        self.handle_notification(n)
+        Option.none
+      }
+      .response(_) {
+        Option.some(RpcResponse.err(RpcId.Null, RpcError.invalid_request("server received unexpected response message")))
+      }
+    }
+  }
+
+  /// Handle a raw JSON-RPC 2.0 payload (single message or batch).
+  ///
+  /// Returns `Option.none` when the payload consists exclusively of notifications
+  /// (per JSON-RPC 2.0 §6), and `Option.some(json)` otherwise (including parse/invalid
+  /// request error envelopes).
+  pub fn handle_raw(ref self, raw: String) -> Option[String] {
+    let frame = match parse_rpc_frame(raw) {
+      .ok(f) { f }
+      .err(e) { return Option.some(RpcResponse.err(RpcId.Null, e).to_json()) }
+    }
+    match frame {
+      .single(msg) {
+        match self.handle_message(msg) {
+          .some(resp) { Option.some(resp.to_json()) }
+          .none { Option.none }
+        }
+      }
+      .batch(msgs) {
+        var replies: List[RpcResponse] = List.empty()
+        for i in 0usize..msgs.len() {
+          match self.handle_message(msgs[i]) {
+            .some(r) { replies.push(r) }
+            .none {}
+          }
+        }
+        if replies.len() == 0usize { return Option.none }
+        Option.some(encode_response_batch(replies))
+      }
+    }
+  }
+}

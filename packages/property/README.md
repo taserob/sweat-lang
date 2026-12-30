@@ -264,9 +264,26 @@ minimum within the budget, not a proof of global minimality.
   under one test/generator identity. It does not prove the property, and
   a passing run covers only the seeds and bounds exercised.
 
+## Structure-aware fuzzing (`FuzzInput` & `Arbitrary`)
+
+`FuzzInput` wraps raw `Bytes` into a total, never-panicking byte-stream
+cursor (padding deterministically with `0` once exhausted) with typed
+primitives: `u8`, `u16`, `u32`, `u64`, `int_range` (inclusive `[lo, hi]`,
+overflow-safe across full 64-bit bounds), `bool`, `f64_finite` (never NaN
+or ±Inf), `bytes_bounded`, `ascii_string`, `choose_index`, and
+`remaining_len`.
+
+Implement `Arbitrary[T]` and compose typed combinators (`ArbOption`,
+`ArbList`, `ArbMap`, `ArbPair`, `ArbEither`, `ArbTreeGen` / `ArbTree[T]`,
+and `arb_option` / `arb_list` / `arb_map` / `arb_pair` / `arb_either` /
+`arb_tree`) to fuzz structs, enums, collections, and depth-bounded nested
+trees directly from `fn fuzz_*(input: Bytes) -> Bool` or through
+`FuzzProperty` + `run_fuzz_property` / `replay_fuzz_property` /
+`shrink_fuzz_property` (bridged to `Source` shrinking and `swpr1:` replay).
+
 ## Run the tests
 
 ```sh
-build/sweat-stage2 test packages/property
+build/sweat-stage2 test packages/property --check-leaks
 python3 tests/test_property.py --compiler build/sweat-stage2
 ```

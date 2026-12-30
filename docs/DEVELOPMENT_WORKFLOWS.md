@@ -124,6 +124,31 @@ For `x >= 0`, the verifier can also prove that the result of `x % 10` is
 between 0 and 9. Remainder operations in clauses still run. Proving a bound
 on `result` leaves checked arithmetic in the function body intact.
 
+### Trap Proof Scorecard (`--verify-traps`) & Continuous Proof Baselines (`api-check --proofs`)
+
+Use `sweat check <path> --verify-traps` (or MCP `sweat_check` / `sweat_gate` with
+`verify_traps=true`) to check every arithmetic overflow, sequence/array bounds,
+division-by-zero, and shift trap statically. Refuted traps emit `E1911`; proved
+traps can be elided in `sweat build --verify-traps`. Human output prints the
+summary line plus a per-function open-traps scorecard; `--json` populates
+`traps.{proved,refuted,residual,total,functions,open}` with 1-based `file:line:col`
+locations and deduplicates shared dependencies across `--workspace`.
+
+To prevent static proof regressions over time, combine `--proofs` (optionally with
+`--contracts`) in `sweat api-check`:
+
+```sh
+sweat api-check sample.swt --contracts --proofs --snapshot sample.api
+sweat api-check sample.swt --contracts --proofs --check sample.api --json
+```
+
+`--snapshot` records the compiler version, source BLAKE3 digest, and aggregate +
+per-function contract and trap proof counts while refusing symlinks and source or
+manifest clobbers (exit 2). `--check` reports `proof_regressions` (fewer proved
+checks, more open traps, or new refuted contracts/traps — exit 1) and
+`proof_improvements` (more checks proved or fewer open traps — informational,
+exit 0 when no regressions occur).
+
 ## Read a failed assertion
 
 Run `sweat test . --json` or call `sweat_test` on a trusted project.

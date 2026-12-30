@@ -13,11 +13,15 @@ pub fn stdlib_caps_src(inout a: Arena) unsafe -> Str {
 @deny(unused_must_use)
 module std.caps
 
-use std.rt (wrapping_sub, wrapping_mul, to_int, to_usize)
+use std.rt (wrapping_add, wrapping_sub, wrapping_mul, to_int, to_usize, to_u8, to_u32, to_u64)
 use std.time (now_unix_ms, monotonic_ns, sleep_ns)
 use std.log (LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR, format_record)
 use std.io (eprintln, BufReader, BufWriter)
 use std.fs (read_bounded, atomic_write_bytes)
+@cfg(target_os = "linux")
+use std.fs (Directory, OpenFlags)
+@cfg(target_os = "linux")
+use std.sandbox (SandboxPolicy, SeccompProfile, sandbox_apply_checked, seccomp_install, harden_process)
 use std.core (caps_random_u64)
 
 /// Default byte cap used by `with_real_fs` when delegating to `std.fs.read_bounded` (64 MiB).
@@ -148,6 +152,14 @@ pub effect Storage {
   fn publish_file(tmp_path: String, path: String) -> Result[Unit, StorageError]
   fn sync_dir(dir_path: String) -> Result[Unit, StorageError]
   fn remove_file(path: String) -> Result[Unit, StorageError]
+}
+
+/// Blood-inspired algebraic effect raised when a generational reference
+/// (`std.gen.GenRef[T]`) is dereferenced after removal, clear, retirement,
+/// or against the wrong arena. Handlers may log/count and `resume(())`
+/// (returning `Option.none` to the caller) or abort without resuming.
+pub effect StaleRef {
+  fn stale(arena_tag: U64, slot: U32, expected_gen: U32, actual_gen: U32) -> Unit
 }
 
 /* ---- Capability Convenience Helpers ---- */
@@ -961,6 +973,114 @@ fn real_write_bytes(path: String, ref data: Bytes) io -> Result[Unit, String] {
   }
 }
 
+fn confined_validate_rel(ref path: String) -> Result[(String, String), String] {
+  if path.is_empty() || path.starts_with("/") || path.contains("\0") || path.contains("\\") {
+    return Result.err("confined fs rejects empty, absolute, or invalid path: " + path)
+  }
+  var comps: List[String] = List.empty()
+  for part in path.split("/") {
+    if part.is_empty() || part == "." || part == ".." {
+      return Result.err("confined fs rejects traversal or empty segment: " + path)
+    }
+    comps.push(part)
+  }
+  if comps.is_empty() {
+    return Result.err("confined fs requires a file name")
+  }
+  let last_idx = comps.len() - 1usize
+  let leaf = comps[last_idx]
+  var parent = ""
+  var i: USize = 0usize
+  while i < last_idx {
+    if i > 0usize { parent = parent + "/" }
+    parent = parent + comps[i]
+    i += 1usize
+  }
+  Result.ok((parent, leaf))
+}
+
+@cfg(target_os = "linux")
+fn confined_read_in_dir(ref root_dir: Directory, path: String, max_read_bytes: USize) io -> Result[Bytes, String] {
+  match confined_validate_rel(path) {
+    .ok(_) {}
+    .err(msg) { return Result.err(msg) }
+  }
+  var f = match root_dir.open_at(path, OpenFlags.read_only()) {
+    .ok(file) { file }
+    .err(e) { return Result.err(e.message) }
+  }
+  var out: Bytes = Bytes.empty()
+  var chunk: Bytes = Bytes.filled(4096usize, 0u8)
+  loop {
+    let n = match (inout f).read(inout chunk) {
+      .ok(got) { got }
+      .err(e) { return Result.err(e.message) }
+    }
+    if n == 0usize { break }
+    if n > max_read_bytes || out.len() > max_read_bytes - n {
+      return Result.err("confined fs read exceeds max_read_bytes")
+    }
+    var i: USize = 0usize
+    while i < n {
+      out.push(chunk[i])
+      i += 1usize
+    }
+  }
+  Result.ok(out)
+}
+
+@cfg(target_os = "linux")
+fn confined_write_leaf(ref target_dir: Directory, leaf: String, ref data: Bytes) io -> Result[Unit, String] {
+  // Refuse overwriting an existing symlink directly.
+  match target_dir.metadata(leaf) {
+    .ok(meta) {
+      if (meta.mode & 61440u32) == 40960u32 {
+        return Result.err("confined fs refuses symlink destination: " + leaf)
+      }
+    }
+    .err(_) {}
+  }
+  var attempt: U64 = 0u64
+  let nonce = caps_random_u64()
+  while attempt < 32u64 {
+    let tmp = ".swt_confined_" + String.from_u64(nonce) + "_" + String.from_u64(attempt)
+    match target_dir.write_file_exclusive(tmp, 420u32, data) {
+      .ok(_) {
+        match target_dir.replace_child(tmp, leaf) {
+          .ok(_) { return Result.ok(()) }
+          .err(e) {
+            let _ = target_dir.unlink(tmp)
+            return Result.err(e.message)
+          }
+        }
+      }
+      .err(e) {
+        if e.code != 17 {
+          return Result.err(e.message)
+        }
+      }
+    }
+    attempt += 1u64
+  }
+  Result.err("confined fs temp file collision limit exceeded")
+}
+
+@cfg(target_os = "linux")
+fn confined_write_in_dir(ref root_dir: Directory, path: String, ref data: Bytes) io -> Result[Unit, String] {
+  let (parent, leaf) = match confined_validate_rel(path) {
+    .ok(pair) { pair }
+    .err(msg) { return Result.err(msg) }
+  }
+  if parent.is_empty() {
+    return confined_write_leaf(root_dir, leaf, data)
+  }
+  let sub_dir = match root_dir.open_beneath(parent) {
+    .ok(d) { d }
+    .err(e) { return Result.err(e.message) }
+  }
+  confined_write_leaf(sub_dir, leaf, data)
+}
+
 fn real_env_lookup(name: String, max_value_bytes: USize) io -> Result[Option[String], EnvError] {
   if !env_name_valid(name) {
     return Result.err(EnvError.invalid_name)
@@ -1080,6 +1200,105 @@ pub fn with_real_fs_bounded[T, effect E](max_read_bytes: USize, body: fn() FileS
 /// Runs `body` with `FileSystem` delegated to `std.fs` using `DEFAULT_MAX_READ_BYTES`, preserving `E`.
 pub fn with_real_fs[T, effect E](body: fn() FileSystem, E -> T) io E -> T {
   with_real_fs_bounded(DEFAULT_MAX_READ_BYTES, body)
+}
+
+/// Runs `body` with `FileSystem` strictly confined beneath `root`:
+/// - On Linux: pins `root` once via `Directory.open` (rejecting symlinks) and
+///   executes all reads/writes via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`
+///   with automatic FD teardown on scope exit (zero FD leaks).
+/// - Rejects absolute paths, `..` traversal, symlinks, and reads exceeding `max_read_bytes`.
+@cfg(target_os = "linux")
+pub fn with_confined_fs[T, effect E](root: String, max_read_bytes: USize, body: fn() FileSystem, E -> T) io E -> T {
+  match Directory.open(root) {
+    .ok(dir) {
+      handle {
+        body()
+      } with FileSystem {
+        fn read_bytes(path, resume) { resume(confined_read_in_dir(dir, path, max_read_bytes)) }
+        fn write_bytes(path, data, resume) { resume(confined_write_in_dir(dir, path, data)) }
+      }
+    }
+    .err(e) {
+      let err_msg = "confined root unavailable: " + e.message
+      handle {
+        body()
+      } with FileSystem {
+        fn read_bytes(_path, resume) { resume(Result.err(err_msg)) }
+        fn write_bytes(_path, _data, resume) { resume(Result.err(err_msg)) }
+      }
+    }
+  }
+}
+
+/// Portable fallback for `with_confined_fs` on non-Linux targets (lexical path confinement + bounded reads).
+@cfg(not(target_os = "linux"))
+pub fn with_confined_fs[T, effect E](root: String, max_read_bytes: USize, body: fn() FileSystem, E -> T) io E -> T {
+  handle {
+    body()
+  } with FileSystem {
+    fn read_bytes(path, resume) {
+      let res = match confined_validate_rel(path) {
+        .ok(_) { real_read_bytes(root + "/" + path, max_read_bytes) }
+        .err(msg) { Result.err(msg) }
+      }
+      resume(res)
+    }
+    fn write_bytes(path, data, resume) {
+      let res = match confined_validate_rel(path) {
+        .ok(_) { real_write_bytes(root + "/" + path, data) }
+        .err(msg) { Result.err(msg) }
+      }
+      resume(res)
+    }
+  }
+}
+
+/// Applies irreversible Linux process hardening (`harden_process`), Landlock +
+/// network restriction (`sandbox_apply_checked`), and seccomp BPF filter
+/// (`seccomp_install`) before invoking `body`. Intended for dedicated worker
+/// processes; exit on error if setup partially succeeded.
+@cfg(target_os = "linux")
+pub fn with_sandboxed_caps[T, effect E](
+  ref policy: SandboxPolicy,
+  seccomp: SeccompProfile,
+  body: fn() E -> T
+) io E -> Result[T, String] {
+  match harden_process() {
+    .ok(_) {}
+    .err(e) { return Result.err(e.message) }
+  }
+  match sandbox_apply_checked(policy) {
+    .ok(_) {}
+    .err(e) { return Result.err(e.message) }
+  }
+  match seccomp_install(seccomp) {
+    .ok(_) {}
+    .err(e) { return Result.err(e.message) }
+  }
+  Result.ok(body())
+}
+
+/// Runs `body` ignoring `StaleRef` alerts (resuming cleanly so `get_or_stale` returns `Option.none`).
+pub fn with_stale_ref_default[T, effect E](body: fn() StaleRef, E -> T) E -> T {
+  handle {
+    body()
+  } with StaleRef {
+    fn stale(_arena_tag, _slot, _expected, _actual, resume) { resume(()) }
+  }
+}
+
+/// Runs `body` counting every `StaleRef` event raised and returning `(result, stale_count)`.
+pub fn with_stale_ref_counter[T, effect E](body: fn() StaleRef, E -> T) E -> (T, USize) {
+  var count: USize = 0usize
+  let out = handle {
+    body()
+  } with StaleRef {
+    fn stale(_arena_tag, _slot, _expected, _actual, resume) {
+      count += 1usize
+      resume(())
+    }
+  }
+  (out, count)
 }
 
 /// Runs `body` with `Environment` delegated to `std.env.var_opt`, rejecting
@@ -1344,6 +1563,106 @@ pub fn with_mock_caps[T, effect E](
   }
 }
 
+/// All-in-one deterministic test harness bundling `FakeClock`, `FakeEnv`,
+/// `MemoryFs`, `LogCapture`, `FakeConsole`, and a deterministic PRNG `seed`.
+pub struct TestHarness {
+  pub clock: FakeClock
+  pub env: FakeEnv
+  pub fs: MemoryFs
+  pub log: LogCapture
+  pub console: FakeConsole
+  pub seed: U64
+}
+
+impl TestHarness {
+  /// Constructs a fresh deterministic harness with zero-cost in-memory fixtures.
+  pub fn new() -> TestHarness {
+    TestHarness(
+      clock: FakeClock.new(1700000000000000000u64, 0u64),
+      env: FakeEnv.new(),
+      fs: MemoryFs.new(),
+      log: LogCapture.new(),
+      console: FakeConsole.new(Bytes.empty()),
+      seed: 0x5eed1234u64
+    )
+  }
+
+  /// Constructs a fresh harness seeded with a specific PRNG `seed`.
+  pub fn with_seed(seed: U64) -> TestHarness {
+    TestHarness(
+      clock: FakeClock.new(1700000000000000000u64, 0u64),
+      env: FakeEnv.new(),
+      fs: MemoryFs.new(),
+      log: LogCapture.new(),
+      console: FakeConsole.new(Bytes.empty()),
+      seed: seed
+    )
+  }
+
+  /// Constructs a fresh harness with pre-seeded `stdin_data`.
+  pub fn with_stdin(stdin_data: Bytes) -> TestHarness {
+    TestHarness(
+      clock: FakeClock.new(1700000000000000000u64, 0u64),
+      env: FakeEnv.new(),
+      fs: MemoryFs.new(),
+      log: LogCapture.new(),
+      console: FakeConsole.new(stdin_data),
+      seed: 0x5eed1234u64
+    )
+  }
+
+  /// Constructs a harness from caller-provided fixtures.
+  pub fn custom(
+    clock: FakeClock,
+    env: FakeEnv,
+    fs: MemoryFs,
+    log: LogCapture,
+    console: FakeConsole,
+    seed: U64
+  ) -> TestHarness {
+    TestHarness(clock: clock, env: env, fs: fs, log: log, console: console, seed: seed)
+  }
+}
+
+/// Runs `body` with all six deterministic mock capability handlers (`Clock`,
+/// `Random`, `Logger`, `FileSystem`, `Environment`, `Console`) backed by `h`,
+/// preserving any additional effects `E` (`Alloc`, `Storage`, `StaleRef`, ...).
+pub fn with_test_harness[T, effect E](
+  ref h: TestHarness,
+  body: fn() Clock, Random, Logger, FileSystem, Environment, Console, E -> T
+) E -> T {
+  var state = seed_init(h.seed)
+  handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) { resume(h.clock.wall_ns()) }
+    fn monotonic_ns(resume) { resume(h.clock.mono_ns()) }
+    fn sleep_ns(ns, resume) {
+      h.clock.record_sleep(ns)
+      resume(())
+    }
+  } with Random {
+    fn next_u64(resume) { resume(xorshift64_star(inout state)) }
+  } with Logger {
+    fn log(level, msg, resume) {
+      h.log.push(level, msg)
+      resume(())
+    }
+  } with FileSystem {
+    fn read_bytes(path, resume) { resume(h.fs.read(path)) }
+    fn write_bytes(path, data, resume) {
+      h.fs.write(path, data)
+      resume(Result.ok(()))
+    }
+  } with Environment {
+    fn lookup(name, resume) { resume(h.env.op_lookup(name)) }
+  } with Console {
+    fn read_stdin(max_bytes, resume) { resume(h.console.op_read(max_bytes)) }
+    fn write_stdout(data, resume) { resume(h.console.op_write_stdout(data)) }
+    fn write_stderr(data, resume) { resume(h.console.op_write_stderr(data)) }
+  }
+}
+
 /* ---- Composable Dependency Injection Helpers ---- */
 
 /// Generic dependency-injection / reader capability providing a value of type `T`.
@@ -1525,6 +1844,587 @@ pub fn retry_with_clock[T, Err, effect E](
     delay = next_delay
     attempt += 1usize
   }
+}
+
+/* ---- Deterministic Simulation Testing & Fault Injection ---- */
+
+/// Byte-oriented messaging / network capability for deterministic simulation testing.
+///
+/// Under `with_sim_faults`, `send` and `recv` operate over an in-memory per-peer
+/// FIFO queue with deterministic `net_drop_pct` packet drop injection.
+pub effect SimNet {
+  fn send(peer: String, data: Bytes) -> Result[USize, String]
+  fn recv(peer: String) -> Result[Option[Bytes], String]
+}
+
+/// Configuration for deterministic fault injection inside `with_sim_faults`.
+///
+/// Each faultable capability operation (`FileSystem`, `Storage`, `Clock`,
+/// `Console.read_stdin`, `SimNet`) is assigned a deterministic slot
+/// `slot = ops_count % 64`. A fault at `slot` is eligible only when
+/// `(fault_mask & (1u64 << slot)) != 0u64` and `max_faults` (if > 0) has not
+/// been reached, enabling automated binary-search / delta-debug shrinking of
+/// `fault_mask` down to the minimal failing subset of fault points.
+@derive(Debug, Eq)
+pub struct SimFaultConfig {
+  pub fs_fail_pct: U8
+  pub clock_jitter_ns: U64
+  pub partial_read_pct: U8
+  pub net_drop_pct: U8
+  pub max_faults: U32
+  pub fault_mask: U64
+}
+
+impl SimFaultConfig {
+  /// Default simulation fault configuration (15% FS/partial-read/net faults,
+  /// 5 ms max clock jitter, unlimited faults, all 64 fault-point bits enabled).
+  pub fn default() -> SimFaultConfig {
+    SimFaultConfig(
+      fs_fail_pct: 15u8,
+      clock_jitter_ns: 5000000u64,
+      partial_read_pct: 15u8,
+      net_drop_pct: 15u8,
+      max_faults: 0u32,
+      fault_mask: 0xffffffffffffffffu64
+    )
+  }
+
+  /// Creates a configuration with uniform `rate_pct` (clamped to `0..=100`)
+  /// across filesystem, partial-read, and network fault channels.
+  pub fn with_rate(rate_pct: U8) -> SimFaultConfig {
+    let p = if rate_pct > 100u8 { 100u8 } else { rate_pct }
+    let jitter = if p == 0u8 { 0u64 } else { to_u64(p) * 100000u64 }
+    SimFaultConfig(
+      fs_fail_pct: p,
+      clock_jitter_ns: jitter,
+      partial_read_pct: p,
+      net_drop_pct: p,
+      max_faults: 0u32,
+      fault_mask: 0xffffffffffffffffu64
+    )
+  }
+
+  /// Creates a fault-free configuration (`fault_mask == 0`).
+  pub fn none() -> SimFaultConfig {
+    SimFaultConfig(
+      fs_fail_pct: 0u8,
+      clock_jitter_ns: 0u64,
+      partial_read_pct: 0u8,
+      net_drop_pct: 0u8,
+      max_faults: 0u32,
+      fault_mask: 0u64
+    )
+  }
+}
+
+/// Deterministic summary returned by `with_sim_faults`.
+@derive(Debug, Eq)
+pub struct SimReport {
+  pub seed: U64
+  pub faults_injected: U32
+  pub fault_mask_hit: U64
+  pub ops_count: U32
+}
+
+fn sim_parse_u64(s: String) -> Option[U64] {
+  var start: USize = 0usize
+  var end: USize = s.len()
+  while start < end {
+    let b = s.byte_at(start)
+    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+      start += 1usize
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let b = s.byte_at(end - 1usize)
+    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+      end -= 1usize
+    } else {
+      break
+    }
+  }
+  if start >= end {
+    return Option.none
+  }
+  if end - start >= 2usize && s.byte_at(start) == 48u8 && (s.byte_at(start + 1usize) == 120u8 || s.byte_at(start + 1usize) == 88u8) {
+    var i = start + 2usize
+    if i >= end {
+      return Option.none
+    }
+    var acc: U64 = 0u64
+    while i < end {
+      let c = s.byte_at(i)
+      var d: U64 = 0u64
+      if c >= 48u8 && c <= 57u8 {
+        d = to_u64(c - 48u8)
+      } else if c >= 97u8 && c <= 102u8 {
+        d = to_u64(c - 87u8)
+      } else if c >= 65u8 && c <= 70u8 {
+        d = to_u64(c - 55u8)
+      } else {
+        return Option.none
+      }
+      if acc > 0x0fffffffffffffffu64 {
+        return Option.none
+      }
+      acc = (acc << 4u64) | d
+      i += 1usize
+    }
+    return Option.some(acc)
+  }
+  var acc: U64 = 0u64
+  var i = start
+  while i < end {
+    let c = s.byte_at(i)
+    if c < 48u8 || c > 57u8 {
+      return Option.none
+    }
+    let d = to_u64(c - 48u8)
+    if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && d > 5u64) {
+      return Option.none
+    }
+    acc = acc * 10u64 + d
+    i += 1usize
+  }
+  Option.some(acc)
+}
+
+/// Reads `SWEAT_SIM_SEED` from the process environment, falling back to
+/// `default_seed` when unset or unparseable.
+pub fn sim_seed_from_env_or(default_seed: U64) io -> U64 {
+  match std.env.var_opt("SWEAT_SIM_SEED") {
+    .some(raw) {
+      match sim_parse_u64(raw) {
+        .some(v) { v }
+        .none { default_seed }
+      }
+    }
+    .none { default_seed }
+  }
+}
+
+/// Reads `SWEAT_SIM_SEED` from the process environment (defaults to `1u64`).
+pub fn sim_seed_from_env() io -> U64 {
+  sim_seed_from_env_or(1u64)
+}
+
+/// Reads `SWEAT_SIM_FAULT_RATE`, `SWEAT_SIM_FAULT_MASK`, and optional
+/// `SWEAT_SIM_MAX_FAULTS` from the process environment to construct a
+/// `SimFaultConfig`. When no `SWEAT_SIM_*` variables are set (plain unit test
+/// runs without `--sim`), returns a zero-fault config so tests stay clean until
+/// invoked under `sweat test --sim`.
+pub fn sim_fault_config_from_env() io -> SimFaultConfig {
+  let env_seed = std.env.var_opt("SWEAT_SIM_SEED")
+  let env_rate = std.env.var_opt("SWEAT_SIM_FAULT_RATE")
+  let env_mask = std.env.var_opt("SWEAT_SIM_FAULT_MASK")
+  let env_max = std.env.var_opt("SWEAT_SIM_MAX_FAULTS")
+
+  let parsed_seed: Option[U64] = match env_seed {
+    .some(raw) { sim_parse_u64(raw) }
+    .none { Option.none }
+  }
+  let parsed_rate: Option[U64] = match env_rate {
+    .some(raw) { sim_parse_u64(raw) }
+    .none { Option.none }
+  }
+  let parsed_mask: Option[U64] = match env_mask {
+    .some(raw) { sim_parse_u64(raw) }
+    .none { Option.none }
+  }
+  let parsed_max: Option[U64] = match env_max {
+    .some(raw) { sim_parse_u64(raw) }
+    .none { Option.none }
+  }
+
+  let in_sim = parsed_seed.is_some() || parsed_rate.is_some() || parsed_mask.is_some()
+  if !in_sim {
+    return SimFaultConfig.none()
+  }
+
+  var rate: U8 = 25u8
+  match parsed_rate {
+    .some(v) {
+      rate = if v > 100u64 { 100u8 } else { to_u8(v) }
+    }
+    .none {}
+  }
+
+  var cfg = SimFaultConfig.with_rate(rate)
+  match parsed_mask {
+    .some(m) { cfg.fault_mask = m }
+    .none {}
+  }
+  match parsed_max {
+    .some(v) {
+      cfg.max_faults = if v > 0xffffffffu64 { 0xffffffffu32 } else { to_u32(v) }
+    }
+    .none {}
+  }
+  cfg
+}
+
+fn sim_fault_roll(seed: U64, op_idx: U32) -> U64 {
+  var z = wrapping_add(seed, wrapping_mul(wrapping_add(to_u64(op_idx), 1u64), 0x9e3779b97f4a7c15u64))
+  z = wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+  z = wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+  z ^ (z >> 31u64)
+}
+
+struct SimFaultState {
+  seed: U64
+  cfg: SimFaultConfig
+  ops_count: U32
+  faults_injected: U32
+  fault_mask_hit: U64
+}
+
+struct SimController {
+  state: Box[SimFaultState]
+}
+
+impl SimController {
+  fn new(seed: U64, cfg: SimFaultConfig) -> SimController {
+    SimController(state: Box.new(SimFaultState(
+      seed: seed,
+      cfg: cfg,
+      ops_count: 0u32,
+      faults_injected: 0u32,
+      fault_mask_hit: 0u64
+    )))
+  }
+
+  fn next_op(ref self) -> (U32, U64, U64, Bool) {
+    var st = self.state.get()
+    let idx = st.ops_count
+    if st.ops_count < 0xffffffffu32 {
+      st.ops_count += 1u32
+    }
+    self.state.set(st)
+    let slot = to_u64(idx % 64u32)
+    let bit = 1u64 << slot
+    let roll = sim_fault_roll(st.seed, idx)
+    let mask_ok = (st.cfg.fault_mask & bit) != 0u64
+    let cap_ok = st.cfg.max_faults == 0u32 || st.faults_injected < st.cfg.max_faults
+    (idx, bit, roll, mask_ok && cap_ok)
+  }
+
+  fn record_fault(ref self, bit: U64) -> Unit {
+    var st = self.state.get()
+    if st.faults_injected < 0xffffffffu32 {
+      st.faults_injected += 1u32
+    }
+    st.fault_mask_hit = st.fault_mask_hit | bit
+    self.state.set(st)
+  }
+
+  fn report(ref self) -> SimReport {
+    let st = self.state.get()
+    SimReport(
+      seed: st.seed,
+      faults_injected: st.faults_injected,
+      fault_mask_hit: st.fault_mask_hit,
+      ops_count: st.ops_count
+    )
+  }
+}
+
+struct SimNetPeer {
+  msgs: List[Bytes]
+  head: USize
+}
+
+struct SimNetQueue {
+  peers: Box[Map[String, SimNetPeer]]
+}
+
+impl SimNetQueue {
+  fn new() -> SimNetQueue {
+    let m: Map[String, SimNetPeer] = Map.empty()
+    SimNetQueue(peers: Box.new(m))
+  }
+
+  fn push(ref self, peer: String, data: Bytes) -> USize {
+    let n = data.len()
+    var m = self.peers.get()
+    var entry = match m.get(peer) {
+      .some(e) { e }
+      .none { SimNetPeer(msgs: List.empty(), head: 0usize) }
+    }
+    entry.msgs.push(data)
+    m.set(peer, entry)
+    self.peers.set(m)
+    n
+  }
+
+  fn pop(ref self, peer: String) -> Option[Bytes] {
+    var m = self.peers.get()
+    match m.get(peer) {
+      .some(e0) {
+        if e0.head >= e0.msgs.len() {
+          Option.none
+        } else {
+          let msg = e0.msgs[e0.head]
+          var e = e0
+          e.head += 1usize
+          m.set(peer, e)
+          self.peers.set(m)
+          Option.some(msg)
+        }
+      }
+      .none { Option.none }
+    }
+  }
+}
+
+fn sim_truncate_bytes(ref bs: Bytes, keep: USize) -> Bytes {
+  var out: Bytes = Bytes.with_capacity(keep)
+  var i: USize = 0usize
+  while i < keep && i < bs.len() {
+    out.push(bs[i])
+    i += 1usize
+  }
+  out
+}
+
+/// Runs `body` against caller-supplied `TestHarness` fixtures plus an in-memory
+/// `ReplayFs` and `SimNet` queue, injecting deterministic faults according to
+/// `(h.seed, cfg)`. Returns `(body_result, SimReport)`.
+pub fn with_sim_faults_harness[T, effect E](
+  ref h: TestHarness,
+  cfg: SimFaultConfig,
+  body: fn() Clock, Random, Logger, FileSystem, Environment, Console, Storage, SimNet, E -> T
+) E -> (T, SimReport) {
+  let ctrl = SimController.new(h.seed, cfg)
+  let rfs = ReplayFs.new()
+  let net = SimNetQueue.new()
+  var rng_state = seed_init(h.seed)
+  let out = handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) {
+      let (_idx, bit, roll, can_fault) = ctrl.next_op()
+      if can_fault && cfg.clock_jitter_ns > 0u64 && (roll % 2u64) == 1u64 {
+        let jit = 1u64 + ((roll >> 8u64) % cfg.clock_jitter_ns)
+        h.clock.advance(jit)
+        ctrl.record_fault(bit)
+      }
+      resume(h.clock.wall_ns())
+    }
+    fn monotonic_ns(resume) {
+      let (_idx, bit, roll, can_fault) = ctrl.next_op()
+      if can_fault && cfg.clock_jitter_ns > 0u64 && (roll % 2u64) == 1u64 {
+        let jit = 1u64 + ((roll >> 8u64) % cfg.clock_jitter_ns)
+        h.clock.advance(jit)
+        ctrl.record_fault(bit)
+      }
+      resume(h.clock.mono_ns())
+    }
+    fn sleep_ns(ns, resume) {
+      let (_idx, bit, roll, can_fault) = ctrl.next_op()
+      var extra: U64 = 0u64
+      if can_fault && cfg.clock_jitter_ns > 0u64 && (roll % 2u64) == 1u64 {
+        extra = 1u64 + ((roll >> 8u64) % cfg.clock_jitter_ns)
+        ctrl.record_fault(bit)
+      }
+      h.clock.record_sleep(sat_add_u64(ns, extra))
+      resume(())
+    }
+  } with Random {
+    fn next_u64(resume) { resume(xorshift64_star(inout rng_state)) }
+  } with Logger {
+    fn log(level, msg, resume) {
+      h.log.push(level, msg)
+      resume(())
+    }
+  } with FileSystem {
+    fn read_bytes(path, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      let pct = roll % 100u64
+      var res: Result[Bytes, String] = Result.err("")
+      if can_fault && pct < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err("sim fs_fail(read_bytes) at op " + String.from_u64(to_u64(idx)))
+      } else {
+        match h.fs.read(path) {
+          .ok(bs) {
+            let p2 = (roll >> 16u64) % 100u64
+            if can_fault && bs.len() > 1usize && p2 < to_u64(cfg.partial_read_pct) {
+              let cut = 1usize + to_usize((roll >> 32u64) % to_u64(bs.len() - 1usize))
+              ctrl.record_fault(bit)
+              res = Result.ok(sim_truncate_bytes(bs, cut))
+            } else {
+              res = Result.ok(bs)
+            }
+          }
+          .err(e) { res = Result.err(e) }
+        }
+      }
+      resume(res)
+    }
+    fn write_bytes(path, data, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      let pct = roll % 100u64
+      var res: Result[Unit, String] = Result.ok(())
+      if can_fault && pct < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err("sim fs_fail(write_bytes) at op " + String.from_u64(to_u64(idx)))
+      } else {
+        h.fs.write(path, data)
+      }
+      resume(res)
+    }
+  } with Environment {
+    fn lookup(name, resume) { resume(h.env.op_lookup(name)) }
+  } with Console {
+    fn read_stdin(max_bytes, resume) {
+      let (_idx, bit, roll, can_fault) = ctrl.next_op()
+      let pct = roll % 100u64
+      let rem = h.console.stdin_remaining()
+      let avail = if rem < max_bytes { rem } else { max_bytes }
+      let res = if can_fault && avail > 1usize && pct < to_u64(cfg.partial_read_pct) {
+        let cut = 1usize + to_usize((roll >> 32u64) % to_u64(avail - 1usize))
+        ctrl.record_fault(bit)
+        h.console.op_read(cut)
+      } else {
+        h.console.op_read(max_bytes)
+      }
+      resume(res)
+    }
+    fn write_stdout(data, resume) { resume(h.console.op_write_stdout(data)) }
+    fn write_stderr(data, resume) { resume(h.console.op_write_stderr(data)) }
+  } with Storage {
+    fn read_file(path, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[Bytes, StorageError] = Result.err(StorageError.failed(phase: StoragePhase.reading, message: ""))
+      if can_fault && (roll % 100u64) < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err(StorageError.failed(phase: StoragePhase.reading, message: "sim storage fault at op " + String.from_u64(to_u64(idx))))
+      } else {
+        match rfs.op_read(path) {
+          .ok(bs) {
+            let p2 = (roll >> 16u64) % 100u64
+            if can_fault && bs.len() > 1usize && p2 < to_u64(cfg.partial_read_pct) {
+              let cut = 1usize + to_usize((roll >> 32u64) % to_u64(bs.len() - 1usize))
+              ctrl.record_fault(bit)
+              res = Result.ok(sim_truncate_bytes(bs, cut))
+            } else {
+              res = Result.ok(bs)
+            }
+          }
+          .err(e) { res = Result.err(e) }
+        }
+      }
+      resume(res)
+    }
+    fn write_file(path, data, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[USize, StorageError] = Result.ok(0usize)
+      if can_fault && (roll % 100u64) < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err(StorageError.failed(phase: StoragePhase.writing, message: "sim storage fault at op " + String.from_u64(to_u64(idx))))
+      } else {
+        let p2 = (roll >> 16u64) % 100u64
+        if can_fault && data.len() > 1usize && p2 < to_u64(cfg.partial_read_pct) {
+          let cut = 1usize + to_usize((roll >> 32u64) % to_u64(data.len() - 1usize))
+          rfs.short_write_next(cut)
+          ctrl.record_fault(bit)
+        }
+        res = rfs.op_write(path, data)
+      }
+      resume(res)
+    }
+    fn sync_file(path, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[Unit, StorageError] = Result.ok(())
+      if can_fault && (roll % 100u64) < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err(StorageError.failed(phase: StoragePhase.syncing_file, message: "sim storage fault at op " + String.from_u64(to_u64(idx))))
+      } else {
+        res = rfs.op_sync_file(path)
+      }
+      resume(res)
+    }
+    fn publish_file(tmp_path, path, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[Unit, StorageError] = Result.ok(())
+      if can_fault && (roll % 100u64) < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err(StorageError.failed(phase: StoragePhase.publishing, message: "sim storage fault at op " + String.from_u64(to_u64(idx))))
+      } else {
+        res = rfs.op_publish(tmp_path, path)
+      }
+      resume(res)
+    }
+    fn sync_dir(dir_path, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[Unit, StorageError] = Result.ok(())
+      if can_fault && (roll % 100u64) < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err(StorageError.failed(phase: StoragePhase.syncing_dir, message: "sim storage fault at op " + String.from_u64(to_u64(idx))))
+      } else {
+        res = rfs.op_sync_dir(dir_path)
+      }
+      resume(res)
+    }
+    fn remove_file(path, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[Unit, StorageError] = Result.ok(())
+      if can_fault && (roll % 100u64) < to_u64(cfg.fs_fail_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err(StorageError.failed(phase: StoragePhase.removing, message: "sim storage fault at op " + String.from_u64(to_u64(idx))))
+      } else {
+        res = rfs.op_remove(path)
+      }
+      resume(res)
+    }
+  } with SimNet {
+    fn send(peer, data, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[USize, String] = Result.ok(0usize)
+      if can_fault && (roll % 100u64) < to_u64(cfg.net_drop_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err("sim net_drop(send) at op " + String.from_u64(to_u64(idx)))
+      } else {
+        res = Result.ok(net.push(peer, data))
+      }
+      resume(res)
+    }
+    fn recv(peer, resume) {
+      let (idx, bit, roll, can_fault) = ctrl.next_op()
+      var res: Result[Option[Bytes], String] = Result.ok(Option.none)
+      if can_fault && (roll % 100u64) < to_u64(cfg.net_drop_pct) {
+        ctrl.record_fault(bit)
+        res = Result.err("sim net_drop(recv) at op " + String.from_u64(to_u64(idx)))
+      } else {
+        res = Result.ok(net.pop(peer))
+      }
+      resume(res)
+    }
+  }
+  (out, ctrl.report())
+}
+
+/// Runs `body` under fresh deterministic capability handlers with fault
+/// injection controlled by `(seed, cfg)`. Returns `(body_result, SimReport)`.
+pub fn with_sim_faults[T, effect E](
+  seed: U64,
+  cfg: SimFaultConfig,
+  body: fn() Clock, Random, Logger, FileSystem, Environment, Console, Storage, SimNet, E -> T
+) E -> (T, SimReport) {
+  let h = TestHarness.with_seed(seed)
+  with_sim_faults_harness(h, cfg, body)
+}
+
+/// Convenience wrapper reading `SWEAT_SIM_SEED`, `SWEAT_SIM_FAULT_RATE`, and
+/// `SWEAT_SIM_FAULT_MASK` from the environment and invoking `with_sim_faults`.
+pub fn with_sim_env[T, effect E](
+  body: fn() Clock, Random, Logger, FileSystem, Environment, Console, Storage, SimNet, E -> T
+) io E -> (T, SimReport) {
+  let seed = sim_seed_from_env()
+  let cfg = sim_fault_config_from_env()
+  with_sim_faults(seed, cfg, body)
 }
 "###)
   bbuf_as_cstr(inout a, inout b)

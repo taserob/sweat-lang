@@ -1,0 +1,529 @@
+module sql
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+pub use sql.value (
+  ExecResult, SqlColumn, SqlError, SqlErrorKind, SqlParam, SqlResult, SqlRow, SqlValue
+)
+pub use sql.query (SqlDialect, SqlQuery, rewrite_placeholders)
+pub use sql.db (
+  Db, db_exec, db_query, db_query_one, db_scalar_int, db_scalar_text,
+  with_tx, with_tx_checked
+)
+pub use sql.sqlite (SqliteDb, SqliteTxGuard, with_sqlite, with_sqlite_try)
+pub use sql.postgres (
+  PG_OID_BOOL, PG_OID_BYTEA, PG_OID_FLOAT4, PG_OID_FLOAT8, PG_OID_INT2, PG_OID_INT4,
+  PG_OID_INT8, PG_OID_JSON, PG_OID_JSONB, PG_OID_NUMERIC, PG_OID_TEXT, PG_OID_UUID,
+  PG_OID_VARCHAR, PgPreparedQuery, PgTxState, PgWireColumn, PgWireResult, PgWireRow,
+  PostgresWireAdapter, decode_pg_backend_response, decode_pg_bytea_hex, decode_pg_result,
+  decode_pg_value, encode_pg_backend_error, encode_pg_backend_response,
+  encode_pg_bytea_hex, encode_pg_extended_query, encode_pg_param, map_pg_sqlstate,
+  parse_pg_command_rows, prepare_pg_query, with_postgres_wire, with_postgres_wire_try
+)
+@cfg(feature = "postgres")
+pub use sql.postgres_client (
+  from_pg_error, from_pg_results, from_pg_transaction, pg_client_execute,
+  pg_client_query, to_pg_query
+)
+pub use sql.mock (MockCall, MockDb, with_mock_db, with_mock_db_try)
+
+// --- DB-agnostic application helper tested across SqliteDb, PostgresWireAdapter, and MockDb ---
+
+fn bytes_equal(ref a: Bytes, ref b: Bytes) -> Bool {
+  if a.len() != b.len() { return false }
+  for i in 0usize..a.len() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn transfer_funds(from_id: Int, to_id: Int, amount: Int) Db fails SqlError -> Int {
+  with_tx(fn() Db fails SqlError -> Int {
+    var q_bal = SqlQuery.builder()
+    q_bal.push_sql("SELECT balance FROM accounts WHERE id = ")
+    q_bal.push_int(from_id)
+    let row_opt = db_query_one(q_bal)?
+    let row = match row_opt {
+      .some(r) { r }
+      .none { fail SqlError.invalid_query("source account missing") }
+    }
+    let bal = row.int("balance")?
+    if bal < amount {
+      fail SqlError.constraint("INSUFFICIENT_FUNDS", "balance too low")
+    }
+    var q_debit = SqlQuery.raw("UPDATE accounts SET balance = balance - ? WHERE id = ?")
+    q_debit.bind_int(amount)
+    q_debit.bind_int(from_id)
+    let _ = db_exec(q_debit)?
+
+    var q_credit = SqlQuery.raw("UPDATE accounts SET balance = balance + ? WHERE id = ?")
+    q_credit.bind_int(amount)
+    q_credit.bind_int(to_id)
+    let _ = db_exec(q_credit)?
+
+    bal - amount
+  })?
+}
+
+test "query builder template mode and sql injection prevention" {
+  let malicious = "admin' OR '1'='1'; DROP TABLE users; --"
+  var q = SqlQuery.builder()
+  q.push_sql("SELECT id, name FROM users WHERE name = ")
+  q.push_text(malicious)
+  q.push_sql(" AND active = ")
+  q.push_bool(true)
+  q.push_sql(" AND id IN ")
+  var ids: List[Int] = List.empty()
+  ids.push(10)
+  ids.push(20)
+  q.push_in_ints(ids) else panic("push_in_ints")
+
+  let sqlite_sql = q.to_sqlite_sql() else panic("sqlite_sql")
+  let pg_sql = q.to_postgres_sql() else panic("pg_sql")
+  assert sqlite_sql == "SELECT id, name FROM users WHERE name = ? AND active = ? AND id IN (?, ?)"
+  assert pg_sql == "SELECT id, name FROM users WHERE name = $1 AND active = $2 AND id IN ($3, $4)"
+  assert !sqlite_sql.contains("DROP TABLE")
+  assert !pg_sql.contains("DROP TABLE")
+  assert q.param_count() == 4usize
+  assert q.params()[0usize].value == SqlValue.Text(malicious)
+}
+
+test "from_template lowers tagged-template fragments and rejects bad arity" {
+  var frags: List[String] = List.empty()
+  frags.push("SELECT * FROM docs WHERE owner = ")
+  frags.push(" AND score >= ")
+  frags.push("")
+  var params: List[SqlParam] = List.empty()
+  params.push(SqlParam.named("owner", SqlValue.Text("alice")))
+  params.push(SqlParam.named("score", SqlValue.Float(0.75)))
+  let q = SqlQuery.from_template(frags, params) else panic("from_template")
+  assert (q.to_sqlite_sql() else panic("sqlite")) == "SELECT * FROM docs WHERE owner = ? AND score >= ?"
+  assert (q.to_postgres_sql() else panic("pg")) == "SELECT * FROM docs WHERE owner = $1 AND score >= $2"
+
+  var bad_frags: List[String] = List.empty()
+  bad_frags.push("SELECT 1")
+  let err_res = SqlQuery.from_template(bad_frags, params)
+  assert err_res.is_err()
+}
+
+test "placeholder rewriter skips quotes dollar-quotes and comments" {
+  let raw = "SELECT 'what?' AS q, \"col?\" FROM t -- ? comment\n /* nested /* ? */ ? */ WHERE a = ? AND b = $$?$$ AND c = ?"
+  let (pg, n) = rewrite_placeholders(raw, SqlDialect.postgres) else panic("rewrite")
+  assert n == 2usize
+  assert pg.contains("'what?'")
+  assert pg.contains("\"col?\"")
+  assert pg.contains("$$?$$")
+  assert pg.contains("WHERE a = $1 AND b = $$?$$ AND c = $2")
+
+  var mismatch = SqlQuery.raw("SELECT * FROM t WHERE a = ? AND b = ?")
+  mismatch.bind_int(1)
+  assert mismatch.to_sqlite_sql().is_err()
+}
+
+test "live sqlite crud typed accessors and transaction rollback" {
+  let db = SqliteDb.open_memory() else panic("open_memory")
+  db.exec_ddl("CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER NOT NULL, active INTEGER NOT NULL, score REAL, tag BLOB, note TEXT)") else panic("ddl")
+
+  let ok_run = with_sqlite_try(db, fn() Db fails SqlError -> Unit {
+    var ins1 = SqlQuery.builder()
+    ins1.push_sql("INSERT INTO accounts (id, owner, balance, active, score, tag, note) VALUES (")
+    ins1.push_int(1)
+    ins1.push_sql(", ")
+    ins1.push_text("Alice O'Connor; DROP TABLE accounts;--")
+    ins1.push_sql(", ")
+    ins1.push_int(500)
+    ins1.push_sql(", ")
+    ins1.push_bool(true)
+    ins1.push_sql(", ")
+    ins1.push_float(98.5)
+    ins1.push_sql(", ")
+    ins1.push_blob(b"\x01\x02\xFE")
+    ins1.push_sql(", ")
+    ins1.push_null()
+    ins1.push_sql(")")
+    let r1 = db_exec(ins1)?
+    assert r1.rows_affected == 1
+
+    var ins2 = SqlQuery.raw("INSERT INTO accounts (id, owner, balance, active, score, tag, note) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    ins2.bind_int(2)
+    ins2.bind_text("Bob")
+    ins2.bind_int(100)
+    ins2.bind_bool(false)
+    ins2.bind_float(12.25)
+    ins2.bind_blob(b"ok")
+    ins2.bind_text("vip")
+    let _ = db_exec(ins2)?
+
+    // Successful transaction commit
+    let remaining = transfer_funds(1, 2, 150)?
+    assert remaining == 350
+
+    // Failing transaction must roll back cleanly (overdraft)
+    let failed = transfer_funds(1, 2, 9999)
+    assert failed.is_err()
+
+    // Nested savepoint rollback inside committed outer transaction
+    with_tx(fn() Db fails SqlError -> Unit {
+      var bonus = SqlQuery.raw("UPDATE accounts SET balance = balance + ? WHERE id = ?")
+      bonus.bind_int(50)
+      bonus.bind_int(2)
+      let _ = db_exec(bonus)?
+
+      let inner = with_tx(fn() Db fails SqlError -> Unit {
+        var bad = SqlQuery.raw("UPDATE accounts SET balance = balance + ? WHERE id = ?")
+        bad.bind_int(1000)
+        bad.bind_int(2)
+        let _ = db_exec(bad)?
+        fail SqlError.transaction("abort nested savepoint")
+      })
+      assert inner.is_err()
+    })?
+
+    // Verify all typed named & indexed column accessors
+    let sel = SqlQuery.raw("SELECT id, owner, balance, active, score, tag, note FROM accounts ORDER BY id")
+    let res = db_query(sel)?
+    assert res.row_count() == 2usize
+    let a = res.rows[0usize]
+    let b = res.rows[1usize]
+    assert (a.int("id")?) == 1
+    assert (a.text("owner")?) == "Alice O'Connor; DROP TABLE accounts;--"
+    assert (a.int("balance")?) == 350
+    assert a.bool("active")?
+    assert (a.float("score")?) == 98.5
+    let tag_bytes = a.blob("tag")?
+    assert bytes_equal(tag_bytes, b"\x01\x02\xFE")
+    assert (a.opt_text("note")?).is_none()
+    assert a.is_null(6usize)
+
+    assert (b.int_at(0usize)?) == 2
+    assert (b.int("balance")?) == 300
+    assert !(b.bool("active")?)
+    assert (b.opt_text("note")?).unwrap_or("") == "vip"
+  })
+  assert ok_run.is_ok()
+
+  // RAII drop-time rollback guard: drop without committing reverts changes
+  if true {
+    let guard = db.begin_guard() else panic("begin_guard")
+    assert guard.is_active()
+    var mutate = SqlQuery.raw("UPDATE accounts SET balance = 0 WHERE id = ?")
+    mutate.bind_int(1)
+    let _ = guard.execute(mutate) else panic("guard exec")
+  }
+  assert !db.in_transaction()
+  let check = SqlQuery.raw("SELECT balance FROM accounts WHERE id = 1")
+  let row = (db.query_one(check) else panic("check")) else panic("missing row")
+  assert (row.int("balance") else panic("balance")) == 350
+  db.close()
+}
+
+test "postgres wire adapter codec roundtrip and Db effect handler" {
+  // Verify extended query wire encoding + backend response wire decoding across all types
+  var q = SqlQuery.builder()
+  q.push_sql("SELECT id, name, active, score, payload, note FROM items WHERE id = ")
+  q.push_int(7)
+  q.push_sql(" AND payload = ")
+  q.push_blob(b"\xCA\xFE")
+  let pq = prepare_pg_query(q) else panic("prepare_pg")
+  assert pq.sql == "SELECT id, name, active, score, payload, note FROM items WHERE id = $1 AND payload = $2"
+  assert pq.params.len() == 2usize
+  assert pq.params[0usize].unwrap_or("") == "7"
+  assert pq.params[1usize].unwrap_or("") == "\\xcafe"
+
+  let wire_req = encode_pg_extended_query(pq) else panic("encode_req")
+  assert wire_req[0usize] == 80u8
+  assert wire_req[wire_req.len() - 5usize] == 83u8
+
+  let pg = PostgresWireAdapter.new(fn(sent: PgPreparedQuery, _wire: Bytes) -> Result[Bytes, SqlError] {
+    if sent.sql == "BEGIN" {
+      return Result.ok(encode_pg_backend_response(PgWireResult.command_only("BEGIN"), PgTxState.active))
+    }
+    if sent.sql == "COMMIT" {
+      return Result.ok(encode_pg_backend_response(PgWireResult.command_only("COMMIT"), PgTxState.idle))
+    }
+    if sent.sql == "ROLLBACK" {
+      return Result.ok(encode_pg_backend_response(PgWireResult.command_only("ROLLBACK"), PgTxState.idle))
+    }
+    if sent.sql.starts_with("SELECT ") {
+      var cols: List[PgWireColumn] = List.empty()
+      cols.push(PgWireColumn(name: "id", oid: PG_OID_INT8))
+      cols.push(PgWireColumn(name: "name", oid: PG_OID_TEXT))
+      cols.push(PgWireColumn(name: "active", oid: PG_OID_BOOL))
+      cols.push(PgWireColumn(name: "score", oid: PG_OID_FLOAT8))
+      cols.push(PgWireColumn(name: "payload", oid: PG_OID_BYTEA))
+      cols.push(PgWireColumn(name: "note", oid: PG_OID_TEXT))
+      var vals: List[Option[String]] = List.empty()
+      vals.push(Option.some("7"))
+      vals.push(Option.some("sweat"))
+      vals.push(Option.some("t"))
+      vals.push(Option.some("3.25"))
+      vals.push(Option.some("\\xcafe"))
+      vals.push(Option.none)
+      var rows: List[PgWireRow] = List.empty()
+      rows.push(PgWireRow(values: vals))
+      return Result.ok(encode_pg_backend_response(PgWireResult.new(cols, rows, "SELECT 1"), PgTxState.active))
+    }
+    if sent.sql.starts_with("INSERT ") {
+      return Result.ok(encode_pg_backend_error("23505", "duplicate key", PgTxState.failed))
+    }
+    Result.ok(encode_pg_backend_response(PgWireResult.command_only("UPDATE 1"), PgTxState.active))
+  })
+
+  let res = with_postgres_wire_try(pg, fn() Db fails SqlError -> Unit {
+    with_tx(fn() Db fails SqlError -> Unit {
+      let row_opt = db_query_one(q)?
+      let row = row_opt else { fail SqlError.protocol("no row") }
+      assert (row.int("id")?) == 7
+      assert (row.text("name")?) == "sweat"
+      assert row.bool("active")?
+      assert (row.float("score")?) == 3.25
+      let payload_bs = row.blob("payload")?
+      assert bytes_equal(payload_bs, b"\xCA\xFE")
+      assert (row.opt_text("note")?).is_none()
+    })?
+
+    // Unique constraint SQLSTATE 23505 rolls back cleanly
+    let dup = with_tx(fn() Db fails SqlError -> Unit {
+      var ins = SqlQuery.raw("INSERT INTO items (id) VALUES (?)")
+      ins.bind_int(7)
+      let _ = db_exec(ins)?
+    })
+    match dup {
+      .err(e) {
+        assert e.kind == SqlErrorKind.constraint
+        assert e.code == "23505"
+      }
+      .ok(_) { panic("expected 23505 constraint error") }
+    }
+  })
+  assert res.is_ok()
+  assert pg.tx_depth() == 0
+  assert pg.transaction_state() == PgTxState.idle
+  assert pg.wire_bytes_sent() > 0usize
+}
+
+test "mock db effect DI verifies queries params and rollback trace" {
+  let mock = MockDb.new()
+  var cols: List[SqlColumn] = List.empty()
+  cols.push(SqlColumn.named("balance"))
+  var vals: List[SqlValue] = List.empty()
+  vals.push(SqlValue.Int(200))
+  var rows: List[SqlRow] = List.empty()
+  rows.push(SqlRow.new(cols, vals))
+  mock.push_query_ok(SqlResult.new(cols, rows, "SELECT 1"))
+  mock.push_exec_ok(ExecResult.new(1, Option.none, "UPDATE 1"))
+  mock.push_exec_ok(ExecResult.new(1, Option.none, "UPDATE 1"))
+
+  let ok_bal = with_mock_db_try(mock, fn() Db fails SqlError -> Int {
+    transfer_funds(1, 2, 75)?
+  })
+  assert (ok_bal else panic("transfer")) == 125
+  assert mock.commit_count() == 1usize
+  assert mock.rollback_count() == 0usize
+  assert mock.calls().len() == 3usize
+  assert mock.calls()[0usize].sql == "SELECT balance FROM accounts WHERE id = ?"
+
+  // Second run: balance too low -> triggers clean rollback
+  mock.push_query_ok(SqlResult.new(cols, rows, "SELECT 1"))
+  let fail_bal = with_mock_db_try(mock, fn() Db fails SqlError -> Int {
+    transfer_funds(1, 2, 500)?
+  })
+  assert fail_bal.is_err()
+  assert mock.commit_count() == 1usize
+  assert mock.rollback_count() == 1usize
+  assert mock.tx_depth() == 0
+  let events = mock.tx_events()
+  assert events.len() == 4usize
+  assert events[0usize] == "BEGIN" && events[1usize] == "COMMIT"
+  assert events[2usize] == "BEGIN" && events[3usize] == "ROLLBACK"
+}
+
+test "typed row errors nul rejection and scalar helpers" {
+  // NUL bytes in SQL fragment or PG text parameter must be rejected
+  let nul_q = SqlQuery.raw("SELECT 1\0; DROP TABLE x")
+  assert nul_q.to_sqlite_sql().is_err()
+  assert nul_q.to_postgres_sql().is_err()
+
+  var nul_param = SqlQuery.raw("SELECT ?")
+  nul_param.bind_text("abc\0def")
+  assert prepare_pg_query(nul_param).is_err()
+
+  // Row error cases: missing column, ambiguous column, type mismatch
+  var cols: List[SqlColumn] = List.empty()
+  cols.push(SqlColumn.named("dup"))
+  cols.push(SqlColumn.named("dup"))
+  cols.push(SqlColumn.named("label"))
+  var vals: List[SqlValue] = List.empty()
+  vals.push(SqlValue.Int(1))
+  vals.push(SqlValue.Int(2))
+  vals.push(SqlValue.Text("hello"))
+  let row = SqlRow.new(cols, vals)
+  assert row.column_index("dup").is_none()
+  assert row.column_index("missing").is_none()
+  assert row.column_index("label").unwrap_or(99usize) == 2usize
+  match row.int("dup") {
+    .err(e) { assert e.kind == SqlErrorKind.column_not_found }
+    .ok(_) { panic("expected ambiguous column error") }
+  }
+  match row.int("missing") {
+    .err(e) { assert e.kind == SqlErrorKind.column_not_found }
+    .ok(_) { panic("expected missing column error") }
+  }
+  match row.int("label") {
+    .err(e) { assert e.kind == SqlErrorKind.type_mismatch }
+    .ok(_) { panic("expected type mismatch error") }
+  }
+
+  // Scalar helpers & commit-failure rollback via MockDb
+  let mock = MockDb.with_dialect(SqlDialect.postgres)
+  var c1: List[SqlColumn] = List.empty()
+  c1.push(SqlColumn.named("cnt"))
+  var v1: List[SqlValue] = List.empty()
+  v1.push(SqlValue.Int(42))
+  var r1: List[SqlRow] = List.empty()
+  r1.push(SqlRow.new(c1, v1))
+  mock.push_query_ok(SqlResult.new(c1, r1, "SELECT 1"))
+
+  var c2: List[SqlColumn] = List.empty()
+  c2.push(SqlColumn.named("greeting"))
+  var v2: List[SqlValue] = List.empty()
+  v2.push(SqlValue.Text("hi"))
+  var r2: List[SqlRow] = List.empty()
+  r2.push(SqlRow.new(c2, v2))
+  mock.push_query_ok(SqlResult.new(c2, r2, "SELECT 1"))
+
+  let scalars = with_mock_db_try(mock, fn() Db fails SqlError -> (Int, String) {
+    var q1 = SqlQuery.raw("SELECT count(*) FROM items WHERE active = ?")
+    q1.bind_bool(true)
+    let cnt = (db_scalar_int(q1)?) else { fail SqlError.protocol("missing int") }
+    let q2 = SqlQuery.raw("SELECT 'hi'")
+    let txt = (db_scalar_text(q2)?) else { fail SqlError.protocol("missing text") }
+    (cnt, txt)
+  })
+  let (cnt, txt) = scalars else panic("scalars")
+  assert cnt == 42 && txt == "hi"
+  assert mock.calls()[0usize].sql == "SELECT count(*) FROM items WHERE active = $1"
+
+  // If COMMIT fails, with_tx must invoke ROLLBACK automatically
+  mock.fail_next_commit(SqlError.transaction("serialization failure"))
+  let cfail = with_mock_db_try(mock, fn() Db fails SqlError -> Unit {
+    with_tx(fn() Db fails SqlError -> Unit {
+      let _ = db_exec(SqlQuery.raw("SELECT 1"))?
+    })?
+  })
+  assert cfail.is_err()
+  assert mock.rollback_count() == 1usize
+  assert mock.tx_depth() == 0
+}
+
+test "sqlite tx guard commit persists and bytea decode rejects malformed hex" {
+  let db = SqliteDb.open_memory() else panic("open_memory")
+  db.exec_ddl("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL)") else panic("ddl")
+
+  if true {
+    var guard = db.begin_guard() else panic("begin_guard")
+    var ins = SqlQuery.raw("INSERT INTO kv (k, v) VALUES (?, ?)")
+    ins.bind_text("committed")
+    ins.bind_int(99)
+    let _ = guard.execute(ins) else panic("insert")
+    guard.commit() else panic("commit")
+    assert !guard.is_active()
+  }
+  assert !db.in_transaction()
+  let q = SqlQuery.raw("SELECT v FROM kv WHERE k = 'committed'")
+  let row = (db.query_one(q) else panic("query")) else panic("missing row")
+  assert (row.int("v") else panic("int")) == 99
+  db.close()
+
+  assert decode_pg_bytea_hex("deadbeef").is_err()
+  assert decode_pg_bytea_hex("\\xabc").is_err()
+  assert decode_pg_bytea_hex("\\xzz").is_err()
+  let ok_bytes = decode_pg_bytea_hex("\\x00ff7a") else panic("bytea")
+  assert ok_bytes.len() == 3usize && ok_bytes[0usize] == 0u8 && ok_bytes[1usize] == 255u8 && ok_bytes[2usize] == 122u8
+}
+
+test "regression postgres E-string escapes and strict wire framing" {
+  // Fix 1: PostgreSQL E'...' / e'...' backslash escapes must not desync placeholder rewriting
+  let s1 = "SELECT E'it\\'s ?' WHERE x = ?"
+  let (r1, c1) = rewrite_placeholders(s1, SqlDialect.postgres) else panic("r1")
+  assert c1 == 1usize
+  assert r1 == "SELECT E'it\\'s ?' WHERE x = $1"
+
+  let s2 = "SELECT E'foo\\'bar' WHERE x = ?"
+  let (r2, c2) = rewrite_placeholders(s2, SqlDialect.postgres) else panic("r2")
+  assert c2 == 1usize
+  assert r2 == "SELECT E'foo\\'bar' WHERE x = $1"
+
+  let s3 = "SELECT e'trail\\\\' WHERE a = ? AND b = E'it''s ? \\'still\\' ?' AND c = ?"
+  let (r3, c3) = rewrite_placeholders(s3, SqlDialect.postgres) else panic("r3")
+  assert c3 == 2usize
+  assert r3 == "SELECT e'trail\\\\' WHERE a = $1 AND b = E'it''s ? \\'still\\' ?' AND c = $2"
+
+  // Identifier ending in 'e' followed by normal string must NOT be treated as E'...'
+  let s4 = "SELECT name'?' WHERE x = ?"
+  let (r4, c4) = rewrite_placeholders(s4, SqlDialect.postgres) else panic("r4")
+  assert c4 == 1usize
+  assert r4 == "SELECT name'?' WHERE x = $1"
+
+  // Fix 2a: ErrorResponse ('E') without SQLSTATE ('C') must still fail with XX000, not Ok!
+  var no_code_err = Bytes.empty()
+  // 'E' frame: len = 4 + 1('M') + 4("boom\0") + 1(0) = 10
+  no_code_err.push(69u8)
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  no_code_err.push(11u8)
+  no_code_err.push(77u8)
+  no_code_err.extend("boom".as_bytes())
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  // Second 'E' frame should be drained without masking the first error
+  no_code_err.push(69u8)
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  no_code_err.push(5u8)
+  no_code_err.push(0u8)
+  // ReadyForQuery ('Z', 'E')
+  no_code_err.push(90u8)
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  no_code_err.push(0u8)
+  no_code_err.push(5u8)
+  no_code_err.push(69u8)
+  match decode_pg_backend_response(no_code_err) {
+    .err(e) {
+      assert e.code == "XX000"
+      assert e.message.contains("boom")
+    }
+    .ok(_) { panic("ErrorResponse without C must fail") }
+  }
+
+  // Fix 2b: Trailing smuggled bytes after ReadyForQuery must fail
+  var smuggled = encode_pg_backend_response(PgWireResult.command_only("SELECT 0"), PgTxState.idle)
+  smuggled.push(90u8)
+  assert decode_pg_backend_response(smuggled).is_err()
+
+  // Fix 2c: Trailing junk inside ParseComplete ('1') must fail
+  var junk_parse = Bytes.empty()
+  junk_parse.push(49u8)
+  junk_parse.push(0u8)
+  junk_parse.push(0u8)
+  junk_parse.push(0u8)
+  junk_parse.push(5u8)
+  junk_parse.push(99u8)
+  assert decode_pg_backend_response(junk_parse).is_err()
+
+  // Fix 2d: Oversized > 8 MiB wire buffer must fail
+  let oversized = Bytes.filled(8388609usize, 0u8)
+  assert decode_pg_backend_response(oversized).is_err()
+
+  // Fix 2e: PostgresWireAdapter updates tx_state to failed even when exchange returns DB error
+  let pg_fail = PostgresWireAdapter.new(fn(_pq: PgPreparedQuery, _w: Bytes) -> Result[Bytes, SqlError] {
+    Result.ok(encode_pg_backend_error("23505", "dup key", PgTxState.failed))
+  })
+  let err_exec = pg_fail.execute(SqlQuery.raw("INSERT INTO t VALUES (1)"))
+  assert err_exec.is_err()
+  assert pg_fail.transaction_state() == PgTxState.failed
+}

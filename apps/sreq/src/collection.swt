@@ -1,0 +1,1049 @@
+module sreq.collection
+
+@forbid(unsafe)
+
+use std.base64 (encode_str)
+use std.env (all_env)
+use std.path (file_stem)
+use std.rt (to_u64, to_usize)
+use std.scfg (
+  SCFG_ATOM, SCFG_BOOL, SCFG_BYTES_SIZE, SCFG_COLOR, SCFG_DURATION, SCFG_FLOAT,
+  SCFG_INT, SCFG_LIST, SCFG_NULL, SCFG_OBJECT, SCFG_STR,
+  ScfgBlock, ScfgLimits, ScfgNode, ScfgTape, parse, parse_file_with_options
+)
+use std.strings (Builder)
+use std.url (percent_encode)
+use sreq.model (
+  AuthSpec, BodySpec, Collection, EnvConfig, ExpectJsonVal, ExpectSpec,
+  ExtractRule, JsonExpectRule, JsonTpl, RequestSpec
+)
+use sreq.security (
+  SecretVault, SreqError, safe_read_file_bounded,
+  split_parent_and_leaf, validate_header_pair, validate_method
+)
+
+/// Holds process environment variables and optional `--env-file` overrides.
+pub struct EnvSources {
+  pub proc_env: Map[String, String]
+  pub dotenv: Map[String, String]
+}
+
+impl EnvSources {
+  pub fn empty() -> EnvSources {
+    EnvSources(proc_env: Map.empty(), dotenv: Map.empty())
+  }
+
+  pub fn load(dotenv_path: String) io fails SreqError -> EnvSources {
+    var proc_map: Map[String, String] = Map.empty()
+    let raw_env = all_env()
+    for entry in raw_env {
+      if let pair = entry.split_once("=") {
+        let (k, v) = pair
+        if !k.is_empty() {
+          (inout proc_map).set(k, v)
+        }
+      }
+    }
+    var dot_map: Map[String, String] = Map.empty()
+    if !dotenv_path.is_empty() {
+      let text = safe_read_file_bounded(dotenv_path, 1048576usize)?
+      parse_dotenv_into(text, inout dot_map)?
+    }
+    EnvSources(proc_env: proc_map, dotenv: dot_map)
+  }
+
+  /// Merged map passed to `std.scfg.parse_file_with_options` for `@env(...)`.
+  pub fn merged_for_scfg(ref self) -> Map[String, String] {
+    var out: Map[String, String] = Map.empty()
+    var it1 = self.proc_env.entries()
+    while let pair = (inout it1).next() {
+      let (k, v) = pair
+      (inout out).set(k, v)
+    }
+    var it2 = self.dotenv.entries()
+    while let pair = (inout it2).next() {
+      let (k, v) = pair
+      (inout out).set(k, v)
+    }
+    out
+  }
+}
+
+fn unescape_double_quoted(raw: String) -> String {
+  var b = Builder.with_capacity(raw.len())
+  var i: USize = 0usize
+  let n = raw.len()
+  while i < n {
+    let c = raw.byte_at(i)
+    if c == 92u8 && i + 1usize < n {
+      let nxt = raw.byte_at(i + 1usize)
+      if nxt == 110u8 { (inout b).push_str("\n") }
+      else if nxt == 114u8 { (inout b).push_str("\r") }
+      else if nxt == 116u8 { (inout b).push_str("\t") }
+      else if nxt == 34u8 { (inout b).push_str("\"") }
+      else if nxt == 92u8 { (inout b).push_str("\\") }
+      else { (inout b).push_str(String.from_byte(nxt)) }
+      i += 2usize
+      continue
+    }
+    (inout b).push_str(String.from_byte(c))
+    i += 1usize
+  }
+  b.as_string()
+}
+
+/// Parses standard `.env` files (`KEY=VALUE`, optional `export `, `#` comments, quoted values).
+pub fn parse_dotenv_into(ref content: String, inout out: Map[String, String]) fails SreqError -> Unit {
+  let lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  for line_raw in lines {
+    var line = line_raw.trim()
+    if line.is_empty() || line.starts_with("#") { continue }
+    if line.starts_with("export ") {
+      line = line.slice(7usize, line.len()).trim()
+    }
+    let pair = line.split_once("=") else {
+      fail SreqError.parse("invalid .env line (missing '='): " + line)
+    }
+    let key = pair.0.trim()
+    if key.is_empty() {
+      fail SreqError.parse("empty key in .env file")
+    }
+    var val = pair.1.trim()
+    if val.len() >= 2usize && val.starts_with("\"") && val.ends_with("\"") {
+      val = unescape_double_quoted(val.slice(1usize, val.len() - 1usize))
+    } else if val.len() >= 2usize && val.starts_with("'") && val.ends_with("'") {
+      val = val.slice(1usize, val.len() - 1usize)
+    }
+    (inout out).set(key, val)
+  }
+}
+
+/* =========================================================================
+   Single-Pass Non-Recursive Variable Interpolation (`{{var}}` & `$ENV_VAR`)
+   ========================================================================= */
+
+fn is_ident_start(c: U8) -> Bool {
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn is_var_char(c: U8) -> Bool {
+  is_ident_start(c) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
+}
+
+fn is_env_char(c: U8) -> Bool {
+  is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+fn is_valid_var_name(ref s: String) -> Bool {
+  if s.is_empty() || !is_ident_start(s.byte_at(0usize)) { return false }
+  for i in 1usize..s.len() {
+    if !is_var_char(s.byte_at(i)) { return false }
+  }
+  true
+}
+
+fn is_valid_env_name(ref s: String) -> Bool {
+  if s.is_empty() || !is_ident_start(s.byte_at(0usize)) { return false }
+  for i in 1usize..s.len() {
+    if !is_env_char(s.byte_at(i)) { return false }
+  }
+  true
+}
+
+fn lookup_mustache_var(ref name: String, ref vars: Map[String, String], ref env_src: EnvSources) -> Option[String] {
+  if let v = vars.get(name) { return Option.some(v) }
+  if let v = env_src.dotenv.get(name) { return Option.some(v) }
+  env_src.proc_env.get(name)
+}
+
+fn lookup_dollar_env(ref name: String, ref vars: Map[String, String], ref env_src: EnvSources) -> Option[String] {
+  if let v = env_src.dotenv.get(name) { return Option.some(v) }
+  if let v = env_src.proc_env.get(name) { return Option.some(v) }
+  vars.get(name)
+}
+
+/// Single-pass interpolation of `{{var}}`, `${ENV_VAR}`, and `$ENV_VAR`.
+/// Never re-scans substituted values (preventing template injection from untrusted API responses).
+pub fn interpolate(
+  ref input: String,
+  ref vars: Map[String, String],
+  ref env_src: EnvSources,
+  strict: Bool
+) fails SreqError -> String {
+  if !input.contains("{{") && !input.contains("$") {
+    return input
+  }
+  let n = input.len()
+  var b = Builder.with_capacity(n + 32usize)
+  var i: USize = 0usize
+  while i < n {
+    let c = input.byte_at(i)
+    if c == 123u8 && i + 1usize < n && input.byte_at(i + 1usize) == 123u8 {
+      if let close = input.index_of_from("}}", i + 2usize) {
+        let inner = input.slice(i + 2usize, close).trim()
+        if is_valid_var_name(inner) {
+          match lookup_mustache_var(inner, vars, env_src) {
+            .some(val) { (inout b).push_str(val) }
+            .none {
+              if strict {
+                fail SreqError.parse("unresolved template variable: {{" + inner + "}}")
+              }
+              (inout b).push_str(input.slice(i, close + 2usize))
+            }
+          }
+          i = close + 2usize
+          continue
+        }
+      }
+    }
+    if c == 36u8 && i + 1usize < n {
+      let nxt = input.byte_at(i + 1usize)
+      if nxt == 36u8 {
+        (inout b).push_str("$")
+        i += 2usize
+        continue
+      }
+      if nxt == 123u8 {
+        if let close = input.index_of_from("}", i + 2usize) {
+          let inner = input.slice(i + 2usize, close).trim()
+          if is_valid_env_name(inner) {
+            match lookup_dollar_env(inner, vars, env_src) {
+              .some(val) { (inout b).push_str(val) }
+              .none {
+                if strict {
+                  fail SreqError.parse("unresolved environment variable: ${" + inner + "}")
+                }
+                (inout b).push_str(input.slice(i, close + 1usize))
+              }
+            }
+            i = close + 1usize
+            continue
+          }
+        }
+      }
+      if is_ident_start(nxt) {
+        var j = i + 2usize
+        while j < n && is_env_char(input.byte_at(j)) { j += 1usize }
+        let name = input.slice(i + 1usize, j)
+        match lookup_dollar_env(name, vars, env_src) {
+          .some(val) { (inout b).push_str(val) }
+          .none {
+            if strict {
+              fail SreqError.parse("unresolved environment variable: $" + name)
+            }
+            (inout b).push_str(input.slice(i, j))
+          }
+        }
+        i = j
+        continue
+      }
+    }
+    (inout b).push_str(String.from_byte(c))
+    i += 1usize
+  }
+  b.as_string()
+}
+
+/* =========================================================================
+   `.scfg` Node Inspection Helpers
+   ========================================================================= */
+
+fn key_path(k: String) -> String {
+  "[" + k.json_quote() + "]"
+}
+
+fn node_as_string_coerced(ref tape: ScfgTape, ref node: ScfgNode) -> Option[String] {
+  let k = node.kind(tape)
+  if k == SCFG_STR || k == SCFG_ATOM {
+    return node.as_str(tape)
+  }
+  if k == SCFG_INT {
+    if let v = node.as_int(tape) { return Option.some(String.from_int(v)) }
+  }
+  if k == SCFG_FLOAT {
+    if let f = node.as_f64(tape) { return Option.some(String.from_f64_shortest(f)) }
+  }
+  if k == SCFG_BOOL {
+    if let b = node.as_bool(tape) { return Option.some(if b { "true" } else { "false" }) }
+  }
+  if k == SCFG_DURATION {
+    if let ms = node.as_duration_ms(tape) { return Option.some(String.from_int(ms) + "ms") }
+  }
+  if k == SCFG_COLOR {
+    return node.as_color_hex(tape)
+  }
+  Option.none
+}
+
+fn node_as_u64_ms(ref tape: ScfgTape, ref node: ScfgNode) fails SreqError -> U64 {
+  let k = node.kind(tape)
+  if k == SCFG_INT {
+    let iv = node.as_int(tape) else { fail SreqError.parse("expected integer milliseconds") }
+    if iv < 0 { fail SreqError.parse("timeout/max_ms must be non-negative") }
+    return to_u64(iv)
+  }
+  if k == SCFG_DURATION {
+    let ms = node.as_duration_ms(tape) else { fail SreqError.parse("invalid duration") }
+    if ms < 0i64 { fail SreqError.parse("duration must be non-negative") }
+    return to_u64(ms)
+  }
+  fail SreqError.parse("expected integer ms or duration (e.g. 5000 or 5s)")
+}
+
+fn node_as_max_bytes(ref tape: ScfgTape, ref node: ScfgNode) fails SreqError -> USize {
+  let k = node.kind(tape)
+  if k == SCFG_INT {
+    let iv = node.as_int(tape) else { fail SreqError.parse("expected integer max_bytes") }
+    if iv <= 0 { fail SreqError.parse("max_bytes must be positive") }
+    return to_usize(iv)
+  }
+  if k == SCFG_BYTES_SIZE {
+    let sz = node.as_bytes_size(tape) else { fail SreqError.parse("invalid byte size") }
+    if sz == 0u64 { fail SreqError.parse("max_bytes must be positive") }
+    return to_usize(sz)
+  }
+  fail SreqError.parse("expected integer or byte size (e.g. 16mib) for max_bytes")
+}
+
+fn read_kv_list(ref tape: ScfgTape, ref obj: ScfgNode) fails SreqError -> List[(String, String)] {
+  var out: List[(String, String)] = List.empty()
+  if obj.kind(tape) != SCFG_OBJECT {
+    fail SreqError.parse("expected object block for key-value map")
+  }
+  let ks = obj.keys(tape)
+  for k in ks {
+    let kp = key_path(k)
+    if let child = obj.get(tape, kp) {
+      let val = node_as_string_coerced(tape, child) else {
+        fail SreqError.parse("expected scalar value for key '" + k + "'")
+      }
+      (inout out).push((k, val))
+    }
+  }
+  out
+}
+
+fn upsert_kv(inout list: List[(String, String)], key: String, val: String, ci: Bool) -> Unit {
+  let kl = if ci { key.to_lower() } else { key }
+  for i in 0usize..list.len() {
+    let (ek, _) = list[i]
+    let cmp = if ci { ek.to_lower() } else { ek }
+    if cmp == kl {
+      list[i] = (key, val)
+      return
+    }
+  }
+  (inout list).push((key, val))
+}
+
+fn scfg_node_to_json_tpl(ref tape: ScfgTape, ref node: ScfgNode, depth: Int) fails SreqError -> JsonTpl {
+  if depth > 64 { fail SreqError.parse("json body nesting exceeds limit") }
+  let k = node.kind(tape)
+  if k == SCFG_NULL { return JsonTpl.null }
+  if k == SCFG_BOOL {
+    return JsonTpl.bool(v: node.as_bool(tape) else false)
+  }
+  if k == SCFG_INT {
+    return JsonTpl.int(v: node.as_int(tape) else 0)
+  }
+  if k == SCFG_FLOAT {
+    return JsonTpl.float(v: node.as_f64(tape) else 0.0)
+  }
+  if k == SCFG_STR || k == SCFG_ATOM {
+    return JsonTpl.str(v: node.as_str(tape) else "")
+  }
+  if k == SCFG_DURATION {
+    let ms = node.as_duration_ms(tape) else 0i64
+    return JsonTpl.int(v: ms)
+  }
+  if k == SCFG_BYTES_SIZE {
+    let sz = node.as_bytes_size(tape) else 0u64
+    return JsonTpl.str(v: String.from_u64(sz))
+  }
+  if k == SCFG_COLOR {
+    return JsonTpl.str(v: node.as_color_hex(tape) else "")
+  }
+  if k == SCFG_LIST {
+    var items: List[JsonTpl] = List.empty()
+    if let xs = node.as_list(tape) {
+      for elem in xs {
+        (inout items).push(scfg_node_to_json_tpl(tape, elem, depth + 1)?)
+      }
+    }
+    return JsonTpl.arr(items: items)
+  }
+  if k == SCFG_OBJECT {
+    var fields: List[(String, JsonTpl)] = List.empty()
+    let ks = node.keys(tape)
+    for key in ks {
+      let kp = key_path(key)
+      if let child = node.get(tape, kp) {
+        let cv = scfg_node_to_json_tpl(tape, child, depth + 1)?
+        (inout fields).push((key, cv))
+      }
+    }
+    return JsonTpl.obj(fields: fields)
+  }
+  JsonTpl.null
+}
+
+/// Renders a `JsonTpl` to RFC 8259 JSON, interpolating string leaves safely before JSON-quoting.
+pub fn render_json_tpl(
+  ref tpl: JsonTpl,
+  ref vars: Map[String, String],
+  ref env_src: EnvSources,
+  strict: Bool,
+  inout b: Builder
+) fails SreqError -> Unit {
+  match tpl {
+    .null { (inout b).push_str("null") }
+    .bool(v: bv) { (inout b).push_str(if bv { "true" } else { "false" }) }
+    .int(v: iv) { (inout b).append_int(iv) }
+    .float(v: fv) { (inout b).push_str(String.from_f64_shortest(fv)) }
+    .str(v: sv) {
+      let resolved = interpolate(sv, vars, env_src, strict)?
+      (inout b).append_json_quoted(resolved)
+    }
+    .arr(items: xs) {
+      (inout b).push_str("[")
+      for i in 0usize..xs.len() {
+        if i > 0usize { (inout b).push_str(",") }
+        render_json_tpl(xs[i], vars, env_src, strict, inout b)?
+      }
+      (inout b).push_str("]")
+    }
+    .obj(fields: fs) {
+      (inout b).push_str("{")
+      for i in 0usize..fs.len() {
+        if i > 0usize { (inout b).push_str(",") }
+        let (fk, fv) = fs[i]
+        let rk = interpolate(fk, vars, env_src, strict)?
+        (inout b).append_json_quoted(rk)
+        (inout b).push_str(":")
+        render_json_tpl(fv, vars, env_src, strict, inout b)?
+      }
+      (inout b).push_str("}")
+    }
+  }
+}
+
+fn scfg_node_to_expect_json(ref tape: ScfgTape, ref node: ScfgNode) fails SreqError -> ExpectJsonVal {
+  let k = node.kind(tape)
+  if k == SCFG_NULL { return ExpectJsonVal.null }
+  if k == SCFG_BOOL { return ExpectJsonVal.bool(v: node.as_bool(tape) else false) }
+  if k == SCFG_INT { return ExpectJsonVal.int(v: node.as_int(tape) else 0) }
+  if k == SCFG_FLOAT { return ExpectJsonVal.float(v: node.as_f64(tape) else 0.0) }
+  if k == SCFG_STR || k == SCFG_ATOM { return ExpectJsonVal.str(v: node.as_str(tape) else "") }
+  let tpl = scfg_node_to_json_tpl(tape, node, 0)?
+  let empty_vars: Map[String, String] = Map.empty()
+  let empty_env = EnvSources.empty()
+  var b = Builder.with_capacity(64usize)
+  render_json_tpl(tpl, empty_vars, empty_env, false, inout b)?
+  ExpectJsonVal.raw_json(text: b.as_string())
+}
+
+fn apply_env_object(ref tape: ScfgTape, ref obj: ScfgNode, inout env: EnvConfig) fails SreqError -> Unit {
+  if obj.kind(tape) != SCFG_OBJECT { return }
+  if let bu = obj.get_str(tape, "base_url") {
+    env.base_url = bu
+  }
+  if let tm = obj.get(tape, "timeout_ms") {
+    env.timeout_ms = node_as_u64_ms(tape, tm)?
+  } else if let tm2 = obj.get(tape, "timeout") {
+    env.timeout_ms = node_as_u64_ms(tape, tm2)?
+  }
+  if let fr = obj.get_bool(tape, "follow_redirects") {
+    env.follow_redirects = fr
+  }
+  if let mb = obj.get(tape, "max_bytes") {
+    env.max_bytes = node_as_max_bytes(tape, mb)?
+  }
+  if let hdr_node = obj.get(tape, "headers") {
+    let kvs = read_kv_list(tape, hdr_node)?
+    for pair in kvs {
+      let (k, v) = pair
+      upsert_kv(inout env.headers, k, v, true)
+    }
+  }
+  if let vars_node = obj.get(tape, "vars") {
+    let kvs = read_kv_list(tape, vars_node)?
+    for pair in kvs {
+      let (k, v) = pair
+      upsert_kv(inout env.vars, k, v, false)
+    }
+  }
+  if let sec_node = obj.get(tape, "secrets") {
+    let sk = sec_node.kind(tape)
+    if sk == SCFG_OBJECT {
+      let kvs = read_kv_list(tape, sec_node)?
+      for pair in kvs {
+        let (k, v) = pair
+        upsert_kv(inout env.secrets, k, v, false)
+        (inout env.secret_names).push(k)
+      }
+    } else if sk == SCFG_LIST {
+      if let xs = sec_node.as_list(tape) {
+        for item in xs {
+          if let nm = item.as_str(tape) {
+            (inout env.secret_names).push(nm)
+          }
+        }
+      }
+    } else {
+      fail SreqError.parse("env.secrets must be an object { key \"val\" } or list [\"key\"]")
+    }
+  }
+}
+
+fn parse_auth_spec(ref tape: ScfgTape, ref node: ScfgNode) fails SreqError -> AuthSpec {
+  if node.kind(tape) != SCFG_OBJECT {
+    fail SreqError.parse("auth must be a block { bearer ... | basic ... | api_key ... }")
+  }
+  if let btok = node.get(tape, "bearer") {
+    if btok.kind(tape) == SCFG_OBJECT {
+      let tok = btok.get_str(tape, "token") else { fail SreqError.parse("auth.bearer object requires 'token'") }
+      return AuthSpec.bearer(token: tok)
+    }
+    let tok = node_as_string_coerced(tape, btok) else { fail SreqError.parse("auth.bearer requires a token string") }
+    return AuthSpec.bearer(token: tok)
+  }
+  if let bnode = node.get(tape, "basic") {
+    if bnode.kind(tape) == SCFG_OBJECT {
+      let user = bnode.get_str(tape, "user") else (bnode.get_str(tape, "username") else "")
+      let pwd = bnode.get_str(tape, "pass") else (bnode.get_str(tape, "password") else "")
+      return AuthSpec.basic(user: user, password: pwd)
+    }
+    let raw = node_as_string_coerced(tape, bnode) else { fail SreqError.parse("auth.basic requires { user; pass } or \"user:pass\"") }
+    if let pair = raw.split_once(":") {
+      return AuthSpec.basic(user: pair.0, password: pair.1)
+    }
+    return AuthSpec.basic(user: raw, password: "")
+  }
+  if let anode = node.get(tape, "api_key") {
+    if anode.kind(tape) == SCFG_OBJECT {
+      let hname = anode.get_str(tape, "header") else (anode.get_str(tape, "name") else "X-Api-Key")
+      let val = anode.get_str(tape, "value") else (anode.get_str(tape, "key") else {
+        fail SreqError.parse("auth.api_key requires 'value'")
+      })
+      let loc = (anode.get_str(tape, "in") else "header").to_lower()
+      return AuthSpec.api_key(header_name: hname, value: val, in_query: loc == "query")
+    }
+    let val = node_as_string_coerced(tape, anode) else { fail SreqError.parse("auth.api_key requires value") }
+    return AuthSpec.api_key(header_name: "X-Api-Key", value: val, in_query: false)
+  }
+  if let kind_s = node.get_str(tape, "type") {
+    let kl = kind_s.to_lower()
+    if kl == "bearer" {
+      let tok = node.get_str(tape, "token") else { fail SreqError.parse("auth type bearer requires 'token'") }
+      return AuthSpec.bearer(token: tok)
+    }
+    if kl == "basic" {
+      let user = node.get_str(tape, "user") else (node.get_str(tape, "username") else "")
+      let pwd = node.get_str(tape, "pass") else (node.get_str(tape, "password") else "")
+      return AuthSpec.basic(user: user, password: pwd)
+    }
+    if kl == "api_key" {
+      let hname = node.get_str(tape, "header") else (node.get_str(tape, "name") else "X-Api-Key")
+      let val = node.get_str(tape, "value") else { fail SreqError.parse("auth type api_key requires 'value'") }
+      let loc = (node.get_str(tape, "in") else "header").to_lower()
+      return AuthSpec.api_key(header_name: hname, value: val, in_query: loc == "query")
+    }
+  }
+  fail SreqError.parse("auth block must define bearer, basic, or api_key")
+}
+
+fn parse_expect_spec(ref tape: ScfgTape, ref node: ScfgNode) fails SreqError -> ExpectSpec {
+  if node.kind(tape) != SCFG_OBJECT {
+    fail SreqError.parse("expect must be an object block")
+  }
+  var ex = ExpectSpec.empty()
+  if let st = node.get_int(tape, "status") {
+    ex.has_status = true
+    ex.status = st
+  }
+  if let sin = node.get_list(tape, "status_in") {
+    for item in sin {
+      let code = item.as_int(tape) else { fail SreqError.parse("expect.status_in entries must be integers") }
+      (inout ex.status_in).push(code)
+    }
+  }
+  if let mm = node.get(tape, "max_ms") {
+    ex.has_max_ms = true
+    ex.max_ms = node_as_u64_ms(tape, mm)?
+  }
+  if let hnode = node.get(tape, "header") {
+    let kvs = read_kv_list(tape, hnode)?
+    for pair in kvs { (inout ex.headers).push(pair) }
+  }
+  if let hnode2 = node.get(tape, "headers") {
+    let kvs = read_kv_list(tape, hnode2)?
+    for pair in kvs { (inout ex.headers).push(pair) }
+  }
+  if let bc = node.get(tape, "body_contains") {
+    let bk = bc.kind(tape)
+    if bk == SCFG_LIST {
+      if let xs = bc.as_list(tape) {
+        for item in xs {
+          let s = node_as_string_coerced(tape, item) else { fail SreqError.parse("expect.body_contains entries must be strings") }
+          (inout ex.body_contains).push(s)
+        }
+      }
+    } else {
+      let s = node_as_string_coerced(tape, bc) else { fail SreqError.parse("expect.body_contains must be string or list") }
+      (inout ex.body_contains).push(s)
+    }
+  }
+  if let jnode = node.get(tape, "json") {
+    if jnode.kind(tape) != SCFG_OBJECT {
+      fail SreqError.parse("expect.json must be an object mapping JSONPath to expected value")
+    }
+    let ks = jnode.keys(tape)
+    for k in ks {
+      let kp = key_path(k)
+      if let child = jnode.get(tape, kp) {
+        let ev = scfg_node_to_expect_json(tape, child)?
+        (inout ex.json_checks).push(JsonExpectRule(path: k, expected: ev))
+      }
+    }
+  }
+  ex
+}
+
+fn parse_request_block(ref tape: ScfgTape, ref blk: ScfgBlock) fails SreqError -> RequestSpec {
+  let name = blk.name(tape)
+  if name.is_empty() {
+    fail SreqError.parse("request block must have a non-empty name")
+  }
+  let body_node = blk.body()
+  let method_raw = body_node.get_str(tape, "method") else "GET"
+  let method = validate_method(method_raw)?
+  let url = body_node.get_str(tape, "url") else {
+    fail SreqError.parse("request '" + name + "' is missing 'url'")
+  }
+  var tags: List[String] = List.empty()
+  if let tlist = body_node.get_list(tape, "tags") {
+    for item in tlist {
+      if let s = node_as_string_coerced(tape, item) {
+        (inout tags).push(s)
+      }
+    }
+  }
+  var query: List[(String, String)] = List.empty()
+  if let qnode = body_node.get(tape, "query") {
+    query = read_kv_list(tape, qnode)?
+  }
+  var headers: List[(String, String)] = List.empty()
+  if let hnode = body_node.get(tape, "headers") {
+    headers = read_kv_list(tape, hnode)?
+  }
+  var auth = AuthSpec.none
+  if let anode = body_node.get(tape, "auth") {
+    auth = parse_auth_spec(tape, anode)?
+  }
+  var req_body = BodySpec.none
+  var body_kinds = 0
+  if let bn = body_node.get(tape, "body") {
+    body_kinds += 1
+    let bs = node_as_string_coerced(tape, bn) else {
+      fail SreqError.parse("request '" + name + "': 'body' must be a string")
+    }
+    req_body = BodySpec.raw(text: bs)
+  }
+  if let jn = body_node.get(tape, "json") {
+    body_kinds += 1
+    if jn.kind(tape) == SCFG_STR {
+      req_body = BodySpec.json_raw(text: jn.as_str(tape) else "")
+    } else {
+      req_body = BodySpec.json_tpl(tpl: scfg_node_to_json_tpl(tape, jn, 0)?)
+    }
+  }
+  if let fn_node = body_node.get(tape, "form") {
+    body_kinds += 1
+    req_body = BodySpec.form(fields: read_kv_list(tape, fn_node)?)
+  }
+  if body_kinds > 1 {
+    fail SreqError.parse("request '" + name + "' specifies more than one of body / json / form")
+  }
+  var has_timeout = false
+  var timeout_ms: U64 = 0u64
+  if let tm = body_node.get(tape, "timeout_ms") {
+    has_timeout = true
+    timeout_ms = node_as_u64_ms(tape, tm)?
+  } else if let tm2 = body_node.get(tape, "timeout") {
+    has_timeout = true
+    timeout_ms = node_as_u64_ms(tape, tm2)?
+  }
+  var has_fr = false
+  var fr_val = false
+  if let fr = body_node.get_bool(tape, "follow_redirects") {
+    has_fr = true
+    fr_val = fr
+  }
+  var extracts: List[ExtractRule] = List.empty()
+  if let exnode = body_node.get(tape, "extract") {
+    let kvs = read_kv_list(tape, exnode)?
+    for pair in kvs {
+      let (vn, src) = pair
+      (inout extracts).push(ExtractRule(var_name: vn, source: src))
+    }
+  }
+  var expect = ExpectSpec.empty()
+  if let exp_node = body_node.get(tape, "expect") {
+    expect = parse_expect_spec(tape, exp_node)?
+  }
+  RequestSpec(
+    name: name,
+    method: method,
+    url: url,
+    tags: tags,
+    query: query,
+    headers: headers,
+    auth: auth,
+    body: req_body,
+    has_timeout_ms: has_timeout,
+    timeout_ms: timeout_ms,
+    has_follow_redirects: has_fr,
+    follow_redirects: fr_val,
+    extracts: extracts,
+    expect: expect
+  )
+}
+
+fn collection_from_tape(ref tape: ScfgTape, source_path: String) fails SreqError -> Collection {
+  var env = EnvConfig.defaults()
+  let root = tape.root()
+  // Allow top-level env keys as fallback, then override with explicit `env { ... }` block.
+  apply_env_object(tape, root, inout env)?
+  if let env_node = tape.get("env") {
+    apply_env_object(tape, env_node, inout env)?
+  }
+  var cname = tape.get_str("collection.name") else (tape.get_str("name") else "")
+  if cname.is_empty() {
+    cname = file_stem(source_path)
+  }
+  if cname.is_empty() { cname = "collection" }
+  let desc = tape.get_str("collection.description") else (tape.get_str("description") else "")
+  let blocks = tape.get_blocks("request")
+  var reqs: List[RequestSpec] = List.empty()
+  for blk in blocks {
+    let r = parse_request_block(tape, blk)?
+    (inout reqs).push(r)
+  }
+  Collection(
+    name: cname,
+    description: desc,
+    source_path: source_path,
+    env: env,
+    requests: reqs
+  )
+}
+
+/// Parses an in-memory `.scfg` collection string (used by pure unit tests).
+pub fn parse_collection_str(ref src: String, label: String) fails SreqError -> Collection {
+  let tape = match parse(src) {
+    .ok(t) { t }
+    .err(e) { fail SreqError.parse(e.to_string()) }
+  }
+  collection_from_tape(tape, label)?
+}
+
+/// Loads a `.scfg` collection file (with `@extends` / `@ref` / `@env` confinement) plus optional `--env FILE`.
+pub fn load_collection_file(
+  collection_path: String,
+  env_override_path: String,
+  ref env_src: EnvSources
+) io fails SreqError -> Collection {
+  let (base_dir, rel_name) = split_parent_and_leaf(collection_path)?
+  let scfg_env = env_src.merged_for_scfg()
+  let limits = ScfgLimits.default()
+  let tape = match parse_file_with_options(base_dir, rel_name, scfg_env, limits) {
+    .ok(t) { t }
+    .err(e) { fail SreqError.parse("failed loading collection '" + collection_path + "': " + e.to_string()) }
+  }
+  var col = collection_from_tape(tape, collection_path)?
+  if !env_override_path.is_empty() {
+    let (edir, erel) = split_parent_and_leaf(env_override_path)?
+    let etape = match parse_file_with_options(edir, erel, scfg_env, limits) {
+      .ok(t) { t }
+      .err(e) { fail SreqError.parse("failed loading env file '" + env_override_path + "': " + e.to_string()) }
+    }
+    let eroot = etape.root()
+    apply_env_object(etape, eroot, inout col.env)?
+    if let enode = etape.get("env") {
+      apply_env_object(etape, enode, inout col.env)?
+    }
+  }
+  col
+}
+
+/* =========================================================================
+   Request Materialization (Interpolated URL, Query, Headers, Auth, Body)
+   ========================================================================= */
+
+/// Fully resolved request ready for HTTP dispatch, curl/sweat-test export, or UI inspection.
+pub struct ResolvedRequest {
+  pub name: String
+  pub method: String
+  pub url: String
+  pub headers: List[(String, String)]
+  pub sensitive_headers: List[String]
+  pub body: String
+  pub timeout_ms: U64
+  pub follow_redirects: Bool
+}
+
+/// Builds initial runtime variable map & secret vault from collection env + CLI `--var` overrides.
+pub fn init_runtime_vars(
+  ref env: EnvConfig,
+  ref cli_vars: List[(String, String)],
+  ref env_src: EnvSources,
+  strict: Bool,
+  inout vault: SecretVault
+) fails SreqError -> Map[String, String] {
+  var vars: Map[String, String] = Map.empty()
+  for pair in env.vars {
+    let (k, raw_v) = pair
+    let v = interpolate(raw_v, vars, env_src, strict)?
+    (inout vars).set(k, v)
+  }
+  for pair in env.secrets {
+    let (k, raw_v) = pair
+    let v = interpolate(raw_v, vars, env_src, strict)?
+    (inout vars).set(k, v)
+    (inout vault).add(v)
+  }
+  for pair in cli_vars {
+    let (k, v) = pair
+    (inout vars).set(k, v)
+  }
+  for sname in env.secret_names {
+    if let v = lookup_mustache_var(sname, vars, env_src) {
+      (inout vault).add(v)
+    }
+  }
+  vars
+}
+
+fn join_base_and_url(base_url: String, req_url: String) -> String {
+  if req_url.contains("://") || base_url.is_empty() {
+    return req_url
+  }
+  var b = base_url
+  while b.ends_with("/") && b.len() > 1usize {
+    b = b.slice(0usize, b.len() - 1usize)
+  }
+  if req_url.starts_with("/") {
+    b + req_url
+  } else {
+    b + "/" + req_url
+  }
+}
+
+fn has_header_ci(ref headers: List[(String, String)], name_lower: String) -> Bool {
+  for pair in headers {
+    if pair.0.to_lower() == name_lower { return true }
+  }
+  false
+}
+
+/// Resolves a `RequestSpec` against live `vars` and `env_src`, registering all auth secrets in `vault`.
+pub fn resolve_request(
+  ref col: Collection,
+  ref spec: RequestSpec,
+  ref vars: Map[String, String],
+  ref env_src: EnvSources,
+  strict: Bool,
+  inout vault: SecretVault
+) fails SreqError -> ResolvedRequest {
+  let base_resolved = interpolate(col.env.base_url, vars, env_src, strict)?
+  let raw_url_resolved = interpolate(spec.url, vars, env_src, strict)?
+  var full_url = join_base_and_url(base_resolved, raw_url_resolved)
+
+  var headers: List[(String, String)] = List.empty()
+  var sensitive_headers: List[String] = List.empty()
+  for pair in col.env.headers {
+    let (k, rv) = pair
+    let v = interpolate(rv, vars, env_src, strict)?
+    if strict { validate_header_pair(k, v)? }
+    if SecretVault.is_sensitive_header(k) { (inout vault).add_sensitive_header_value(k, v) }
+    upsert_kv(inout headers, k, v, true)
+  }
+  for pair in spec.headers {
+    let (k, rv) = pair
+    let v = interpolate(rv, vars, env_src, strict)?
+    if strict { validate_header_pair(k, v)? }
+    if SecretVault.is_sensitive_header(k) { (inout vault).add_sensitive_header_value(k, v) }
+    upsert_kv(inout headers, k, v, true)
+  }
+
+  // Query parameters (including api_key if `in "query"`).
+  var qpairs: List[(String, String)] = List.empty()
+  for pair in spec.query {
+    let rk = interpolate(pair.0, vars, env_src, strict)?
+    let rv = interpolate(pair.1, vars, env_src, strict)?
+    (inout qpairs).push((rk, rv))
+  }
+
+  // Apply authentication and register secrets for mandatory redaction.
+  match spec.auth {
+    .none {}
+    .bearer(token: raw_tok) {
+      let tok = interpolate(raw_tok, vars, env_src, strict)?
+      let hdr_val = "Bearer " + tok
+      if strict { validate_header_pair("Authorization", hdr_val)? }
+      (inout vault).add(tok)
+      (inout vault).add(hdr_val)
+      upsert_kv(inout headers, "Authorization", hdr_val, true)
+    }
+    .basic(user: raw_u, password: raw_p) {
+      let u = interpolate(raw_u, vars, env_src, strict)?
+      let p = interpolate(raw_p, vars, env_src, strict)?
+      let creds = u + ":" + p
+      let b64 = encode_str(creds)
+      let hdr_val = "Basic " + b64
+      if strict { validate_header_pair("Authorization", hdr_val)? }
+      (inout vault).add(p)
+      (inout vault).add(creds)
+      (inout vault).add(b64)
+      (inout vault).add(hdr_val)
+      upsert_kv(inout headers, "Authorization", hdr_val, true)
+    }
+    .api_key(header_name: raw_hn, value: raw_val, in_query: in_q) {
+      let hn = interpolate(raw_hn, vars, env_src, strict)?
+      let val = interpolate(raw_val, vars, env_src, strict)?
+      (inout vault).add(val)
+      if in_q {
+        (inout qpairs).push((hn, val))
+      } else {
+        if strict { validate_header_pair(hn, val)? }
+        (inout vault).add_sensitive_header_name(hn)
+        (inout sensitive_headers).push(hn.to_lower())
+        upsert_kv(inout headers, hn, val, true)
+      }
+    }
+  }
+
+  if !qpairs.is_empty() {
+    var qb = Builder.with_capacity(full_url.len() + 64usize)
+    (inout qb).push_str(full_url)
+    var has_q = full_url.contains("?")
+    for pair in qpairs {
+      (inout qb).push_str(if has_q { "&" } else { "?" })
+      has_q = true
+      (inout qb).push_str(percent_encode(pair.0))
+      (inout qb).push_str("=")
+      (inout qb).push_str(percent_encode(pair.1))
+    }
+    full_url = qb.as_string()
+  }
+
+  // Body materialization.
+  var body_str = ""
+  match spec.body {
+    .none {}
+    .raw(text: rt) {
+      body_str = interpolate(rt, vars, env_src, strict)?
+    }
+    .json_raw(text: jt) {
+      body_str = interpolate(jt, vars, env_src, strict)?
+      if !has_header_ci(headers, "content-type") {
+        upsert_kv(inout headers, "Content-Type", "application/json", true)
+      }
+    }
+    .json_tpl(tpl: jt) {
+      var jb = Builder.with_capacity(128usize)
+      render_json_tpl(jt, vars, env_src, strict, inout jb)?
+      body_str = jb.as_string()
+      if !has_header_ci(headers, "content-type") {
+        upsert_kv(inout headers, "Content-Type", "application/json", true)
+      }
+    }
+    .form(fields: fs) {
+      var fb = Builder.with_capacity(128usize)
+      for i in 0usize..fs.len() {
+        if i > 0usize { (inout fb).push_str("&") }
+        let rk = interpolate(fs[i].0, vars, env_src, strict)?
+        let rv = interpolate(fs[i].1, vars, env_src, strict)?
+        (inout fb).push_str(percent_encode(rk))
+        (inout fb).push_str("=")
+        (inout fb).push_str(percent_encode(rv))
+      }
+      body_str = fb.as_string()
+      if !has_header_ci(headers, "content-type") {
+        upsert_kv(inout headers, "Content-Type", "application/x-www-form-urlencoded", true)
+      }
+    }
+  }
+
+  let timeout_ms = if spec.has_timeout_ms { spec.timeout_ms } else { col.env.timeout_ms }
+  let follow_redir = if spec.has_follow_redirects { spec.follow_redirects } else { col.env.follow_redirects }
+  ResolvedRequest(
+    name: spec.name,
+    method: spec.method,
+    url: full_url,
+    headers: headers,
+    sensitive_headers: sensitive_headers,
+    body: body_str,
+    timeout_ms: timeout_ms,
+    follow_redirects: follow_redir
+  )
+}
+
+test "Single-pass interpolation resolves {{var}} and $ENV_VAR without re-expanding payloads" {
+  var vars: Map[String, String] = Map.empty()
+  (inout vars).set("host", "127.0.0.1")
+  (inout vars).set("untrusted", "{{secret}}")
+  (inout vars).set("secret", "TOP_SECRET_123")
+  var env_src = EnvSources.empty()
+  (inout env_src.dotenv).set("API_PORT", "9090")
+
+  let url = interpolate("http://{{host}}:$API_PORT/v1?x={{untrusted}}", vars, env_src, true) else ""
+  assert url == "http://127.0.0.1:9090/v1?x={{secret}}"
+  assert !url.contains("TOP_SECRET_123")
+}
+
+test "parse_collection_str parses @ref, env defaults, auth, json, extract, and expect" {
+  let src = r###"
+env {
+  base_url "http://127.0.0.1:8080"
+  timeout_ms 3s
+  headers { Accept "application/json" }
+  vars { user "ada" }
+  secrets { api_key "sk_live_secret_99" }
+}
+request "login" {
+  method POST
+  url "/auth/login"
+  tags ["auth", "smoke"]
+  timeout_ms @env.timeout_ms
+  json { username "{{user}}" role "admin" }
+  extract { token "$.token" }
+  expect {
+    status 200
+    max_ms 1000
+    json { "$.ok" true }
+  }
+}
+request "me" {
+  method GET
+  url "/api/me"
+  auth { bearer "{{token}}" }
+  expect {
+    status_in [200, 201]
+    header { "Content-Type" "application/json" }
+    body_contains "ada"
+  }
+}
+"###
+  let col = parse_collection_str(src, "test.scfg") else {
+    assert false
+    return
+  }
+  assert col.requests.len() == 2usize
+  assert col.env.timeout_ms == 3000u64
+  assert col.requests[0usize].name == "login"
+  assert col.requests[0usize].method == "POST"
+  assert col.requests[0usize].timeout_ms == 3000u64
+  assert col.requests[0usize].extracts.len() == 1usize
+  assert col.requests[1usize].expect.status_in.len() == 2usize
+}

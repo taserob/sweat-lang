@@ -1,0 +1,787 @@
+module sql.postgres
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use sql.db (Db)
+use sql.query (SqlQuery)
+use sql.value (ExecResult, SqlColumn, SqlError, SqlResult, SqlRow, SqlValue)
+use std.rt (to_u32, to_u8, to_usize)
+use std.sqlite (squ_fmt_real, squ_parse_real)
+use std.strings (Builder)
+use std.unicode (is_valid_utf8)
+
+/// PostgreSQL OID for `BOOL`.
+pub const PG_OID_BOOL: U32 = 16u32
+/// PostgreSQL OID for `BYTEA`.
+pub const PG_OID_BYTEA: U32 = 17u32
+/// PostgreSQL OID for `INT8` (`BIGINT`).
+pub const PG_OID_INT8: U32 = 20u32
+/// PostgreSQL OID for `INT2` (`SMALLINT`).
+pub const PG_OID_INT2: U32 = 21u32
+/// PostgreSQL OID for `INT4` (`INTEGER`).
+pub const PG_OID_INT4: U32 = 23u32
+/// PostgreSQL OID for `TEXT`.
+pub const PG_OID_TEXT: U32 = 25u32
+/// PostgreSQL OID for `JSON`.
+pub const PG_OID_JSON: U32 = 114u32
+/// PostgreSQL OID for `FLOAT4` (`REAL`).
+pub const PG_OID_FLOAT4: U32 = 700u32
+/// PostgreSQL OID for `FLOAT8` (`DOUBLE PRECISION`).
+pub const PG_OID_FLOAT8: U32 = 701u32
+/// PostgreSQL OID for `VARCHAR`.
+pub const PG_OID_VARCHAR: U32 = 1043u32
+/// PostgreSQL OID for `NUMERIC`.
+pub const PG_OID_NUMERIC: U32 = 1700u32
+/// PostgreSQL OID for `UUID`.
+pub const PG_OID_UUID: U32 = 2950u32
+/// PostgreSQL OID for `JSONB`.
+pub const PG_OID_JSONB: U32 = 3802u32
+
+const PG_NULL_LEN: U32 = 4294967295u32
+const PG_WIRE_LIMIT: USize = 8388608usize
+const PG_MAX_ROWS: USize = 65536usize
+const PG_MAX_CELLS: USize = 262144usize
+
+/// Transaction state reported by PostgreSQL `ReadyForQuery` (`'I'`, `'T'`, `'E'`).
+@derive(Debug, Eq)
+pub enum PgTxState {
+  /// Idle, outside any transaction block (`'I'`).
+  idle
+  /// Inside an active transaction block (`'T'`).
+  active
+  /// Inside a failed transaction block awaiting `ROLLBACK` (`'E'`).
+  failed
+}
+
+/// Prepared PostgreSQL query using `$1..$N` placeholders and wire-encoded text parameters,
+/// matching `packages/postgres`'s `Query(sql, values: List[Option[String]])` model.
+pub struct PgPreparedQuery {
+  pub sql: String
+  pub params: List[Option[String]]
+}
+
+/// PostgreSQL column descriptor matching `packages/postgres`'s `Column(name, oid)`.
+@derive(Debug, Eq)
+pub struct PgWireColumn {
+  pub name: String
+  pub oid: U32
+}
+
+/// PostgreSQL text-format result row matching `packages/postgres`'s `Row(values: List[Option[String]])`.
+pub struct PgWireRow {
+  pub values: List[Option[String]]
+}
+
+/// Complete PostgreSQL query result matching `packages/postgres`'s `Results(columns, rows, command)`.
+pub struct PgWireResult {
+  pub columns: List[PgWireColumn]
+  pub rows: List[PgWireRow]
+  pub command: String
+}
+
+impl PgWireResult {
+  /// Construct a `PgWireResult`.
+  pub fn new(columns: List[PgWireColumn], rows: List[PgWireRow], command: String) -> PgWireResult {
+    PgWireResult(columns: columns, rows: rows, command: command)
+  }
+
+  /// Construct a command-only result (e.g. `INSERT 0 1`, `BEGIN`, `COMMIT`).
+  pub fn command_only(command: String) -> PgWireResult {
+    PgWireResult(columns: List.empty(), rows: List.empty(), command: command)
+  }
+}
+
+fn hex_nibble_char(v: U8) -> String {
+  let lut = "0123456789abcdef"
+  let i = to_usize(v & 15u8)
+  lut.slice(i, i + 1usize)
+}
+
+fn parse_hex_nibble(b: U8) -> Option[U8] {
+  if b >= 48u8 && b <= 57u8 { return Option.some(b - 48u8) }
+  if b >= 65u8 && b <= 70u8 { return Option.some(b - 55u8) }
+  if b >= 97u8 && b <= 102u8 { return Option.some(b - 87u8) }
+  Option.none
+}
+
+/// Encode binary bytes as PostgreSQL hex-format `bytea` (`\xdeadbeef`).
+pub fn encode_pg_bytea_hex(ref data: Bytes) -> String {
+  var b = Builder.with_capacity(2usize + data.len() * 2usize)
+  let prefix = "\\x"
+  b.push_str(prefix)
+  for i in 0usize..data.len() {
+    let byte = data[i]
+    let hi = hex_nibble_char(byte >> 4u8)
+    let lo = hex_nibble_char(byte & 15u8)
+    b.push_str(hi)
+    b.push_str(lo)
+  }
+  b.as_string()
+}
+
+/// Decode PostgreSQL hex-format `bytea` (`\x...`) into raw `Bytes`.
+pub fn decode_pg_bytea_hex(ref s: String) fails SqlError -> Bytes {
+  if !s.starts_with("\\x") && !s.starts_with("\\X") {
+    fail SqlError.type_mismatch("expected PostgreSQL hex bytea starting with \\x")
+  }
+  let hex_len = s.len() - 2usize
+  if hex_len % 2usize != 0usize {
+    fail SqlError.type_mismatch("invalid odd-length PostgreSQL hex bytea")
+  }
+  var out = Bytes.with_capacity(hex_len / 2usize)
+  var i: USize = 2usize
+  while i < s.len() {
+    let hi = match parse_hex_nibble(s.byte_at(i)) {
+      .some(v) { v }
+      .none { fail SqlError.type_mismatch("invalid hex digit in PostgreSQL bytea") }
+    }
+    let lo = match parse_hex_nibble(s.byte_at(i + 1usize)) {
+      .some(v) { v }
+      .none { fail SqlError.type_mismatch("invalid hex digit in PostgreSQL bytea") }
+    }
+    out.push((hi << 4u8) | lo)
+    i += 2usize
+  }
+  out
+}
+
+/// Encode a `SqlValue` into a PostgreSQL v3.0 text-format parameter (`Option[String]`).
+pub fn encode_pg_param(ref v: SqlValue) fails SqlError -> Option[String] {
+  match v {
+    .Null { Option.none }
+    .Int(n) { Option.some(String.from_int(n)) }
+    .Float(f) { Option.some(squ_fmt_real(f)) }
+    .Text(s) {
+      if s.find_byte(0u8, 0usize).is_some() {
+        fail SqlError.invalid_query("PostgreSQL text parameters cannot contain NUL bytes")
+      }
+      Option.some(s)
+    }
+    .Blob(b) { Option.some(encode_pg_bytea_hex(b)) }
+    .Bool(flag) { Option.some(if flag { "t" } else { "f" }) }
+  }
+}
+
+/// Decode a PostgreSQL text-format cell using its column type OID into a typed `SqlValue`.
+pub fn decode_pg_value(oid: U32, raw: Option[String]) fails SqlError -> SqlValue {
+  let text = match raw {
+    .none { return SqlValue.Null }
+    .some(s) { s }
+  }
+  if oid == PG_OID_BOOL {
+    if text == "t" || text == "true" || text == "1" { return SqlValue.Bool(true) }
+    if text == "f" || text == "false" || text == "0" { return SqlValue.Bool(false) }
+    fail SqlError.type_mismatch("invalid PostgreSQL boolean value: {text}")
+  }
+  if oid == PG_OID_INT2 || oid == PG_OID_INT4 || oid == PG_OID_INT8 {
+    let n = text.parse_int() else {
+      fail SqlError.type_mismatch("invalid PostgreSQL integer value: {text}")
+    }
+    return SqlValue.Int(n)
+  }
+  if oid == PG_OID_FLOAT4 || oid == PG_OID_FLOAT8 {
+    match squ_parse_real(text, 0usize, text.len()) {
+      .some(f) { return SqlValue.Float(f) }
+      .none { fail SqlError.type_mismatch("invalid PostgreSQL float value: {text}") }
+    }
+  }
+  if oid == PG_OID_BYTEA {
+    let bs = decode_pg_bytea_hex(text)?
+    return SqlValue.Blob(bs)
+  }
+  SqlValue.Text(text)
+}
+
+/// Parse the trailing affected-row count from a PostgreSQL command tag
+/// (e.g. `"INSERT 0 1"` -> `1`, `"UPDATE 3"` -> `3`, `"DELETE 2"` -> `2`, `"BEGIN"` -> `0`).
+pub fn parse_pg_command_rows(ref command: String) -> Int {
+  let trimmed = command.trim()
+  if trimmed.is_empty() { return 0 }
+  var pos = trimmed.len()
+  while pos > 0usize {
+    if trimmed.byte_at(pos - 1usize) == 32u8 { break }
+    pos -= 1usize
+  }
+  let tail = trimmed.slice(pos, trimmed.len())
+  tail.parse_int() else 0
+}
+
+/// Map a 5-character PostgreSQL SQLSTATE code to a structured `SqlError`.
+pub fn map_pg_sqlstate(sqlstate: String) -> SqlError {
+  if sqlstate.starts_with("23") {
+    return SqlError.constraint(sqlstate, "PostgreSQL integrity constraint violation ({sqlstate})")
+  }
+  if sqlstate.starts_with("22") {
+    return SqlError.type_mismatch("PostgreSQL data exception ({sqlstate})")
+  }
+  if sqlstate.starts_with("25") || sqlstate.starts_with("40") {
+    return SqlError.transaction("PostgreSQL transaction failure ({sqlstate})")
+  }
+  if sqlstate == "57014" {
+    return SqlError.connection(sqlstate, "PostgreSQL query canceled ({sqlstate})")
+  }
+  if sqlstate.starts_with("08") {
+    return SqlError.connection(sqlstate, "PostgreSQL connection exception ({sqlstate})")
+  }
+  if sqlstate.starts_with("42") {
+    return SqlError.invalid_query("PostgreSQL syntax or access rule violation ({sqlstate})")
+  }
+  SqlError.backend(sqlstate, "PostgreSQL error ({sqlstate})")
+}
+
+/// Convert a unified `SqlQuery` into a `PgPreparedQuery` (`$1..$N` SQL + PG text params).
+pub fn prepare_pg_query(ref q: SqlQuery) fails SqlError -> PgPreparedQuery {
+  let pg_sql = q.to_postgres_sql()?
+  let src_params = q.params()
+  var out_params: List[Option[String]] = List.with_capacity(src_params.len())
+  for i in 0usize..src_params.len() {
+    let encoded = encode_pg_param(src_params[i].value)?
+    out_params.push(encoded)
+  }
+  PgPreparedQuery(sql: pg_sql, params: out_params)
+}
+
+/// Convert a `PgWireResult` into a typed unified `SqlResult`.
+pub fn decode_pg_result(ref res: PgWireResult) fails SqlError -> SqlResult {
+  var cols: List[SqlColumn] = List.with_capacity(res.columns.len())
+  for i in 0usize..res.columns.len() {
+    cols.push(SqlColumn.with_oid(res.columns[i].name, res.columns[i].oid))
+  }
+  var rows: List[SqlRow] = List.with_capacity(res.rows.len())
+  for ri in 0usize..res.rows.len() {
+    let src = res.rows[ri]
+    if src.values.len() != res.columns.len() {
+      fail SqlError.protocol("PostgreSQL row width ({src.values.len()}) != column count ({res.columns.len()})")
+    }
+    var vals: List[SqlValue] = List.with_capacity(src.values.len())
+    for ci in 0usize..src.values.len() {
+      let decoded = decode_pg_value(res.columns[ci].oid, src.values[ci])?
+      vals.push(decoded)
+    }
+    rows.push(SqlRow.new(cols, vals))
+  }
+  SqlResult.new(cols, rows, res.command)
+}
+
+// --- Pure Safe PostgreSQL v3.0 Wire Protocol Codec (Parse/Bind/Describe/Execute/Sync) ---
+
+fn push_be16(inout buf: Bytes, v: U32) -> Unit {
+  buf.push(to_u8((v >> 8u32) & 255u32))
+  buf.push(to_u8(v & 255u32))
+}
+
+fn push_be32(inout buf: Bytes, v: U32) -> Unit {
+  buf.push(to_u8((v >> 24u32) & 255u32))
+  buf.push(to_u8((v >> 16u32) & 255u32))
+  buf.push(to_u8((v >> 8u32) & 255u32))
+  buf.push(to_u8(v & 255u32))
+}
+
+fn read_be16(ref buf: Bytes, pos: USize, end: USize) fails SqlError -> (U32, USize) {
+  if end - pos < 2usize { fail SqlError.protocol("truncated PostgreSQL wire u16") }
+  let v = (to_u32(buf[pos]) << 8u32) | to_u32(buf[pos + 1usize])
+  (v, pos + 2usize)
+}
+
+fn read_be32(ref buf: Bytes, pos: USize, end: USize) fails SqlError -> (U32, USize) {
+  if end - pos < 4usize { fail SqlError.protocol("truncated PostgreSQL wire u32") }
+  let v = (to_u32(buf[pos]) << 24u32)
+    | (to_u32(buf[pos + 1usize]) << 16u32)
+    | (to_u32(buf[pos + 2usize]) << 8u32)
+    | to_u32(buf[pos + 3usize])
+  (v, pos + 4usize)
+}
+
+fn read_cstr(ref buf: Bytes, pos: USize, end: USize) fails SqlError -> (String, USize) {
+  var i = pos
+  while i < end && buf[i] != 0u8 { i += 1usize }
+  if i >= end { fail SqlError.protocol("unterminated PostgreSQL wire string") }
+  let slice = buf.copy_range(pos, i - pos)
+  if !is_valid_utf8(slice) { fail SqlError.protocol("invalid UTF-8 in PostgreSQL wire string") }
+  (String.from_bytes(slice), i + 1usize)
+}
+
+fn append_pg_msg(inout out: Bytes, tag: U8, ref payload: Bytes) -> Unit {
+  out.push(tag)
+  push_be32(inout out, to_u32(payload.len() + 4usize))
+  out.extend(payload)
+}
+
+/// Encode a `PgPreparedQuery` into a complete PostgreSQL v3.0 Extended Query
+/// frontend message batch (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`),
+/// matching `packages/postgres`'s wire format with 100% `@forbid(unsafe)` code.
+pub fn encode_pg_extended_query(ref pq: PgPreparedQuery) fails SqlError -> Bytes {
+  if pq.sql.is_empty() || pq.sql.find_byte(0u8, 0usize).is_some() {
+    fail SqlError.invalid_query("invalid PostgreSQL query text")
+  }
+  if pq.params.len() > 4096usize || pq.sql.len() > 1048576usize {
+    fail SqlError.invalid_query("PostgreSQL query exceeds size/parameter limits")
+  }
+  var out = Bytes.with_capacity(pq.sql.len() + 64usize)
+
+  // Parse ('P'): unnamed stmt "", sql\0, 0 param type OIDs
+  var parse_body = Bytes.with_capacity(pq.sql.len() + 4usize)
+  parse_body.push(0u8)
+  parse_body.extend(pq.sql.as_bytes())
+  parse_body.push(0u8)
+  push_be16(inout parse_body, 0u32)
+  append_pg_msg(inout out, 80u8, parse_body)
+
+  // Bind ('B'): unnamed portal "", unnamed stmt "", 0 format codes, N params, 0 result format codes
+  var bind_body = Bytes.with_capacity(16usize + pq.params.len() * 8usize)
+  bind_body.push(0u8)
+  bind_body.push(0u8)
+  push_be16(inout bind_body, 0u32)
+  push_be16(inout bind_body, to_u32(pq.params.len()))
+  for i in 0usize..pq.params.len() {
+    match pq.params[i] {
+      .none { push_be32(inout bind_body, PG_NULL_LEN) }
+      .some(val) {
+        if val.find_byte(0u8, 0usize).is_some() {
+          fail SqlError.invalid_query("PostgreSQL parameter contains NUL byte")
+        }
+        let bs = val.as_bytes()
+        if bs.len() > PG_WIRE_LIMIT { fail SqlError.invalid_query("PostgreSQL parameter too large") }
+        push_be32(inout bind_body, to_u32(bs.len()))
+        bind_body.extend(bs)
+      }
+    }
+  }
+  push_be16(inout bind_body, 0u32)
+  append_pg_msg(inout out, 66u8, bind_body)
+
+  // Describe ('D'): portal 'P', unnamed ""
+  var desc_body = Bytes.with_capacity(2usize)
+  desc_body.push(80u8)
+  desc_body.push(0u8)
+  append_pg_msg(inout out, 68u8, desc_body)
+
+  // Execute ('E'): unnamed portal "", max_rows = 0 (unlimited)
+  var exec_body = Bytes.with_capacity(5usize)
+  exec_body.push(0u8)
+  push_be32(inout exec_body, 0u32)
+  append_pg_msg(inout out, 69u8, exec_body)
+
+  // Sync ('S'): empty body
+  let sync_body = Bytes.empty()
+  append_pg_msg(inout out, 83u8, sync_body)
+
+  out
+}
+
+/// Encode a `PgWireResult` + `PgTxState` into PostgreSQL v3.0 backend response wire frames
+/// (`ParseComplete` `'1'`, `BindComplete` `'2'`, `RowDescription` `'T'` / `NoData` `'n'`,
+/// `DataRow` `'D'`..., `CommandComplete` `'C'`, `ReadyForQuery` `'Z'`).
+/// Useful for deterministic PG wire loopback testing and protocol bridges.
+pub fn encode_pg_backend_response(ref res: PgWireResult, tx_state: PgTxState) -> Bytes {
+  var out = Bytes.with_capacity(128usize)
+  let empty = Bytes.empty()
+  append_pg_msg(inout out, 49u8, empty)
+  append_pg_msg(inout out, 50u8, empty)
+  if res.columns.len() > 0usize {
+    var rd = Bytes.with_capacity(res.columns.len() * 24usize)
+    push_be16(inout rd, to_u32(res.columns.len()))
+    for i in 0usize..res.columns.len() {
+      rd.extend(res.columns[i].name.as_bytes())
+      rd.push(0u8)
+      push_be32(inout rd, 0u32)
+      push_be16(inout rd, 0u32)
+      push_be32(inout rd, res.columns[i].oid)
+      push_be16(inout rd, 0u32)
+      push_be32(inout rd, 0u32)
+      push_be16(inout rd, 0u32)
+    }
+    append_pg_msg(inout out, 84u8, rd)
+  } else {
+    append_pg_msg(inout out, 110u8, empty)
+  }
+  for ri in 0usize..res.rows.len() {
+    let row = res.rows[ri]
+    var dr = Bytes.with_capacity(row.values.len() * 12usize)
+    push_be16(inout dr, to_u32(row.values.len()))
+    for ci in 0usize..row.values.len() {
+      match row.values[ci] {
+        .none { push_be32(inout dr, PG_NULL_LEN) }
+        .some(s) {
+          let bs = s.as_bytes()
+          push_be32(inout dr, to_u32(bs.len()))
+          dr.extend(bs)
+        }
+      }
+    }
+    append_pg_msg(inout out, 68u8, dr)
+  }
+  var cc = Bytes.with_capacity(res.command.len() + 1usize)
+  cc.extend(res.command.as_bytes())
+  cc.push(0u8)
+  append_pg_msg(inout out, 67u8, cc)
+
+  var rfq = Bytes.with_capacity(1usize)
+  let status_byte = match tx_state {
+    .idle { 73u8 }
+    .active { 84u8 }
+    .failed { 69u8 }
+  }
+  rfq.push(status_byte)
+  append_pg_msg(inout out, 90u8, rfq)
+  out
+}
+
+/// Encode a PostgreSQL v3.0 `ErrorResponse` (`'E'`) + `ReadyForQuery` (`'Z'`) frame pair.
+pub fn encode_pg_backend_error(sqlstate: String, message: String, tx_state: PgTxState) -> Bytes {
+  var out = Bytes.with_capacity(64usize)
+  var eb = Bytes.with_capacity(sqlstate.len() + message.len() + 8usize)
+  eb.push(67u8)
+  eb.extend(sqlstate.as_bytes())
+  eb.push(0u8)
+  eb.push(77u8)
+  eb.extend(message.as_bytes())
+  eb.push(0u8)
+  eb.push(0u8)
+  append_pg_msg(inout out, 69u8, eb)
+
+  var rfq = Bytes.with_capacity(1usize)
+  let status_byte = match tx_state {
+    .idle { 73u8 }
+    .active { 84u8 }
+    .failed { 69u8 }
+  }
+  rfq.push(status_byte)
+  append_pg_msg(inout out, 90u8, rfq)
+  out
+}
+
+// Internal decoder returning `(Result[PgWireResult, SqlError], PgTxState)` so
+// `PostgresWireAdapter.exchange` updates `tx_state` even on `ErrorResponse` ('E').
+fn decode_pg_backend_outcome(ref wire: Bytes) fails SqlError -> (Result[PgWireResult, SqlError], PgTxState) {
+  let total = wire.len()
+  if total > PG_WIRE_LIMIT {
+    fail SqlError.protocol("PostgreSQL backend response exceeds {PG_WIRE_LIMIT}-byte wire limit")
+  }
+  var pos: USize = 0usize
+  var columns: List[PgWireColumn] = List.empty()
+  var rows: List[PgWireRow] = List.empty()
+  var command = ""
+  var saw_error = false
+  var sqlstate = ""
+  var err_detail = ""
+  var phase: Int = 0
+  var described = false
+
+  while pos < total {
+    if total - pos < 5usize { fail SqlError.protocol("truncated PostgreSQL backend frame header") }
+    let tag = wire[pos]
+    let (size, after_hdr) = read_be32(wire, pos + 1usize, total)?
+    if size < 4u32 { fail SqlError.protocol("invalid PostgreSQL frame size") }
+    let body_len = to_usize(size - 4u32)
+    if body_len > total - after_hdr { fail SqlError.protocol("truncated PostgreSQL backend frame body") }
+    let end = after_hdr + body_len
+    var cur = after_hdr
+
+    if tag == 78u8 {
+      // NoticeResponse ('N'): field pairs terminated by 0u8
+      var terminated = false
+      while cur < end {
+        let field = wire[cur]
+        cur += 1usize
+        if field == 0u8 {
+          terminated = true
+          break
+        }
+        let (_, next_cur) = read_cstr(wire, cur, end)?
+        cur = next_cur
+      }
+      if !terminated || cur != end { fail SqlError.protocol("malformed PostgreSQL NoticeResponse framing") }
+      pos = end
+      continue
+    }
+    if tag == 83u8 {
+      // ParameterStatus ('S'): key\0 value\0
+      let (_, c1) = read_cstr(wire, cur, end)?
+      let (_, c2) = read_cstr(wire, c1, end)?
+      if c2 != end { fail SqlError.protocol("trailing bytes in PostgreSQL ParameterStatus") }
+      pos = end
+      continue
+    }
+    if tag == 69u8 {
+      // ErrorResponse ('E'): always validate full framing; preserve first SQLSTATE/message
+      var terminated = false
+      while cur < end {
+        let field = wire[cur]
+        cur += 1usize
+        if field == 0u8 {
+          terminated = true
+          break
+        }
+        let (val, next_cur) = read_cstr(wire, cur, end)?
+        cur = next_cur
+        if !saw_error {
+          if field == 67u8 { sqlstate = val }
+          else if field == 77u8 { err_detail = val }
+        }
+      }
+      if !terminated || cur != end { fail SqlError.protocol("malformed PostgreSQL ErrorResponse framing") }
+      saw_error = true
+      phase = 4
+      pos = end
+      continue
+    }
+    if phase == 0 && tag == 49u8 {
+      if cur != end { fail SqlError.protocol("trailing bytes in PostgreSQL ParseComplete") }
+      phase = 1
+    } else if phase == 1 && tag == 50u8 {
+      if cur != end { fail SqlError.protocol("trailing bytes in PostgreSQL BindComplete") }
+      phase = 2
+    } else if phase == 2 && (tag == 84u8 || tag == 110u8) {
+      if tag == 84u8 {
+        let (col_count_u, c1) = read_be16(wire, cur, end)?
+        cur = c1
+        let col_count = to_usize(col_count_u)
+        if col_count > 512usize { fail SqlError.protocol("PostgreSQL column count exceeds limit") }
+        for _ in 0usize..col_count {
+          let (cname, c2) = read_cstr(wire, cur, end)?
+          let (_, c3) = read_be32(wire, c2, end)?
+          let (_, c4) = read_be16(wire, c3, end)?
+          let (oid, c5) = read_be32(wire, c4, end)?
+          let (_, c6) = read_be16(wire, c5, end)?
+          let (_, c7) = read_be32(wire, c6, end)?
+          let (fmt, c8) = read_be16(wire, c7, end)?
+          if fmt != 0u32 { fail SqlError.protocol("unexpected non-text PostgreSQL result format") }
+          cur = c8
+          columns.push(PgWireColumn(name: cname, oid: oid))
+        }
+        if cur != end { fail SqlError.protocol("trailing bytes in PostgreSQL RowDescription") }
+        described = true
+      } else {
+        if cur != end { fail SqlError.protocol("trailing bytes in PostgreSQL NoData") }
+      }
+      phase = 3
+    } else if phase == 3 && tag == 68u8 && described {
+      if rows.len() >= PG_MAX_ROWS || (rows.len() + 1usize) * columns.len() > PG_MAX_CELLS {
+        fail SqlError.protocol("PostgreSQL result row/cell count exceeds limit")
+      }
+      let (fcount_u, c1) = read_be16(wire, cur, end)?
+      cur = c1
+      let fcount = to_usize(fcount_u)
+      if fcount != columns.len() { fail SqlError.protocol("PostgreSQL DataRow width mismatch") }
+      var vals: List[Option[String]] = List.with_capacity(fcount)
+      for _ in 0usize..fcount {
+        let (vlen, c2) = read_be32(wire, cur, end)?
+        cur = c2
+        if vlen == PG_NULL_LEN {
+          vals.push(Option.none)
+        } else {
+          let n = to_usize(vlen)
+          if n > end - cur { fail SqlError.protocol("truncated PostgreSQL DataRow cell") }
+          let bs = wire.copy_range(cur, n)
+          if !is_valid_utf8(bs) { fail SqlError.protocol("invalid UTF-8 in PostgreSQL DataRow cell") }
+          vals.push(Option.some(String.from_bytes(bs)))
+          cur += n
+        }
+      }
+      if cur != end { fail SqlError.protocol("trailing bytes in PostgreSQL DataRow") }
+      rows.push(PgWireRow(values: vals))
+    } else if phase == 3 && (tag == 67u8 || tag == 73u8) {
+      if tag == 67u8 {
+        let (cmd, c1) = read_cstr(wire, cur, end)?
+        if c1 != end { fail SqlError.protocol("trailing bytes in PostgreSQL CommandComplete") }
+        command = cmd
+      } else {
+        if cur != end { fail SqlError.protocol("trailing bytes in PostgreSQL EmptyQueryResponse") }
+      }
+      phase = 4
+    } else if phase == 4 && tag == 90u8 {
+      if end - cur != 1usize { fail SqlError.protocol("invalid ReadyForQuery length") }
+      if end != total { fail SqlError.protocol("trailing bytes after PostgreSQL ReadyForQuery") }
+      let st = wire[cur]
+      let tx_state = if st == 73u8 { PgTxState.idle }
+        else if st == 84u8 { PgTxState.active }
+        else if st == 69u8 { PgTxState.failed }
+        else { fail SqlError.protocol("unknown PostgreSQL ReadyForQuery status byte") }
+      if saw_error {
+        let code = if sqlstate.is_empty() { "XX000" } else { sqlstate }
+        var mapped = map_pg_sqlstate(code)
+        if !err_detail.is_empty() {
+          mapped.message = mapped.message + ": " + err_detail
+        }
+        return (Result.err(mapped), tx_state)
+      }
+      return (Result.ok(PgWireResult.new(columns, rows, command)), tx_state)
+    } else {
+      fail SqlError.protocol("unexpected PostgreSQL backend message tag {tag} in phase {phase}")
+    }
+    pos = end
+  }
+  fail SqlError.protocol("incomplete PostgreSQL backend response (missing ReadyForQuery)")
+}
+
+/// Decode a complete PostgreSQL v3.0 Extended Query backend response buffer into
+/// `(PgWireResult, PgTxState)`. Maps `ErrorResponse` (`'E'`) via `map_pg_sqlstate`.
+pub fn decode_pg_backend_response(ref wire: Bytes) fails SqlError -> (PgWireResult, PgTxState) {
+  let (outcome, tx_state) = decode_pg_backend_outcome(wire)?
+  match outcome {
+    .ok(res) { (res, tx_state) }
+    .err(e) { fail e }
+  }
+}
+
+struct PgAdapterState {
+  tx_state: PgTxState
+  tx_depth: Int
+  sent_queries: List[PgPreparedQuery]
+  wire_bytes_sent: USize
+}
+
+/// 100% `@forbid(unsafe)` PostgreSQL wire-protocol adapter bridging unified
+/// `SqlQuery` / `SqlResult` / `pub effect Db` to PostgreSQL v3.0 wire format
+/// and `packages/postgres` query/parameter/result shapes.
+pub struct PostgresWireAdapter {
+  state: Box[PgAdapterState]
+  executor: fn(PgPreparedQuery, Bytes) -> Result[Bytes, SqlError]
+}
+
+impl PostgresWireAdapter {
+  /// Create a `PostgresWireAdapter` driven by a wire-exchange callback receiving
+  /// both the prepared query (`$1..$N` SQL + `Option[String]` params) and the
+  /// encoded PostgreSQL v3.0 Extended Query frontend bytes, returning backend wire bytes.
+  pub fn new(executor: fn(PgPreparedQuery, Bytes) -> Result[Bytes, SqlError]) -> PostgresWireAdapter {
+    PostgresWireAdapter(
+      state: Box.new(PgAdapterState(
+        tx_state: PgTxState.idle,
+        tx_depth: 0,
+        sent_queries: List.empty(),
+        wire_bytes_sent: 0usize
+      )),
+      executor: executor
+    )
+  }
+
+  /// Create a `PostgresWireAdapter` driven by a high-level structured callback
+  /// returning `(PgWireResult, PgTxState)` — ideal for bridging `packages/postgres`
+  /// `Client.query` or testing with structured PG results.
+  pub fn from_handler(handler: fn(PgPreparedQuery) -> Result[(PgWireResult, PgTxState), SqlError]) -> PostgresWireAdapter {
+    PostgresWireAdapter.new(fn(pq: PgPreparedQuery, _wire: Bytes) -> Result[Bytes, SqlError] {
+      match handler(pq) {
+        .ok(pair) {
+          let (res, tx_st) = pair
+          Result.ok(encode_pg_backend_response(res, tx_st))
+        }
+        .err(e) { Result.err(e) }
+      }
+    })
+  }
+
+  /// Current PostgreSQL transaction state (`idle`, `active`, `failed`).
+  pub fn transaction_state(ref self) -> PgTxState { self.state.get().tx_state }
+
+  /// Current nested transaction / savepoint depth.
+  pub fn tx_depth(ref self) -> Int { self.state.get().tx_depth }
+
+  /// History of all prepared PostgreSQL queries issued through this adapter.
+  pub fn sent_queries(ref self) -> List[PgPreparedQuery] { self.state.get().sent_queries }
+
+  /// Total PostgreSQL v3.0 wire bytes encoded and dispatched.
+  pub fn wire_bytes_sent(ref self) -> USize { self.state.get().wire_bytes_sent }
+
+  fn exchange(ref self, pq: PgPreparedQuery) fails SqlError -> PgWireResult {
+    let wire_req = encode_pg_extended_query(pq)?
+    var st = self.state.get()
+    st.sent_queries.push(pq)
+    st.wire_bytes_sent += wire_req.len()
+    self.state.set(st)
+
+    let exec = self.executor
+    let wire_resp = exec(pq, wire_req)?
+    let (outcome, tx_st) = decode_pg_backend_outcome(wire_resp)?
+    var st2 = self.state.get()
+    st2.tx_state = tx_st
+    self.state.set(st2)
+    match outcome {
+      .ok(pg_res) { pg_res }
+      .err(e) { fail e }
+    }
+  }
+
+  /// Execute a unified `SqlQuery` over the PostgreSQL wire adapter and return typed `SqlResult`.
+  pub fn query(ref self, ref q: SqlQuery) fails SqlError -> SqlResult {
+    let pq = prepare_pg_query(q)?
+    let pg_res = self.exchange(pq)?
+    decode_pg_result(pg_res)?
+  }
+
+  /// Execute a unified DML/DDL `SqlQuery` over the PostgreSQL wire adapter.
+  pub fn execute(ref self, ref q: SqlQuery) fails SqlError -> ExecResult {
+    let pq = prepare_pg_query(q)?
+    let pg_res = self.exchange(pq)?
+    let rows = parse_pg_command_rows(pg_res.command)
+    ExecResult.new(rows, Option.none, pg_res.command)
+  }
+
+  /// Begin a PostgreSQL transaction (`BEGIN`) or nested savepoint (`SAVEPOINT sweat_sp_N`).
+  pub fn begin(ref self) fails SqlError -> Unit {
+    let depth = self.state.get().tx_depth
+    let sql = if depth == 0 { "BEGIN" } else { "SAVEPOINT sweat_sp_{depth}" }
+    let _ = self.exchange(PgPreparedQuery(sql: sql, params: List.empty()))?
+    var st = self.state.get()
+    st.tx_depth = depth + 1
+    self.state.set(st)
+  }
+
+  /// Commit the current PostgreSQL transaction (`COMMIT`) or release the innermost savepoint.
+  pub fn commit(ref self) fails SqlError -> Unit {
+    let depth = self.state.get().tx_depth
+    if depth <= 0 { fail SqlError.transaction("cannot commit: no active PostgreSQL transaction") }
+    let sql = if depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT sweat_sp_{depth - 1}" }
+    let _ = self.exchange(PgPreparedQuery(sql: sql, params: List.empty()))?
+    var st = self.state.get()
+    st.tx_depth = depth - 1
+    self.state.set(st)
+  }
+
+  /// Roll back the current PostgreSQL transaction (`ROLLBACK`) or innermost savepoint.
+  pub fn rollback(ref self) fails SqlError -> Unit {
+    let depth = self.state.get().tx_depth
+    if depth <= 0 { fail SqlError.transaction("cannot rollback: no active PostgreSQL transaction") }
+    if depth == 1 {
+      let _ = self.exchange(PgPreparedQuery(sql: "ROLLBACK", params: List.empty()))?
+      var st = self.state.get()
+      st.tx_depth = 0
+      self.state.set(st)
+      return
+    }
+    let sp = depth - 1
+    let _ = self.exchange(PgPreparedQuery(sql: "ROLLBACK TO SAVEPOINT sweat_sp_{sp}", params: List.empty()))?
+    let _ = self.exchange(PgPreparedQuery(sql: "RELEASE SAVEPOINT sweat_sp_{sp}", params: List.empty()))?
+    var st = self.state.get()
+    st.tx_depth = sp
+    self.state.set(st)
+  }
+}
+
+/// Run `body` with the `Db` effect handled by a `PostgresWireAdapter`, preserving `E`.
+pub fn with_postgres_wire[T, effect E](ref pg: PostgresWireAdapter, body: fn() Db, E -> T) E -> T {
+  handle {
+    body()
+  } with Db {
+    fn query(q, resume) { resume(pg.query(q)) }
+    fn execute(q, resume) { resume(pg.execute(q)) }
+    fn begin(resume) { resume(pg.begin()) }
+    fn commit(resume) { resume(pg.commit()) }
+    fn rollback(resume) { resume(pg.rollback()) }
+  }
+}
+
+/// Fallible variant of `with_postgres_wire` for `fails SqlError` closures using `?`.
+pub fn with_postgres_wire_try[T, effect E](ref pg: PostgresWireAdapter, body: fn() Db, E fails SqlError -> T) E fails SqlError -> T {
+  let out = handle {
+    body()
+  } with Db {
+    fn query(q, resume) { resume(pg.query(q)) }
+    fn execute(q, resume) { resume(pg.execute(q)) }
+    fn begin(resume) { resume(pg.begin()) }
+    fn commit(resume) { resume(pg.commit()) }
+    fn rollback(resume) { resume(pg.rollback()) }
+  }
+  out?
+}

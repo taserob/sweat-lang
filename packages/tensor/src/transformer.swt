@@ -1,0 +1,216 @@
+module tensor.transformer
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (is_finite, is_finite_f32)
+use std.rt (to_usize)
+use tensor.core (MAX_TENSOR_NUMEL, Tensor)
+use tensor.gguf (GgufFile)
+use tensor.kernels (linear_vec)
+use tensor.nn (
+  KvCache, add, argmax, attention_kv_step, embedding_lookup, mul, rms_norm, rope, silu
+)
+
+/// Configuration hyperparameters for a Llama-style Transformer loaded from GGUF metadata.
+pub struct TransformerConfig {
+  pub vocab_size: USize
+  pub dim: USize
+  pub hidden_dim: USize
+  pub n_layers: USize
+  pub n_heads: USize
+  pub n_kv_heads: USize
+  pub head_dim: USize
+  pub max_seq: USize
+  pub rms_eps: F32
+  pub rope_theta: F64
+}
+
+/// Weight tensors for a single Llama-style Transformer block (pre-norm attention + SwiGLU FFN).
+pub struct TransformerLayer {
+  pub attn_norm: Tensor
+  pub wq: Tensor
+  pub wk: Tensor
+  pub wv: Tensor
+  pub wo: Tensor
+  pub ffn_norm: Tensor
+  pub w_gate: Tensor
+  pub w_up: Tensor
+  pub w_down: Tensor
+}
+
+/// Complete Llama-style Transformer model supporting F32, F16, Q8_0, and Q4_0 GGUF weights.
+pub struct TransformerModel {
+  pub cfg: TransformerConfig
+  pub token_embd: Tensor
+  pub layers: List[TransformerLayer]
+  pub output_norm: Tensor
+  pub output_weight: Tensor
+}
+
+impl TransformerModel {
+  /// Load a Transformer model directly from a parsed GGUF v2/v3 file.
+  pub fn from_gguf(ref gguf: GgufFile) fails String -> TransformerModel {
+    let vocab_size = to_usize(gguf.get_meta_u32("llama.vocab_size")?)
+    let dim = to_usize(gguf.get_meta_u32("llama.embedding_length")?)
+    let n_layers = to_usize(gguf.get_meta_u32("llama.block_count")?)
+    let n_heads = to_usize(gguf.get_meta_u32("llama.attention.head_count")?)
+    let n_kv_heads = to_usize(gguf.get_meta_u32("llama.attention.head_count_kv") else gguf.get_meta_u32("llama.attention.head_count")?)
+    let hidden_dim = to_usize(gguf.get_meta_u32("llama.feed_forward_length")?)
+    let max_seq = to_usize(gguf.get_meta_u32("llama.context_length") else 128u32)
+    let rms_eps = gguf.get_meta_f32("llama.attention.layer_norm_rms_epsilon") else 1.0e-5f32
+    let rope_theta = gguf.get_meta_f64("llama.rope.freq_base") else 10000.0
+
+    if vocab_size == 0usize || vocab_size > MAX_TENSOR_NUMEL {
+      fail "transformer: invalid vocab_size ({vocab_size})"
+    }
+    if dim == 0usize || hidden_dim == 0usize || max_seq == 0usize {
+      fail "transformer: dim, hidden_dim, and max_seq must be positive"
+    }
+    if n_layers == 0usize || n_layers > gguf.tensor_count() / 9usize {
+      fail "transformer: invalid block_count ({n_layers}) for GGUF with {gguf.tensor_count()} tensors"
+    }
+    if n_heads == 0usize || n_kv_heads == 0usize || (dim % n_heads) != 0usize || (n_heads % n_kv_heads) != 0usize {
+      fail "transformer: invalid head counts (dim={dim}, n_heads={n_heads}, n_kv_heads={n_kv_heads})"
+    }
+    let head_dim = dim / n_heads
+    if head_dim == 0usize || (head_dim % 2usize) != 0usize {
+      fail "transformer: head_dim ({head_dim}) must be a positive even integer"
+    }
+    if !is_finite_f32(rms_eps) || rms_eps < 0.0f32 {
+      fail "transformer: rms_eps must be finite and non-negative"
+    }
+    if !is_finite(rope_theta) || rope_theta <= 0.0 {
+      fail "transformer: rope_theta must be finite and positive"
+    }
+    let cfg = TransformerConfig(
+      vocab_size: vocab_size,
+      dim: dim,
+      hidden_dim: hidden_dim,
+      n_layers: n_layers,
+      n_heads: n_heads,
+      n_kv_heads: n_kv_heads,
+      head_dim: head_dim,
+      max_seq: max_seq,
+      rms_eps: rms_eps,
+      rope_theta: rope_theta
+    )
+
+    let token_embd = gguf.load_tensor("token_embd.weight")?
+    let output_norm = gguf.load_tensor("output_norm.weight")?
+    let output_weight = gguf.load_tensor("output.weight")?
+
+    var layers: List[TransformerLayer] = List.with_capacity(n_layers)
+    var l = 0usize
+    while l < n_layers {
+      let attn_norm = gguf.load_tensor("blk.{l}.attn_norm.weight")?
+      let wq = gguf.load_tensor("blk.{l}.attn_q.weight")?
+      let wk = gguf.load_tensor("blk.{l}.attn_k.weight")?
+      let wv = gguf.load_tensor("blk.{l}.attn_v.weight")?
+      let wo = gguf.load_tensor("blk.{l}.attn_output.weight")?
+      let ffn_norm = gguf.load_tensor("blk.{l}.ffn_norm.weight")?
+      let w_gate = gguf.load_tensor("blk.{l}.ffn_gate.weight")?
+      let w_up = gguf.load_tensor("blk.{l}.ffn_up.weight")?
+      let w_down = gguf.load_tensor("blk.{l}.ffn_down.weight")?
+      layers.push(TransformerLayer(
+        attn_norm: attn_norm,
+        wq: wq,
+        wk: wk,
+        wv: wv,
+        wo: wo,
+        ffn_norm: ffn_norm,
+        w_gate: w_gate,
+        w_up: w_up,
+        w_down: w_down
+      ))
+      l += 1usize
+    }
+
+    TransformerModel(
+      cfg: cfg,
+      token_embd: token_embd,
+      layers: layers,
+      output_norm: output_norm,
+      output_weight: output_weight
+    )
+  }
+
+  /// Allocate a matching `KvCache` for this model.
+  pub fn new_kv_cache(ref self) fails String -> KvCache {
+    KvCache.new(self.cfg.n_layers, self.cfg.max_seq, self.cfg.n_kv_heads, self.cfg.head_dim)?
+  }
+
+  /// Run one incremental Transformer forward pass for `token_id` at sequence position `pos`.
+  /// Pipeline: `embed -> [rms_norm -> Q/K/V -> RoPE -> causal attention + KV-cache -> O + resid -> rms_norm -> SwiGLU FFN + resid] x L -> output_norm -> logits`.
+  pub fn forward_token(
+    ref self,
+    token_id: USize,
+    pos: USize,
+    inout cache: KvCache
+  ) fails String -> Tensor {
+    var x = embedding_lookup(self.token_embd, token_id)?
+    var l = 0usize
+    while l < self.cfg.n_layers {
+      let layer = self.layers[l]
+      // 1. Pre-attention RMSNorm + Q/K/V projections
+      let h = rms_norm(x, layer.attn_norm, self.cfg.rms_eps)?
+      let q_raw = linear_vec(h, layer.wq)?
+      let k_raw = linear_vec(h, layer.wk)?
+      let v = linear_vec(h, layer.wv)?
+
+      // 2. Rotary Positional Embedding on Q and K
+      let q = rope(q_raw, pos, self.cfg.head_dim, self.cfg.rope_theta)?
+      let k = rope(k_raw, pos, self.cfg.head_dim, self.cfg.rope_theta)?
+
+      // 3. Causal multi-head / GQA attention with KV-cache update
+      let attn = attention_kv_step(
+        q, k, v, inout cache, l, pos,
+        self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim
+      )?
+      let attn_proj = linear_vec(attn, layer.wo)?
+      x = add(x, attn_proj)?
+
+      // 4. Pre-FFN RMSNorm + SwiGLU FFN (`w_down @ (silu(w_gate @ h2) * (w_up @ h2))`)
+      let h2 = rms_norm(x, layer.ffn_norm, self.cfg.rms_eps)?
+      let gate = silu(linear_vec(h2, layer.w_gate)?)?
+      let up = linear_vec(h2, layer.w_up)?
+      let swiglu = mul(gate, up)?
+      let ffn_out = linear_vec(swiglu, layer.w_down)?
+      x = add(x, ffn_out)?
+      l += 1usize
+    }
+
+    let normed = rms_norm(x, self.output_norm, self.cfg.rms_eps)?
+    linear_vec(normed, self.output_weight)?
+  }
+
+  /// Run greedy autoregressive decoding starting from `prompt_tokens` for `max_new_tokens` steps.
+  pub fn generate_greedy(
+    ref self,
+    ref prompt_tokens: List[USize],
+    max_new_tokens: USize
+  ) fails String -> List[USize] {
+    if prompt_tokens.len() == 0usize { fail "generate_greedy requires non-empty prompt" }
+    var cache = self.new_kv_cache()?
+    var generated: List[USize] = List.with_capacity(max_new_tokens)
+    var pos = 0usize
+    var last_logits = Tensor.zeros(List.from([self.cfg.vocab_size]))?
+    var i = 0usize
+    while i < prompt_tokens.len() {
+      last_logits = self.forward_token(prompt_tokens[i], pos, inout cache)?
+      pos += 1usize
+      i += 1usize
+    }
+    var step = 0usize
+    while step < max_new_tokens {
+      let next_tok = argmax(last_logits)?
+      generated.push(next_tok)
+      if step + 1usize < max_new_tokens {
+        last_logits = self.forward_token(next_tok, pos, inout cache)?
+        pos += 1usize
+      }
+      step += 1usize
+    }
+    generated
+  }
+}

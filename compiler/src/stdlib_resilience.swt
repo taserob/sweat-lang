@@ -1,0 +1,1203 @@
+module sweatc.stdlib_resilience
+
+use sweatc.mem (Str, Arena, ByteBuf, bbuf_new, bbuf_lit, bbuf_as_cstr)
+
+fn append_resilience_0(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"module std.resilience
+
+use std.rt (
+  syscall, addr_of, load_u8, load_u32, store_u8, store_u32, store_u64,
+  zeroed_bytes, heap_live_count,
+  to_int, to_i32, to_u32, to_u64, to_usize, wrapping_add, wrapping_sub
+)
+use std.caps (Clock, Random, Logger)
+use std.time (monotonic_ns, sleep_ns)
+
+/* =========================================================================
+   Core Resilience Types
+   ========================================================================= */
+
+@derive(Debug, Eq)
+pub enum JitterMode {
+  none
+  full
+  equal
+}
+
+@derive(Debug, Eq)
+pub enum CircuitState {
+  closed
+  open
+  half_open
+}
+
+@derive(Debug, Eq)
+pub enum RestartStrategy {
+  one_for_one
+  rest_for_one
+  one_for_all
+}
+
+@derive(Debug, Eq)
+pub enum HealthState {
+  healthy
+  degraded
+  recovering
+  tripped
+}
+
+@derive(Debug, Eq)
+pub enum HealAction {
+  none
+  shed_load
+  restart_worker
+  trip_circuit
+  switch_fallback
+}
+
+@derive(Debug, Eq)
+pub enum FaultKind {
+  panicked(Int)
+  signaled(Int)
+  timed_out
+  exit_error(Int)
+  io_failed(Int)
+}
+
+pub enum ResilienceError[E] {
+  inner(E)
+  exhausted(attempts: USize, last: E)
+  deadline_exceeded(attempts: USize)
+  circuit_open(retry_after_ns: U64)
+  bulkhead_full
+  bulkhead_draining
+  budget_exhausted(restarts: USize)
+  cancelled
+}
+
+/* =========================================================================
+   1. RestartBudget — Zero-allocation sliding-window restart budget
+   ========================================================================= */
+
+/// Fixed-capacity sliding-window restart limiter backed by an inline `[U64; 16]`
+/// timestamp ring buffer. Uses 0 heap allocations across its entire lifetime.
+pub struct RestartBudget {
+  max_restarts: USize
+  window_ns: U64
+  stamps: [U64; 16]
+  head: USize
+  count: USize
+}
+
+impl RestartBudget {
+  /// Create a restart budget permitting at most `max_restarts` (clamped to `<= 16`)
+  /// restarts inside any rolling `window_ns` window.
+  pub fn new(max_restarts: USize, window_ns: U64) -> RestartBudget {
+    let cap = if max_restarts > 16usize { 16usize } else { max_restarts }
+    RestartBudget(
+      max_restarts: cap,
+      window_ns: window_ns,
+      stamps: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+      head: 0usize,
+      count: 0usize
+    )
+  }
+
+  fn evict_expired(inout self, now_ns: U64) -> Unit {
+    while self.count > 0usize {
+      let oldest = self.stamps[self.head]
+      let expired = if now_ns >= oldest {
+        (now_ns - oldest) >= self.window_ns
+      } else {
+        false
+      }
+      if !expired { break }
+      self.head = (self.head + 1usize) & 15usize
+      self.count -= 1usize
+    }
+  }
+
+  /// Record a restart attempt at `now_ns`. Returns `true` if allowed within budget,
+  /// or `false` if the rolling window budget is exhausted. 0 heap allocations.
+  pub fn allow_restart(inout self, now_ns: U64) -> Bool {
+    if self.max_restarts == 0usize { return false }
+    (inout self).evict_expired(now_ns)
+    if self.count >= self.max_restarts { return false }
+    let tail = (self.head + self.count) & 15usize
+    self.stamps[tail] = now_ns
+    self.count += 1usize
+    true
+  }
+
+  /// Number of recorded restarts still within `window_ns` of `now_ns` (non-mutating, 0 allocs).
+  pub fn restarts_in_window(ref self, now_ns: U64) -> USize {
+    var active: USize = 0usize
+    var i: USize = 0usize
+    while i < self.count {
+      let idx = (self.head + i) & 15usize
+      let ts = self.stamps[idx]
+      let in_win = if now_ns >= ts { (now_ns - ts) < self.window_ns } else { true }
+      if in_win { active += 1usize }
+      i += 1usize
+    }
+    active
+  }
+
+  pub fn remaining(ref self, now_ns: U64) -> USize {
+    let used = self.restarts_in_window(now_ns)
+    if used >= self.max_restarts { 0usize } else { self.max_restarts - used }
+  }
+
+  pub fn reset(inout self) -> Unit {
+    self.head = 0usize
+    self.count = 0usize
+  }
+}
+
+/* =========================================================================
+   2. BackoffPolicy & retry_bounded — Deterministic, deadline-aware retries
+   ========================================================================= */
+
+pub struct BackoffPolicy {
+  pub max_attempts: USize
+  pub initial_ns: U64
+  pub max_ns: U64
+  pub jitter: JitterMode
+}
+
+impl BackoffPolicy {
+  pub fn new(max_attempts: USize, initial_ns: U64, max_ns: U64, jitter: JitterMode) -> BackoffPolicy {
+    let eff_max = if max_ns < initial_ns { initial_ns } else { max_ns }
+    BackoffPolicy(
+      max_attempts: if max_attempts == 0usize { 1usize } else { max_attempts },
+      initial_ns: initial_ns,
+      max_ns: eff_max,
+      jitter: jitter
+    )
+  }
+
+  pub fn fixed(max_attempts: USize, delay_ns: U64) -> BackoffPolicy {
+    BackoffPolicy.new(max_attempts, delay_ns, delay_ns, JitterMode.none)
+  }
+
+  /// Compute exponential backoff delay for 0-based `attempt` using integer arithmetic only.
+  pub fn delay_ns(ref self, attempt: USize, rand_u64: U64) -> U64 {
+    if self.initial_ns == 0u64 || self.max_ns == 0u64 { return 0u64 }
+    var base = self.initial_ns
+    var step: USize = 0usize
+    while step < attempt && base < self.max_ns {
+      if base > (self.max_ns >> 1u64) {
+        base = self.max_ns
+        break
+      }
+      base = base << 1u64
+      step += 1usize
+    }
+    if base > self.max_ns { base = self.max_ns }
+    match self.jitter {
+      .none { base }
+      .full {
+        if base <= 1u64 { base } else { rand_u64 % (base + 1u64) }
+      }
+      .equal {
+        let half = base >> 1u64
+        let rem = base - half
+        if rem == 0u64 { half } else { half + (rand_u64 % (rem + 1u64)) }
+      }
+    }
+  }
+}
+
+/// Retry `op(attempt)` up to `policy.max_attempts` while `is_transient(err)` holds
+/// and monotonic time stays below `deadline_ns` (pass `0u64` for no wall deadline).
+/// Effect-polymorphic over `std.caps.{Clock, Random}`: runs identically with real
+/// timers in production and in 0 ms under `std.caps.with_mock_caps`.
+pub fn retry_bounded[T, Err, effect E](
+  ref policy: BackoffPolicy,
+  deadline_ns: U64,
+  is_transient: fn(Err) -> Bool,
+  op: fn(USize) E -> Result[T, Err]
+) Clock, Random, E -> Result[T, ResilienceError[Err]] {
+  let max_tries = if policy.max_attempts == 0usize { 1usize } else { policy.max_attempts }
+  var attempt: USize = 0usize
+  while attempt < max_tries {
+    if deadline_ns > 0u64 {
+      let now = perform Clock.monotonic_ns()
+      if now >= deadline_ns {
+        return Result.err(ResilienceError.deadline_exceeded(attempts: attempt))
+      }
+    }
+    match op(attempt) {
+      .ok(val) { return Result.ok(val) }
+      .err(err) {
+        if !is_transient(err) {
+          return Result.err(ResilienceError.inner(err))
+        }
+        let next_attempt = attempt + 1usize
+        if next_attempt >= max_tries {
+          return Result.err(ResilienceError.exhausted(attempts: next_attempt, last: err))
+        }
+        let r = perform Random.next_u64()
+        var wait = policy.delay_ns(attempt, r)
+        if deadline_ns > 0u64 {
+          let now2 = perform Clock.monotonic_ns()
+          if now2 >= deadline_ns {
+            return Result.err(ResilienceError.deadline_exceeded(attempts: next_attempt))
+          }
+          let rem = deadline_ns - now2
+          if wait >= rem {
+            return Result.err(ResilienceError.deadline_exceeded(attempts: next_attempt))
+          }
+        }
+        if wait > 0u64 {
+          perform Clock.sleep_ns(wait)
+        }
+        attempt = next_attempt
+      }
+    }
+  }
+  Result.err(ResilienceError.[Err].cancelled)
+}
+
+/* =========================================================================
+   3. CircuitBreaker — Zero-allocation, epoch-guarded state machine
+   ========================================================================= */
+
+const CB_CLOSED: U32 = 0u32
+const CB_OPEN: U32 = 1u32
+const CB_HALF_OPEN: U32 = 2u32
+
+pub struct CircuitStatus {
+  pub state: CircuitState
+  pub failures: U32
+  pub epoch: U64
+  pub total_calls: U64
+  pub total_failures: U64
+  pub total_rejected: U64
+}
+
+/// Inline, zero-allocation circuit breaker (`Closed` -> `Open` -> `HalfOpen` -> `Closed`).
+/// Every transition increments `epoch` so stale in-flight completions cannot corrupt
+/// a newer state. Performs 0 heap allocations in `new`, `before_call`, `guard`, and `status`.
+pub struct CircuitBreaker {
+  st: U32
+  failure_threshold: U32
+  success_threshold: U32
+  half_open_max: U32
+  open_duration_ns: U64
+  failures: U32
+  half_open_in_flight: U32
+  half_open_successes: U32
+  opened_at_ns: U64
+  epoch: U64
+  total_calls: U64
+  total_failures: U64
+  total_rejected: U64
+}
+
+impl CircuitBreaker {
+  pub fn new(failure_threshold: U32, success_threshold: U32, open_duration_ns: U64) -> CircuitBreaker {
+    CircuitBreaker(
+      st: CB_CLOSED,
+      failure_threshold: if failure_threshold == 0u32 { 1u32 } else { failure_threshold },
+      success_threshold: if success_threshold == 0u32 { 1u32 } else { success_threshold },
+      half_open_max: 1u32,
+      open_duration_ns: open_duration_ns,
+      failures: 0u32,
+      half_open_in_flight: 0u32,
+      half_open_successes: 0u32,
+      opened_at_ns: 0u64,
+      epoch: 1u64,
+      total_calls: 0u64,
+      total_failures: 0u64,
+      total_rejected: 0u64
+    )
+  }
+
+  pub fn with_half_open_max(self, max_probes: U32) -> CircuitBreaker {
+    var out = self
+    out.half_open_max = if max_probes == 0u32 { 1u32 } else { max_probes }
+    out
+  }
+
+  pub fn state(ref self) -> CircuitState {
+    if self.st == CB_OPEN { CircuitState.open }
+    else if self.st == CB_HALF_OPEN { CircuitState.half_open }
+    else { CircuitState.closed }
+  }
+
+  pub fn epoch(ref self) -> U64 { self.epoch }
+
+  pub fn status(ref self) -> CircuitStatus {
+    CircuitStatus(
+      state: self.state(),
+      failures: self.failures,
+      epoch: self.epoch,
+      total_calls: self.total_calls,
+      total_failures: self.total_failures,
+      total_rejected: self.total_rejected
+    )
+  }
+
+  /// Admit a call at `now_ns`. Returns `Ok(call_epoch)` when permitted or
+  /// `Err(retry_after_ns)` when the breaker is open or half-open probe slots are full.
+  pub fn before_call(inout self, now_ns: U64) -> Result[U64, U64] {
+    if self.st == CB_CLOSED {
+      self.total_calls += 1u64
+      return Result.ok(self.epoch)
+    }
+    if self.st == CB_OPEN {
+      let elapsed = if now_ns >= self.opened_at_ns { now_ns - self.opened_at_ns } else { 0u64 }
+      if elapsed >= self.open_duration_ns {
+        self.st = CB_HALF_OPEN
+        self.epoch += 1u64
+        self.half_open_in_flight = 1u32
+        self.half_open_successes = 0u32
+        self.total_calls += 1u64
+        return Result.ok(self.epoch)
+      }
+      self.total_rejected += 1u64
+      return Result.err(self.open_duration_ns - elapsed)
+    }
+    // HalfOpen: allow up to half_open_max concurrent probe calls
+    if self.half_open_in_flight < self.half_open_max {
+      self.half_open_in_flight += 1u32
+      self.total_calls += 1u64
+      return Result.ok(self.epoch)
+    }
+    self.total_rejected += 1u64
+    Result.err(self.open_duration_ns)
+  }
+
+  pub fn record_success(inout self, call_epoch: U64) -> Unit {
+    if call_epoch != self.epoch { return }
+    if self.st == CB_CLOSED {
+      self.failures = 0u32
+      return
+    }
+    if self.st == CB_HALF_OPEN {
+      if self.half_open_in_flight > 0u32 { self.half_open_in_flight -= 1u32 }
+      self.half_open_successes += 1u32
+      if self.half_open_successes >= self.success_threshold {
+        self.st = CB_CLOSED
+        self.failures = 0u32
+        self.half_open_in_flight = 0u32
+        self.half_open_successes = 0u32
+        self.epoch += 1u64
+      }
+    }
+  }
+
+  pub fn record_failure(inout self, call_epoch: U64, now_ns: U64) -> Unit {
+    if call_epoch != self.epoch { return }
+    self.total_failures += 1u64
+    if self.st == CB_HALF_OPEN {
+      if self.half_open_in_flight > 0u32 { self.half_open_in_flight -= 1u32 }
+      self.st = CB_OPEN
+      self.opened_at_ns = now_ns
+      self.half_open_in_flight = 0u32
+      self.half_open_successes = 0u32
+      self.epoch += 1u64
+      return
+    }
+    if self.st == CB_CLOSED {
+      self.failures += 1u32
+      if self.failures >= self.failure_threshold {
+        self.st = CB_OPEN
+        self.opened_at_ns = now_ns
+        self.epoch += 1u64
+      }
+    }
+  }
+
+  /// Manually trip the circuit open at `now_ns`.
+  pub fn trip(inout self, now_ns: U64) -> Unit {
+    self.st = CB_OPEN
+    self.opened_at_ns = now_ns
+    self.half_open_in_flight = 0u32
+    self.half_open_successes = 0u32
+    self.epoch += 1u64
+  }
+
+  /// Manually close and reset failure counters.
+  pub fn reset(inout self) -> Unit {
+    self.st = CB_CLOSED
+    self.failures = 0u32
+    self.half_open_in_flight = 0u32
+    self.half_open_successes = 0u32
+    self.epoch += 1u64
+  }
+}
+
+/// Execute `op` guarded by `cb` using `Clock.monotonic_ns()`.
+/// Effect-polymorphic over `Clock, E`; performs 0 heap allocations in steady state.
+pub fn circuit_guard[T, Err, effect E](
+  inout cb: CircuitBreaker,
+  op: fn() E -> Result[T, Err]
+) Clock, E -> Result[T, ResilienceError[Err]] {
+  let now = perform Clock.monotonic_ns()
+  let ep = match (inout cb).before_call(now) {
+    .ok(e) { e }
+    .err(rem) { return Result.err(ResilienceError.circuit_open(retry_after_ns: rem)) }
+  }
+  match op() {
+    .ok(v) {
+      (inout cb).record_success(ep)
+      Result.ok(v)
+    }
+    .err(err) {
+      let done_ns = perform Clock.monotonic_ns()
+      (inout cb).record_failure(ep, done_ns)
+      Result.err(ResilienceError.inner(err))
+    }
+  }
+}
+
+/// Thread-safe shared wrapper around `CircuitBreaker` for cross-thread callers.
+pub struct SharedCircuitBreaker {
+  inner: Mutex[CircuitBreaker]
+}
+
+impl SharedCircuitBreaker {
+  pub fn new(cb: CircuitBreaker) -> SharedCircuitBreaker {
+    SharedCircuitBreaker(inner: Mutex.new(cb))
+  }
+
+  pub fn status(ref self) -> CircuitStatus {
+    let cb = self.inner.lock()
+    let st = cb.status()
+    self.inner.unlock(cb)
+    st
+  }
+}
+
+/// Execute `op` guarded by a thread-safe `SharedCircuitBreaker`.
+pub fn shared_circuit_guard[T, Err, effect E](
+  ref scb: SharedCircuitBreaker,
+  op: fn() E -> Result[T, Err]
+) Clock, E -> Result[T, ResilienceError[Err]] {
+  let now = perform Clock.monotonic_ns()
+  var cb = scb.inner.lock()
+  let gate = (inout cb).before_call(now)
+  scb.inner.unlock(cb)
+  let ep = match gate {
+    .ok(e) { e }
+    .err(rem) { return Result.err(ResilienceError.circuit_open(retry_after_ns: rem)) }
+  }
+  match op() {
+    .ok(v) {
+      var cb2 = scb.inner.lock()
+      (inout cb2).record_success(ep)
+      scb.inner.unlock(cb2)
+      Result.ok(v)
+    }
+    .err(err) {
+      let done_ns = perform Clock.monotonic_ns()
+      var cb2 = scb.inner.lock()
+      (inout cb2).record_failure(ep, done_ns)
+      scb.inner.unlock(cb2)
+      Result.err(ResilienceError.inner(err))
+    }
+  }
+}
+
+/* =========================================================================
+   4. Bulkhead — Zero-allocation concurrency cap & graceful drain
+   ========================================================================= */
+
+pub struct Bulkhead {
+  max_concurrent: U32
+  active: U32
+  draining: Bool
+  admitted: U64
+  rejected: U64
+}
+
+impl Bulkhead {
+  pub fn new(max_concurrent: U32) -> Bulkhead {
+    Bulkhead(
+      max_concurrent: if max_concurrent == 0u32 { 1u32 } else { max_concurrent },
+      active: 0u32,
+      draining: false,
+      admitted: 0u64,
+      rejected: 0u64
+    )
+  }
+
+  pub fn try_acquire(inout self) -> Result[U32, ResilienceError[Int]] {
+    if self.draining {
+      self.rejected += 1u64
+      return Result.err(ResilienceError.[Int].bulkhead_draining)
+    }
+    if self.active >= self.max_concurrent {
+      self.rejected += 1u64
+      return Result.err(ResilienceError.[Int].bulkhead_full)
+    }
+    self.active += 1u32
+    self.admitted += 1u64
+    Result.ok(self.active)
+  }
+
+  pub fn release(inout self) -> Unit {
+    if self.active > 0u32 { self.active -= 1u32 }
+  }
+
+  pub fn active_count(ref self) -> U32 { self.active }
+  pub fn admitted_count(ref self) -> U64 { self.admitted }
+  pub fn rejected_count(ref self) -> U64 { self.rejected }
+
+  pub fn begin_drain(inout self) -> Unit { self.draining = true }
+  pub fn is_drained(ref self) -> Bool { self.draining && self.active == 0u32 }
+}
+
+/// Acquire a slot in `bh`, run `op`, and always release on exit (0 heap allocs).
+pub fn bulkhead_admit[T, Err, effect E](
+  inout bh: Bulkhead,
+  op: fn() E -> Result[T, Err]
+) E -> Result[T, ResilienceError[Err]] {
+  if bh.draining {
+    bh.rejected += 1u64
+    return Result.err(ResilienceError.[Err].bulkhead_draining)
+  }
+  if bh.active >= bh.max_concurrent {
+    bh.rejected += 1u64
+    return Result.err(ResilienceError.[Err].bulkhead_full)
+  }
+  bh.active += 1u32
+  bh.admitted += 1u64
+  let res = op()
+  bh.active -= 1u32
+  match res {
+    .ok(v) { Result.ok(v) }
+    .err(e) { Result.err(ResilienceError.inner(e)) }
+  }
+}
+
+/* =========================================================================
+   5. Supervisor — OneForOne / RestForOne / OneForAll restart orchestration
+   ========================================================================= */
+
+pub struct ChildSpec {
+  pub name: String
+  pub max_restarts: USize
+  pub window_ns: U64
+  pub backoff: BackoffPolicy
+}
+
+pub struct SupervisorReport {
+  pub total_restarts: USize
+  pub escalated: Bool
+  pub failed_child: String
+  pub generations: List[USize]
+}
+
+pub struct Supervisor {
+  pub strategy: RestartStrategy
+  pub budget: RestartBudget
+  pub backoff: BackoffPolicy
+}
+
+impl Supervisor {
+  pub fn new(strategy: RestartStrategy, budget: RestartBudget, backoff: BackoffPolicy) -> Supervisor {
+    Supervisor(strategy: strategy, budget: budget, backoff: backoff)
+  }
+}
+
+/// Supervise a single worker `worker(restart_attempt)`. Restarts on error while
+/// `sup.budget` permits, sleeping via `Clock.sleep_ns` + `Random.next_u64` backoff
+/// and logging every restart/escalation to `Logger`.
+pub fn supervise_one[T, Err, effect E](
+  inout sup: Supervisor,
+  name: String,
+  worker: fn(USize) E -> Result[T, Err]
+) Clock, Random, Logger, E -> Result[T, ResilienceError[Err]] {
+  var restarts: USize = 0usize
+  while true {
+    match worker(restarts) {
+      .ok(val) { return Result.ok(val) }
+      .err(_) {
+        let now = perform Clock.monotonic_ns()
+        if !(inout sup.budget).allow_restart(now) {
+          perform Logger.log("error", "supervisor budget exhausted for child " + name)
+          return Result.err(ResilienceError.budget_exhausted(restarts: restarts))
+        }
+        let r = perform Random.next_u64()
+        let delay = sup.backoff.delay_ns(restarts, r)
+        restarts += 1usize
+        perform Logger.log("warn", "supervisor restarting child " + name + " attempt=" + String.from_u64(to_u64(restarts)))
+        if delay > 0u64 {
+          perform Clock.sleep_ns(delay)
+        }
+      }
+    }
+  }
+  Result.err(ResilienceError.[Err].cancelled)
+}
+
+/// Supervise an ordered group of named children under `OneForOne`, `RestForOne`,
+/// or `OneForAll` restart semantics. `worker(child_idx, child_generation)` returns
+/// `Ok(true)` when that child has completed cleanly, `Ok(false)` to yield for the
+/// next supervision round, or `Err(e)` when that child faults.
+pub fn supervise_group[Err, effect E](
+  inout sup: Supervisor,
+  ref names: List[String],
+  worker: fn(USize, USize) E -> Result[Bool, Err]
+) Clock, Random, Logger, E -> Result[SupervisorReport, ResilienceError[Err]] {
+  let n = names.len()
+  var gens: List[USize] = List.with_capacity(n)
+  var done: List[Bool] = List.with_capacity(n)
+  var i: USize = 0usize
+  while i < n {
+    (inout gens).push(0usize)
+    (inout done).push(false)
+    i += 1usize
+  }
+  var total_restarts: USize = 0usize
+  while true {
+    var all_done = true
+    var idx: USize = 0usize
+    var failed_idx: USize = n
+    while idx < n {
+      if !done[idx] {
+        all_done = false
+        match worker(idx, gens[idx]) {
+          .ok(finished) {
+            if finished { done[idx] = true }
+          }
+          .err(_) {
+            failed_idx = idx
+            break
+          }
+        }
+      }
+      idx += 1usize
+    }
+    if failed_idx < n {
+      let now = perform Clock.monotonic_ns()
+      if !(inout sup.budget).allow_restart(now) {
+        perform Logger.log("error", "supervisor group budget exhausted at child " + names[failed_idx])
+        return Result.err(ResilienceError.budget_exhausted(restarts: total_restarts))
+      }
+      let r = perform Random.next_u64()
+      let delay = sup.backoff.delay_ns(total_restarts, r)
+      total_restarts += 1usize
+      match sup.strategy {
+        .one_for_one {
+          gens[failed_idx] = gens[failed_idx] + 1usize
+          done[failed_idx] = false
+        }
+        .rest_for_one {
+          var k = failed_idx
+          while k < n {
+            gens[k] = gens[k] + 1usize
+            done[k] = false
+            k += 1usize
+          }
+        }
+        .one_for_all {
+          var k: USize = 0usize
+          while k < n {
+            gens[k] = gens[k] + 1usize
+            done[k] = false
+            k += 1usize
+          }
+        }
+      }
+      perform Logger.log("warn", "supervisor restarted after fault in " + names[failed_idx])
+      if delay > 0u64 {
+        perform Clock.sleep_ns(delay)
+      }
+    } else if all_done {
+      return Result.ok(SupervisorReport(
+        total_restarts: total_restarts,
+        escalated: false,
+        failed_child: "",
+        generations: gens
+      ))
+    }
+  }
+  Result.err(ResilienceError.[Err].cancelled)
+}
+
+/* =========================================================================
+   6. SelfCheck & HealthWatchdog — Hysteresis probes + HealAction
+   ========================================================================= */
+
+pub struct SelfCheck {
+  pub name: String
+  pub fail_threshold: U32
+  pub recover_threshold: U32
+  pub action: HealAction
+  pub consecutive_fails: U32
+  pub consecutive_oks: U32
+  pub state: HealthState
+}
+
+pub struct HealthReport {
+  pub state: HealthState
+  pub action: HealAction
+  pub failing_probes: USize
+  pub degraded_probes: USize
+  pub checked_at_ns: U64
+}
+
+pub struct HealthWatchdog {
+  probes: List[SelfCheck]
+}
+
+fn health_severity(s: HealthState) -> U32 {
+  match s {
+    .healthy { 0u32 }
+    .recovering { 1u32 }
+    .degraded { 2u32 }
+    .tripped { 3u32 }
+  }
+}
+
+fn heal_severity(a: HealAction) -> U32 {
+  match a {
+    .none { 0u32 }
+    .shed_load { 1u32 }
+    .switch_fallback { 2u32 }
+    .trip_circuit { 3u32 }
+    .restart_worker { 4u32 }
+  }
+}
+
+/// Built-in zero-allocation runtime self-check: returns `true` iff live heap
+/// allocation count is at or below `limit`.
+pub fn heap_live_count_under(limit: U64) -> Bool {
+  heap_live_count() <= limit
+}
+
+impl HealthWatchdog {
+  pub fn new() -> HealthWatchdog {
+    HealthWatchdog(probes: List.empty())
+  }
+
+  pub fn add_probe(inout self, name: String, fail_threshold: U32, recover_threshold: U32, action: HealAction) -> USize {
+    let idx = self.probes.len()
+    let ft = if fail_threshold == 0u32 { 1u32 } else { fail_threshold }
+    let rt = if recover_threshold == 0u32 { 1u32 } else { recover_threshold }
+    (inout self.probes).push(SelfCheck(
+      name: name,
+      fail_threshold: ft,
+      recover_threshold: rt,
+      action: action,
+      consecutive_fails: 0u32,
+      consecutive_oks: 0u32,
+      state: HealthState.healthy
+    ))
+    idx
+  }
+
+  pub fn probe_count(ref self) -> USize { self.probes.len() }
+
+  /// Update hysteresis state for probe `probe_idx` without heap allocations.
+  pub fn record_probe(inout self, probe_idx: USize, healthy: Bool) -> HealthState {
+    if probe_idx >= self.probes.len() { return HealthState.healthy }
+    var p = self.probes[probe_idx]
+    if healthy {
+      p.consecutive_fails = 0u32
+      p.consecutive_oks += 1u32
+      match p.state {
+        .healthy {}
+        .degraded {
+          if p.consecutive_oks >= p.recover_threshold {
+            p.state = HealthState.healthy
+          } else {
+            p.state = HealthState.recovering
+          }
+        }
+        .tripped {
+          if p.consecutive_oks >= p.recover_threshold {
+            p.state = HealthState.healthy
+          } else {
+            p.state = HealthState.recovering
+          }
+        }
+        .recovering {
+          if p.consecutive_oks >= p.recover_threshold {
+            p.state = HealthState.healthy
+          }
+        }
+      }
+    } else {
+      p.consecutive_oks = 0u32
+      p.consecutive_fails += 1u32
+      if p.consecutive_fails >= p.fail_threshold {
+        p.state = HealthState.tripped
+      } else {
+        p.state = HealthState.degraded
+      }
+    }
+    let st = p.state
+    self.probes[probe_idx] = p
+    st
+  }
+
+  /// Evaluate aggregate health and highest-severity `HealAction` with 0 heap allocations.
+  pub fn evaluate(ref self) Clock -> HealthReport {
+    let now = perform Clock.monotonic_ns()
+    var agg = HealthState.healthy
+    var act = HealAction.none
+    var failing: USize = 0usize
+    var degraded: USize = 0usize
+    var i: USize = 0usize
+    while i < self.probes.len() {
+      let p = self.probes[i]
+      if health_severity(p.state) > health_severity(agg) {
+        agg = p.state
+      }
+      match p.state {
+        .tripped {
+          failing += 1usize
+          if heal_severity(p.action) > heal_severity(act) {
+            act = p.action
+          }
+        }
+        .degraded { degraded += 1usize }
+        _ {}
+      }
+      i += 1usize
+    }
+    HealthReport(
+      state: agg,
+      action: act,
+      failing_probes: failing,
+      degraded_probes: degraded,
+      checked_at_ns: now
+    )
+  }
+
+  /// Run a pure probe callback, apply hysteresis, log transitions via `Logger`, and return `HealthReport`.
+  /// For effectful probes, use `watchdog_check_probe`.
+  pub fn check_probe(inout self, probe_idx: USize, probe: fn() -> Bool) Clock, Logger -> HealthReport {
+    watchdog_check_probe(inout self, probe_idx, probe)
+  }
+}
+
+/// Effect-polymorphic watchdog probe runner.
+pub fn watchdog_check_probe[effect E](
+  inout wd: HealthWatchdog,
+  probe_idx: USize,
+  probe: fn() E -> Bool
+) Clock, Logger, E -> HealthReport {
+  let prev = if probe_idx < wd.probes.len() { wd.probes[probe_idx].state } else { HealthState.healthy }
+  let ok = probe()
+  let next = (inout wd).record_probe(probe_idx, ok)
+  if prev != next && probe_idx < wd.probes.len() {
+    let pname = wd.probes[probe_idx].name
+    match next {
+      .tripped { perform Logger.log("error", "watchdog probe tripped: " + pname) }
+      .degraded { perform Logger.log("warn", "watchdog probe degraded: " + pname) }
+      .recovering { perform Logger.log("info", "watchdog probe recovering: " + pname) }
+      .healthy { perform Logger.log("info", "watchdog probe recovered: " + pname) }
+    }
+  }
+  wd.evaluate()
+}
+
+/* =========================================================================
+   7. Linux Process-Isolated Fault Containment (`run_isolated`, `ProcessSupervisor`)
+      Zero unwind tables: isolates panics (exit 101), OOB, SIGSEGV, SIGSYS,
+      RLIMIT_AS OOM, and timeouts cleanly with 0 leaked FDs and 0 zombies.
+   ========================================================================= */
+
+pub struct IsolationConfig {
+  pub timeout_ms: U64
+  pub max_memory_bytes: U64
+  pub max_output_bytes: USize
+  pub no_dump: Bool
+}
+
+impl IsolationConfig {
+  pub fn default() -> IsolationConfig {
+    IsolationConfig(
+      timeout_ms: 5000u64,
+      max_memory_bytes: 0u64,
+      max_output_bytes: 1048576usize,
+      no_dump: true
+    )
+  }
+}
+
+@cfg(target_os = "linux")
+fn iso_close_fd(fd: Int) unsafe io -> Unit {
+  if fd >= 0 {
+    let _ = syscall(3, fd)
+  }
+}
+
+@cfg(target_os = "linux")
+fn iso_write_all(fd: Int, ref data: Bytes, max_bytes: USize) unsafe io -> Unit {
+  let total = if data.len() < max_bytes { data.len() } else { max_bytes }
+  if total == 0usize { return }
+  var chunk: [U8; 4096] = [0u8; 4096]
+  var off: USize = 0usize
+  while off < total {
+    let rem = total - off
+    let take = if rem > 4096usize { 4096usize } else { rem }
+    var k: USize = 0usize
+    while k < take {
+      chunk[k] = data[off + k]
+      k += 1usize
+    }
+    var sent: USize = 0usize
+    while sent < take {
+      let r = syscall(1, fd, addr_of(chunk[sent]), take - sent)
+      if r == -4 { continue } // EINTR
+      if r <= 0 { return }
+      sent += to_usize(r)
+    }
+    off += take
+  }
+}
+
+@cfg(target_os = "linux")
+fn iso_reap_blocking(pid: Int) unsafe io -> (Int, I32) {
+  var st: [I32; 1] = [0i32]
+  while true {
+    let r = syscall(61, pid, addr_of(st[0]), 0, 0)
+    if r == -4 { continue } // EINTR
+    return (r, st[0])
+  }
+  (-1, 0i32)
+}
+
+@cfg(target_os = "linux")
+fn iso_decode_status(wstatus: I32, output: Bytes) -> Result[Bytes, FaultKind] {
+  let st = to_int(wstatus)
+  let sig = st & 127
+  if sig != 0 {
+    return Result.err(FaultKind.signaled(sig))
+  }
+  let code = (st >> 8) & 255
+  if code == 0 {
+    return Result.ok(output)
+  }
+  if code == 101 {
+    return Result.err(FaultKind.panicked(101))
+  }
+  Result.err(FaultKind.exit_error(code))
+}
+
+/// Run `worker` inside an isolated forked Linux child process.
+/// Captures panics (`exit 101`), bounds panics, SIGSEGV/SIGABRT/SIGSYS signals,
+/// memory exhaustion (`RLIMIT_AS`), and hangs (`timeout_ms` -> `SIGKILL`) cleanly
+/// while guaranteeing zero leaked file descriptors and zero zombie processes.
+@cfg(target_os = "linux")
+pub fn run_isolated(ref cfg: IsolationConfig, worker: fn() io -> Bytes) io -> Result[Bytes, FaultKind] {
+  var fds: [I32; 2] = [-1i32, -1i32]
+  // pipe2(fds, O_CLOEXEC = 0x80000 = 524288)
+  let pr = unsafe { syscall(293, addr_of(fds[0]), 524288) }
+  if pr < 0 {
+    return Result.err(FaultKind.io_failed(0 - pr))
+  }
+  let rfd = to_int(fds[0])
+  let wfd = to_int(fds[1])
+  let pid = unsafe { syscall(57) } // fork
+  if pid < 0 {
+    unsafe {
+      iso_close_fd(rfd)
+      iso_close_fd(wfd)
+    }
+    return Result.err(FaultKind.io_failed(0 - pid))
+  }
+  if pid == 0 {
+    // Child process: isolate into its own process group and never return into parent flow!
+    unsafe {
+      let _ = syscall(109, 0, 0) // setpgid(0, 0) so timeout SIGKILL reaps any grandchildren
+      iso_close_fd(rfd)
+      if cfg.no_dump {
+        // prctl(PR_SET_DUMPABLE = 4, 0, 0, 0, 0): fail fast instead of running dumpable
+        if syscall(157, 4, 0, 0, 0, 0) < 0 {
+          iso_close_fd(wfd)
+          let _ = syscall(231, 126)
+        }
+      }
+      if cfg.max_memory_bytes > 0u64 {
+        // prlimit64(0, RLIMIT_AS = 9, &rlim, NULL): fail fast instead of running uncapped
+        let rlim: [U64; 2] = [cfg.max_memory_bytes, cfg.max_memory_bytes]
+        if syscall(302, 0, 9, addr_of(rlim[0]), 0) < 0 {
+          iso_close_fd(wfd)
+          let _ = syscall(231, 126)
+        }
+      }
+    }
+    let out = worker()
+    unsafe {
+      iso_write_all(wfd, out, cfg.max_output_bytes)
+      iso_close_fd(wfd)
+      let _ = syscall(231, 0) // exit_group(0)
+    }
+    return Result.ok(Bytes.empty())
+  }
+
+  // Parent process: also establish child's process group (closes race before child calls setpgid)
+  unsafe {
+    let _ = syscall(109, pid, pid)
+    iso_close_fd(wfd)
+  }
+  let has_deadline = cfg.timeout_ms > 0u64
+  let start_ns = monotonic_ns()
+  let deadline_ns = if has_deadline { start_ns + cfg.timeout_ms * 1000000u64 } else { 0u64 }
+
+  var out: Bytes = Bytes.empty()
+  var buf: [U8; 4096] = [0u8; 4096]
+  var timed_out = false
+  var eof = false
+
+  while !eof {
+    var poll_ms: Int = -1
+    if has_deadline {
+      let now = monotonic_ns()
+      if now >= deadline_ns {
+        timed_out = true
+        break
+      }
+      let rem_ms = (deadline_ns - now + 999999u64) / 1000000u64
+      poll_ms = if rem_ms > 2147483647u64 { 2147483647 } else { to_int(rem_ms) }
+    }
+    // struct pollfd { i32 fd; i16 events; i16 revents } = 8 bytes (POLLIN = 1)
+    var pfd: [U8; 8] = [0u8; 8]
+    unsafe {
+      store_u32(addr_of(pfd[0]), 0usize, to_u32(rfd))
+      store_u8(addr_of(pfd[0]), 4usize, 1u8)
+      store_u8(addr_of(pfd[0]), 5usize, 0u8)
+      store_u8(addr_of(pfd[0]), 6usize, 0u8)
+      store_u8(addr_of(pfd[0]), 7usize, 0u8)
+    }
+    let ready = unsafe { syscall(7, addr_of(pfd[0]), 1, poll_ms) }
+    if ready == -4 { continue } // EINTR
+    if ready == 0 {
+      timed_out = true
+      break
+    }
+    if ready < 0 { break }
+    let n = unsafe { syscall(0, rfd, addr_of(buf[0]), 4096) }
+    if n == -4 { continue }
+    if n <= 0 {
+      eof = true
+      break
+    }
+    let got = to_usize(n)
+    var k: USize = 0usize
+    while k < got && out.len() < cfg.max_output_bytes {
+      (inout out).push(buf[k])
+      k += 1usize
+    }
+  }
+
+  unsafe { iso_close_fd(rfd) }
+
+  if timed_out {
+    unsafe {
+      let _ = syscall(62, 0 - pid, 9) // kill(-pid, SIGKILL): reap whole child process group
+      let _ = syscall(62, pid, 9)     // fallback direct SIGKILL
+      let _ = iso_reap_blocking(pid)
+    }
+    return Result.err(FaultKind.timed_out)
+  }
+
+  // Wait for child exit respecting remaining deadline if child closed pipe before exiting
+  if has_deadline {
+    var st: [I32; 1] = [0i32]
+    while true {
+      // WNOHANG = 1
+      let wr = unsafe { syscall(61, pid, addr_of(st[0]), 1, 0) }
+      if wr == pid {
+        return iso_decode_status(st[0], out)
+      }
+      if wr < 0 && wr != -4 {
+        return Result.err(FaultKind.io_failed(0 - wr))
+      }
+      if monotonic_ns() >= deadline_ns {
+        unsafe {
+          let _ = syscall(62, 0 - pid, 9)
+          let _ = syscall(62, pid, 9)
+          let _ = iso_reap_blocking(pid)
+        }
+        return Result.err(FaultKind.timed_out)
+      }
+      sleep_ns(1000000u64) // 1 ms
+    }
+  }
+
+  let (wr, wstatus) = unsafe { iso_reap_blocking(pid) }
+  if wr < 0 {
+    return Result.err(FaultKind.io_failed(0 - wr))
+  }
+  iso_decode_status(wstatus, out)
+}
+
+/// Process-level supervisor combining `run_isolated`, `RestartBudget`, `BackoffPolicy`,
+/// and `CircuitBreaker` for crash-proof execution of untrusted or fault-prone workers.
+@cfg(target_os = "linux")
+pub struct ProcessSupervisor {
+  pub config: IsolationConfig
+  pub budget: RestartBudget
+  pub backoff: BackoffPolicy
+  pub breaker: CircuitBreaker
+  pub total_runs: U64
+  pub total_faults: U64
+}
+
+@cfg(target_os = "linux")
+impl ProcessSupervisor {
+  pub fn new(
+    config: IsolationConfig,
+    budget: RestartBudget,
+    backoff: BackoffPolicy,
+    breaker: CircuitBreaker
+  ) -> ProcessSupervisor {
+    ProcessSupervisor(
+      config: config,
+      budget: budget,
+      backoff: backoff,
+      breaker: breaker,
+      total_runs: 0u64,
+      total_faults: 0u64
+    )
+  }
+
+  pub fn run(inout self, worker: fn() io -> Bytes) io -> Result[Bytes, ResilienceError[FaultKind]] {
+    var attempt: USize = 0usize
+    while true {
+      let now = monotonic_ns()
+      let ep = match (inout self.breaker).before_call(now) {
+        .ok(e) { e }
+        .err(rem) { return Result.err(ResilienceError.circuit_open(retry_after_ns: rem)) }
+      }
+      self.total_runs += 1u64
+      match run_isolated(self.config, worker) {
+        .ok(bytes) {
+          (inout self.breaker).record_success(ep)
+          return Result.ok(bytes)
+        }
+        .err(fault) {
+          let done_ns = monotonic_ns()
+          self.total_faults += 1u64
+          (inout self.breaker).record_failure(ep, done_ns)
+          if !(inout self.budget).allow_restart(done_ns) {
+            return Result.err(ResilienceError.budget_exhausted(restarts: attempt))
+          }
+          let delay = self.backoff.delay_ns(attempt, done_ns)
+          attempt += 1usize
+          if delay > 0u64 {
+            sleep_ns(delay)
+          }
+        }
+      }
+    }
+    Result.err(ResilienceError.[FaultKind].cancelled)
+  }
+}
+"###)
+}
+
+pub fn stdlib_resilience_src(inout a: Arena) unsafe -> Str {
+  var b = bbuf_new(inout a, 32768usize)
+  append_resilience_0(inout a, inout b)
+  bbuf_as_cstr(inout a, inout b)
+}

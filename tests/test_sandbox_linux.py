@@ -40,7 +40,8 @@ fn exercise(mode: String) io {
     return
   }
   if mode == "udpabi" {
-    // allow_network=false requires ABI 10 (UDP rights); expect closed failure.
+    // require_landlock_udp=true requires ABI 10 (UDP rights); expect closed failure.
+    policy.require_landlock_udp = true
     expect(policy, 95)
     return
   }

@@ -1,241 +1,438 @@
 module fibers
 
-use std.net (TcpStream, set_nonblocking)
-use std.os (Epoll, EventFd, TimerFd, EPOLLIN, EPOLLOUT, EPOLLONESHOT)
+@forbid(unsafe)
+
+// High-Performance Multi-Core Zero-Libc Async Fiber Runtime for Sweat.
+// Public API is 100% `@forbid(unsafe)`-clean; all raw syscalls and slot-memory
+// primitives are strictly confined inside internal module `fibers.raw`.
+
+pub use fibers.core (
+  Fiber, IoBackend, JoinHandle, RuntimeConfig, RuntimeStats, Waker,
+  fiber_spawn, fiber_spawn_blocking, fiber_spawn_fallible, fiber_spawn_on
+)
+pub use fibers.sync (
+  AsyncChannel, AsyncReceiver, AsyncSender,
+  BroadcastRecvError, BroadcastReceiver, BroadcastSender,
+  Notify, Semaphore, SemaphorePermit,
+  WatchReceiver, WatchSender,
+  async_channel, broadcast_channel, watch_channel
+)
+pub use fibers.combinators (
+  Either, join2, race, select2, timeout_ms, try_join2
+)
+
+use fibers.core (
+  RuntimeShared, WAKE_CANCEL, WS_ARMED, WorkerShared,
+  drive_legacy, resolve_worker_count, rt_spawn_blocking_task,
+  rt_spawn_detached_on, rt_spawn_task_on, start_worker_thread
+)
+use fibers.raw (
+  OFF_RESULT, OFF_STOPPED, OFF_WAIT_STATE, SlotCell,
+  fiber_task_id, raw_close, raw_read_u64, raw_set_nodelay,
+  raw_tcp_connect_start, raw_tcp_so_error, raw_write_u64
+)
+use std.net (TcpListener, TcpStream, set_nonblocking)
+use std.os (Epoll, EventFd)
 use std.proc (pid)
-use std.rt (addr_of, async_park, async_ready, async_task, async_unpark, async_yield,
-  heap_alloc, str_from_parts, str_ptr, store_u32, store_u64, syscall,
-  to_i32, to_int, to_u32, to_u64, to_usize)
-use std.thread (AtomicInt, SyncChannel, TaskPool, current_thread_id)
-use std.time (monotonic_ms)
+use std.rt (to_int)
+use std.thread (AtomicInt, SyncChannel, TaskPool, Thread, current_thread_id)
+use std.uring (CancelToken)
 
-// The native FIFO scheduler runs on one thread. Only this module can
-// reach the parked task pointers. epoll receives indices, never addresses.
-const MAX_TASKS: USize = 16384usize
-@cfg(target_arch = "aarch64")
-const DATA_OFFSET: USize = 8usize
-@cfg(not(target_arch = "aarch64"))
-const DATA_OFFSET: USize = 4usize
-// Package calls to syscall use the native Linux numbers.
-@cfg(target_arch = "aarch64")
-const SYS_EPOLL_CTL: Int = 21
-@cfg(not(target_arch = "aarch64"))
-const SYS_EPOLL_CTL: Int = 233
-@cfg(target_arch = "aarch64")
-const SYS_READ: Int = 63
-@cfg(not(target_arch = "aarch64"))
-const SYS_READ: Int = 0
-@cfg(target_arch = "aarch64")
-const SYS_WRITE: Int = 64
-@cfg(not(target_arch = "aarch64"))
-const SYS_WRITE: Int = 1
+const MAX_LEGACY_TASKS: USize = 16384usize
 
-fn on_owner() io -> Bool {
+fn on_main_thread() io -> Bool {
   let tid = to_int(current_thread_id())
   tid > 0 && tid == pid()
 }
 
-struct Slot {
-  parked: String
-  stopped: AtomicInt
-  result: AtomicInt
-  events: AtomicInt
+// ============================================================================
+// 1. Multi-Core Runtime & RuntimeHandle
+// ============================================================================
+
+/// Cloneable handle to a running multi-core `Runtime`.
+pub struct RuntimeHandle {
+  shared: RuntimeShared
 }
 
-impl Slot {
-  fn new() -> Slot {
-    // Same managed, aligned storage convention as std.thread.AtomicInt.
-    let ptr = unsafe { heap_alloc(8usize) }
-    unsafe { store_u64(ptr, 0usize, 0u64) }
-    let cell = unsafe { str_from_parts(ptr, 8usize) }
-    Slot(parked: cell, stopped: AtomicInt.new(0), result: AtomicInt.new(0), events: AtomicInt.new(0))
-  }
+impl RuntimeHandle {
+  pub fn worker_count(ref self) -> USize { self.shared.worker_count() }
+  pub fn active_backend(ref self) -> IoBackend { self.shared.backend_enum() }
+  pub fn stats(ref self) io -> RuntimeStats { self.shared.stats() }
 
-  fn cancel(ref self) async -> Bool {
-    if !self.stopped.compare_exchange(0, 1) { return false }
-    let _ = unsafe { async_unpark(str_ptr(self.parked)) }
-    true
-  }
-}
-
-struct Group {
-  epfd: I32
-  slots: List[Slot]
-  remaining: AtomicInt
-}
-
-/// Handle passed to a group callback. Only the receiving task may wait on it.
-pub struct Fiber {
-  group: Group
-  index: USize
-  owner: USize
-}
-
-impl Fiber {
-  pub fn id(ref self) -> USize { self.index }
-  pub fn cancelled(ref self) -> Bool { self.group.slots[self.index].stopped.load() != 0 }
-
-  // A callback may copy its handle to a sibling. Never let that
-  // sibling park itself in the owner's slot and lose its wakeup.
-  fn current(ref self) async io -> Bool {
-    // A later task can reuse a completed task's address.
-    if !on_owner() || self.owner == 0usize || self.group.slots[self.index].stopped.load() == 2 {
-      return false
+  pub fn virtual_now_ms(ref self) io -> U64 {
+    if self.shared.deterministic && self.shared.workers.len() > 0usize {
+      self.shared.workers[0usize].now_ms()
+    } else {
+      0u64
     }
-    let task = unsafe { async_task() }
-    task == self.owner
   }
 
-  /// Request cooperative cancellation. Wakes a parked task once.
-  pub fn cancel(ref self, index: USize) async io -> Bool {
-    if !on_owner() || index >= self.group.slots.len() { return false }
-    self.group.slots[index].cancel()
+  pub fn schedule_trace_hash(ref self) io -> U64 {
+    self.shared.stats().schedule_trace_hash
   }
 
-  /// Give every runnable peer a turn. Returns false after cancellation.
-  pub fn yield_now(ref self) async io -> Bool {
-    if !self.current() || self.cancelled() { return false }
-    async_yield()
-    !self.cancelled()
+  pub fn spawn_int(ref self, f: fn(Fiber) drops(io) async io -> Int) io -> JoinHandle[Int] {
+    let widx = self.shared.pick_worker()
+    rt_spawn_task_on.[Int](ref self.shared, widx, fn(fib: Fiber) async io fails IoError -> Int { f(fib) })
   }
 
-  /// Borrow one descriptor until this wait returns. ADD, never MOD:
-  /// a competing wait on this descriptor fails instead of replacing it.
-  fn wait(ref self, fd: I32, interest: U32) async io fails IoError -> U32 {
-    if !self.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
-    let slot = self.group.slots[self.index]
-    if slot.stopped.load() != 0 { fail IoError(code: 125, message: "fiber cancelled") }
-    if !slot.events.compare_exchange(0, -1) { fail IoError(code: 16, message: "fiber already waiting") }
-    let event: [U64; 2] = [0u64; 2]
-    let ptr = unsafe { addr_of(event[0usize]) }
-    unsafe {
-      store_u32(ptr, 0usize, interest | EPOLLONESHOT)
-      store_u64(ptr, DATA_OFFSET, to_u64(self.index))
+  pub fn spawn_unit(ref self, f: fn(Fiber) drops(io) async io -> Unit) io -> JoinHandle[Unit] {
+    let widx = self.shared.pick_worker()
+    rt_spawn_task_on.[Unit](ref self.shared, widx, fn(fib: Fiber) async io fails IoError -> Unit { f(fib) })
+  }
+
+  pub fn spawn_fallible_int(ref self, f: fn(Fiber) drops(io) async io fails IoError -> Int) io -> JoinHandle[Int] {
+    let widx = self.shared.pick_worker()
+    rt_spawn_task_on.[Int](ref self.shared, widx, f)
+  }
+
+  pub fn spawn_on_int(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Int) io -> JoinHandle[Int] {
+    rt_spawn_task_on.[Int](ref self.shared, worker_idx, fn(fib: Fiber) async io fails IoError -> Int { f(fib) })
+  }
+
+  pub fn spawn_on_unit(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Unit) io -> JoinHandle[Unit] {
+    rt_spawn_task_on.[Unit](ref self.shared, worker_idx, fn(fib: Fiber) async io fails IoError -> Unit { f(fib) })
+  }
+
+  /// Zero-overhead fire-and-forget spawn (allocates no JoinHandle/JoinState).
+  pub fn spawn_detached(ref self, f: fn(Fiber) drops(io) async io -> Unit) io -> Unit {
+    let widx = self.shared.pick_worker()
+    rt_spawn_detached_on(ref self.shared, widx, f)
+  }
+
+  /// Zero-overhead fire-and-forget spawn pinned to `worker_idx`.
+  pub fn spawn_on_detached(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Unit) io -> Unit {
+    rt_spawn_detached_on(ref self.shared, worker_idx, f)
+  }
+
+  pub fn spawn_on_fallible_int(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io fails IoError -> Int) io -> JoinHandle[Int] {
+    rt_spawn_task_on.[Int](ref self.shared, worker_idx, f)
+  }
+
+  pub fn spawn_blocking_int(ref self, f: fn() drops(io) io -> Int) io -> JoinHandle[Int] {
+    rt_spawn_blocking_task.[Int](ref self.shared, f)
+  }
+
+  /// Cancel all running tasks on this runtime across all worker cores.
+  pub fn cancel_all(ref self) io -> Unit {
+    self.shared.root_cancel.cancel()
+    var i: USize = 0usize
+    while i < self.shared.workers.len() {
+      let _ = self.shared.workers[i].cancel_all_epoch.fetch_add(1)
+      self.shared.workers[i].force_wake()
+      i += 1usize
     }
-    let ep = self.group.epfd
-    let add = unsafe { syscall(SYS_EPOLL_CTL, ep, 1, fd, ptr) }
-    if add < 0 {
-      slot.events.store(0)
-      fail IoError(code: 0 - add, message: "fiber registration failed")
-    }
-    // No yielding operation occurs between ADD and parking. The driver
-    // consumes the whole event batch before resuming any waiter.
-    let resumed = unsafe { async_park(str_ptr(slot.parked)) }
-    let removed = unsafe { syscall(SYS_EPOLL_CTL, ep, 2, fd, ptr) }
-    let flags = slot.events.load()
-    slot.events.store(0)
-    if slot.stopped.load() != 0 { fail IoError(code: 125, message: "fiber cancelled") }
-    if removed < 0 { fail IoError(code: 0 - removed, message: "fiber deregistration failed") }
-    if !resumed || flags <= 0 { fail IoError(code: 5, message: "fiber wait lost its driver") }
-    to_u32(flags)
-  }
-
-  pub fn readable(ref self, fd: I32) async io fails IoError -> U32 {
-    self.wait(fd, EPOLLIN)?
-  }
-
-  pub fn writable(ref self, fd: I32) async io fails IoError -> U32 {
-    self.wait(fd, EPOLLOUT)?
-  }
-
-  pub fn sleep_ms(ref self, duration: U64) async io fails IoError -> Unit {
-    if !self.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
-    if self.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
-    if duration == 0u64 {
-      if !self.yield_now() { fail IoError(code: 125, message: "fiber cancelled") }
-      return
-    }
-    let timer = TimerFd.new()?
-    timer.set_ms(duration, 0u64)?
-    let _ = self.readable(timer.as_raw_fd())?
   }
 }
 
-fn run_one(group: Group, index: USize, body: fn(Fiber) drops(io) async io -> Int) async io {
-  let slot = group.slots[index]
-  let remaining = group.remaining
-  let owner = unsafe { async_task() }
-  let value = body(Fiber(group: group, index: index, owner: owner))
-  slot.result.store(value)
-  slot.stopped.store(2)
-  let _ = remaining.fetch_add(-1)
+/// Spawn any generic task onto the runtime via `RuntimeHandle`.
+pub fn spawn_task[T](ref handle: RuntimeHandle, f: fn(Fiber) drops(io) async io -> T) io -> JoinHandle[T] {
+  let widx = handle.shared.pick_worker()
+  rt_spawn_task_on.[T](ref handle.shared, widx, fn(fib: Fiber) async io fails IoError -> T { f(fib) })
 }
 
-fn drive(ref ep: Epoll, ref group: Group, deadline: U64) async io fails IoError {
-  while group.remaining.load() != 0 {
-    var timeout = -1i32
-    if deadline != 0u64 {
-      let now = monotonic_ms()
-      if now >= deadline { fail IoError(code: 110, message: "fiber group timed out") }
-      if deadline - now <= 2147483647u64 { timeout = to_i32(deadline - now) }
-      else { timeout = 2147483647i32 }
+/// Spawn any generic fallible task onto the runtime via `RuntimeHandle`.
+pub fn spawn_fallible[T](ref handle: RuntimeHandle, f: fn(Fiber) drops(io) async io fails IoError -> T) io -> JoinHandle[T] {
+  let widx = handle.shared.pick_worker()
+  rt_spawn_task_on.[T](ref handle.shared, widx, f)
+}
+
+/// Spawn any generic task pinned to `worker_idx` via `RuntimeHandle`.
+pub fn spawn_on[T](ref handle: RuntimeHandle, worker_idx: USize, f: fn(Fiber) drops(io) async io -> T) io -> JoinHandle[T] {
+  rt_spawn_task_on.[T](ref handle.shared, worker_idx, fn(fib: Fiber) async io fails IoError -> T { f(fib) })
+}
+
+/// Spawn any generic fallible task pinned to `worker_idx` via `RuntimeHandle`.
+pub fn spawn_on_fallible[T](ref handle: RuntimeHandle, worker_idx: USize, f: fn(Fiber) drops(io) async io fails IoError -> T) io -> JoinHandle[T] {
+  rt_spawn_task_on.[T](ref handle.shared, worker_idx, f)
+}
+
+/// Offload generic blocking work to the runtime's integrated TaskPool.
+pub fn spawn_blocking[T](ref handle: RuntimeHandle, f: fn() drops(io) io -> T) io -> JoinHandle[T] {
+  rt_spawn_blocking_task.[T](ref handle.shared, f)
+}
+
+/// Thread-per-core multi-core async fiber runtime.
+/// Each worker OS thread runs its own lock-free fiber scheduler, 64-stack freelist,
+/// 4-level zero-FD hierarchical timing wheel, and `io_uring` (with automatic `epoll`
+/// fallback when `io_uring` is unavailable or blocked by seccomp).
+/// Dropping `Runtime` cancels all in-flight tasks and joins every worker thread cleanly.
+pub resource struct Runtime {
+  shared: RuntimeShared
+  threads: List[Thread]
+  stopped: Bool
+}
+
+impl Drop for Runtime {
+  fn drop(inout self) io -> Unit {
+    (inout self).shutdown()
+  }
+}
+
+impl Runtime {
+  /// Start a multi-core runtime with one worker per online CPU and automatic
+  /// `io_uring` (falling back seamlessly to `epoll`).
+  pub fn new() io fails IoError -> Runtime {
+    Runtime.with_config(RuntimeConfig.default())?
+  }
+
+  /// Start a multi-core runtime with `workers` worker OS threads (`0` = `cpu_count()`).
+  pub fn with_workers(workers: USize) io fails IoError -> Runtime {
+    Runtime.with_config(RuntimeConfig.with_workers(workers))?
+  }
+
+  /// Start a single-threaded deterministic runtime with virtual clock and seeded
+  /// PRNG for reproducible schedule replay and instant virtual sleeps.
+  pub fn new_deterministic(seed: U64) io fails IoError -> Runtime {
+    Runtime.with_config(RuntimeConfig.deterministic_with_seed(seed))?
+  }
+
+  /// Start a runtime with explicit `RuntimeConfig`.
+  pub fn with_config(cfg: RuntimeConfig) io fails IoError -> Runtime {
+    let nw = if cfg.deterministic { 1usize } else { resolve_worker_count(cfg.workers) }
+    var workers: List[WorkerShared] = List.with_capacity(nw)
+    var i: USize = 0usize
+    while i < nw {
+      let w = WorkerShared.new(
+        i,
+        cfg.deterministic,
+        cfg.seed,
+        cfg.max_idle_fibers,
+        cfg.ring_entries,
+        cfg.backend
+      )
+      (inout workers).push(w)
+      i += 1usize
     }
-    // When nothing is runnable, one epoll_wait sleeps for the group.
-    // Otherwise sample readiness on every turn, even under CPU load.
-    let runnable = unsafe { async_ready() }
-    if runnable { timeout = 0i32 }
-    let events = ep.wait(256usize, timeout)?
-    for event in events {
-      let i = to_usize(event.data)
-      if i >= group.slots.len() { fail IoError(code: 5, message: "invalid fiber event") }
-      let slot = group.slots[i]
-      if slot.events.compare_exchange(-1, to_int(event.events)) {
-        let _ = unsafe { async_unpark(str_ptr(slot.parked)) }
+
+    let shared = RuntimeShared.new(workers, cfg.blocking_threads, cfg.deterministic)
+    i = 0usize
+    while i < nw {
+      shared.workers[i].rt_link.lock()
+      shared.workers[i].rt_link.set(Option.some(shared))
+      shared.workers[i].rt_link.unlock()
+      i += 1usize
+    }
+
+    var threads: List[Thread] = List.with_capacity(nw)
+    i = 0usize
+    while i < nw {
+      let th = start_worker_thread(shared.workers[i])
+      (inout threads).push(th)
+      i += 1usize
+    }
+
+    // Wait for every worker to complete backend initialization.
+    var init_fail_code: Int = 0
+    i = 0usize
+    while i < nw {
+      let w = shared.workers[i]
+      while w.ready_flag.load() == 0 {
+        w.ready_flag.futex_wait(0)
+      }
+      if w.ready_flag.load() < 0 && init_fail_code == 0 {
+        init_fail_code = w.init_err.load()
+        if init_fail_code == 0 { init_fail_code = 5 }
+      }
+      i += 1usize
+    }
+
+    if init_fail_code != 0 {
+      var rt_cleanup = Runtime(shared: shared, threads: threads, stopped: false)
+      (inout rt_cleanup).shutdown()
+      fail IoError(code: init_fail_code, message: "runtime worker initialization failed")
+    }
+
+    let using_uring = if nw > 0usize && shared.workers[0usize].use_uring.load() != 0 { 1 } else { 0 }
+    shared.active_backend.store(using_uring)
+
+    Runtime(shared: shared, threads: threads, stopped: false)
+  }
+
+  pub fn handle(ref self) -> RuntimeHandle {
+    RuntimeHandle(shared: self.shared)
+  }
+
+  pub fn worker_count(ref self) -> USize { self.shared.worker_count() }
+  pub fn active_backend(ref self) -> IoBackend { self.shared.backend_enum() }
+  pub fn stats(ref self) io -> RuntimeStats { self.shared.stats() }
+
+  pub fn virtual_now_ms(ref self) -> U64 {
+    if self.shared.deterministic && self.shared.workers.len() > 0usize {
+      to_u64_safe(self.shared.workers[0usize].sim_now_ms.load())
+    } else {
+      0u64
+    }
+  }
+
+  pub fn schedule_trace_hash(ref self) io -> U64 {
+    self.shared.stats().schedule_trace_hash
+  }
+
+  pub fn spawn_int(ref self, f: fn(Fiber) drops(io) async io -> Int) io -> JoinHandle[Int] {
+    self.handle().spawn_int(f)
+  }
+
+  pub fn spawn_unit(ref self, f: fn(Fiber) drops(io) async io -> Unit) io -> JoinHandle[Unit] {
+    self.handle().spawn_unit(f)
+  }
+
+  pub fn spawn_fallible_int(ref self, f: fn(Fiber) drops(io) async io fails IoError -> Int) io -> JoinHandle[Int] {
+    self.handle().spawn_fallible_int(f)
+  }
+
+  pub fn spawn_on_int(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Int) io -> JoinHandle[Int] {
+    self.handle().spawn_on_int(worker_idx, f)
+  }
+
+  pub fn spawn_on_unit(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Unit) io -> JoinHandle[Unit] {
+    self.handle().spawn_on_unit(worker_idx, f)
+  }
+
+  pub fn spawn_detached(ref self, f: fn(Fiber) drops(io) async io -> Unit) io -> Unit {
+    self.handle().spawn_detached(f)
+  }
+
+  pub fn spawn_on_detached(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Unit) io -> Unit {
+    self.handle().spawn_on_detached(worker_idx, f)
+  }
+
+  pub fn spawn_on_fallible_int(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io fails IoError -> Int) io -> JoinHandle[Int] {
+    self.handle().spawn_on_fallible_int(worker_idx, f)
+  }
+
+  pub fn spawn_blocking_int(ref self, f: fn() drops(io) io -> Int) io -> JoinHandle[Int] {
+    self.handle().spawn_blocking_int(f)
+  }
+
+  /// Run an `Int`-returning async entry task on worker 0 and block until it finishes.
+  /// Works directly from plain `fn main() io` without requiring `async` on `main`.
+  pub fn block_on(ref self, f: fn(Fiber) drops(io) async io -> Int) io fails IoError -> Int {
+    let jh = rt_spawn_task_on.[Int](ref self.shared, 0usize, fn(fib: Fiber) async io fails IoError -> Int { f(fib) })
+    jh.join_blocking()?
+  }
+
+  /// Fallible `Int`-returning `block_on` that propagates `IoError` from the entry task.
+  pub fn block_on_fallible(ref self, f: fn(Fiber) drops(io) async io fails IoError -> Int) io fails IoError -> Int {
+    let jh = rt_spawn_task_on.[Int](ref self.shared, 0usize, f)
+    jh.join_blocking()?
+  }
+
+  /// Cancel all in-flight tasks, wake and join every worker OS thread, shut down
+  /// the blocking pool, and break internal reference links (0 leaks/VMAs/FDs).
+  pub fn shutdown(inout self) io -> Unit {
+    if self.stopped { return }
+    self.stopped = true
+    self.shared.shutdown_flag.store(1)
+    self.shared.root_cancel.cancel()
+    var i: USize = 0usize
+    while i < self.shared.workers.len() {
+      self.shared.workers[i].shutdown_flag.store(1)
+      self.shared.workers[i].force_wake()
+      i += 1usize
+    }
+    i = 0usize
+    while i < self.threads.len() {
+      let _ = self.threads[i].join()
+      i += 1usize
+    }
+    // Break WorkerShared -> RuntimeShared ARC cycle after all worker threads have exited.
+    let no_rt: Option[RuntimeShared] = Option.none
+    i = 0usize
+    while i < self.shared.workers.len() {
+      self.shared.workers[i].rt_link.lock()
+      self.shared.workers[i].rt_link.set(no_rt)
+      self.shared.workers[i].rt_link.unlock()
+      i += 1usize
+    }
+    self.shared.shutdown_blocking_pool()
+  }
+}
+
+fn to_u64_safe(v: Int) -> U64 {
+  if v <= 0 { 0u64 } else { std.rt.to_u64(v) }
+}
+
+/// Run any generic async entry task on `rt` and block the calling thread until completion.
+pub fn block_on_value[T](ref rt: Runtime, f: fn(Fiber) drops(io) async io -> T) io fails IoError -> T {
+  let jh = rt_spawn_task_on.[T](ref rt.shared, 0usize, fn(fib: Fiber) async io fails IoError -> T { f(fib) })
+  jh.join_blocking()?
+}
+
+/// Run any generic fallible async entry task on `rt` and block until completion.
+pub fn block_on_value_fallible[T](ref rt: Runtime, f: fn(Fiber) drops(io) async io fails IoError -> T) io fails IoError -> T {
+  let jh = rt_spawn_task_on.[T](ref rt.shared, 0usize, f)
+  jh.join_blocking()?
+}
+
+// ============================================================================
+// 2. Multi-Core SO_REUSEPORT FiberListener & Async FiberStream
+// ============================================================================
+
+/// Nonblocking TCP listener supporting Linux `SO_REUSEPORT` multi-core scaling.
+/// Bind one `FiberListener` per worker core on the same concrete port (resolving
+/// ephemeral port `0` on worker 0 first, then passing `l0.local_port()` to workers `1..N-1`).
+pub resource struct FiberListener {
+  listener: TcpListener
+}
+
+impl Drop for FiberListener {
+  fn drop(inout self) io -> Unit {
+    self.listener.close()
+  }
+}
+
+impl FiberListener {
+  /// Bind a nonblocking IPv4 `SO_REUSEPORT` listener with backlog 4096.
+  pub fn bind_ipv4(a: U8, b: U8, c: U8, d: U8, port: U32) io fails IoError -> FiberListener {
+    let l = TcpListener.bind_ipv4_reuseport(a, b, c, d, port, 4096i32)?
+    FiberListener(listener: l)
+  }
+
+  /// Bind a nonblocking IPv4 `SO_REUSEPORT` listener with custom listen backlog.
+  pub fn bind_ipv4_with_backlog(a: U8, b: U8, c: U8, d: U8, port: U32, backlog: I32) io fails IoError -> FiberListener {
+    let l = TcpListener.bind_ipv4_reuseport(a, b, c, d, port, backlog)?
+    FiberListener(listener: l)
+  }
+
+  pub fn local_port(ref self) -> U32 { self.listener.local_port() }
+  pub fn as_raw_fd(ref self) -> I32 { self.listener.fd }
+
+  pub fn close(inout self) io -> Unit {
+    self.listener.close()
+  }
+
+  /// Asynchronously accept the next client connection as a nonblocking `FiberStream`.
+  pub fn accept(ref self, ref fiber: Fiber) async io fails IoError -> FiberStream {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      fiber.check_cancelled_or_expired()?
+      match self.listener.accept_nonblocking()? {
+        .some(s) {
+          return FiberStream(stream: s)
+        }
+        .none {
+          let _ = fiber.readable(self.listener.fd)?
+        }
       }
     }
-    async_yield()
   }
 }
 
-/// Run a fixed group and collect results in spawn order. A nonzero
-/// deadline is an absolute monotonic time in milliseconds. On driver
-/// failure, wake all waiters and join the group before reporting it.
-pub fn run_until(count: USize, deadline: U64, body: fn(Fiber) drops(io) async io -> Int) async io fails IoError -> List[Int] {
-  if !on_owner() { fail IoError(code: 1, message: "run fibers on the Linux main thread") }
-  if count > MAX_TASKS { fail IoError(code: 22, message: "too many fibers") }
-  if count == 0usize { return List.empty() }
-  let ep = Epoll.new()?
-  var slots: List[Slot] = List.with_capacity(count)
-  for _ in 0usize..count { slots.push(Slot.new()) }
-  let group = Group(epfd: ep.as_raw_fd(), slots: slots, remaining: AtomicInt.new(to_int(count)))
-  var failure: Option[IoError] = Option.none
-  scope {
-    for i in 0usize..count {
-      spawn run_one(group, i, body)
-    }
-    match drive(ref ep, ref group, deadline) {
-      .ok(_) {}
-      .err(e) {
-        for slot in group.slots { let _ = slot.cancel() }
-        failure = Option.some(e)
-      }
-    }
-  }
-  match failure {
-    .some(e) { fail e }
-    .none {}
-  }
-  var results: List[Int] = List.with_capacity(count)
-  for slot in group.slots { results.push(slot.result.load()) }
-  results
-}
-
-/// Run a group without a deadline. Returns results in spawn order.
-pub fn run(count: USize, body: fn(Fiber) drops(io) async io -> Int) async io fails IoError -> List[Int] {
-  run_until(count, 0u64, body)?
-}
-
-/// Take exclusive ownership before suspending. No other copy of the
-/// original stream can close or transfer the fd between retries.
+/// Exclusively owned nonblocking TCP stream for fiber-driven async I/O.
 pub resource struct FiberStream {
   stream: TcpStream
 }
 
 impl Drop for FiberStream {
-  fn drop(inout self) io { self.stream.close() }
+  fn drop(inout self) io -> Unit {
+    self.stream.close()
+  }
 }
 
 impl FiberStream {
+  /// Adopt an existing `TcpStream`, taking exclusive ownership of its descriptor
+  /// and placing it in nonblocking mode.
   pub fn adopt(stream: TcpStream) io fails IoError -> FiberStream {
     let fd = stream.take_fd()?
     let owned = FiberStream(stream: TcpStream.from_raw_fd(fd))
@@ -243,11 +440,47 @@ impl FiberStream {
     owned
   }
 
+  /// Nonblocking async TCP connect to IPv4 `(a, b, c, d):port` driven by the fiber reactor.
+  pub fn connect_ipv4(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32) async io fails IoError -> FiberStream {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    fiber.check_cancelled_or_expired()?
+    let (fd, ready_now) = raw_tcp_connect_start(a, b, c, d, port)?
+    if !ready_now {
+      match fiber.writable(fd) {
+        .ok(_) {}
+        .err(e) {
+          raw_close(fd)
+          fail e
+        }
+      }
+      let soerr = raw_tcp_so_error(fd)
+      if soerr != 0 {
+        raw_close(fd)
+        fail IoError(code: soerr, message: "tcp connect failed")
+      }
+    }
+    FiberStream(stream: TcpStream.from_raw_fd(fd))
+  }
+
+  pub fn as_raw_fd(ref self) -> I32 { self.stream.fd }
+
+  pub fn set_nodelay(ref self, enabled: Bool) io fails IoError -> Unit {
+    raw_set_nodelay(self.stream.fd, enabled)?
+  }
+
+  pub fn shutdown(ref self, how: I32) io fails IoError -> Unit {
+    self.stream.shutdown(how)?
+  }
+
+  pub fn close(inout self) io -> Unit {
+    self.stream.close()
+  }
+
   /// Read one chunk. A positive request returns zero only at EOF.
   pub fn read(ref self, ref fiber: Fiber, inout data: Bytes, off: USize, len: USize) async io fails IoError -> USize {
     if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
     loop {
-      if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+      fiber.check_cancelled_or_expired()?
       match self.stream.read_bytes(inout data, off, len) {
         .ok(n) { return n }
         .err(e) {
@@ -258,12 +491,23 @@ impl FiberStream {
     }
   }
 
-  /// Write one chunk. A short count lets the caller track progress
-  /// precisely when cancellation interrupts a larger transfer.
+  /// Read until `len` bytes have been filled or EOF is reached.
+  pub fn read_exact(ref self, ref fiber: Fiber, inout data: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    var done: USize = 0usize
+    while done < len {
+      let n = self.read(ref fiber, inout data, off + done, len - done)?
+      if n == 0usize { break }
+      done += n
+    }
+    done
+  }
+
+  /// Write one chunk. A short count lets the caller track progress when
+  /// cancellation interrupts a larger transfer.
   pub fn write(ref self, ref fiber: Fiber, ref data: Bytes, off: USize, len: USize) async io fails IoError -> USize {
     if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
     loop {
-      if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+      fiber.check_cancelled_or_expired()?
       match self.stream.write_bytes(ref data, off, len) {
         .ok(n) { return n }
         .err(e) {
@@ -273,6 +517,103 @@ impl FiberStream {
       }
     }
   }
+
+  /// Write the full range `[off .. off + len)`.
+  pub fn write_all(ref self, ref fiber: Fiber, ref data: Bytes, off: USize, len: USize) async io fails IoError -> Unit {
+    var sent: USize = 0usize
+    while sent < len {
+      let n = self.write(ref fiber, ref data, off + sent, len - sent)?
+      if n == 0usize { fail IoError(code: 32, message: "socket closed during write_all") }
+      sent += n
+    }
+  }
+}
+
+// ============================================================================
+// 3. Backwards-Compatible Single-Threaded `run`, `run_until`, `Mailbox`, `blocking`
+// ============================================================================
+
+fn run_one_legacy(
+  w: WorkerShared,
+  cell: SlotCell,
+  index: USize,
+  remaining: AtomicInt,
+  body: fn(Fiber) drops(io) async io -> Int
+) async io -> Unit {
+  let owner = fiber_task_id()
+  let no_tok: Option[CancelToken] = Option.none
+  let fib = Fiber.new(w, cell, index, index, owner, no_tok, 0u64)
+  let value = body(fib)
+  cell.store_atomic(OFF_RESULT, value)
+  cell.store_atomic(OFF_STOPPED, 2)
+  let _ = remaining.fetch_add(-1)
+}
+
+/// Run a fixed group on the main thread and collect results in spawn order.
+/// A nonzero deadline is an absolute monotonic time in milliseconds.
+/// Uses the zero-FD hierarchical timing wheel for `Fiber.sleep_ms`.
+pub fn run_until(
+  count: USize,
+  deadline: U64,
+  body: fn(Fiber) drops(io) async io -> Int
+) async io fails IoError -> List[Int] {
+  if !on_main_thread() { fail IoError(code: 1, message: "run fibers on the Linux main thread") }
+  if count > MAX_LEGACY_TASKS { fail IoError(code: 22, message: "too many fibers") }
+  if count == 0usize { return List.empty() }
+  let ep = Epoll.new()?
+  let tid = to_int(current_thread_id())
+  var w = WorkerShared.new_legacy(ep.as_raw_fd(), List.empty(), tid)
+  var slots: List[SlotCell] = List.with_capacity(count)
+  var i: USize = 0usize
+  while i < count {
+    let (_, cell) = w.alloc_slot()
+    (inout slots).push(cell)
+    i += 1usize
+  }
+  w.legacy_slots = slots
+  let remaining = AtomicInt.new(to_int(count))
+  var failure: Option[IoError] = Option.none
+  scope {
+    i = 0usize
+    while i < count {
+      spawn run_one_legacy(w, slots[i], i, remaining, body)
+      i += 1usize
+    }
+    match drive_legacy(ref ep, ref w, ref remaining, deadline) {
+      .ok(_) {}
+      .err(e) {
+        var ci: USize = 0usize
+        while ci < slots.len() {
+          let sc = slots[ci]
+          if sc.cas_atomic(OFF_STOPPED, 0, 1) {
+            let ws = sc.load_atomic(OFF_WAIT_STATE)
+            if (ws & 15) == WS_ARMED {
+              let _ = sc.cas_atomic(OFF_WAIT_STATE, ws, (ws & (0 - 16)) | WAKE_CANCEL)
+            }
+            let _ = sc.unpark()
+          }
+          ci += 1usize
+        }
+        failure = Option.some(e)
+      }
+    }
+  }
+  match failure {
+    .some(e) { fail e }
+    .none {}
+  }
+  var results: List[Int] = List.with_capacity(count)
+  i = 0usize
+  while i < count {
+    (inout results).push(slots[i].load_atomic(OFF_RESULT))
+    i += 1usize
+  }
+  results
+}
+
+/// Run a fixed group without a deadline. Returns results in spawn order.
+pub fn run(count: USize, body: fn(Fiber) drops(io) async io -> Int) async io fails IoError -> List[Int] {
+  run_until(count, 0u64, body)?
 }
 
 /// A bounded queue with one asynchronous receiver. Producers can also
@@ -297,22 +638,15 @@ impl[T] Mailbox[T] {
 
   pub fn try_send(ref self, value: T) io -> Bool {
     if !self.queue.try_send(value) { return false }
-    let unit = 1u64
-    loop {
-      let n = unsafe { syscall(SYS_WRITE, self.fd, addr_of(unit), 8usize) }
-      if n == 8 || n == -11 { return true }
-      if n != -4 { panic("mailbox notification failed") }
-    }
+    let n = raw_write_u64(self.fd, 1u64)
+    if n == 8 || n == -11 { return true }
+    panic("mailbox notification failed")
   }
 
   fn receive_one(ref self, ref fiber: Fiber) async io fails IoError -> T {
     loop {
       if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
-      // Drain the event counter *before* probing the queue. A concurrent
-      // publication either appears in the queue or leaves the fd ready.
-      let count = 0u64
-      let n = unsafe { syscall(SYS_READ, self.fd, addr_of(count), 8usize) }
-      if n == -4 { continue }
+      let (n, _) = raw_read_u64(self.fd)
       if n != 8 && n != -11 { fail IoError(code: 5, message: "mailbox read failed") }
       match self.queue.try_recv() {
         .some(item) { return item }
@@ -338,7 +672,11 @@ impl[T] Mailbox[T] {
 
 /// Queue a blocking operation without making the driver wait for queue
 /// capacity. Cancelling the caller leaves accepted work with the pool.
-pub fn blocking(ref fiber: Fiber, ref pool: TaskPool, job: fn() drops(io) io -> Int) async io fails IoError -> Int {
+pub fn blocking(
+  ref fiber: Fiber,
+  ref pool: TaskPool,
+  job: fn() drops(io) io -> Int
+) async io fails IoError -> Int {
   if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
   if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
   let result = Mailbox.new.[Int](1usize)?

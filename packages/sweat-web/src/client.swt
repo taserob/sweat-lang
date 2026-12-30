@@ -1,0 +1,716 @@
+module sweat_web.client
+
+@forbid(unsafe)
+
+use std.rt (to_u32, to_usize)
+use sweat_web.swop (
+  SwopError, is_safe_same_origin_url, is_safe_swop_target, read_uleb128, write_uleb128
+)
+
+/// Client command binary wire magic byte 0 (`'S'`).
+pub const CMD_MAGIC_0: U8 = 0x53u8
+/// Client command binary wire magic byte 1 (`'W'`).
+pub const CMD_MAGIC_1: U8 = 0x57u8
+/// Client command binary wire magic byte 2 (`'C'`).
+pub const CMD_MAGIC_2: U8 = 0x43u8
+/// Client command binary wire protocol version (`1`).
+pub const CMD_VERSION: U8 = 0x01u8
+
+/// Command opcode: lazy HTTP `fetch` request.
+pub const CMD_OP_FETCH: U8 = 1u8
+/// Command opcode: open same-origin `EventSource` SSE stream.
+pub const CMD_OP_SSE_CONNECT: U8 = 2u8
+/// Command opcode: close an active SSE stream.
+pub const CMD_OP_SSE_CLOSE: U8 = 3u8
+/// Command opcode: history/hash client navigation.
+pub const CMD_OP_NAVIGATE: U8 = 4u8
+/// Command opcode: schedule one-shot or repeating timer.
+pub const CMD_OP_TIMER: U8 = 5u8
+/// Command opcode: cancel a scheduled timer.
+pub const CMD_OP_CANCEL_TIMER: U8 = 6u8
+/// Command opcode: request one `requestAnimationFrame` callback.
+pub const CMD_OP_REQUEST_FRAME: U8 = 7u8
+/// Command opcode: move keyboard focus to a target element.
+pub const CMD_OP_FOCUS: U8 = 8u8
+
+/// Maximum decoded command packet bytes (256 KiB).
+pub const MAX_CMD_BYTES: USize = 262144usize
+/// Maximum commands in one packet.
+pub const MAX_CMD_OPS: USize = 1024usize
+
+/// Browser routing transport mode (`history.pushState` vs `#/hash` routing).
+pub enum RouteMode {
+  history
+  hash
+}
+
+/// Typed route segment specification compiled by `ClientRouter`.
+enum SegmentKind {
+  lit(text: String)
+  str_param(name: String)
+  int_param(name: String)
+  slug_param(name: String)
+  wildcard(name: String)
+}
+
+/// Compiled declarative client route definition.
+pub struct ClientRoute {
+  pub name: String
+  pub pattern: String
+  segments: List[SegmentKind]
+}
+
+/// Matched route with typed string & integer parameters, query parameters, and hash fragment.
+pub struct ClientRouteMatch {
+  pub name: String
+  pub path: String
+  pub params: Map[String, String]
+  pub int_params: Map[String, Int]
+  pub query: Map[String, String]
+  pub hash: String
+}
+
+impl ClientRouteMatch {
+  pub fn param(ref self, key: String) -> Option[String] {
+    self.params.get(key)
+  }
+
+  pub fn param_int(ref self, key: String) -> Option[Int] {
+    self.int_params.get(key)
+  }
+
+  pub fn query_param(ref self, key: String) -> Option[String] {
+    self.query.get(key)
+  }
+
+  pub fn query_int(ref self, key: String, fallback: Int) -> Int {
+    match self.query.get(key) {
+      .some(v) { v.parse_int().unwrap_or(fallback) }
+      .none { fallback }
+    }
+  }
+}
+
+fn is_valid_slug(s: String) -> Bool {
+  if s.is_empty() || s.len() > 128usize { return false }
+  for i in 0usize..s.len() {
+    let b = s.byte_at(i)
+    let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+    if !ok { return false }
+  }
+  true
+}
+
+fn split_non_empty_path(path: String) -> List[String] {
+  var out: List[String] = List.empty()
+  for seg in path.split("/") {
+    if !seg.is_empty() { (inout out).push(seg) }
+  }
+  out
+}
+
+fn compile_route(name: String, pattern: String) -> ClientRoute {
+  var segs: List[SegmentKind] = List.empty()
+  for raw in split_non_empty_path(pattern) {
+    if raw.starts_with("*") && raw.len() > 1usize {
+      (inout segs).push(SegmentKind.wildcard(name: raw.slice(1usize, raw.len())))
+    } else if raw.starts_with(":") && raw.len() > 1usize {
+      let body = raw.slice(1usize, raw.len())
+      if body.ends_with("<int>") && body.len() > 5usize {
+        (inout segs).push(SegmentKind.int_param(name: body.slice(0usize, body.len() - 5usize)))
+      } else if body.ends_with("<slug>") && body.len() > 6usize {
+        (inout segs).push(SegmentKind.slug_param(name: body.slice(0usize, body.len() - 6usize)))
+      } else {
+        (inout segs).push(SegmentKind.str_param(name: body))
+      }
+    } else {
+      (inout segs).push(SegmentKind.lit(text: raw))
+    }
+  }
+  ClientRoute(name: name, pattern: pattern, segments: segs)
+}
+
+fn parse_query_str(qs: String) -> Map[String, String] {
+  var out: Map[String, String] = Map.empty()
+  if qs.is_empty() { return out }
+  for pair in qs.split("&") {
+    if pair.is_empty() { continue }
+    match pair.split_once("=") {
+      .some(kv) {
+        if !kv.0.is_empty() { (inout out).set(kv.0, kv.1) }
+      }
+      .none {
+        (inout out).set(pair, "")
+      }
+    }
+  }
+  out
+}
+
+/// Splits a raw browser URL (`path?query#hash`, or `#/path?query` in hash mode) into `(clean_path, query, hash)`.
+pub fn parse_client_location(raw: String, mode: RouteMode) -> (String, Map[String, String], String) {
+  var work = raw.trim()
+  match mode {
+    .hash {
+      match work.index_of("#") {
+        .some(hidx) { work = work.slice(hidx + 1usize, work.len()) }
+        .none {}
+      }
+      if !work.starts_with("/") { work = "/" + work }
+      var q_str = ""
+      match work.split_once("?") {
+        .some(pair) {
+          work = pair.0
+          q_str = pair.1
+        }
+        .none {}
+      }
+      return (work, parse_query_str(q_str), "")
+    }
+    .history {}
+  }
+  var hash_frag = ""
+  match work.split_once("#") {
+    .some(pair) {
+      work = pair.0
+      hash_frag = pair.1
+    }
+    .none {}
+  }
+  var q_str = ""
+  match work.split_once("?") {
+    .some(pair) {
+      work = pair.0
+      q_str = pair.1
+    }
+    .none {}
+  }
+  if work.is_empty() { work = "/" }
+  if !work.starts_with("/") { work = "/" + work }
+  (work, parse_query_str(q_str), hash_frag)
+}
+
+/// Declarative client-side router supporting history/hash modes and typed `:id<int>`,
+/// `:slug<slug>`, `:name`, and `*rest` parameters.
+pub struct ClientRouter {
+  pub mode: RouteMode
+  pub routes: List[ClientRoute]
+  pub current_url: String
+  pub back_stack: List[String]
+  pub forward_stack: List[String]
+}
+
+impl ClientRouter {
+  pub fn new(mode: RouteMode) -> ClientRouter {
+    ClientRouter(
+      mode: mode,
+      routes: List.empty(),
+      current_url: "/",
+      back_stack: List.empty(),
+      forward_stack: List.empty()
+    )
+  }
+
+  /// Registers a named route pattern (e.g. `"/posts/:id<int>"`, `"/docs/:slug<slug>"`, `"/files/*path"`).
+  pub fn route(inout self, name: String, pattern: String) -> Unit {
+    (inout self.routes).push(compile_route(name, pattern))
+  }
+
+  /// Matches `raw_url` against registered routes in declaration order, extracting typed params.
+  /// Rejects traversal (`.`, `..`, `%2e`, `%2f`, `%5c`, `\`, control chars) so wildcards stay safe.
+  pub fn resolve(ref self, raw_url: String) -> Option[ClientRouteMatch] {
+    let (clean_path, query, hash_frag) = parse_client_location(raw_url, self.mode)
+    if !is_safe_same_origin_url(clean_path) { return Option.none }
+    let path_segs = split_non_empty_path(clean_path)
+
+    for rt in self.routes {
+      var params: Map[String, String] = Map.empty()
+      var int_params: Map[String, Int] = Map.empty()
+      let rlen = rt.segments.len()
+      let plen = path_segs.len()
+      var matched = true
+      var pi: USize = 0usize
+      var ri: USize = 0usize
+
+      while ri < rlen {
+        let seg = rt.segments[ri]
+        match seg {
+          .wildcard(name: wname) {
+            var rest = ""
+            var k = pi
+            while k < plen {
+              if k > pi { rest = rest + "/" }
+              rest = rest + path_segs[k]
+              k += 1usize
+            }
+            (inout params).set(wname, rest)
+            pi = plen
+            ri = rlen
+          }
+          .lit(text: lit_s) {
+            if pi >= plen || path_segs[pi] != lit_s { matched = false; break }
+            pi += 1usize
+            ri += 1usize
+          }
+          .str_param(name: pname) {
+            if pi >= plen || path_segs[pi].is_empty() { matched = false; break }
+            (inout params).set(pname, path_segs[pi])
+            pi += 1usize
+            ri += 1usize
+          }
+          .int_param(name: pname) {
+            if pi >= plen { matched = false; break }
+            match path_segs[pi].parse_int() {
+              .some(iv) {
+                (inout params).set(pname, path_segs[pi])
+                (inout int_params).set(pname, iv)
+              }
+              .none { matched = false; break }
+            }
+            pi += 1usize
+            ri += 1usize
+          }
+          .slug_param(name: pname) {
+            if pi >= plen || !is_valid_slug(path_segs[pi]) { matched = false; break }
+            (inout params).set(pname, path_segs[pi])
+            pi += 1usize
+            ri += 1usize
+          }
+        }
+      }
+      if matched && pi == plen {
+        return Option.some(ClientRouteMatch(
+          name: rt.name,
+          path: clean_path,
+          params: params,
+          int_params: int_params,
+          query: query,
+          hash: hash_frag
+        ))
+      }
+    }
+    Option.none
+  }
+
+  /// Navigates to a validated same-origin relative URL, pushing history and returning a `Cmd.navigate`.
+  pub fn push(inout self, url: String) -> Option[Cmd] {
+    if !is_safe_same_origin_url(url) { return Option.none }
+    if url != self.current_url {
+      (inout self.back_stack).push(self.current_url)
+      (inout self.forward_stack).truncate(0usize)
+      self.current_url = url
+    }
+    Option.some(Cmd.navigate(url: url, replace: false))
+  }
+
+  /// Replaces the current history entry with a validated same-origin relative URL.
+  pub fn replace(inout self, url: String) -> Option[Cmd] {
+    if !is_safe_same_origin_url(url) { return Option.none }
+    self.current_url = url
+    Option.some(Cmd.navigate(url: url, replace: true))
+  }
+
+  /// Pops one entry from the back stack, returning the restored URL if available.
+  pub fn back(inout self) -> Option[String] {
+    if self.back_stack.is_empty() { return Option.none }
+    let last_idx = self.back_stack.len() - 1usize
+    let prev = self.back_stack[last_idx]
+    (inout self.back_stack).truncate(last_idx)
+    (inout self.forward_stack).push(self.current_url)
+    self.current_url = prev
+    Option.some(prev)
+  }
+
+  /// Steps forward one entry if available.
+  pub fn forward(inout self) -> Option[String] {
+    if self.forward_stack.is_empty() { return Option.none }
+    let last_idx = self.forward_stack.len() - 1usize
+    let next = self.forward_stack[last_idx]
+    (inout self.forward_stack).truncate(last_idx)
+    (inout self.back_stack).push(self.current_url)
+    self.current_url = next
+    Option.some(next)
+  }
+
+  /// Resolves the router's active `current_url`.
+  pub fn current_match(ref self) -> Option[ClientRouteMatch] {
+    self.resolve(self.current_url)
+  }
+}
+
+/// HTTP header key/value pair for declarative `Cmd.fetch`.
+pub struct CmdHeader {
+  pub name: String
+  pub value: String
+}
+
+/// Lazy, declarative client-side effect command executed by `sweat-v2.js` ONLY when emitted.
+pub enum Cmd {
+  none
+  fetch(
+    req_id: U32,
+    method: String,
+    url: String,
+    headers: List[CmdHeader],
+    body: String,
+    on_ok: String,
+    on_err: String
+  )
+  sse_connect(stream_id: U32, url: String, event_name: String, on_msg: String, on_err: String)
+  sse_close(stream_id: U32)
+  navigate(url: String, replace: Bool)
+  timer(timer_id: U32, delay_ms: U32, repeat: Bool, on_tick: String)
+  cancel_timer(timer_id: U32)
+  request_frame(on_frame: String)
+  focus(target: String)
+}
+
+/// Decoded command batch packet (`SWC\x01`).
+pub struct CmdPacket {
+  pub version: U8
+  pub cmds: List[Cmd]
+}
+
+fn is_safe_http_method(m: String) -> Bool {
+  let u = m.to_upper()
+  u == "GET" || u == "POST" || u == "PUT" || u == "PATCH" || u == "DELETE" || u == "HEAD"
+}
+
+fn is_safe_fetch_header_value(val: String) -> Bool {
+  if val.len() > 4096usize { return false }
+  for i in 0usize..val.len() {
+    let b = val.byte_at(i)
+    if b == 0u8 || b == 10u8 || b == 13u8 { return false }
+  }
+  true
+}
+
+fn is_safe_fetch_header(name: String) -> Bool {
+  if name.is_empty() || name.len() > 64usize { return false }
+  let lo = name.to_lower()
+  if lo == "cookie" || lo == "host" || lo == "origin" || lo == "__proto__" ||
+    lo == "constructor" || lo == "prototype" || lo.starts_with("sec-") || lo.starts_with("proxy-") {
+    return false
+  }
+  for i in 0usize..name.len() {
+    let b = name.byte_at(i)
+    let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+      (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+    if !ok { return false }
+  }
+  true
+}
+
+/// Binary encoder for lazy `Cmd` batches (`SWC\x01`) enforcing `SafeUrl` & same-origin policies.
+pub struct CmdWriter {
+  ops: Bytes
+  count: USize
+  rejected: USize
+}
+
+impl CmdWriter {
+  pub fn new() -> CmdWriter {
+    CmdWriter(ops: Bytes.with_capacity(128usize), count: 0usize, rejected: 0usize)
+  }
+
+  pub fn len(ref self) -> USize {
+    self.count
+  }
+
+  pub fn rejected_count(ref self) -> USize {
+    self.rejected
+  }
+
+  fn push_str(inout self, s: String) -> Unit {
+    write_uleb128(inout self.ops, s.len())
+    (inout self.ops).extend(s)
+  }
+
+  /// Encodes one declarative `Cmd`, rejecting unsafe URLs/methods/headers.
+  pub fn push(inout self, cmd: Cmd) -> Bool {
+    match cmd {
+      .none { true }
+      .fetch(req_id, method, url, headers, body, on_ok, on_err) {
+        if !is_safe_http_method(method) || !is_safe_same_origin_url(url) ||
+          on_ok.is_empty() || on_err.is_empty() || self.count >= MAX_CMD_OPS {
+          self.rejected += 1usize
+          return false
+        }
+        var safe_hdrs: List[CmdHeader] = List.empty()
+        for h in headers {
+          if is_safe_fetch_header(h.name) && is_safe_fetch_header_value(h.value) {
+            (inout safe_hdrs).push(h)
+          }
+        }
+        (inout self.ops).push(CMD_OP_FETCH)
+        write_uleb128(inout self.ops, to_usize(req_id))
+        (inout self).push_str(method.to_upper())
+        (inout self).push_str(url)
+        write_uleb128(inout self.ops, safe_hdrs.len())
+        for h in safe_hdrs {
+          (inout self).push_str(h.name)
+          (inout self).push_str(h.value)
+        }
+        (inout self).push_str(body)
+        (inout self).push_str(on_ok)
+        (inout self).push_str(on_err)
+        self.count += 1usize
+        true
+      }
+      .sse_connect(stream_id, url, event_name, on_msg, on_err) {
+        if !is_safe_same_origin_url(url) || on_msg.is_empty() {
+          self.rejected += 1usize
+          return false
+        }
+        (inout self.ops).push(CMD_OP_SSE_CONNECT)
+        write_uleb128(inout self.ops, to_usize(stream_id))
+        (inout self).push_str(url)
+        (inout self).push_str(if event_name.is_empty() { "message" } else { event_name })
+        (inout self).push_str(on_msg)
+        (inout self).push_str(on_err)
+        self.count += 1usize
+        true
+      }
+      .sse_close(stream_id) {
+        (inout self.ops).push(CMD_OP_SSE_CLOSE)
+        write_uleb128(inout self.ops, to_usize(stream_id))
+        self.count += 1usize
+        true
+      }
+      .navigate(url, replace) {
+        if !is_safe_same_origin_url(url) {
+          self.rejected += 1usize
+          return false
+        }
+        (inout self.ops).push(CMD_OP_NAVIGATE)
+        (inout self).push_str(url)
+        (inout self.ops).push(if replace { 1u8 } else { 0u8 })
+        self.count += 1usize
+        true
+      }
+      .timer(timer_id, delay_ms, repeat, on_tick) {
+        if on_tick.is_empty() {
+          self.rejected += 1usize
+          return false
+        }
+        (inout self.ops).push(CMD_OP_TIMER)
+        write_uleb128(inout self.ops, to_usize(timer_id))
+        write_uleb128(inout self.ops, to_usize(delay_ms))
+        (inout self.ops).push(if repeat { 1u8 } else { 0u8 })
+        (inout self).push_str(on_tick)
+        self.count += 1usize
+        true
+      }
+      .cancel_timer(timer_id) {
+        (inout self.ops).push(CMD_OP_CANCEL_TIMER)
+        write_uleb128(inout self.ops, to_usize(timer_id))
+        self.count += 1usize
+        true
+      }
+      .request_frame(on_frame) {
+        if on_frame.is_empty() {
+          self.rejected += 1usize
+          return false
+        }
+        (inout self.ops).push(CMD_OP_REQUEST_FRAME)
+        (inout self).push_str(on_frame)
+        self.count += 1usize
+        true
+      }
+      .focus(target) {
+        if !is_safe_swop_target(target) {
+          self.rejected += 1usize
+          return false
+        }
+        (inout self.ops).push(CMD_OP_FOCUS)
+        (inout self).push_str(target)
+        self.count += 1usize
+        true
+      }
+    }
+  }
+
+  pub fn finish(ref self) -> Bytes {
+    var out = Bytes.with_capacity(self.ops.len() + 8usize)
+    (inout out).push(CMD_MAGIC_0)
+    (inout out).push(CMD_MAGIC_1)
+    (inout out).push(CMD_MAGIC_2)
+    (inout out).push(CMD_VERSION)
+    write_uleb128(inout out, self.count)
+    (inout out).extend(self.ops)
+    out
+  }
+}
+
+fn read_cmd_str(ref data: Bytes, inout pos: USize) fails SwopError -> String {
+  let n = read_uleb128(data, inout pos)?
+  if n > data.len() - pos { fail SwopError.new("truncated cmd string") }
+  let s = String.from_bytes_range(data, pos, n)
+  pos += n
+  s
+}
+
+/// Decodes and security-validates a `SWC\x01` lazy client command batch.
+pub fn decode_cmds(ref data: Bytes) fails SwopError -> CmdPacket {
+  if data.len() < 5usize || data.len() > MAX_CMD_BYTES {
+    fail SwopError.new("invalid cmd packet length")
+  }
+  if data[0usize] != CMD_MAGIC_0 || data[1usize] != CMD_MAGIC_1 || data[2usize] != CMD_MAGIC_2 {
+    fail SwopError.new("invalid cmd packet magic")
+  }
+  let ver = data[3usize]
+  if ver != CMD_VERSION { fail SwopError.new("unsupported cmd packet version") }
+  var pos: USize = 4usize
+  let oc = read_uleb128(data, inout pos)?
+  if oc > MAX_CMD_OPS { fail SwopError.new("cmd count exceeds limit") }
+  var cmds: List[Cmd] = List.with_capacity(oc)
+  for _i in 0usize..oc {
+    if pos >= data.len() { fail SwopError.new("truncated cmd opcode") }
+    let op = data[pos]
+    pos += 1usize
+    if op == CMD_OP_FETCH {
+      let rid = to_u32(read_uleb128(data, inout pos)?)
+      let method = read_cmd_str(data, inout pos)?
+      let url = read_cmd_str(data, inout pos)?
+      if !is_safe_http_method(method) || !is_safe_same_origin_url(url) {
+        fail SwopError.new("unsafe fetch cmd rejected")
+      }
+      let hcnt = read_uleb128(data, inout pos)?
+      if hcnt > 64usize { fail SwopError.new("fetch header count exceeds limit") }
+      var hdrs: List[CmdHeader] = List.with_capacity(hcnt)
+      for _h in 0usize..hcnt {
+        let hn = read_cmd_str(data, inout pos)?
+        let hv = read_cmd_str(data, inout pos)?
+        if !is_safe_fetch_header(hn) || !is_safe_fetch_header_value(hv) {
+          fail SwopError.new("unsafe fetch header rejected")
+        }
+        (inout hdrs).push(CmdHeader(name: hn, value: hv))
+      }
+      let body = read_cmd_str(data, inout pos)?
+      let ok_a = read_cmd_str(data, inout pos)?
+      let err_a = read_cmd_str(data, inout pos)?
+      if ok_a.is_empty() || err_a.is_empty() { fail SwopError.new("empty fetch callback rejected") }
+      (inout cmds).push(Cmd.fetch(
+        req_id: rid, method: method, url: url, headers: hdrs, body: body, on_ok: ok_a, on_err: err_a
+      ))
+    } else if op == CMD_OP_SSE_CONNECT {
+      let sid = to_u32(read_uleb128(data, inout pos)?)
+      let url = read_cmd_str(data, inout pos)?
+      if !is_safe_same_origin_url(url) { fail SwopError.new("unsafe cross-origin SSE cmd rejected") }
+      let ev = read_cmd_str(data, inout pos)?
+      let ok_a = read_cmd_str(data, inout pos)?
+      let err_a = read_cmd_str(data, inout pos)?
+      if ok_a.is_empty() { fail SwopError.new("empty SSE callback rejected") }
+      (inout cmds).push(Cmd.sse_connect(stream_id: sid, url: url, event_name: ev, on_msg: ok_a, on_err: err_a))
+    } else if op == CMD_OP_SSE_CLOSE {
+      let sid = to_u32(read_uleb128(data, inout pos)?)
+      (inout cmds).push(Cmd.sse_close(stream_id: sid))
+    } else if op == CMD_OP_NAVIGATE {
+      let url = read_cmd_str(data, inout pos)?
+      if !is_safe_same_origin_url(url) { fail SwopError.new("unsafe navigate URL rejected") }
+      if pos >= data.len() { fail SwopError.new("truncated navigate replace flag") }
+      let rep = data[pos]
+      pos += 1usize
+      if rep > 1u8 { fail SwopError.new("invalid navigate replace flag") }
+      (inout cmds).push(Cmd.navigate(url: url, replace: rep != 0u8))
+    } else if op == CMD_OP_TIMER {
+      let tid = to_u32(read_uleb128(data, inout pos)?)
+      let ms = to_u32(read_uleb128(data, inout pos)?)
+      if pos >= data.len() { fail SwopError.new("truncated timer repeat flag") }
+      let rep = data[pos]
+      pos += 1usize
+      if rep > 1u8 { fail SwopError.new("invalid timer repeat flag") }
+      let tick = read_cmd_str(data, inout pos)?
+      if tick.is_empty() { fail SwopError.new("empty timer callback rejected") }
+      (inout cmds).push(Cmd.timer(timer_id: tid, delay_ms: ms, repeat: rep != 0u8, on_tick: tick))
+    } else if op == CMD_OP_CANCEL_TIMER {
+      let tid = to_u32(read_uleb128(data, inout pos)?)
+      (inout cmds).push(Cmd.cancel_timer(timer_id: tid))
+    } else if op == CMD_OP_REQUEST_FRAME {
+      let cb = read_cmd_str(data, inout pos)?
+      if cb.is_empty() { fail SwopError.new("empty request_frame callback rejected") }
+      (inout cmds).push(Cmd.request_frame(on_frame: cb))
+    } else if op == CMD_OP_FOCUS {
+      let tgt = read_cmd_str(data, inout pos)?
+      if !is_safe_swop_target(tgt) { fail SwopError.new("unsafe focus target") }
+      (inout cmds).push(Cmd.focus(target: tgt))
+    } else {
+      fail SwopError.new("unknown cmd opcode")
+    }
+  }
+  if pos != data.len() { fail SwopError.new("trailing bytes after cmd packet") }
+  CmdPacket(version: ver, cmds: cmds)
+}
+
+test "ClientRouter resolves typed int/slug/wildcard routes in history and hash modes" {
+  var r = ClientRouter.new(RouteMode.history)
+  (inout r).route("home", "/")
+  (inout r).route("post", "/posts/:id<int>")
+  (inout r).route("doc", "/docs/:slug<slug>")
+  (inout r).route("files", "/files/*rest")
+
+  let m1 = r.resolve("/posts/42?page=3#comments") else { assert false; return }
+  assert m1.name == "post"
+  assert m1.param_int("id").unwrap_or(-1) == 42
+  assert m1.query_int("page", 0) == 3
+  assert m1.hash == "comments"
+
+  // Non-integer must NOT match :id<int>
+  assert r.resolve("/posts/not-a-number").is_none()
+
+  let m2 = r.resolve("/docs/sweat-web_v2") else { assert false; return }
+  assert m2.name == "doc" && m2.param("slug").unwrap_or("") == "sweat-web_v2"
+  assert r.resolve("/docs/Bad!Slug").is_none()
+
+  let m3 = r.resolve("/files/assets/islands/counter.wasm") else { assert false; return }
+  assert m3.name == "files" && m3.param("rest").unwrap_or("") == "assets/islands/counter.wasm"
+
+  // Navigation history push/back/forward + open-redirect/traversal protection
+  assert (inout r).push("https://evil.example/phish").is_none()
+  assert (inout r).push("/%2f%2fevil.com").is_none()
+  assert (inout r).push("/%5cevil.com").is_none()
+  assert (inout r).push("/posts/../../admin").is_none()
+  assert (inout r).push("\n/ok").is_none()
+  assert (inout r).push(" /ok").is_none()
+  assert r.resolve("/files/../../etc/passwd").is_none()
+  assert r.resolve("/files/%2e%2e/secret").is_none()
+  assert (inout r).push("/posts/42").is_some()
+  assert (inout r).push("/docs/guide").is_some()
+  assert r.back().unwrap_or("") == "/posts/42"
+  assert r.forward().unwrap_or("") == "/docs/guide"
+
+  // Hash routing mode
+  var hr = ClientRouter.new(RouteMode.hash)
+  (inout hr).route("post", "/posts/:id<int>")
+  let hm = hr.resolve("index.html#/posts/7?tab=api") else { assert false; return }
+  assert hm.name == "post" && hm.param_int("id").unwrap_or(0) == 7
+  assert hm.query_param("tab").unwrap_or("") == "api"
+}
+
+test "CmdWriter encodes lazy fetch/SSE/navigate/RAF effects and blocks unsafe URLs" {
+  var w = CmdWriter.new()
+  var hdrs: List[CmdHeader] = List.empty()
+  (inout hdrs).push(CmdHeader(name: "Accept", value: "application/json"))
+  assert (inout w).push(Cmd.fetch(
+    req_id: 1u32, method: "GET", url: "/api/items", headers: hdrs, body: "",
+    on_ok: "items_loaded", on_err: "items_failed"
+  ))
+  assert (inout w).push(Cmd.sse_connect(
+    stream_id: 2u32, url: "/events/live", event_name: "tick", on_msg: "on_tick", on_err: "on_sse_err"
+  ))
+  assert (inout w).push(Cmd.request_frame(on_frame: "spring_tick"))
+  // Unsafe commands rejected!
+  assert !(inout w).push(Cmd.fetch(
+    req_id: 9u32, method: "GET", url: "javascript:alert(1)", headers: List.empty(), body: "",
+    on_ok: "ok", on_err: "err"
+  ))
+  assert !(inout w).push(Cmd.sse_connect(
+    stream_id: 9u32, url: "https://evil.example/sse", event_name: "msg", on_msg: "ok", on_err: "err"
+  ))
+  assert w.rejected_count() == 2usize
+  assert w.len() == 3usize
+
+  let wire = w.finish()
+  let pkt = decode_cmds(wire) else { assert false; return }
+  assert pkt.cmds.len() == 3usize
+}

@@ -1,0 +1,1221 @@
+module net_async.dns
+
+@forbid(unsafe)
+
+// Non-Blocking Async UDP DNS Resolver (RFC 1035 A & AAAA) over `fibers`.
+//
+// Features:
+// - Non-blocking UDP sockets suspended cleanly via `Fiber.readable(fd)` (0 worker blocking).
+// - Cryptographic random 16-bit TXID (`std.pqc.random_bytes`) + strict TXID, peer IP/port,
+//   and Question QNAME/QTYPE/QCLASS matching (anti-spoofing; mismatched replies discarded).
+// - Strict RFC 1035 name-compression pointer cycle & bounds protection (rejects self-loops,
+//   forward/mutual loops, out-of-bounds offsets, > 32 hops, > 255 wire bytes).
+// - CNAME chain resolution (up to 16 hops) with strict owner matching.
+// - Bounded retries, per-attempt timeouts & `CancelToken` propagation.
+// - Bounded thread-safe TTL cache with configurable capacity & TTL clamping.
+
+use fibers (Fiber)
+use std.dns (
+  Ipv4Addr, Ipv6Addr,
+  lookup_hosts_file, lookup_hosts_file_ipv6,
+  parse_ipv4, parse_ipv6, system_nameservers
+)
+use std.net (IpAddr, UdpSocket, set_nonblocking)
+use std.pqc (random_bytes)
+use std.rt (to_u8, to_u32, to_u64, to_usize)
+use std.thread (AtomicInt, SyncMutex)
+use std.time (monotonic_ms, monotonic_ns)
+use std.uring (current_deadline_ns)
+
+/// DNS record type A (IPv4 address).
+pub const DNS_TYPE_A: U32 = 1u32
+/// DNS record type CNAME (canonical name alias).
+pub const DNS_TYPE_CNAME: U32 = 5u32
+/// DNS record type AAAA (IPv6 address).
+pub const DNS_TYPE_AAAA: U32 = 28u32
+/// DNS query class IN (Internet).
+pub const DNS_CLASS_IN: U32 = 1u32
+
+// ============================================================================
+// RFC 1035 Wire Codec with Pointer-Cycle Protection & TTL Extraction
+// ============================================================================
+
+fn dns_push_u16(inout out: Bytes, v: U32) -> Unit {
+  (inout out).push(to_u8((v >> 8u32) & 255u32))
+  (inout out).push(to_u8(v & 255u32))
+}
+
+fn dns_read_u16(ref pkt: Bytes, off: USize) -> U32 {
+  (to_u32(pkt[off]) << 8u32) | to_u32(pkt[off + 1usize])
+}
+
+fn dns_read_u32(ref pkt: Bytes, off: USize) -> U32 {
+  (to_u32(pkt[off]) << 24u32)
+    | (to_u32(pkt[off + 1usize]) << 16u32)
+    | (to_u32(pkt[off + 2usize]) << 8u32)
+    | to_u32(pkt[off + 3usize])
+}
+
+/// Normalize a valid RFC 1035 DNS domain name to lowercase without a single optional
+/// trailing root dot. Returns `""` on empty, leading-dot, consecutive-dot, overlong,
+/// or control-character-containing names.
+pub fn dns_normalize_name(domain: String) -> String {
+  var raw = domain.trim().to_lower()
+  if raw.len() == 0usize { return "" }
+  // Allow at most one trailing root dot on a non-empty domain
+  if raw.byte_at(raw.len() - 1usize) == 46u8 {
+    if raw.len() == 1usize { return "" }
+    raw = raw.slice(0usize, raw.len() - 1usize)
+  }
+  if raw.len() == 0usize || raw.len() > 253usize { return "" }
+  if raw.byte_at(0usize) == 46u8 || raw.byte_at(raw.len() - 1usize) == 46u8 { return "" }
+  var prev_dot = false
+  var label_len: USize = 0usize
+  var i: USize = 0usize
+  while i < raw.len() {
+    let c = raw.byte_at(i)
+    if c == 46u8 {
+      if prev_dot || label_len == 0usize || label_len > 63usize { return "" }
+      prev_dot = true
+      label_len = 0usize
+    } else {
+      if c <= 32u8 || c >= 127u8 { return "" }
+      prev_dot = false
+      label_len += 1usize
+    }
+    i += 1usize
+  }
+  if label_len == 0usize || label_len > 63usize { return "" }
+  raw
+}
+
+fn dns_encode_qname(inout pkt: Bytes, domain: String) -> Bool {
+  let dlen = domain.len()
+  if dlen == 0usize { return false }
+  var eff = domain
+  if domain.byte_at(dlen - 1usize) == 46u8 {
+    if dlen == 1usize { return false }
+    eff = domain.slice(0usize, dlen - 1usize)
+  }
+  let n = eff.len()
+  if n == 0usize || eff.byte_at(0usize) == 46u8 { return false }
+  var wire_len: USize = 0usize
+  var pos: USize = 0usize
+  while pos < n {
+    var end = pos
+    while end < n && eff.byte_at(end) != 46u8 {
+      let c = eff.byte_at(end)
+      if c <= 32u8 || c >= 127u8 { return false }
+      end += 1usize
+    }
+    let ln = end - pos
+    if ln == 0usize || ln > 63usize { return false }
+    if wire_len + 1usize + ln + 1usize > 255usize { return false }
+    (inout pkt).push(to_u8(ln))
+    var j = pos
+    while j < end {
+      (inout pkt).push(eff.byte_at(j))
+      j += 1usize
+    }
+    wire_len += 1usize + ln
+    if end == n { break }
+    pos = end + 1usize
+    if pos == n { return false }
+  }
+  (inout pkt).push(0u8)
+  true
+}
+
+/// Encode an RFC 1035 DNS query for `qtype` (`DNS_TYPE_A` or `DNS_TYPE_AAAA`).
+pub fn encode_dns_query(txid: U32, domain: String, qtype: U32) -> Bytes {
+  var pkt = Bytes.with_capacity(64usize)
+  dns_push_u16(inout pkt, txid & 0xffffu32)
+  // Flags: RD = 1 (0x0100)
+  (inout pkt).push(1u8)
+  (inout pkt).push(0u8)
+  // QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+  dns_push_u16(inout pkt, 1u32)
+  dns_push_u16(inout pkt, 0u32)
+  dns_push_u16(inout pkt, 0u32)
+  dns_push_u16(inout pkt, 0u32)
+  if !dns_encode_qname(inout pkt, domain) {
+    return Bytes.empty()
+  }
+  dns_push_u16(inout pkt, qtype)
+  dns_push_u16(inout pkt, DNS_CLASS_IN)
+  pkt
+}
+
+/// Safely decode a compressed RFC 1035 domain name starting at `start`.
+/// Strictly enforces backward-only pointers (`12 <= ptr < cur`), a visited-hop cap (`<= 32`),
+/// total wire-length cap (`<= 255`), and ASCII label hygiene to prevent compression loops and bombs.
+pub fn dns_read_name(ref pkt: Bytes, start: USize) -> Option[(String, USize)] {
+  var cur = start
+  var next_off = start
+  var jumped = false
+  var hops: USize = 0usize
+  var wire_len: USize = 0usize
+  var steps: USize = 0usize
+  var min_visited = pkt.len()
+  var name_bs = Bytes.empty()
+  while cur < pkt.len() && steps < 128usize {
+    let b = pkt[cur]
+    if b == 0u8 {
+      wire_len += 1usize
+      if wire_len > 255usize { return Option.none }
+      if !jumped { next_off = cur + 1usize }
+      return Option.some((String.from_bytes(name_bs), next_off))
+    }
+    if (b & 0xc0u8) == 0xc0u8 {
+      if cur + 2usize > pkt.len() { return Option.none }
+      let ptr = (to_usize(b & 0x3fu8) << 8usize) | to_usize(pkt[cur + 1usize])
+      // RFC 1035 §4.1.4: compression pointer must strictly target a prior offset >= 12.
+      // Combined with min_visited check, self-pointers and multi-hop cycles are impossible.
+      if ptr < 12usize || ptr >= cur || ptr >= min_visited || ptr >= pkt.len() {
+        return Option.none
+      }
+      hops += 1usize
+      if hops > 32usize { return Option.none }
+      if !jumped {
+        next_off = cur + 2usize
+        jumped = true
+      }
+      min_visited = ptr
+      cur = ptr
+      steps += 1usize
+      continue
+    }
+    if (b & 0xc0u8) != 0u8 { return Option.none }
+    let llen = to_usize(b)
+    if cur + 1usize + llen > pkt.len() { return Option.none }
+    wire_len += 1usize + llen
+    if wire_len > 255usize { return Option.none }
+    if name_bs.len() > 0usize { (inout name_bs).push(46u8) }
+    var li: USize = 0usize
+    while li < llen {
+      var ch = pkt[cur + 1usize + li]
+      if ch == 46u8 || ch <= 32u8 || ch >= 127u8 { return Option.none }
+      if ch >= 65u8 && ch <= 90u8 { ch = ch + 32u8 }
+      (inout name_bs).push(ch)
+      li += 1usize
+    }
+    cur += 1usize + llen
+    steps += 1usize
+  }
+  Option.none
+}
+
+fn dns_sanitize_ttl(raw: U32) -> U32 {
+  // RFC 2181 §8: TTL values with the most-significant bit set MUST be treated as 0.
+  if (raw & 0x80000000u32) != 0u32 { 0u32 } else { raw }
+}
+
+fn owner_matches_chain_min_ttl(
+  qname: String,
+  ref cname_src: List[String],
+  ref cname_dst: List[String],
+  ref cname_ttls: List[U32],
+  owner: String
+) -> Option[U32] {
+  if owner == qname { return Option.some(0xffffffffu32) }
+  var cur = qname
+  var hop: USize = 0usize
+  var chain_min: U32 = 0xffffffffu32
+  while hop < 16usize {
+    var found = false
+    var i: USize = 0usize
+    while i < cname_src.len() {
+      if cname_src[i] == cur {
+        if cname_ttls[i] < chain_min { chain_min = cname_ttls[i] }
+        cur = cname_dst[i]
+        found = true
+        break
+      }
+      i += 1usize
+    }
+    if !found { return Option.none }
+    if owner == cur { return Option.some(chain_min) }
+    hop += 1usize
+  }
+  Option.none
+}
+
+/// Parsed RFC 1035 IPv4 `A` response with response code and minimum record TTL.
+pub struct DnsResponseA {
+  pub rcode: U8
+  pub addrs: List[Ipv4Addr]
+  pub min_ttl_sec: U32
+}
+
+/// Parsed RFC 1035 IPv6 `AAAA` response with response code and minimum record TTL.
+pub struct DnsResponseAaaa {
+  pub rcode: U8
+  pub addrs: List[Ipv6Addr]
+  pub min_ttl_sec: U32
+}
+
+/// Result of validating and parsing an incoming DNS response datagram.
+pub enum DnsParseResult[T] {
+  ok(T)
+  txid_or_question_mismatch
+  malformed
+}
+
+/// Strictly validate and parse an RFC 1035 `A` response packet.
+pub fn parse_dns_response_a(
+  ref pkt: Bytes,
+  expected_txid: U32,
+  expected_domain: String
+) -> DnsParseResult[DnsResponseA] {
+  if pkt.len() < 12usize { return DnsParseResult.[DnsResponseA].malformed }
+  let rx_id = dns_read_u16(ref pkt, 0usize)
+  if rx_id != (expected_txid & 0xffffu32) {
+    return DnsParseResult.[DnsResponseA].txid_or_question_mismatch
+  }
+  // QR bit must be 1 (response), OPCODE must be 0 (standard query), TC must be 0 (not truncated)
+  if (pkt[2] & 0x80u8) == 0u8 || (pkt[2] & 0x78u8) != 0u8 || (pkt[2] & 0x02u8) != 0u8 {
+    return DnsParseResult.[DnsResponseA].malformed
+  }
+  let rcode = pkt[3] & 0x0fu8
+  let qdcount = to_usize(dns_read_u16(ref pkt, 4usize))
+  let ancount = to_usize(dns_read_u16(ref pkt, 6usize))
+  if qdcount != 1usize || ancount > 64usize { return DnsParseResult.[DnsResponseA].malformed }
+
+  let (qname, q_end) = match dns_read_name(ref pkt, 12usize) {
+    .some(p) { p }
+    .none { return DnsParseResult.[DnsResponseA].malformed }
+  }
+  if q_end + 4usize > pkt.len() { return DnsParseResult.[DnsResponseA].malformed }
+  let qtype = dns_read_u16(ref pkt, q_end)
+  let qclass = dns_read_u16(ref pkt, q_end + 2usize)
+  if qtype != DNS_TYPE_A || qclass != DNS_CLASS_IN {
+    return DnsParseResult.[DnsResponseA].txid_or_question_mismatch
+  }
+  if expected_domain.len() > 0usize && qname != dns_normalize_name(expected_domain) {
+    return DnsParseResult.[DnsResponseA].txid_or_question_mismatch
+  }
+  if rcode != 0u8 {
+    return DnsParseResult.ok(DnsResponseA(rcode: rcode, addrs: List.empty(), min_ttl_sec: 0u32))
+  }
+  var off = q_end + 4usize
+  var cname_src: List[String] = List.empty()
+  var cname_dst: List[String] = List.empty()
+  var cname_ttls: List[U32] = List.empty()
+  var cand_owners: List[String] = List.empty()
+  var cand_addrs: List[Ipv4Addr] = List.empty()
+  var cand_ttls: List[U32] = List.empty()
+
+  var ai: USize = 0usize
+  while ai < ancount {
+    let (owner, nxt) = match dns_read_name(ref pkt, off) {
+      .some(p) { p }
+      .none { return DnsParseResult.[DnsResponseA].malformed }
+    }
+    off = nxt
+    if off + 10usize > pkt.len() { return DnsParseResult.[DnsResponseA].malformed }
+    let rtype = dns_read_u16(ref pkt, off)
+    let rclass = dns_read_u16(ref pkt, off + 2usize)
+    let ttl = dns_sanitize_ttl(dns_read_u32(ref pkt, off + 4usize))
+    let rdlen = to_usize(dns_read_u16(ref pkt, off + 8usize))
+    off += 10usize
+    if rdlen > pkt.len() - off { return DnsParseResult.[DnsResponseA].malformed }
+    if rtype == DNS_TYPE_CNAME && rclass == DNS_CLASS_IN {
+      let (ctgt, cend) = match dns_read_name(ref pkt, off) {
+        .some(p) { p }
+        .none { return DnsParseResult.[DnsResponseA].malformed }
+      }
+      if cend != off + rdlen { return DnsParseResult.[DnsResponseA].malformed }
+      (inout cname_src).push(owner)
+      (inout cname_dst).push(ctgt)
+      (inout cname_ttls).push(ttl)
+    } else if rtype == DNS_TYPE_A && rclass == DNS_CLASS_IN {
+      if rdlen != 4usize { return DnsParseResult.[DnsResponseA].malformed }
+      (inout cand_owners).push(owner)
+      (inout cand_addrs).push(Ipv4Addr(
+        a: pkt[off],
+        b: pkt[off + 1usize],
+        c: pkt[off + 2usize],
+        d: pkt[off + 3usize]
+      ))
+      (inout cand_ttls).push(ttl)
+    }
+    off += rdlen
+    ai += 1usize
+  }
+
+  var addrs: List[Ipv4Addr] = List.empty()
+  var min_ttl: U32 = 0xffffffffu32
+  var ki: USize = 0usize
+  while ki < cand_addrs.len() {
+    if let chain_ttl = owner_matches_chain_min_ttl(qname, ref cname_src, ref cname_dst, ref cname_ttls, cand_owners[ki]) {
+      (inout addrs).push(cand_addrs[ki])
+      let eff_ttl = if cand_ttls[ki] < chain_ttl { cand_ttls[ki] } else { chain_ttl }
+      if eff_ttl < min_ttl { min_ttl = eff_ttl }
+    }
+    ki += 1usize
+  }
+  if addrs.len() == 0usize { min_ttl = 0u32 }
+  DnsParseResult.ok(DnsResponseA(rcode: 0u8, addrs: addrs, min_ttl_sec: min_ttl))
+}
+
+/// Strictly validate and parse an RFC 1035 `AAAA` response packet.
+pub fn parse_dns_response_aaaa(
+  ref pkt: Bytes,
+  expected_txid: U32,
+  expected_domain: String
+) -> DnsParseResult[DnsResponseAaaa] {
+  if pkt.len() < 12usize { return DnsParseResult.[DnsResponseAaaa].malformed }
+  let rx_id = dns_read_u16(ref pkt, 0usize)
+  if rx_id != (expected_txid & 0xffffu32) {
+    return DnsParseResult.[DnsResponseAaaa].txid_or_question_mismatch
+  }
+  if (pkt[2] & 0x80u8) == 0u8 || (pkt[2] & 0x78u8) != 0u8 || (pkt[2] & 0x02u8) != 0u8 {
+    return DnsParseResult.[DnsResponseAaaa].malformed
+  }
+  let rcode = pkt[3] & 0x0fu8
+  let qdcount = to_usize(dns_read_u16(ref pkt, 4usize))
+  let ancount = to_usize(dns_read_u16(ref pkt, 6usize))
+  if qdcount != 1usize || ancount > 64usize { return DnsParseResult.[DnsResponseAaaa].malformed }
+
+  let (qname, q_end) = match dns_read_name(ref pkt, 12usize) {
+    .some(p) { p }
+    .none { return DnsParseResult.[DnsResponseAaaa].malformed }
+  }
+  if q_end + 4usize > pkt.len() { return DnsParseResult.[DnsResponseAaaa].malformed }
+  let qtype = dns_read_u16(ref pkt, q_end)
+  let qclass = dns_read_u16(ref pkt, q_end + 2usize)
+  if qtype != DNS_TYPE_AAAA || qclass != DNS_CLASS_IN {
+    return DnsParseResult.[DnsResponseAaaa].txid_or_question_mismatch
+  }
+  if expected_domain.len() > 0usize && qname != dns_normalize_name(expected_domain) {
+    return DnsParseResult.[DnsResponseAaaa].txid_or_question_mismatch
+  }
+  if rcode != 0u8 {
+    return DnsParseResult.ok(DnsResponseAaaa(rcode: rcode, addrs: List.empty(), min_ttl_sec: 0u32))
+  }
+  var off = q_end + 4usize
+  var cname_src: List[String] = List.empty()
+  var cname_dst: List[String] = List.empty()
+  var cname_ttls: List[U32] = List.empty()
+  var cand_owners: List[String] = List.empty()
+  var cand_addrs: List[Ipv6Addr] = List.empty()
+  var cand_ttls: List[U32] = List.empty()
+
+  var ai: USize = 0usize
+  while ai < ancount {
+    let (owner, nxt) = match dns_read_name(ref pkt, off) {
+      .some(p) { p }
+      .none { return DnsParseResult.[DnsResponseAaaa].malformed }
+    }
+    off = nxt
+    if off + 10usize > pkt.len() { return DnsParseResult.[DnsResponseAaaa].malformed }
+    let rtype = dns_read_u16(ref pkt, off)
+    let rclass = dns_read_u16(ref pkt, off + 2usize)
+    let ttl = dns_sanitize_ttl(dns_read_u32(ref pkt, off + 4usize))
+    let rdlen = to_usize(dns_read_u16(ref pkt, off + 8usize))
+    off += 10usize
+    if rdlen > pkt.len() - off { return DnsParseResult.[DnsResponseAaaa].malformed }
+    if rtype == DNS_TYPE_CNAME && rclass == DNS_CLASS_IN {
+      let (ctgt, cend) = match dns_read_name(ref pkt, off) {
+        .some(p) { p }
+        .none { return DnsParseResult.[DnsResponseAaaa].malformed }
+      }
+      if cend != off + rdlen { return DnsParseResult.[DnsResponseAaaa].malformed }
+      (inout cname_src).push(owner)
+      (inout cname_dst).push(ctgt)
+      (inout cname_ttls).push(ttl)
+    } else if rtype == DNS_TYPE_AAAA && rclass == DNS_CLASS_IN {
+      if rdlen != 16usize { return DnsParseResult.[DnsResponseAaaa].malformed }
+      let raw16 = pkt.copy_range(off, 16usize)
+      let ip6 = match Ipv6Addr.from_bytes(raw16) {
+        .some(v) { v }
+        .none { return DnsParseResult.[DnsResponseAaaa].malformed }
+      }
+      (inout cand_owners).push(owner)
+      (inout cand_addrs).push(ip6)
+      (inout cand_ttls).push(ttl)
+    }
+    off += rdlen
+    ai += 1usize
+  }
+
+  var addrs: List[Ipv6Addr] = List.empty()
+  var min_ttl: U32 = 0xffffffffu32
+  var ki: USize = 0usize
+  while ki < cand_addrs.len() {
+    if let chain_ttl = owner_matches_chain_min_ttl(qname, ref cname_src, ref cname_dst, ref cname_ttls, cand_owners[ki]) {
+      (inout addrs).push(cand_addrs[ki])
+      let eff_ttl = if cand_ttls[ki] < chain_ttl { cand_ttls[ki] } else { chain_ttl }
+      if eff_ttl < min_ttl { min_ttl = eff_ttl }
+    }
+    ki += 1usize
+  }
+  if addrs.len() == 0usize { min_ttl = 0u32 }
+  DnsParseResult.ok(DnsResponseAaaa(rcode: 0u8, addrs: addrs, min_ttl_sec: min_ttl))
+}
+
+// ============================================================================
+// Non-Blocking Async UDP Socket Guard
+// ============================================================================
+
+resource struct AsyncUdpGuard {
+  sock: UdpSocket
+}
+
+impl Drop for AsyncUdpGuard {
+  fn drop(inout self) io -> Unit {
+    self.sock.close()
+  }
+}
+
+fn ip_addr_matches(ref a: IpAddr, ref b: IpAddr) -> Bool {
+  match a {
+    .v4(oa) {
+      match b {
+        .v4(ob) { oa[0] == ob[0] && oa[1] == ob[1] && oa[2] == ob[2] && oa[3] == ob[3] }
+        .v6(octets: _, scope_id: _) { false }
+      }
+    }
+    .v6(octets: oa, scope_id: _) {
+      match b {
+        .v4(_) { false }
+        .v6(octets: ob, scope_id: _) {
+          var i: USize = 0usize
+          while i < 16usize {
+            if oa[i] != ob[i] { return false }
+            i += 1usize
+          }
+          true
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Bounded TTL Cache & Resolver Config
+// ============================================================================
+
+/// Upstream DNS nameserver endpoint (IPv4 or IPv6 address and UDP port).
+pub struct DnsServer {
+  pub ip: IpAddr
+  pub port: U16
+  pub is_ipv6: Bool
+}
+
+impl DnsServer {
+  pub fn ipv4(a: U8, b: U8, c: U8, d: U8, port: U16) -> DnsServer {
+    DnsServer(ip: IpAddr.ipv4(a, b, c, d), port: port, is_ipv6: false)
+  }
+
+  pub fn from_ipv4_addr(ip: Ipv4Addr, port: U16) -> DnsServer {
+    DnsServer.ipv4(ip.a, ip.b, ip.c, ip.d, port)
+  }
+}
+
+/// Configuration for `AsyncDnsResolver` (upstream servers, timeouts, retries, TTL cache).
+pub struct AsyncDnsConfig {
+  pub servers: List[DnsServer]
+  pub timeout_ms: U64
+  pub max_retries: USize
+  pub cache_capacity: USize
+  pub min_ttl_sec: U32
+  pub max_ttl_sec: U32
+  pub use_hosts_file: Bool
+}
+
+impl AsyncDnsConfig {
+  pub fn with_server_ipv4(a: U8, b: U8, c: U8, d: U8, port: U16) -> AsyncDnsConfig {
+    var servers: List[DnsServer] = List.empty()
+    (inout servers).push(DnsServer.ipv4(a, b, c, d, port))
+    AsyncDnsConfig(
+      servers: servers,
+      timeout_ms: 2000u64,
+      max_retries: 2usize,
+      cache_capacity: 256usize,
+      min_ttl_sec: 1u32,
+      max_ttl_sec: 3600u32,
+      use_hosts_file: false
+    )
+  }
+
+  pub fn system() io -> AsyncDnsConfig {
+    let nss = system_nameservers()
+    var servers: List[DnsServer] = List.empty()
+    var i: USize = 0usize
+    while i < nss.len() {
+      (inout servers).push(DnsServer.from_ipv4_addr(nss[i], 53u16))
+      i += 1usize
+    }
+    AsyncDnsConfig(
+      servers: servers,
+      timeout_ms: 2000u64,
+      max_retries: 2usize,
+      cache_capacity: 256usize,
+      min_ttl_sec: 1u32,
+      max_ttl_sec: 3600u32,
+      use_hosts_file: true
+    )
+  }
+}
+
+/// Counters tracking cache hits/misses, upstream queries, and dropped spoofed/malformed packets.
+pub struct DnsStats {
+  pub cache_hits: Int
+  pub cache_misses: Int
+  pub queries_sent: Int
+  pub spoofed_dropped: Int
+  pub malformed_dropped: Int
+}
+
+struct CacheEntryA {
+  name: String
+  addrs: List[Ipv4Addr]
+  expires_at_ms: U64
+}
+
+struct CacheEntryAaaa {
+  name: String
+  addrs: List[Ipv6Addr]
+  expires_at_ms: U64
+}
+
+struct DnsCacheState {
+  entries_a: List[CacheEntryA]
+  entries_aaaa: List[CacheEntryAaaa]
+}
+
+impl DnsCacheState {
+  fn new() -> DnsCacheState {
+    DnsCacheState(entries_a: List.empty(), entries_aaaa: List.empty())
+  }
+}
+
+/// Cloneable non-blocking async UDP DNS resolver with bounded TTL caching and
+/// RFC 1035 anti-spoofing / compression-cycle hardening.
+pub struct AsyncDnsResolver {
+  cfg: AsyncDnsConfig
+  cache: SyncMutex[DnsCacheState]
+  cache_hits: AtomicInt
+  cache_misses: AtomicInt
+  queries_sent: AtomicInt
+  spoofed_dropped: AtomicInt
+  malformed_dropped: AtomicInt
+}
+
+impl AsyncDnsResolver {
+  pub fn new(cfg: AsyncDnsConfig) -> AsyncDnsResolver {
+    AsyncDnsResolver(
+      cfg: cfg,
+      cache: SyncMutex.new(DnsCacheState.new()),
+      cache_hits: AtomicInt.new(0),
+      cache_misses: AtomicInt.new(0),
+      queries_sent: AtomicInt.new(0),
+      spoofed_dropped: AtomicInt.new(0),
+      malformed_dropped: AtomicInt.new(0)
+    )
+  }
+
+  pub fn system() io -> AsyncDnsResolver {
+    AsyncDnsResolver.new(AsyncDnsConfig.system())
+  }
+
+  pub fn stats(ref self) -> DnsStats {
+    DnsStats(
+      cache_hits: self.cache_hits.load(),
+      cache_misses: self.cache_misses.load(),
+      queries_sent: self.queries_sent.load(),
+      spoofed_dropped: self.spoofed_dropped.load(),
+      malformed_dropped: self.malformed_dropped.load()
+    )
+  }
+
+  pub fn clear_cache(ref self) -> Unit {
+    self.cache.lock()
+    self.cache.set(DnsCacheState.new())
+    self.cache.unlock()
+  }
+
+  fn clamp_ttl_ms(ref self, ttl_sec: U32) -> U64 {
+    if ttl_sec == 0u32 { return 0u64 }
+    var eff = ttl_sec
+    if eff < self.cfg.min_ttl_sec { eff = self.cfg.min_ttl_sec }
+    if self.cfg.max_ttl_sec > 0u32 && eff > self.cfg.max_ttl_sec { eff = self.cfg.max_ttl_sec }
+    to_u64(eff) * 1000u64
+  }
+
+  fn cache_get_a(ref self, ref name: String, now_ms: U64) -> Option[List[Ipv4Addr]] {
+    if self.cfg.cache_capacity == 0usize { return Option.none }
+    self.cache.lock()
+    var st = self.cache.get()
+    self.cache.set(DnsCacheState.new())
+    var found: Option[List[Ipv4Addr]] = Option.none
+    var kept: List[CacheEntryA] = List.with_capacity(st.entries_a.len())
+    var i: USize = 0usize
+    while i < st.entries_a.len() {
+      let e = st.entries_a[i]
+      if now_ms < e.expires_at_ms {
+        if e.name == name {
+          found = Option.some(e.addrs)
+        }
+        (inout kept).push(e)
+      }
+      i += 1usize
+    }
+    st.entries_a = kept
+    self.cache.set(st)
+    self.cache.unlock()
+    found
+  }
+
+  fn cache_put_a(ref self, name: String, addrs: List[Ipv4Addr], ttl_sec: U32, now_ms: U64) -> Unit {
+    if self.cfg.cache_capacity == 0usize || addrs.len() == 0usize { return }
+    let ttl_ms = self.clamp_ttl_ms(ttl_sec)
+    if ttl_ms == 0u64 { return }
+    let exp = now_ms + ttl_ms
+    self.cache.lock()
+    var st = self.cache.get()
+    self.cache.set(DnsCacheState.new())
+    var next_a: List[CacheEntryA] = List.with_capacity(st.entries_a.len() + 1usize)
+    var i: USize = 0usize
+    while i < st.entries_a.len() {
+      let e = st.entries_a[i]
+      if now_ms < e.expires_at_ms && e.name != name {
+        (inout next_a).push(e)
+      }
+      i += 1usize
+    }
+    var next_aaaa: List[CacheEntryAaaa] = List.with_capacity(st.entries_aaaa.len())
+    i = 0usize
+    while i < st.entries_aaaa.len() {
+      let e = st.entries_aaaa[i]
+      if now_ms < e.expires_at_ms {
+        (inout next_aaaa).push(e)
+      }
+      i += 1usize
+    }
+    // Enforce combined A + AAAA cache capacity cap
+    while next_a.len() + next_aaaa.len() >= self.cfg.cache_capacity {
+      let evict_a = if next_a.len() == 0usize {
+        false
+      } else if next_aaaa.len() == 0usize {
+        true
+      } else {
+        next_a[0usize].expires_at_ms <= next_aaaa[0usize].expires_at_ms
+      }
+      if evict_a {
+        var trimmed: List[CacheEntryA] = List.with_capacity(next_a.len())
+        var j: USize = 1usize
+        while j < next_a.len() { (inout trimmed).push(next_a[j]); j += 1usize }
+        next_a = trimmed
+      } else {
+        var trimmed: List[CacheEntryAaaa] = List.with_capacity(next_aaaa.len())
+        var j: USize = 1usize
+        while j < next_aaaa.len() { (inout trimmed).push(next_aaaa[j]); j += 1usize }
+        next_aaaa = trimmed
+      }
+    }
+    (inout next_a).push(CacheEntryA(name: name, addrs: addrs, expires_at_ms: exp))
+    st.entries_a = next_a
+    st.entries_aaaa = next_aaaa
+    self.cache.set(st)
+    self.cache.unlock()
+  }
+
+  fn cache_get_aaaa(ref self, ref name: String, now_ms: U64) -> Option[List[Ipv6Addr]] {
+    if self.cfg.cache_capacity == 0usize { return Option.none }
+    self.cache.lock()
+    var st = self.cache.get()
+    self.cache.set(DnsCacheState.new())
+    var found: Option[List[Ipv6Addr]] = Option.none
+    var kept: List[CacheEntryAaaa] = List.with_capacity(st.entries_aaaa.len())
+    var i: USize = 0usize
+    while i < st.entries_aaaa.len() {
+      let e = st.entries_aaaa[i]
+      if now_ms < e.expires_at_ms {
+        if e.name == name {
+          found = Option.some(e.addrs)
+        }
+        (inout kept).push(e)
+      }
+      i += 1usize
+    }
+    st.entries_aaaa = kept
+    self.cache.set(st)
+    self.cache.unlock()
+    found
+  }
+
+  fn cache_put_aaaa(ref self, name: String, addrs: List[Ipv6Addr], ttl_sec: U32, now_ms: U64) -> Unit {
+    if self.cfg.cache_capacity == 0usize || addrs.len() == 0usize { return }
+    let ttl_ms = self.clamp_ttl_ms(ttl_sec)
+    if ttl_ms == 0u64 { return }
+    let exp = now_ms + ttl_ms
+    self.cache.lock()
+    var st = self.cache.get()
+    self.cache.set(DnsCacheState.new())
+    var next_a: List[CacheEntryA] = List.with_capacity(st.entries_a.len())
+    var i: USize = 0usize
+    while i < st.entries_a.len() {
+      let e = st.entries_a[i]
+      if now_ms < e.expires_at_ms {
+        (inout next_a).push(e)
+      }
+      i += 1usize
+    }
+    var next_aaaa: List[CacheEntryAaaa] = List.with_capacity(st.entries_aaaa.len() + 1usize)
+    i = 0usize
+    while i < st.entries_aaaa.len() {
+      let e = st.entries_aaaa[i]
+      if now_ms < e.expires_at_ms && e.name != name {
+        (inout next_aaaa).push(e)
+      }
+      i += 1usize
+    }
+    // Enforce combined A + AAAA cache capacity cap
+    while next_a.len() + next_aaaa.len() >= self.cfg.cache_capacity {
+      let evict_aaaa = if next_aaaa.len() == 0usize {
+        false
+      } else if next_a.len() == 0usize {
+        true
+      } else {
+        next_aaaa[0usize].expires_at_ms <= next_a[0usize].expires_at_ms
+      }
+      if evict_aaaa {
+        var trimmed: List[CacheEntryAaaa] = List.with_capacity(next_aaaa.len())
+        var j: USize = 1usize
+        while j < next_aaaa.len() { (inout trimmed).push(next_aaaa[j]); j += 1usize }
+        next_aaaa = trimmed
+      } else {
+        var trimmed: List[CacheEntryA] = List.with_capacity(next_a.len())
+        var j: USize = 1usize
+        while j < next_a.len() { (inout trimmed).push(next_a[j]); j += 1usize }
+        next_a = trimmed
+      }
+    }
+    (inout next_aaaa).push(CacheEntryAaaa(name: name, addrs: addrs, expires_at_ms: exp))
+    st.entries_a = next_a
+    st.entries_aaaa = next_aaaa
+    self.cache.set(st)
+    self.cache.unlock()
+  }
+
+  fn query_once_a(
+    ref self,
+    ref fiber: Fiber,
+    ref srv: DnsServer,
+    ref domain: String
+  ) async io fails IoError -> DnsResponseA {
+    let rb = random_bytes(2usize)?
+    let txid = (to_u32(rb[0]) << 8u32) | to_u32(rb[1])
+    let q = encode_dns_query(txid, domain, DNS_TYPE_A)
+    if q.len() == 0usize {
+      fail IoError(code: 22, message: "dns invalid domain name")
+    }
+    let raw_sock = if srv.is_ipv6 {
+      UdpSocket.bind_ipv6("::", 0u32, true)?
+    } else {
+      UdpSocket.bind_ipv4(0u8, 0u8, 0u8, 0u8, 0u32)?
+    }
+    let guard = AsyncUdpGuard(sock: raw_sock)
+    set_nonblocking(guard.sock.fd)?
+    let _ = guard.sock.send_to_bytes(q, srv.ip, srv.port)?
+    let _ = self.queries_sent.fetch_add(1)
+
+    var eff_to = self.cfg.timeout_ms
+    let scope_dl = current_deadline_ns()
+    if scope_dl != 0u64 {
+      let now_ns = monotonic_ns()
+      if now_ns >= scope_dl {
+        fail IoError(code: 110, message: "dns DeadlineScope already expired")
+      }
+      let rem_ms = (scope_dl - now_ns + 999999u64) / 1000000u64
+      if eff_to == 0u64 || rem_ms < eff_to { eff_to = rem_ms }
+    }
+    let scoped = if eff_to > 0u64 { fiber.with_timeout_ms(eff_to) } else { fiber }
+    let deadline_ms = if eff_to > 0u64 { monotonic_ms() + eff_to } else { 0u64 }
+    var bad_pkts: USize = 0usize
+    loop {
+      if scoped.cancelled() {
+        fail IoError(code: 125, message: "dns query cancelled")
+      }
+      if deadline_ms > 0u64 && monotonic_ms() >= deadline_ms {
+        fail IoError(code: 110, message: "dns query timed out")
+      }
+      if bad_pkts >= 64usize {
+        fail IoError(code: 71, message: "dns excessive spoofed or malformed packets")
+      }
+      match guard.sock.recv_from_bytes(1500usize) {
+        .ok(pkt) {
+          if pkt.peer_port != srv.port || !ip_addr_matches(ref pkt.peer_ip, ref srv.ip) {
+            let _ = self.spoofed_dropped.fetch_add(1)
+            bad_pkts += 1usize
+            continue
+          }
+          match parse_dns_response_a(ref pkt.data, txid, domain) {
+            .ok(resp) { return resp }
+            .txid_or_question_mismatch {
+              let _ = self.spoofed_dropped.fetch_add(1)
+              bad_pkts += 1usize
+            }
+            .malformed {
+              let _ = self.malformed_dropped.fetch_add(1)
+              bad_pkts += 1usize
+            }
+          }
+        }
+        .err(e) {
+          if e.code != 11 { fail e }
+          let _ = scoped.readable(guard.sock.fd)?
+        }
+      }
+    }
+  }
+
+  fn query_once_aaaa(
+    ref self,
+    ref fiber: Fiber,
+    ref srv: DnsServer,
+    ref domain: String
+  ) async io fails IoError -> DnsResponseAaaa {
+    let rb = random_bytes(2usize)?
+    let txid = (to_u32(rb[0]) << 8u32) | to_u32(rb[1])
+    let q = encode_dns_query(txid, domain, DNS_TYPE_AAAA)
+    if q.len() == 0usize {
+      fail IoError(code: 22, message: "dns invalid domain name")
+    }
+    let raw_sock = if srv.is_ipv6 {
+      UdpSocket.bind_ipv6("::", 0u32, true)?
+    } else {
+      UdpSocket.bind_ipv4(0u8, 0u8, 0u8, 0u8, 0u32)?
+    }
+    let guard = AsyncUdpGuard(sock: raw_sock)
+    set_nonblocking(guard.sock.fd)?
+    let _ = guard.sock.send_to_bytes(q, srv.ip, srv.port)?
+    let _ = self.queries_sent.fetch_add(1)
+
+    var eff_to = self.cfg.timeout_ms
+    let scope_dl = current_deadline_ns()
+    if scope_dl != 0u64 {
+      let now_ns = monotonic_ns()
+      if now_ns >= scope_dl {
+        fail IoError(code: 110, message: "dns DeadlineScope already expired")
+      }
+      let rem_ms = (scope_dl - now_ns + 999999u64) / 1000000u64
+      if eff_to == 0u64 || rem_ms < eff_to { eff_to = rem_ms }
+    }
+    let scoped = if eff_to > 0u64 { fiber.with_timeout_ms(eff_to) } else { fiber }
+    let deadline_ms = if eff_to > 0u64 { monotonic_ms() + eff_to } else { 0u64 }
+    var bad_pkts: USize = 0usize
+    loop {
+      if scoped.cancelled() {
+        fail IoError(code: 125, message: "dns query cancelled")
+      }
+      if deadline_ms > 0u64 && monotonic_ms() >= deadline_ms {
+        fail IoError(code: 110, message: "dns query timed out")
+      }
+      if bad_pkts >= 64usize {
+        fail IoError(code: 71, message: "dns excessive spoofed or malformed packets")
+      }
+      match guard.sock.recv_from_bytes(1500usize) {
+        .ok(pkt) {
+          if pkt.peer_port != srv.port || !ip_addr_matches(ref pkt.peer_ip, ref srv.ip) {
+            let _ = self.spoofed_dropped.fetch_add(1)
+            bad_pkts += 1usize
+            continue
+          }
+          match parse_dns_response_aaaa(ref pkt.data, txid, domain) {
+            .ok(resp) { return resp }
+            .txid_or_question_mismatch {
+              let _ = self.spoofed_dropped.fetch_add(1)
+              bad_pkts += 1usize
+            }
+            .malformed {
+              let _ = self.malformed_dropped.fetch_add(1)
+              bad_pkts += 1usize
+            }
+          }
+        }
+        .err(e) {
+          if e.code != 11 { fail e }
+          let _ = scoped.readable(guard.sock.fd)?
+        }
+      }
+    }
+  }
+
+  /// Resolve IPv4 `A` records asynchronously without blocking the fiber worker thread.
+  pub fn resolve_a(ref self, ref fiber: Fiber, domain: String) async io fails IoError -> List[Ipv4Addr] {
+    if let ip4 = parse_ipv4(domain) {
+      var single: List[Ipv4Addr] = List.empty()
+      (inout single).push(ip4)
+      return single
+    }
+    let norm = dns_normalize_name(domain)
+    if norm.len() == 0usize {
+      fail IoError(code: 22, message: "dns empty domain")
+    }
+    if self.cfg.use_hosts_file {
+      if let hip = lookup_hosts_file("/etc/hosts", norm) {
+        var single: List[Ipv4Addr] = List.empty()
+        (inout single).push(hip)
+        return single
+      }
+      if norm == "localhost" {
+        var single: List[Ipv4Addr] = List.empty()
+        (inout single).push(Ipv4Addr(a: 127u8, b: 0u8, c: 0u8, d: 1u8))
+        return single
+      }
+    }
+    let now = monotonic_ms()
+    if let cached = self.cache_get_a(ref norm, now) {
+      let _ = self.cache_hits.fetch_add(1)
+      return cached
+    }
+    let _ = self.cache_misses.fetch_add(1)
+    if self.cfg.servers.len() == 0usize {
+      fail IoError(code: 2, message: "dns no nameservers configured")
+    }
+    var last_err = IoError(code: 2, message: "dns resolution failed")
+    var attempt: USize = 0usize
+    let total_attempts = self.cfg.max_retries + 1usize
+    while attempt < total_attempts {
+      var si: USize = 0usize
+      while si < self.cfg.servers.len() {
+        let srv = self.cfg.servers[si]
+        match self.query_once_a(ref fiber, ref srv, ref norm) {
+          .ok(resp) {
+            if resp.rcode != 0u8 {
+              fail IoError(code: 2, message: "dns A lookup returned rcode={resp.rcode}")
+            }
+            if resp.addrs.len() > 0usize {
+              self.cache_put_a(norm, resp.addrs, resp.min_ttl_sec, monotonic_ms())
+              return resp.addrs
+            }
+            last_err = IoError(code: 2, message: "dns no A records found")
+          }
+          .err(e) {
+            // Propagate parent cancellation immediately without retrying
+            if e.code == 125 && fiber.cancelled() { fail e }
+            last_err = e
+          }
+        }
+        si += 1usize
+      }
+      attempt += 1usize
+    }
+    fail last_err
+  }
+
+  /// Resolve IPv6 `AAAA` records asynchronously without blocking the fiber worker thread.
+  pub fn resolve_aaaa(ref self, ref fiber: Fiber, domain: String) async io fails IoError -> List[Ipv6Addr] {
+    if let ip6 = parse_ipv6(domain) {
+      var single: List[Ipv6Addr] = List.empty()
+      (inout single).push(ip6)
+      return single
+    }
+    let norm = dns_normalize_name(domain)
+    if norm.len() == 0usize {
+      fail IoError(code: 22, message: "dns empty domain")
+    }
+    if self.cfg.use_hosts_file {
+      if let hip = lookup_hosts_file_ipv6("/etc/hosts", norm) {
+        var single: List[Ipv6Addr] = List.empty()
+        (inout single).push(hip)
+        return single
+      }
+      if norm == "localhost" {
+        var single: List[Ipv6Addr] = List.empty()
+        (inout single).push(Ipv6Addr.localhost())
+        return single
+      }
+    }
+    let now = monotonic_ms()
+    if let cached = self.cache_get_aaaa(ref norm, now) {
+      let _ = self.cache_hits.fetch_add(1)
+      return cached
+    }
+    let _ = self.cache_misses.fetch_add(1)
+    if self.cfg.servers.len() == 0usize {
+      fail IoError(code: 2, message: "dns no nameservers configured")
+    }
+    var last_err = IoError(code: 2, message: "dns AAAA resolution failed")
+    var attempt: USize = 0usize
+    let total_attempts = self.cfg.max_retries + 1usize
+    while attempt < total_attempts {
+      var si: USize = 0usize
+      while si < self.cfg.servers.len() {
+        let srv = self.cfg.servers[si]
+        match self.query_once_aaaa(ref fiber, ref srv, ref norm) {
+          .ok(resp) {
+            if resp.rcode != 0u8 {
+              fail IoError(code: 2, message: "dns AAAA lookup returned rcode={resp.rcode}")
+            }
+            if resp.addrs.len() > 0usize {
+              self.cache_put_aaaa(norm, resp.addrs, resp.min_ttl_sec, monotonic_ms())
+              return resp.addrs
+            }
+            last_err = IoError(code: 2, message: "dns no AAAA records found")
+          }
+          .err(e) {
+            if e.code == 125 && fiber.cancelled() { fail e }
+            last_err = e
+          }
+        }
+        si += 1usize
+      }
+      attempt += 1usize
+    }
+    fail last_err
+  }
+
+  /// Resolve a host (IPv4 literal or domain name) to an IPv4 address.
+  pub fn resolve_first_ipv4(ref self, ref fiber: Fiber, host: String) async io fails IoError -> Ipv4Addr {
+    let addrs = self.resolve_a(ref fiber, host)?
+    if addrs.len() == 0usize {
+      fail IoError(code: 2, message: "dns no IPv4 address found")
+    }
+    addrs[0usize]
+  }
+}
+
+// ============================================================================
+// Inline Unit Tests
+// ============================================================================
+
+test "dns wire query encode and compression loop rejection" {
+  let q = encode_dns_query(0x1234u32, "api.example.com", DNS_TYPE_A)
+  assert q.len() > 16usize
+  assert q[0] == 0x12u8 && q[1] == 0x34u8
+
+  // Craft a malicious self-referencing compression pointer at offset 12 (0xC0 0x0C)
+  var bad = Bytes.empty()
+  dns_push_u16(inout bad, 0x1234u32)
+  (inout bad).push(0x81u8)
+  (inout bad).push(0x80u8)
+  dns_push_u16(inout bad, 1u32)
+  dns_push_u16(inout bad, 1u32)
+  dns_push_u16(inout bad, 0u32)
+  dns_push_u16(inout bad, 0u32)
+  (inout bad).push(0xc0u8)
+  (inout bad).push(0x0cu8)
+  dns_push_u16(inout bad, DNS_TYPE_A)
+  dns_push_u16(inout bad, DNS_CLASS_IN)
+  match parse_dns_response_a(ref bad, 0x1234u32, "api.example.com") {
+    .malformed { assert true }
+    _ { assert false }
+  }
+
+  // Craft a mutual 2-cycle pointer: offset 12 -> offset 14, offset 14 -> offset 12
+  var cycle = Bytes.empty()
+  dns_push_u16(inout cycle, 0x4321u32)
+  (inout cycle).push(0x81u8)
+  (inout cycle).push(0x80u8)
+  dns_push_u16(inout cycle, 1u32)
+  dns_push_u16(inout cycle, 0u32)
+  dns_push_u16(inout cycle, 0u32)
+  dns_push_u16(inout cycle, 0u32)
+  (inout cycle).push(0xc0u8)
+  (inout cycle).push(0x0eu8)
+  (inout cycle).push(0xc0u8)
+  (inout cycle).push(0x0cu8)
+  match parse_dns_response_a(ref cycle, 0x4321u32, "a.b") {
+    .malformed { assert true }
+    _ { assert false }
+  }
+}
+
+test "dns txid mismatch rejected as spoofed" {
+  var pkt = Bytes.empty()
+  dns_push_u16(inout pkt, 0x9999u32)
+  (inout pkt).push(0x81u8)
+  (inout pkt).push(0x80u8)
+  dns_push_u16(inout pkt, 1u32)
+  dns_push_u16(inout pkt, 0u32)
+  dns_push_u16(inout pkt, 0u32)
+  dns_push_u16(inout pkt, 0u32)
+  let _ = dns_encode_qname(inout pkt, "example.test")
+  dns_push_u16(inout pkt, DNS_TYPE_A)
+  dns_push_u16(inout pkt, DNS_CLASS_IN)
+  match parse_dns_response_a(ref pkt, 0x1111u32, "example.test") {
+    .txid_or_question_mismatch { assert true }
+    _ { assert false }
+  }
+}
+
+test "dns normalize rejects double-dots, TC=1, non-zero OPCODE, MSB TTL, and CNAME TTL=0" {
+  assert dns_normalize_name("API.Example.COM.") == "api.example.com"
+  assert dns_normalize_name("..dots..test..") == ""
+  assert dns_normalize_name("a..b.test") == ""
+  assert dns_normalize_name(".leading.test") == ""
+  assert dns_normalize_name("trailing.test..") == ""
+  assert dns_normalize_name(".") == ""
+
+  // Build valid base packet with TC=1 (0x83 0x80) -> MUST be malformed
+  var tc_pkt = Bytes.empty()
+  dns_push_u16(inout tc_pkt, 0x2222u32)
+  (inout tc_pkt).push(0x83u8) // QR=1, TC=1, RD=1
+  (inout tc_pkt).push(0x80u8)
+  dns_push_u16(inout tc_pkt, 1u32)
+  dns_push_u16(inout tc_pkt, 0u32)
+  dns_push_u16(inout tc_pkt, 0u32)
+  dns_push_u16(inout tc_pkt, 0u32)
+  let _ = dns_encode_qname(inout tc_pkt, "tc.test")
+  dns_push_u16(inout tc_pkt, DNS_TYPE_A)
+  dns_push_u16(inout tc_pkt, DNS_CLASS_IN)
+  match parse_dns_response_a(ref tc_pkt, 0x2222u32, "tc.test") {
+    .malformed { assert true }
+    _ { assert false }
+  }
+
+  // Non-zero OPCODE (0x89 0x80) -> MUST be malformed
+  var op_pkt = tc_pkt.copy_range(0usize, tc_pkt.len())
+  op_pkt[2usize] = 0x89u8
+  match parse_dns_response_a(ref op_pkt, 0x2222u32, "tc.test") {
+    .malformed { assert true }
+    _ { assert false }
+  }
+
+  // RFC 2181 MSB-set TTL -> sanitized to 0
+  assert dns_sanitize_ttl(0x8000003cu32) == 0u32
+  assert dns_sanitize_ttl(120u32) == 120u32
+
+  // CNAME TTL=0 + A TTL=60 -> min_ttl_sec MUST be 0
+  var cn_pkt = Bytes.empty()
+  dns_push_u16(inout cn_pkt, 0x3333u32)
+  (inout cn_pkt).push(0x81u8)
+  (inout cn_pkt).push(0x80u8)
+  dns_push_u16(inout cn_pkt, 1u32)
+  dns_push_u16(inout cn_pkt, 2u32)
+  dns_push_u16(inout cn_pkt, 0u32)
+  dns_push_u16(inout cn_pkt, 0u32)
+  let _ = dns_encode_qname(inout cn_pkt, "alias.test")
+  dns_push_u16(inout cn_pkt, DNS_TYPE_A)
+  dns_push_u16(inout cn_pkt, DNS_CLASS_IN)
+  // Answer 1: CNAME alias.test -> real.test with TTL=0
+  (inout cn_pkt).push(0xc0u8)
+  (inout cn_pkt).push(0x0cu8)
+  dns_push_u16(inout cn_pkt, DNS_TYPE_CNAME)
+  dns_push_u16(inout cn_pkt, DNS_CLASS_IN)
+  (inout cn_pkt).push(0u8); (inout cn_pkt).push(0u8); (inout cn_pkt).push(0u8); (inout cn_pkt).push(0u8)
+  var target_wire = Bytes.empty()
+  let _ = dns_encode_qname(inout target_wire, "real.test")
+  dns_push_u16(inout cn_pkt, to_u32(target_wire.len()))
+  let tgt_off = cn_pkt.len()
+  (inout cn_pkt).extend(target_wire)
+  // Answer 2: A real.test = 203.0.113.9 with TTL=60
+  (inout cn_pkt).push(0xc0u8)
+  (inout cn_pkt).push(to_u8(tgt_off))
+  dns_push_u16(inout cn_pkt, DNS_TYPE_A)
+  dns_push_u16(inout cn_pkt, DNS_CLASS_IN)
+  (inout cn_pkt).push(0u8); (inout cn_pkt).push(0u8); (inout cn_pkt).push(0u8); (inout cn_pkt).push(60u8)
+  dns_push_u16(inout cn_pkt, 4u32)
+  (inout cn_pkt).push(203u8); (inout cn_pkt).push(0u8); (inout cn_pkt).push(113u8); (inout cn_pkt).push(9u8)
+  match parse_dns_response_a(ref cn_pkt, 0x3333u32, "alias.test") {
+    .ok(resp) {
+      assert resp.addrs.len() == 1usize
+      assert resp.min_ttl_sec == 0u32
+    }
+    _ { assert false }
+  }
+}

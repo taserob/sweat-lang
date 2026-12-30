@@ -1,0 +1,607 @@
+module audio_dsp.mixer
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use audio_dsp.biquad (DSP_BLOCK_SIZE)
+use audio_dsp.spatial (equal_power_gains)
+use std.math (abs, abs_f32, clamp, exp, is_finite, is_finite_f32, sqrt)
+use std.ring (RingBuf)
+use std.rt (to_f32, to_f64)
+use std.simd (F32x4)
+
+/// Maximum inline stereo mixer buses (0 heap allocations inside `@realtime` callbacks).
+pub const MIXER_MAX_BUSES: USize = 8usize
+/// Maximum bounded capacity for `AudioCommandRing` (4096 commands; prevents OOM bombs).
+pub const AUDIO_COMMAND_RING_MAX_CAP: USize = 4096usize
+
+/// Master output dynamics/clipping stage mode.
+@derive(Eq)
+pub enum LimiterMode {
+  Off
+  SoftClip
+  Brickwall
+}
+
+/// Lock-free mixer parameter command tags sent from UI/game thread to audio thread.
+@derive(Eq)
+pub enum AudioCommandKind {
+  SetBusGain
+  SetBusPan
+  SetBusMute
+  SetBusSolo
+  SetMasterGain
+  SetLimiterMode
+  SetLimiterCeiling
+  ResetMeters
+}
+
+/// Plain-old-data parameter update message passed over `AudioCommandRing`.
+@derive(Eq)
+pub struct AudioCommand {
+  pub kind: AudioCommandKind
+  pub bus: USize
+  pub value_f32: F32
+  pub flag: Bool
+  pub mode: LimiterMode
+}
+
+impl AudioCommand {
+  /// Create a bus gain command.
+  @realtime
+  pub fn set_bus_gain(bus: USize, gain: F32) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetBusGain, bus: bus, value_f32: gain, flag: false, mode: LimiterMode.Brickwall)
+  }
+
+  /// Create a bus stereo pan command (`-1.0` left .. `+1.0` right).
+  @realtime
+  pub fn set_bus_pan(bus: USize, pan: F32) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetBusPan, bus: bus, value_f32: pan, flag: false, mode: LimiterMode.Brickwall)
+  }
+
+  /// Create a bus mute toggle command.
+  @realtime
+  pub fn set_bus_mute(bus: USize, muted: Bool) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetBusMute, bus: bus, value_f32: 0.0f32, flag: muted, mode: LimiterMode.Brickwall)
+  }
+
+  /// Create a bus solo toggle command.
+  @realtime
+  pub fn set_bus_solo(bus: USize, solo: Bool) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetBusSolo, bus: bus, value_f32: 0.0f32, flag: solo, mode: LimiterMode.Brickwall)
+  }
+
+  /// Create a master gain command.
+  @realtime
+  pub fn set_master_gain(gain: F32) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetMasterGain, bus: 0usize, value_f32: gain, flag: false, mode: LimiterMode.Brickwall)
+  }
+
+  /// Create a limiter mode update command.
+  @realtime
+  pub fn set_limiter_mode(mode: LimiterMode) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetLimiterMode, bus: 0usize, value_f32: 0.0f32, flag: false, mode: mode)
+  }
+
+  /// Create a limiter ceiling command.
+  @realtime
+  pub fn set_limiter_ceiling(ceiling: F32) -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.SetLimiterCeiling, bus: 0usize, value_f32: ceiling, flag: false, mode: LimiterMode.Brickwall)
+  }
+
+  /// Create a meter-reset command.
+  @realtime
+  pub fn reset_meters() -> AudioCommand {
+    AudioCommand(kind: AudioCommandKind.ResetMeters, bus: 0usize, value_f32: 0.0f32, flag: false, mode: LimiterMode.Brickwall)
+  }
+}
+
+/// Lock-free SPSC/MPMC ring buffer carrying `AudioCommand` updates into `@realtime` audio callbacks.
+pub struct AudioCommandRing {
+  ring: RingBuf[AudioCommand]
+}
+
+impl AudioCommandRing {
+  /// Allocate a command ring with capacity rounded up to a power of two in `[2, AUDIO_COMMAND_RING_MAX_CAP]`.
+  pub fn new(cap_pow2: USize) -> AudioCommandRing {
+    var cap = 2usize
+    if cap_pow2 >= AUDIO_COMMAND_RING_MAX_CAP {
+      cap = AUDIO_COMMAND_RING_MAX_CAP
+    } else if cap_pow2 > 2usize {
+      while cap < cap_pow2 && cap < AUDIO_COMMAND_RING_MAX_CAP {
+        cap = cap << 1usize
+      }
+    }
+    AudioCommandRing(ring: RingBuf.new(cap))
+  }
+
+  /// Lock-free non-blocking enqueue from UI/game thread.
+  @realtime
+  pub fn try_push(ref self, cmd: AudioCommand) -> Bool {
+    self.ring.try_push(cmd)
+  }
+
+  /// Lock-free non-blocking dequeue from `@realtime` audio thread.
+  @realtime
+  pub fn try_pop(ref self) -> Option[AudioCommand] {
+    self.ring.try_pop()
+  }
+
+  /// Number of queued commands.
+  @realtime
+  pub fn len(ref self) -> USize {
+    self.ring.len()
+  }
+
+  /// True when no commands are pending.
+  @realtime
+  pub fn is_empty(ref self) -> Bool {
+    self.ring.is_empty()
+  }
+
+  /// Ring buffer capacity.
+  @realtime
+  pub fn capacity(ref self) -> USize {
+    self.ring.capacity()
+  }
+}
+
+/// Replace NaN or +/-Infinity with zero so downstream audio hardware never receives non-finite samples.
+@realtime
+pub fn sanitize_sample(x: F32) -> F32 {
+  if !is_finite_f32(x) { return 0.0f32 }
+  x
+}
+
+/// 4-lane `std.simd.F32x4` `@realtime` gain-and-accumulate kernel (`dst[i] += sanitize(src[i]) * gain`).
+@realtime
+pub fn mix_accumulate_simd4(
+  inout dst: [F32; 128],
+  ref src: [F32; 128],
+  gain: F32,
+  frames: USize
+) -> Unit {
+  let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+  let g = sanitize_sample(gain)
+  let gv = F32x4.splat(g)
+  var i = 0usize
+  while i + 4usize <= n {
+    let s = F32x4.new(
+      sanitize_sample(src[i]),
+      sanitize_sample(src[i + 1usize]),
+      sanitize_sample(src[i + 2usize]),
+      sanitize_sample(src[i + 3usize])
+    )
+    let d = F32x4.new(dst[i], dst[i + 1usize], dst[i + 2usize], dst[i + 3usize])
+    let out = s.fma(gv, d)
+    dst[i] = out.x
+    dst[i + 1usize] = out.y
+    dst[i + 2usize] = out.z
+    dst[i + 3usize] = out.w
+    i += 4usize
+  }
+  while i < n {
+    dst[i] = dst[i] + sanitize_sample(src[i]) * g
+    i += 1usize
+  }
+}
+
+/// 4-lane `std.simd.F32x4` `@realtime` in-place block gain scaling.
+@realtime
+pub fn apply_gain_simd4(inout buf: [F32; 128], gain: F32, frames: USize) -> Unit {
+  let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+  let g = sanitize_sample(gain)
+  let gv = F32x4.splat(g)
+  var i = 0usize
+  while i + 4usize <= n {
+    let v = F32x4.new(
+      sanitize_sample(buf[i]),
+      sanitize_sample(buf[i + 1usize]),
+      sanitize_sample(buf[i + 2usize]),
+      sanitize_sample(buf[i + 3usize])
+    )
+    let out = v.mul(gv)
+    buf[i] = out.x
+    buf[i + 1usize] = out.y
+    buf[i + 2usize] = out.z
+    buf[i + 3usize] = out.w
+    i += 4usize
+  }
+  while i < n {
+    buf[i] = sanitize_sample(buf[i]) * g
+    i += 1usize
+  }
+}
+
+/// Smooth hyperbolic-tangent soft-clipper strictly bounded inside `[-ceiling, +ceiling]`.
+@realtime
+pub fn soft_clip_sample(x: F32, ceiling: F32) -> F32 {
+  let sx = sanitize_sample(x)
+  var c = 1.0
+  if is_finite_f32(ceiling) && ceiling > 1.0e-5f32 {
+    c = to_f64(ceiling)
+  }
+  let v = to_f64(sx) / c
+  if v >= 10.0 { return to_f32(c) }
+  if v <= -10.0 { return to_f32(0.0 - c) }
+  let e2 = exp(2.0 * v)
+  let t = (e2 - 1.0) / (e2 + 1.0)
+  to_f32(clamp(t * c, 0.0 - c, c))
+}
+
+/// Stereo peak and RMS level meter snapshot.
+pub struct MeterReading {
+  pub peak_l: F32
+  pub peak_r: F32
+  pub rms_l: F32
+  pub rms_r: F32
+  pub clipped_samples: U64
+}
+
+impl MeterReading {
+  /// Zeroed meter reading.
+  @realtime
+  pub fn zero() -> MeterReading {
+    MeterReading(peak_l: 0.0f32, peak_r: 0.0f32, rms_l: 0.0f32, rms_r: 0.0f32, clipped_samples: 0u64)
+  }
+}
+
+/// Linked-stereo brickwall limiter and soft-clipper guaranteeing finite output in `[-ceiling, +ceiling]`.
+pub struct BrickwallLimiter {
+  pub ceiling: F32
+  pub mode: LimiterMode
+  release_coeff: F64
+  env: F64
+  pub clipped_samples: U64
+}
+
+impl BrickwallLimiter {
+  /// Construct a brickwall limiter with `ceiling` (default `1.0`) and release time in milliseconds.
+  @realtime
+  pub fn new(sample_rate: F64, ceiling: F32, release_ms: F64, mode: LimiterMode) -> BrickwallLimiter {
+    let sr = if is_finite(sample_rate) && sample_rate >= 100.0 { sample_rate } else { 48000.0 }
+    let rel_s = if is_finite(release_ms) && release_ms > 1.0 { release_ms * 0.001 } else { 0.05 }
+    let ceil = if is_finite_f32(ceiling) && ceiling > 1.0e-4f32 { ceiling } else { 1.0f32 }
+    BrickwallLimiter(
+      ceiling: ceil,
+      mode: mode,
+      release_coeff: exp(-1.0 / (sr * rel_s)),
+      env: 0.0,
+      clipped_samples: 0u64
+    )
+  }
+
+  /// Reset limiter gain-reduction envelope.
+  @realtime
+  pub fn reset(inout self) -> Unit {
+    self.env = 0.0
+    self.clipped_samples = 0u64
+  }
+
+  /// Process one stereo frame and enforce strict `[-ceiling, +ceiling]` finite bounds.
+  @realtime
+  pub fn process_stereo(inout self, l_in: F32, r_in: F32) -> (F32, F32) {
+    let sl = sanitize_sample(l_in)
+    let sr = sanitize_sample(r_in)
+    let c_f32 = if is_finite_f32(self.ceiling) && self.ceiling > 1.0e-4f32 { self.ceiling } else { 1.0f32 }
+    let c = to_f64(c_f32)
+    match self.mode {
+      .Off {
+        return (sl, sr)
+      }
+      .SoftClip {
+        if abs_f32(sl) > c_f32 || abs_f32(sr) > c_f32 {
+          self.clipped_samples += 1u64
+        }
+        return (soft_clip_sample(sl, c_f32), soft_clip_sample(sr, c_f32))
+      }
+      .Brickwall {
+        let al = abs(to_f64(sl))
+        let ar = abs(to_f64(sr))
+        let pk = if al > ar { al } else { ar }
+        if pk > self.env {
+          self.env = pk
+        } else {
+          self.env = self.env * self.release_coeff + pk * (1.0 - self.release_coeff)
+        }
+        var gain = 1.0
+        if self.env > c {
+          gain = c / self.env
+          self.clipped_samples += 1u64
+        }
+        var ol = to_f64(sl) * gain
+        var or = to_f64(sr) * gain
+        // Final safety clamp guarantees mathematical invariant [-ceiling, +ceiling]
+        ol = clamp(ol, 0.0 - c, c)
+        or = clamp(or, 0.0 - c, c)
+        return (to_f32(ol), to_f32(or))
+      }
+    }
+  }
+}
+
+/// One stereo mixer bus with inline fixed-size buffers, gain/pan/mute/solo, and metering.
+pub struct MixerBus {
+  pub gain: F32
+  pub pan: F32
+  pub mute: Bool
+  pub solo: Bool
+  pub left: [F32; 128]
+  pub right: [F32; 128]
+  pub meter: MeterReading
+}
+
+impl MixerBus {
+  /// Construct an unmuted unity-gain centered bus.
+  @realtime
+  pub fn new() -> MixerBus {
+    MixerBus(
+      gain: 1.0f32,
+      pan: 0.0f32,
+      mute: false,
+      solo: false,
+      left: [0.0f32; 128],
+      right: [0.0f32; 128],
+      meter: MeterReading.zero()
+    )
+  }
+
+  /// Clear bus audio buffers to zero.
+  @realtime
+  pub fn clear(inout self, frames: USize) -> Unit {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      self.left[i] = 0.0f32
+      self.right[i] = 0.0f32
+    }
+  }
+
+  /// Copy mono input onto both bus channels.
+  @realtime
+  pub fn write_mono(inout self, ref mono: [F32; 128], frames: USize) -> Unit {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      let s = sanitize_sample(mono[i])
+      self.left[i] = s
+      self.right[i] = s
+    }
+  }
+
+  /// Copy stereo input onto the bus.
+  @realtime
+  pub fn write_stereo(inout self, ref l: [F32; 128], ref r: [F32; 128], frames: USize) -> Unit {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      self.left[i] = sanitize_sample(l[i])
+      self.right[i] = sanitize_sample(r[i])
+    }
+  }
+}
+
+/// Multi-bus lock-free `@realtime` audio mixer with solo/mute, equal-power panning,
+/// peak/RMS metering, and master brickwall limiting.
+pub struct AudioMixer {
+  pub bus_count: USize
+  pub buses: [MixerBus; 8]
+  pub master_gain: F32
+  pub limiter: BrickwallLimiter
+  pub master_meter: MeterReading
+}
+
+impl AudioMixer {
+  /// Construct an `AudioMixer` with `bus_count` active buses (`1..=8`).
+  @realtime
+  pub fn new(bus_count: USize, sample_rate: F64) -> AudioMixer {
+    let n = if bus_count == 0usize { 1usize } else if bus_count > MIXER_MAX_BUSES { MIXER_MAX_BUSES } else { bus_count }
+    AudioMixer(
+      bus_count: n,
+      buses: [
+        MixerBus.new(), MixerBus.new(), MixerBus.new(), MixerBus.new(),
+        MixerBus.new(), MixerBus.new(), MixerBus.new(), MixerBus.new()
+      ],
+      master_gain: 1.0f32,
+      limiter: BrickwallLimiter.new(sample_rate, 1.0f32, 50.0, LimiterMode.Brickwall),
+      master_meter: MeterReading.zero()
+    )
+  }
+
+  @realtime
+  fn active_buses(ref self) -> USize {
+    if self.bus_count <= MIXER_MAX_BUSES { self.bus_count } else { MIXER_MAX_BUSES }
+  }
+
+  /// Clear all active bus buffers.
+  @realtime
+  pub fn clear_buses(inout self, frames: USize) -> Unit {
+    let bc = self.active_buses()
+    for b in 0usize..bc {
+      self.buses[b].clear(frames)
+    }
+  }
+
+  /// Set linear gain on bus `bus`.
+  @realtime
+  pub fn set_bus_gain(inout self, bus: USize, gain: F32) -> Unit {
+    if bus < self.active_buses() && is_finite_f32(gain) {
+      self.buses[bus].gain = to_f32(clamp(to_f64(gain), 0.0, 16.0))
+    }
+  }
+
+  /// Set stereo pan on bus `bus` in `[-1.0, 1.0]`.
+  @realtime
+  pub fn set_bus_pan(inout self, bus: USize, pan: F32) -> Unit {
+    if bus < self.active_buses() && is_finite_f32(pan) {
+      self.buses[bus].pan = to_f32(clamp(to_f64(pan), -1.0, 1.0))
+    }
+  }
+
+  /// Mute or unmute bus `bus`.
+  @realtime
+  pub fn set_bus_mute(inout self, bus: USize, muted: Bool) -> Unit {
+    if bus < self.active_buses() {
+      self.buses[bus].mute = muted
+    }
+  }
+
+  /// Enable or disable solo on bus `bus`.
+  @realtime
+  pub fn set_bus_solo(inout self, bus: USize, solo: Bool) -> Unit {
+    if bus < self.active_buses() {
+      self.buses[bus].solo = solo
+    }
+  }
+
+  /// Set master linear output gain.
+  @realtime
+  pub fn set_master_gain(inout self, gain: F32) -> Unit {
+    if is_finite_f32(gain) {
+      self.master_gain = to_f32(clamp(to_f64(gain), 0.0, 16.0))
+    }
+  }
+
+  /// Apply one parameter command immediately inside the `@realtime` thread.
+  @realtime
+  pub fn apply_command(inout self, cmd: AudioCommand) -> Unit {
+    match cmd.kind {
+      .SetBusGain { self.set_bus_gain(cmd.bus, cmd.value_f32) }
+      .SetBusPan { self.set_bus_pan(cmd.bus, cmd.value_f32) }
+      .SetBusMute { self.set_bus_mute(cmd.bus, cmd.flag) }
+      .SetBusSolo { self.set_bus_solo(cmd.bus, cmd.flag) }
+      .SetMasterGain { self.set_master_gain(cmd.value_f32) }
+      .SetLimiterMode { self.limiter.mode = cmd.mode }
+      .SetLimiterCeiling {
+        if is_finite_f32(cmd.value_f32) && cmd.value_f32 > 1.0e-4f32 {
+          self.limiter.ceiling = cmd.value_f32
+        }
+      }
+      .ResetMeters {
+        self.master_meter = MeterReading.zero()
+        self.limiter.clipped_samples = 0u64
+        let bc = self.active_buses()
+        for b in 0usize..bc {
+          self.buses[b].meter = MeterReading.zero()
+        }
+      }
+    }
+  }
+
+  /// Drain all pending commands from a lock-free `AudioCommandRing` without blocking.
+  @realtime
+  pub fn drain_commands(inout self, ref queue: AudioCommandRing) -> USize {
+    var applied = 0usize
+    while applied < 256usize {
+      let maybe = queue.try_pop()
+      match maybe {
+        .some(cmd) {
+          self.apply_command(cmd)
+          applied += 1usize
+        }
+        .none { break }
+      }
+    }
+    applied
+  }
+
+  /// Mix all active buses into `out_left` / `out_right`, apply master gain & brickwall limiter,
+  /// and update per-bus and master peak/RMS meters at `@realtime` safety.
+  @realtime
+  pub fn mix(
+    inout self,
+    frames: USize,
+    inout out_left: [F32; 128],
+    inout out_right: [F32; 128]
+  ) -> MeterReading {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      out_left[i] = 0.0f32
+      out_right[i] = 0.0f32
+    }
+    if n == 0usize {
+      self.master_meter = MeterReading.zero()
+      return self.master_meter
+    }
+    // Check if any bus is soloed
+    let bc = self.active_buses()
+    var any_solo = false
+    for b in 0usize..bc {
+      if self.buses[b].solo { any_solo = true }
+    }
+    let inv_n = 1.0 / to_f64(n)
+    for b in 0usize..bc {
+      let active = !self.buses[b].mute && (!any_solo || self.buses[b].solo)
+      if !active {
+        self.buses[b].meter = MeterReading.zero()
+        continue
+      }
+      let g = to_f64(self.buses[b].gain)
+      // Equal-power pan scaling (normalized so center pan=0 gives unity 1.0 on both channels)
+      let ep = equal_power_gains(to_f64(self.buses[b].pan))
+      let pan_l = ep.0 * 1.4142135623730951 * g
+      let pan_r = ep.1 * 1.4142135623730951 * g
+      mix_accumulate_simd4(inout out_left, self.buses[b].left, to_f32(pan_l), n)
+      mix_accumulate_simd4(inout out_right, self.buses[b].right, to_f32(pan_r), n)
+      var pk_l = 0.0
+      var pk_r = 0.0
+      var sq_l = 0.0
+      var sq_r = 0.0
+      for i in 0usize..n {
+        let sl = to_f64(sanitize_sample(self.buses[b].left[i])) * pan_l
+        let sr = to_f64(sanitize_sample(self.buses[b].right[i])) * pan_r
+        let al = abs(sl)
+        let ar = abs(sr)
+        if al > pk_l { pk_l = al }
+        if ar > pk_r { pk_r = ar }
+        sq_l += sl * sl
+        sq_r += sr * sr
+      }
+      self.buses[b].meter = MeterReading(
+        peak_l: to_f32(pk_l),
+        peak_r: to_f32(pk_r),
+        rms_l: to_f32(sqrt(sq_l * inv_n)),
+        rms_r: to_f32(sqrt(sq_r * inv_n)),
+        clipped_samples: 0u64
+      )
+    }
+
+    // Master gain + limiter + metering
+    let mg = self.master_gain
+    var m_pk_l = 0.0
+    var m_pk_r = 0.0
+    var m_sq_l = 0.0
+    var m_sq_r = 0.0
+    for i in 0usize..n {
+      let lr = self.limiter.process_stereo(out_left[i] * mg, out_right[i] * mg)
+      out_left[i] = lr.0
+      out_right[i] = lr.1
+      let dl = to_f64(lr.0)
+      let dr = to_f64(lr.1)
+      let al = abs(dl)
+      let ar = abs(dr)
+      if al > m_pk_l { m_pk_l = al }
+      if ar > m_pk_r { m_pk_r = ar }
+      m_sq_l += dl * dl
+      m_sq_r += dr * dr
+    }
+    self.master_meter = MeterReading(
+      peak_l: to_f32(m_pk_l),
+      peak_r: to_f32(m_pk_r),
+      rms_l: to_f32(sqrt(m_sq_l * inv_n)),
+      rms_r: to_f32(sqrt(m_sq_r * inv_n)),
+      clipped_samples: self.limiter.clipped_samples
+    )
+    self.master_meter
+  }
+
+  /// Drain lock-free UI/game commands and mix one audio block at `@realtime` safety.
+  @realtime
+  pub fn process_block(
+    inout self,
+    ref queue: AudioCommandRing,
+    frames: USize,
+    inout out_left: [F32; 128],
+    inout out_right: [F32; 128]
+  ) -> MeterReading {
+    let _ = self.drain_commands(queue)
+    self.mix(frames, inout out_left, inout out_right)
+  }
+}

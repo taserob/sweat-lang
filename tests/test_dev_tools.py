@@ -34,7 +34,13 @@ class DeveloperTools(unittest.TestCase):
         for path in paths:
             if not (ROOT / path).is_file():
                 continue
-            if path.suffix in {".swt", ".md", ".json", ".lock"}:
+            if path.suffix in {".swt", ".md", ".json", ".lock", ".scfg"}:
+                continue
+            # Sweat Web ships design system templates and preset themes in TOML alongside SCFG.
+            if (path.parent in {Path("packages/sweat-web/templates"), Path("packages/sweat-web/themes")}
+                    and path.suffix == ".toml"):
+                text = (ROOT / path).read_text()
+                self.assertTrue(text.strip(), path)
                 continue
             # The Motion package ships GPU programs and an SDF texture.
             # Restrict their locations and check the runtime formats.

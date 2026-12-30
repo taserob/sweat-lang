@@ -1,0 +1,439 @@
+module audio_dsp.output
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use audio_dsp.biquad (DSP_BLOCK_SIZE)
+use audio_dsp.mixer (sanitize_sample)
+use std.audio (
+  AUDIO_FORMAT_S16_LE, AUDIO_PLAYBACK, AudioConfig, AudioDevice, Pcm, WavSpec,
+  list_devices, open_pcm, wav_encode, wav_from_f32
+)
+use std.fs (atomic_write_bytes, is_symlink)
+use std.math (abs_f32, sqrt)
+use std.mem (replace)
+use std.rt (to_f32, to_f64, to_int, to_u64)
+
+/// Audio output backend selection.
+@derive(Eq)
+pub enum AudioBackendKind {
+  Auto
+  Alsa
+  Buffer
+  Null
+}
+
+impl AudioBackendKind {
+  /// Human-readable backend name.
+  pub fn name(self) -> String {
+    match self {
+      .Auto { "auto" }
+      .Alsa { "alsa-pcm" }
+      .Buffer { "buffer" }
+      .Null { "null" }
+    }
+  }
+}
+
+/// Configuration for opening a zero-libc `AudioOutput` sink.
+pub struct AudioOutputConfig {
+  pub sample_rate: U32
+  pub channels: U32
+  pub period_frames: U32
+  pub periods: U32
+  pub backend: AudioBackendKind
+  pub card: Int
+  pub device: Int
+  pub fallback_to_null: Bool
+}
+
+impl AudioOutputConfig {
+  /// Standard 48 kHz stereo low-latency configuration with automatic ALSA detection and graceful fallback.
+  pub fn stereo_48k() -> AudioOutputConfig {
+    AudioOutputConfig(
+      sample_rate: 48000u32,
+      channels: 2u32,
+      period_frames: 128u32,
+      periods: 4u32,
+      backend: AudioBackendKind.Auto,
+      card: 0,
+      device: 0,
+      fallback_to_null: true
+    )
+  }
+
+  /// Headless in-memory capture configuration for deterministic tests and WAV export.
+  pub fn buffer_capture(sample_rate: U32, channels: U32) -> AudioOutputConfig {
+    let sr = if sample_rate >= 8000u32 { sample_rate } else { 48000u32 }
+    let ch = if channels == 1u32 || channels == 2u32 { channels } else { 2u32 }
+    AudioOutputConfig(
+      sample_rate: sr,
+      channels: ch,
+      period_frames: 128u32,
+      periods: 4u32,
+      backend: AudioBackendKind.Buffer,
+      card: 0,
+      device: 0,
+      fallback_to_null: true
+    )
+  }
+
+  /// Select backend explicitly.
+  pub fn with_backend(self, backend: AudioBackendKind) -> AudioOutputConfig {
+    AudioOutputConfig(..self, backend: backend)
+  }
+
+  /// Select ALSA card and PCM device indices.
+  pub fn with_alsa_device(self, card: Int, device: Int) -> AudioOutputConfig {
+    AudioOutputConfig(..self, card: card, device: device)
+  }
+
+  /// Return a validated configuration with safe sample rate, channel count, and period bounds.
+  pub fn sanitized(self) -> AudioOutputConfig {
+    let sr = if self.sample_rate >= 8000u32 && self.sample_rate <= 384000u32 { self.sample_rate } else { 48000u32 }
+    let ch = if self.channels == 1u32 || self.channels == 2u32 { self.channels } else { 2u32 }
+    let pf = if self.period_frames < 16u32 { 16u32 } else if self.period_frames > 4096u32 { 4096u32 } else { self.period_frames }
+    let ps = if self.periods < 2u32 { 2u32 } else if self.periods > 16u32 { 16u32 } else { self.periods }
+    AudioOutputConfig(..self, sample_rate: sr, channels: ch, period_frames: pf, periods: ps)
+  }
+}
+
+/// Deterministic zero-allocation null audio sink for `@realtime` benchmarking and headless fallback.
+pub struct NullAudioSink {
+  pub sample_rate: U32
+  pub channels: U32
+  pub frames_written: U64
+  pub blocks_written: U64
+  pub peak_abs: F32
+}
+
+impl NullAudioSink {
+  /// Construct a null audio sink.
+  @realtime
+  pub fn new(sample_rate: U32, channels: U32) -> NullAudioSink {
+    NullAudioSink(
+      sample_rate: sample_rate,
+      channels: channels,
+      frames_written: 0u64,
+      blocks_written: 0u64,
+      peak_abs: 0.0f32
+    )
+  }
+
+  /// Consume a stereo block with zero allocations and track peak amplitude and frame count.
+  @realtime
+  pub fn write_stereo_block(inout self, ref left: [F32; 128], ref right: [F32; 128], frames: USize) -> USize {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      let al = abs_f32(sanitize_sample(left[i]))
+      let ar = abs_f32(sanitize_sample(right[i]))
+      if al > self.peak_abs { self.peak_abs = al }
+      if ar > self.peak_abs { self.peak_abs = ar }
+    }
+    self.frames_written += to_u64(n)
+    self.blocks_written += 1u64
+    n
+  }
+
+  /// Reset frame and peak counters.
+  @realtime
+  pub fn reset(inout self) -> Unit {
+    self.frames_written = 0u64
+    self.blocks_written = 0u64
+    self.peak_abs = 0.0f32
+  }
+}
+
+/// Deterministic in-memory interleaved audio capture sink with zero-libc WAV export via `std.audio`.
+pub struct BufferAudioSink {
+  pub sample_rate: U32
+  pub channels: U32
+  pub samples: List[F32]
+  pub frames_written: U64
+}
+
+impl BufferAudioSink {
+  /// Construct an empty capture buffer.
+  pub fn new(sample_rate: U32, channels: U32) -> BufferAudioSink {
+    let sr = if sample_rate >= 8000u32 { sample_rate } else { 48000u32 }
+    let ch = if channels == 1u32 || channels == 2u32 { channels } else { 2u32 }
+    let buf: List[F32] = List.empty()
+    BufferAudioSink(sample_rate: sr, channels: ch, samples: buf, frames_written: 0u64)
+  }
+
+  /// Append a stereo block interleaved into `self.samples`.
+  pub fn write_stereo_block(inout self, ref left: [F32; 128], ref right: [F32; 128], frames: USize) -> USize {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      let sl = sanitize_sample(left[i])
+      let sr = sanitize_sample(right[i])
+      if self.channels == 1u32 {
+        self.samples.push((sl + sr) * 0.5f32)
+      } else {
+        self.samples.push(sl)
+        self.samples.push(sr)
+      }
+    }
+    self.frames_written += to_u64(n)
+    n
+  }
+
+  /// Append a mono block into `self.samples` (duplicated on stereo sinks).
+  pub fn write_mono_block(inout self, ref mono: [F32; 128], frames: USize) -> USize {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    for i in 0usize..n {
+      let s = sanitize_sample(mono[i])
+      self.samples.push(s)
+      if self.channels == 2u32 {
+        self.samples.push(s)
+      }
+    }
+    self.frames_written += to_u64(n)
+    n
+  }
+
+  /// Peak absolute amplitude across all captured samples.
+  pub fn peak(ref self) -> F32 {
+    var pk = 0.0f32
+    var i = 0usize
+    while i < self.samples.len() {
+      let a = abs_f32(self.samples[i])
+      if a > pk { pk = a }
+      i += 1usize
+    }
+    pk
+  }
+
+  /// Root-mean-square amplitude across all captured samples.
+  pub fn rms(ref self) -> F32 {
+    if self.samples.len() == 0usize { return 0.0f32 }
+    var acc = 0.0
+    var i = 0usize
+    while i < self.samples.len() {
+      let v = to_f64(self.samples[i])
+      acc += v * v
+      i += 1usize
+    }
+    to_f32(sqrt(acc / to_f64(self.samples.len())))
+  }
+
+  /// Encode captured audio as standard 16-bit PCM RIFF/WAVE bytes via `std.audio`.
+  pub fn export_wav_bytes(ref self) fails IoError -> Bytes {
+    let spec = WavSpec.pcm(to_int(self.channels), to_int(self.sample_rate), 16)
+    let wav = wav_from_f32(self.samples, spec)?
+    wav_encode(wav)?
+  }
+
+  /// Encode captured audio as 32-bit IEEE-float RIFF/WAVE bytes via `std.audio`.
+  pub fn export_wav_f32_bytes(ref self) fails IoError -> Bytes {
+    let spec = WavSpec.float(to_int(self.channels), to_int(self.sample_rate), 32)
+    let wav = wav_from_f32(self.samples, spec)?
+    wav_encode(wav)?
+  }
+
+  /// Write captured audio atomically to a WAV file on disk, refusing symlink targets.
+  pub fn export_wav_file(ref self, path: String) io fails IoError -> Unit {
+    if path.is_empty() {
+      fail IoError(code: 22, message: "audio_dsp: wav export path is empty")
+    }
+    if is_symlink(path) {
+      fail IoError(code: 40, message: "audio_dsp: refusing to overwrite symlink target")
+    }
+    let wav_bytes = self.export_wav_bytes()?
+    atomic_write_bytes(path, wav_bytes)?
+  }
+
+  /// Clear captured samples.
+  pub fn clear(inout self) -> Unit {
+    let empty: List[F32] = List.empty()
+    self.samples = empty
+    self.frames_written = 0u64
+  }
+}
+
+/// Enumerate zero-libc Linux ALSA PCM playback/capture devices via `/proc/asound/pcm`.
+@cfg(target_os = "linux")
+pub fn probe_alsa_devices() io -> List[AudioDevice] {
+  list_devices()
+}
+
+/// Return true if at least one Linux ALSA playback PCM device is available.
+@cfg(target_os = "linux")
+pub fn has_alsa_playback() io -> Bool {
+  let devs = list_devices()
+  var i = 0usize
+  while i < devs.len() {
+    if devs[i].playback { return true }
+    i += 1usize
+  }
+  false
+}
+
+/// Unified zero-libc audio output sink with Linux ALSA PCM ioctl backend, automatic
+/// detection & graceful fallback, `NullAudioSink`, and `BufferAudioSink` WAV export.
+pub struct AudioOutput {
+  pub config: AudioOutputConfig
+  pub active_backend: AudioBackendKind
+  pub null_sink: NullAudioSink
+  pub buffer_sink: BufferAudioSink
+  alsa_pcm: Option[Pcm]
+  scratch: List[F32]
+}
+
+impl AudioOutput {
+  /// Open an audio output sink. When `backend` is `Auto` or `Alsa` on Linux, attempts zero-libc
+  /// ALSA `/dev/snd/pcmC*D*p` playback and falls back cleanly to `NullAudioSink` if unavailable.
+  @cfg(target_os = "linux")
+  pub fn open(cfg: AudioOutputConfig) io -> AudioOutput {
+    let scfg = cfg.sanitized()
+    let want_alsa = match scfg.backend {
+      .Alsa { true }
+      .Auto { true }
+      _ { false }
+    }
+    var active = scfg.backend
+    var pcm_opt: Option[Pcm] = Option.none
+    if want_alsa {
+      let ac = AudioConfig.new(AUDIO_FORMAT_S16_LE, to_int(scfg.channels), to_int(scfg.sample_rate))
+        .with_period(to_int(scfg.period_frames), to_int(scfg.periods))
+      let res = open_pcm(scfg.card, scfg.device, AUDIO_PLAYBACK, ac)
+      match res {
+        .ok(p) {
+          pcm_opt = Option.some(p)
+          active = AudioBackendKind.Alsa
+        }
+        .err(_e) {
+          active = AudioBackendKind.Null
+        }
+      }
+    } else if active == AudioBackendKind.Auto {
+      active = AudioBackendKind.Null
+    }
+    let sc: List[F32] = List.with_capacity(DSP_BLOCK_SIZE * 2usize)
+    AudioOutput(
+      config: scfg,
+      active_backend: active,
+      null_sink: NullAudioSink.new(scfg.sample_rate, scfg.channels),
+      buffer_sink: BufferAudioSink.new(scfg.sample_rate, scfg.channels),
+      alsa_pcm: pcm_opt,
+      scratch: sc
+    )
+  }
+
+  /// Open an audio output sink on non-Linux platforms (uses `Buffer` or `Null` backend).
+  @cfg(not(target_os = "linux"))
+  pub fn open(cfg: AudioOutputConfig) io -> AudioOutput {
+    let scfg = cfg.sanitized()
+    let active = match scfg.backend {
+      .Buffer { AudioBackendKind.Buffer }
+      _ { AudioBackendKind.Null }
+    }
+    let sc: List[F32] = List.with_capacity(DSP_BLOCK_SIZE * 2usize)
+    AudioOutput(
+      config: scfg,
+      active_backend: active,
+      null_sink: NullAudioSink.new(scfg.sample_rate, scfg.channels),
+      buffer_sink: BufferAudioSink.new(scfg.sample_rate, scfg.channels),
+      alsa_pcm: Option.none,
+      scratch: sc
+    )
+  }
+
+  /// Construct a purely deterministic in-memory buffer sink without `io`.
+  pub fn new_buffer(sample_rate: U32, channels: U32) -> AudioOutput {
+    let cfg = AudioOutputConfig.buffer_capture(sample_rate, channels)
+    let sc: List[F32] = List.empty()
+    AudioOutput(
+      config: cfg,
+      active_backend: AudioBackendKind.Buffer,
+      null_sink: NullAudioSink.new(cfg.sample_rate, cfg.channels),
+      buffer_sink: BufferAudioSink.new(cfg.sample_rate, cfg.channels),
+      alsa_pcm: Option.none,
+      scratch: sc
+    )
+  }
+
+  /// Construct a purely deterministic null sink without `io`.
+  pub fn new_null(sample_rate: U32, channels: U32) -> AudioOutput {
+    let cfg = AudioOutputConfig.buffer_capture(sample_rate, channels).with_backend(AudioBackendKind.Null)
+    let sc: List[F32] = List.empty()
+    AudioOutput(
+      config: cfg,
+      active_backend: AudioBackendKind.Null,
+      null_sink: NullAudioSink.new(cfg.sample_rate, cfg.channels),
+      buffer_sink: BufferAudioSink.new(cfg.sample_rate, cfg.channels),
+      alsa_pcm: Option.none,
+      scratch: sc
+    )
+  }
+
+  /// Write one stereo DSP block to the active backend (`Alsa`, `Buffer`, or `Null`).
+  pub fn write_stereo_block(inout self, ref left: [F32; 128], ref right: [F32; 128], frames: USize) io -> USize {
+    let n = if frames < DSP_BLOCK_SIZE { frames } else { DSP_BLOCK_SIZE }
+    if n == 0usize { return 0usize }
+    match self.active_backend {
+      .Alsa {
+        let taken = replace(inout self.alsa_pcm, Option.none)
+        match taken {
+          .some(p) {
+            var pcm = p
+            self.scratch.truncate(0usize)
+            if self.config.channels == 1u32 {
+              for i in 0usize..n {
+                let m = (sanitize_sample(left[i]) + sanitize_sample(right[i])) * 0.5f32
+                self.scratch.push(m)
+              }
+            } else {
+              for i in 0usize..n {
+                self.scratch.push(sanitize_sample(left[i]))
+                self.scratch.push(sanitize_sample(right[i]))
+              }
+            }
+            let written = pcm.write_f32(self.scratch) else {
+              pcm.close()
+              self.active_backend = AudioBackendKind.Null
+              return self.null_sink.write_stereo_block(left, right, n)
+            }
+            self.alsa_pcm = Option.some(pcm)
+            let _ = self.null_sink.write_stereo_block(left, right, n)
+            if written > 0 { return n }
+            0usize
+          }
+          .none {
+            self.active_backend = AudioBackendKind.Null
+            self.null_sink.write_stereo_block(left, right, n)
+          }
+        }
+      }
+      .Buffer {
+        let _ = self.null_sink.write_stereo_block(left, right, n)
+        self.buffer_sink.write_stereo_block(left, right, n)
+      }
+      _ {
+        self.null_sink.write_stereo_block(left, right, n)
+      }
+    }
+  }
+
+  /// Export captured audio from `self.buffer_sink` as 16-bit PCM WAV bytes.
+  pub fn export_wav_bytes(ref self) fails IoError -> Bytes {
+    self.buffer_sink.export_wav_bytes()?
+  }
+
+  /// Total frames written across all blocks.
+  pub fn frames_written(ref self) -> U64 {
+    self.null_sink.frames_written
+  }
+
+  /// Close any open hardware PCM handle cleanly.
+  pub fn close(inout self) io -> Unit {
+    let taken = replace(inout self.alsa_pcm, Option.none)
+    match taken {
+      .some(p) {
+        var pcm = p
+        pcm.close()
+      }
+      .none {}
+    }
+  }
+}

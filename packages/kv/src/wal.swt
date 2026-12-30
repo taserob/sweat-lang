@@ -1,0 +1,427 @@
+@forbid(unsafe)
+module kv.wal
+
+use std.compress (crc32c)
+use std.fs (Directory, File)
+use std.pqc (Blake3Hasher, ct_bytes_eq)
+use std.rt (to_u32, to_u64, to_usize)
+use kv.codec (
+  KvError, SyncMode,
+  put_u32_le, put_u64_le, get_u32_le, get_u64_le, usize_checked_add
+)
+use kv.fs_safe (
+  atomic_write_in_dir, map_io_err, open_append_in_dir, read_optional_regular_in_dir
+)
+
+const WAL_HEADER_LEN: USize = 16usize
+// Record header layout (44 bytes):
+//   [0..4]   magic "WREC"
+//   [4..8]   record_len (u32_le)
+//   [8..12]  hdr_crc32c = crc32c(magic || record_len)
+//   [12..44] blake3_256(magic || record_len || payload)
+const WAL_REC_HDR_LEN: USize = 44usize
+const WAL_MAX_RECORD_BYTES: USize = 67108864usize
+const WAL_MAX_FILE_BYTES: USize = 536870912usize
+
+pub(pkg) const WAL_OP_PUT: U8 = 1u8
+pub(pkg) const WAL_OP_DELETE: U8 = 2u8
+
+const WAL_KIND_SINGLE_PUT: U8 = 1u8
+const WAL_KIND_SINGLE_DEL: U8 = 2u8
+const WAL_KIND_BATCH: U8 = 3u8
+
+/// A single mutation within a WAL record or WriteBatch.
+pub(pkg) struct WalOp {
+  pub op_type: U8
+  pub expires_at_ms: U64
+  pub key: Bytes
+  pub value: Bytes
+}
+
+/// Decoded operation emitted during crash-safe WAL replay.
+pub(pkg) struct ReplayedOp {
+  pub seq: U64
+  pub op_type: U8
+  pub expires_at_ms: U64
+  pub key: Bytes
+  pub value: Bytes
+}
+
+/// Result of replaying a WAL file on database open.
+pub(pkg) struct WalReplayResult {
+  pub ops: List[ReplayedOp]
+  pub max_seq: U64
+  pub valid_bytes: U64
+  pub truncated_tail: Bool
+}
+
+/// Build the 16-byte WAL file header (`SWWAL\x01\x00\x00` + version=1 + flags=0).
+pub(pkg) fn wal_header_bytes() -> Bytes {
+  var hdr = Bytes.with_capacity(WAL_HEADER_LEN)
+  (inout hdr).extend(b"SWWAL")
+  (inout hdr).push(1u8)
+  (inout hdr).push(0u8)
+  (inout hdr).push(0u8)
+  put_u32_le(inout hdr, 1u32)
+  put_u32_le(inout hdr, 0u32)
+  hdr
+}
+
+fn wal_check_header(ref data: Bytes) -> Bool {
+  if data.len() < WAL_HEADER_LEN { return false }
+  if data[0usize] != 83u8 || data[1usize] != 87u8 || data[2usize] != 87u8 ||
+     data[3usize] != 65u8 || data[4usize] != 76u8 || data[5usize] != 1u8 ||
+     data[6usize] != 0u8 || data[7usize] != 0u8 {
+    return false
+  }
+  let ver = get_u32_le(data, 8usize)
+  ver == 1u32
+}
+
+fn wal_rec_magic_ok(ref data: Bytes, pos: USize) -> Bool {
+  data[pos] == 87u8 && data[pos + 1usize] == 82u8 && data[pos + 2usize] == 69u8 && data[pos + 3usize] == 67u8
+}
+
+/// Encode one atomic WAL record (either a single Put/Delete or a multi-op WriteBatch)
+/// framed as: `WREC(4) | record_len(4) | hdr_crc32c(4) | blake3_256(WREC || record_len || payload)(32) | payload`.
+pub(pkg) fn encode_wal_record(first_seq: U64, ref ops: List[WalOp], is_batch: Bool) fails KvError -> Bytes {
+  if ops.is_empty() {
+    fail KvError.invalid_arg(message: "cannot encode empty WAL record")
+  }
+  var payload_cap: USize = 13usize
+  for op in ops {
+    let op_sz = usize_checked_add(17usize, usize_checked_add(op.key.len(), op.value.len())?)?
+    payload_cap = usize_checked_add(payload_cap, op_sz)?
+    if payload_cap > WAL_MAX_RECORD_BYTES {
+      fail KvError.invalid_arg(message: "WAL record exceeds 64 MiB limit")
+    }
+  }
+  var payload = Bytes.with_capacity(payload_cap)
+  let kind: U8 = if is_batch {
+    WAL_KIND_BATCH
+  } else if ops[0usize].op_type == WAL_OP_DELETE {
+    WAL_KIND_SINGLE_DEL
+  } else {
+    WAL_KIND_SINGLE_PUT
+  }
+  (inout payload).push(kind)
+  put_u64_le(inout payload, first_seq)
+  put_u32_le(inout payload, to_u32(ops.len()))
+  for op in ops {
+    (inout payload).push(op.op_type)
+    put_u64_le(inout payload, op.expires_at_ms)
+    put_u32_le(inout payload, to_u32(op.key.len()))
+    put_u32_le(inout payload, to_u32(op.value.len()))
+    (inout payload).extend(op.key)
+    (inout payload).extend(op.value)
+  }
+
+  let rec_len = to_u32(payload.len())
+  var prefix8 = Bytes.with_capacity(8usize)
+  (inout prefix8).extend(b"WREC")
+  put_u32_le(inout prefix8, rec_len)
+  let hdr_crc = crc32c(prefix8)
+
+  var hasher = Blake3Hasher.new()
+  (inout hasher).update(prefix8)
+  (inout hasher).update(payload)
+  let digest = hasher.finalize()
+
+  var frame = Bytes.with_capacity(WAL_REC_HDR_LEN + payload.len())
+  (inout frame).extend(prefix8)
+  put_u32_le(inout frame, hdr_crc)
+  (inout frame).extend(digest)
+  (inout frame).extend(payload)
+  frame
+}
+
+fn decode_wal_payload(ref buf: Bytes, start: USize, len: USize, min_seq_exclusive: U64, inout out_ops: List[ReplayedOp]) fails KvError -> U64 {
+  if len < 13usize {
+    fail KvError.corrupt(message: "WAL payload shorter than record header")
+  }
+  let end = usize_checked_add(start, len)?
+  let kind = buf[start]
+  if kind != WAL_KIND_SINGLE_PUT && kind != WAL_KIND_SINGLE_DEL && kind != WAL_KIND_BATCH {
+    fail KvError.corrupt(message: "WAL unknown record kind")
+  }
+  let first_seq = get_u64_le(buf, start + 1usize)
+  let op_count = to_usize(get_u32_le(buf, start + 9usize))
+  if op_count == 0usize {
+    fail KvError.corrupt(message: "WAL record has zero operations")
+  }
+  // Each op requires at least 17 header bytes; guard against crafted op_count OOM bombs.
+  if op_count > (len - 13usize) / 17usize {
+    fail KvError.corrupt(message: "WAL op_count exceeds record byte bounds")
+  }
+  if first_seq == 0u64 || (min_seq_exclusive != 0u64 && first_seq <= min_seq_exclusive) {
+    fail KvError.corrupt(message: "WAL sequence number regression or zero")
+  }
+  if to_u64(op_count) > 0xffffffffffffffffu64 - first_seq {
+    fail KvError.corrupt(message: "WAL sequence range overflow")
+  }
+  var pos = start + 13usize
+  var parsed: List[ReplayedOp] = List.with_capacity(op_count)
+  var cur_seq = first_seq
+  for _i in 0usize..op_count {
+    let op_hdr_end = usize_checked_add(pos, 17usize)?
+    if op_hdr_end > end {
+      fail KvError.corrupt(message: "WAL operation header exceeds record bounds")
+    }
+    let op_type = buf[pos]
+    if op_type != WAL_OP_PUT && op_type != WAL_OP_DELETE {
+      fail KvError.corrupt(message: "WAL invalid op_type")
+    }
+    let expires_at_ms = get_u64_le(buf, pos + 1usize)
+    let klen = to_usize(get_u32_le(buf, pos + 9usize))
+    let vlen = to_usize(get_u32_le(buf, pos + 13usize))
+    if op_type == WAL_OP_DELETE && vlen != 0usize {
+      fail KvError.corrupt(message: "WAL delete op has non-zero value length")
+    }
+    let k_end = usize_checked_add(op_hdr_end, klen)?
+    let v_end = usize_checked_add(k_end, vlen)?
+    if v_end > end {
+      fail KvError.corrupt(message: "WAL key/value exceeds record bounds")
+    }
+    let key = buf.copy_range(op_hdr_end, klen)
+    let val = if vlen > 0usize { buf.copy_range(k_end, vlen) } else { Bytes.empty() }
+    (inout parsed).push(ReplayedOp(
+      seq: cur_seq,
+      op_type: op_type,
+      expires_at_ms: expires_at_ms,
+      key: key,
+      value: val,
+    ))
+    cur_seq += 1u64
+    pos = v_end
+  }
+  if pos != end {
+    fail KvError.corrupt(message: "WAL trailing garbage inside record payload")
+  }
+  // Commit decoded batch atomically into output list only after all ops validated.
+  for op in parsed {
+    (inout out_ops).push(op)
+  }
+  cur_seq - 1u64
+}
+
+/// Probe `data[scan_from..]` for any cryptographically valid framed `WREC` record
+/// with `first_seq > min_seq_exclusive`. Used ONLY on corruption/error paths to
+/// distinguish mid-file corruption (valid committed records exist after a corrupted
+/// length/header/payload!) from a torn tail write at EOF.
+fn wal_has_later_valid_record(ref data: Bytes, scan_from: USize, min_seq_exclusive: U64) -> Bool {
+  let total = data.len()
+  if scan_from >= total || total - scan_from < WAL_REC_HDR_LEN + 13usize {
+    return false
+  }
+  let needle = b"WREC"
+  var search = scan_from
+  while search < total {
+    let found = data.index_of_from(needle, search)
+    match found {
+      .none { return false }
+      .some(cand) {
+        if total - cand < WAL_REC_HDR_LEN + 13usize { return false }
+        let prefix8 = data.copy_range(cand, 8usize)
+        let stored_crc = get_u32_le(data, cand + 8usize)
+        if crc32c(prefix8) == stored_crc {
+          let clen = to_usize(get_u32_le(data, cand + 4usize))
+          if clen >= 13usize && clen <= WAL_MAX_RECORD_BYTES && clen <= total - cand - WAL_REC_HDR_LEN {
+            var hasher = Blake3Hasher.new()
+            (inout hasher).update_slice(data, cand, 8usize)
+            (inout hasher).update_slice(data, cand + WAL_REC_HDR_LEN, clen)
+            let actual = hasher.finalize()
+            let expected = data.copy_range(cand + 12usize, 32usize)
+            if ct_bytes_eq(actual, expected) {
+              var scratch: List[ReplayedOp] = List.empty()
+              match decode_wal_payload(data, cand + WAL_REC_HDR_LEN, clen, min_seq_exclusive, inout scratch) {
+                .ok(_) { return true }
+                .err(_) {}
+              }
+            }
+          }
+        }
+        search = cand + 1usize
+      }
+    }
+  }
+  false
+}
+
+/// Replay a WAL file from `dir`.
+/// - Truncates torn tail writes (partial record, corrupt tail length/header, or bad checksum at EOF)
+///   atomically via temp+fsync+rename.
+/// - Rejects mid-file corruption cleanly without modifying the file — including bit-flips in
+///   record length headers that would otherwise point past EOF!
+pub(pkg) fn wal_replay_and_repair(ref dir: Directory, wal_name: String, floor_seq: U64) io fails KvError -> WalReplayResult {
+  let raw_opt = read_optional_regular_in_dir(dir, wal_name, WAL_MAX_FILE_BYTES)?
+  match raw_opt {
+    .none {
+      let hdr = wal_header_bytes()
+      atomic_write_in_dir(dir, wal_name, hdr)?
+      return WalReplayResult(
+        ops: List.empty(),
+        max_seq: floor_seq,
+        valid_bytes: to_u64(WAL_HEADER_LEN),
+        truncated_tail: false,
+      )
+    }
+    .some(data) {
+      let total = data.len()
+      if total == 0usize {
+        let hdr = wal_header_bytes()
+        atomic_write_in_dir(dir, wal_name, hdr)?
+        return WalReplayResult(
+          ops: List.empty(),
+          max_seq: floor_seq,
+          valid_bytes: to_u64(WAL_HEADER_LEN),
+          truncated_tail: false,
+        )
+      }
+      if total < WAL_HEADER_LEN {
+        // Torn initial header write at EOF -> reset to clean valid header.
+        let hdr = wal_header_bytes()
+        atomic_write_in_dir(dir, wal_name, hdr)?
+        return WalReplayResult(
+          ops: List.empty(),
+          max_seq: floor_seq,
+          valid_bytes: to_u64(WAL_HEADER_LEN),
+          truncated_tail: true,
+        )
+      }
+      if !wal_check_header(data) {
+        fail KvError.corrupt(message: "WAL header magic/version mismatch in " + wal_name)
+      }
+
+      var ops: List[ReplayedOp] = List.empty()
+      var pos = WAL_HEADER_LEN
+      var max_seq = floor_seq
+      var truncated_tail = false
+
+      while pos < total {
+        let rem = total - pos
+        if rem < WAL_REC_HDR_LEN {
+          // Partial record header at EOF -> torn tail write.
+          truncated_tail = true
+          break
+        }
+
+        // Authenticate record magic + record_len via CRC32C before trusting rec_len.
+        let magic_ok = wal_rec_magic_ok(data, pos)
+        let prefix8 = data.copy_range(pos, 8usize)
+        let stored_hdr_crc = get_u32_le(data, pos + 8usize)
+        let hdr_crc_ok = magic_ok && crc32c(prefix8) == stored_hdr_crc
+        let rec_len = to_usize(get_u32_le(data, pos + 4usize))
+
+        if !hdr_crc_ok || rec_len == 0usize || rec_len > WAL_MAX_RECORD_BYTES || rec_len > rem - WAL_REC_HDR_LEN {
+          // If ANY valid authenticated record exists after `pos`, this is mid-file corruption
+          // (e.g. a flipped bit in rec_len or record header) — refuse to silently drop data!
+          if wal_has_later_valid_record(data, pos + 1usize, max_seq) {
+            fail KvError.corrupt(message: "WAL mid-file header/length corruption at offset " + String.from_u64(to_u64(pos)))
+          }
+          // Otherwise no valid record follows -> torn tail write at EOF!
+          truncated_tail = true
+          break
+        }
+
+        let rec_end = pos + WAL_REC_HDR_LEN + rec_len
+
+        // Verify BLAKE3-256 over (magic[4] || record_len[4] || payload[rec_len]).
+        var hasher = Blake3Hasher.new()
+        (inout hasher).update_slice(data, pos, 8usize)
+        (inout hasher).update_slice(data, pos + WAL_REC_HDR_LEN, rec_len)
+        let actual = hasher.finalize()
+        let expected = data.copy_range(pos + 12usize, 32usize)
+        let checksum_ok = ct_bytes_eq(actual, expected)
+
+        if !checksum_ok {
+          if rec_end == total && !wal_has_later_valid_record(data, pos + 1usize, max_seq) {
+            // Bad checksum on the final record right at EOF -> torn tail write.
+            truncated_tail = true
+            break
+          }
+          // More bytes or valid later records follow this corrupted record -> mid-file corruption!
+          fail KvError.corrupt(message: "WAL mid-file BLAKE3 checksum mismatch at offset " + String.from_u64(to_u64(pos)))
+        }
+
+        match decode_wal_payload(data, pos + WAL_REC_HDR_LEN, rec_len, max_seq, inout ops) {
+          .ok(last_seq) {
+            max_seq = last_seq
+            pos = rec_end
+          }
+          .err(e) {
+            if rec_end == total && !wal_has_later_valid_record(data, pos + 1usize, max_seq) {
+              truncated_tail = true
+              break
+            }
+            fail e
+          }
+        }
+      }
+
+      if truncated_tail {
+        let clean_prefix = data.copy_range(0usize, pos)
+        atomic_write_in_dir(dir, wal_name, clean_prefix)?
+      }
+
+      WalReplayResult(
+        ops: ops,
+        max_seq: max_seq,
+        valid_bytes: to_u64(pos),
+        truncated_tail: truncated_tail,
+      )
+    }
+  }
+}
+
+/// Active append-only WAL writer handle.
+pub(pkg) struct WalWriter {
+  file: File
+  pub filename: String
+  pub bytes_written: U64
+  pub sync_mode: SyncMode
+}
+
+impl WalWriter {
+  pub fn open_existing(ref dir: Directory, wal_name: String, initial_bytes: U64, sync_mode: SyncMode) io fails KvError -> WalWriter {
+    let f = open_append_in_dir(dir, wal_name)?
+    WalWriter(file: f, filename: wal_name, bytes_written: initial_bytes, sync_mode: sync_mode)
+  }
+
+  pub fn create_fresh(ref dir: Directory, wal_name: String, sync_mode: SyncMode) io fails KvError -> WalWriter {
+    let hdr = wal_header_bytes()
+    atomic_write_in_dir(dir, wal_name, hdr)?
+    let f = open_append_in_dir(dir, wal_name)?
+    WalWriter(file: f, filename: wal_name, bytes_written: to_u64(WAL_HEADER_LEN), sync_mode: sync_mode)
+  }
+
+  pub fn append_ops(inout self, first_seq: U64, ref ops: List[WalOp], is_batch: Bool) io fails KvError -> Unit {
+    let frame = encode_wal_record(first_seq, ops, is_batch)?
+    match (inout self.file).write_all(frame) {
+      .ok(_) {}
+      .err(e) { fail map_io_err(e, "WAL write failed for " + self.filename) }
+    }
+    self.bytes_written += to_u64(frame.len())
+    let need_sync = match self.sync_mode {
+      .Always { true }
+      .Batch { is_batch }
+      .None { false }
+    }
+    if need_sync {
+      match self.file.sync_all() {
+        .ok(_) {}
+        .err(e) { fail map_io_err(e, "WAL fsync failed for " + self.filename) }
+      }
+    }
+  }
+
+  pub fn sync(ref self) io fails KvError -> Unit {
+    match self.file.sync_all() {
+      .ok(_) {}
+      .err(e) { fail map_io_err(e, "WAL sync failed for " + self.filename) }
+    }
+  }
+
+  pub fn close(inout self) io -> Unit {
+    (inout self.file).close()
+  }
+}

@@ -1,0 +1,905 @@
+module sreq.runner
+
+@forbid(unsafe)
+
+use std.http (HttpClientConfig, HttpResponse, http_request_headers)
+use std.json (parse_unique_bounded)
+use std.rt (to_u64)
+use std.strings (Builder)
+use std.time (monotonic_ms)
+use sreq.collection (
+  EnvSources, init_runtime_vars, interpolate, resolve_request
+)
+use sreq.jsonpath (
+  MAX_JSON_NODES, bodies_structurally_equal, check_json_expectation,
+  eval_jsonpath, extract_jsonpath_string, pretty_print_json
+)
+use sreq.model (
+  AssertionResult, Collection, ExpectJsonVal, ExpectSpec, ExtractRule,
+  RequestResult, RequestSpec, RunOptions, RunReport, SnapshotDiff
+)
+use sreq.security (
+  MAX_SAFE_FILE_BYTES, NetPolicy, SecretVault, SreqError,
+  json_quote_html_safe, resolve_and_validate_redirect, safe_atomic_write,
+  safe_read_file_bounded, same_origin, validate_header_pair, validate_method,
+  validate_url_for_connect, xml_escape
+)
+
+/// Executes a single validated HTTP hop via `std.http.http_request_headers`.
+fn execute_validated_hop(
+  method: String,
+  url: String,
+  ref headers: List[(String, String)],
+  body: String,
+  timeout_ms: U64,
+  max_body_bytes: USize
+) io fails SreqError -> HttpResponse {
+  var hmap: Map[String, String] = Map.empty()
+  var has_ua = false
+  for pair in headers {
+    let (k, v) = pair
+    validate_header_pair(k, v)?
+    if k.to_lower() == "user-agent" { has_ua = true }
+    (inout hmap).set(k, v)
+  }
+  if !has_ua {
+    (inout hmap).set("User-Agent", "sreq/0.1.0")
+  }
+  var ccfg = HttpClientConfig.defaults()
+  ccfg.follow_redirects = false
+  ccfg.io_timeout_ms = if timeout_ms > 0u64 { timeout_ms } else { 15000u64 }
+  // Add header headroom above body cap, then check exact body length below.
+  let wire_cap = if max_body_bytes > 1073741824usize { 1073741824usize } else { max_body_bytes + 65536usize }
+  ccfg.max_response_bytes = wire_cap
+  let resp = match http_request_headers(method, url, hmap, body, Option.none, ccfg) {
+    .ok(r) { r }
+    .err(e) { fail SreqError.http_err("HTTP request failed: " + e.message) }
+  }
+  if resp.body.len() > max_body_bytes {
+    fail SreqError.http_err(
+      "response body (" + String.from_u64(to_u64(resp.body.len())) +
+      " B) exceeds --max-bytes limit (" + String.from_u64(to_u64(max_body_bytes)) + " B)"
+    )
+  }
+  resp
+}
+
+fn is_custom_sensitive(ref kl: String, ref extra_sensitive: List[String]) -> Bool {
+  for s in extra_sensitive {
+    if s == kl { return true }
+  }
+  false
+}
+
+fn strip_cross_origin_headers(ref headers: List[(String, String)], ref extra_sensitive: List[String]) -> List[(String, String)] {
+  var out: List[(String, String)] = List.empty()
+  for pair in headers {
+    let kl = pair.0.to_lower()
+    if kl != "authorization" && kl != "cookie" && kl != "proxy-authorization" &&
+      kl != "x-api-key" && !is_custom_sensitive(kl, extra_sensitive) {
+      (inout out).push(pair)
+    }
+  }
+  out
+}
+
+/// Executes an HTTP request with per-hop URL/SSRF validation, bounded redirects, and cross-origin secret stripping.
+pub fn send_http_checked(
+  method_in: String,
+  url_in: String,
+  ref headers_in: List[(String, String)],
+  ref extra_sensitive_headers: List[String],
+  body_in: String,
+  timeout_ms: U64,
+  follow_redirects: Bool,
+  ref policy: NetPolicy
+) io fails SreqError -> (HttpResponse, U64) {
+  var cur_method = validate_method(method_in)?
+  var cur_vu = validate_url_for_connect(url_in, policy)?
+  var cur_headers = headers_in
+  var cur_body = body_in
+  var redirects: USize = 0usize
+  let max_redir = if policy.max_redirects > 0usize { policy.max_redirects } else { 5usize }
+  let start_ms = monotonic_ms()
+  loop {
+    let resp = execute_validated_hop(cur_method, cur_vu.raw, cur_headers, cur_body, timeout_ms, policy.max_bytes)?
+    if !follow_redirects {
+      let elapsed = monotonic_ms() - start_ms
+      return (resp, elapsed)
+    }
+    let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+      resp.status == 307 || resp.status == 308
+    if !is_redir {
+      let elapsed = monotonic_ms() - start_ms
+      return (resp, elapsed)
+    }
+    let loc = resp.headers.get("location") else {
+      let elapsed = monotonic_ms() - start_ms
+      return (resp, elapsed)
+    }
+    if redirects >= max_redir {
+      fail SreqError.http_err("too many redirects (limit=" + String.from_u64(to_u64(max_redir)) + ")")
+    }
+    let next_vu = resolve_and_validate_redirect(cur_vu, loc, policy)?
+    if !same_origin(cur_vu, next_vu) {
+      cur_headers = strip_cross_origin_headers(cur_headers, extra_sensitive_headers)
+    }
+    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
+      cur_method = "GET"
+      cur_body = ""
+    }
+    cur_vu = next_vu
+    redirects += 1usize
+  }
+}
+
+fn response_headers_sorted(ref hmap: Map[String, String]) -> List[(String, String)] {
+  var pairs: List[(String, String)] = List.empty()
+  var it = hmap.entries()
+  while let pair = (inout it).next() {
+    (inout pairs).push(pair)
+  }
+  // Stable insertion sort by header name for deterministic CLI/JSON/snapshot output.
+  var i: USize = 1usize
+  while i < pairs.len() {
+    let cur = pairs[i]
+    var j = i
+    while j > 0usize && pairs[j - 1usize].0 > cur.0 {
+      pairs[j] = pairs[j - 1usize]
+      j -= 1usize
+    }
+    pairs[j] = cur
+    i += 1usize
+  }
+  pairs
+}
+
+fn lookup_resp_header_ci(ref hmap: Map[String, String], name: String) -> Option[String] {
+  let lo = name.trim().to_lower()
+  if let v = hmap.get(lo) { return Option.some(v) }
+  var it = hmap.entries()
+  while let pair = (inout it).next() {
+    if pair.0.to_lower() == lo { return Option.some(pair.1) }
+  }
+  Option.none
+}
+
+fn is_secret_name(ref name: String, ref secret_names: List[String]) -> Bool {
+  for sn in secret_names {
+    if sn == name { return true }
+  }
+  false
+}
+
+fn run_extractions(
+  ref rules: List[ExtractRule],
+  ref resp: HttpResponse,
+  ref secret_names: List[String],
+  inout vars: Map[String, String],
+  inout vault: SecretVault,
+  inout extracted_keys: List[String],
+  inout assertions: List[AssertionResult]
+) -> Bool {
+  var all_ok = true
+  for rule in rules {
+    let src = rule.source.trim()
+    var val_opt: Option[String] = Option.none
+    var from_sensitive = false
+    if src == "body" {
+      val_opt = Option.some(resp.body)
+    } else if src == "status" {
+      val_opt = Option.some(String.from_int(resp.status))
+    } else if src.to_lower().starts_with("header:") {
+      let hname = src.slice(7usize, src.len()).trim()
+      from_sensitive = SecretVault.is_sensitive_header(hname)
+      val_opt = lookup_resp_header_ci(resp.headers, hname)
+    } else if src.starts_with("$") {
+      val_opt = extract_jsonpath_string(resp.body, src)
+    } else {
+      val_opt = extract_jsonpath_string(resp.body, "$." + src)
+    }
+    match val_opt {
+      .some(v) {
+        (inout vars).set(rule.var_name, v)
+        (inout extracted_keys).push(rule.var_name)
+        if from_sensitive || is_secret_name(rule.var_name, secret_names) {
+          (inout vault).add(v)
+        }
+      }
+      .none {
+        all_ok = false
+        (inout assertions).push(AssertionResult(
+          label: "extract " + rule.var_name,
+          passed: false,
+          detail: "could not extract '" + rule.var_name + "' from " + src
+        ))
+      }
+    }
+  }
+  all_ok
+}
+
+fn header_value_matches(header_name: String, actual: String, expected: String) -> Bool {
+  if actual == expected { return true }
+  if header_name.to_lower() == "content-type" && !expected.contains(";") {
+    let al = actual.trim().to_lower()
+    let el = expected.trim().to_lower()
+    if al == el || al.starts_with(el + ";") {
+      return true
+    }
+  }
+  false
+}
+
+fn evaluate_expectations(
+  ref exp: ExpectSpec,
+  ref resp: HttpResponse,
+  elapsed_ms: U64,
+  ref vars: Map[String, String],
+  ref env_src: EnvSources,
+  ref vault: SecretVault
+) fails SreqError -> (Bool, List[AssertionResult]) {
+  var results: List[AssertionResult] = List.empty()
+  var all_ok = true
+
+  if exp.has_status {
+    let ok = resp.status == exp.status
+    if !ok { all_ok = false }
+    (inout results).push(AssertionResult(
+      label: "status == " + String.from_int(exp.status),
+      passed: ok,
+      detail: if ok { "got " + String.from_int(resp.status) }
+        else { "expected " + String.from_int(exp.status) + ", got " + String.from_int(resp.status) }
+    ))
+  }
+
+  if !exp.status_in.is_empty() {
+    var matched = false
+    var list_b = Builder.with_capacity(32usize)
+    (inout list_b).push_str("[")
+    for i in 0usize..exp.status_in.len() {
+      if i > 0usize { (inout list_b).push_str(", ") }
+      (inout list_b).append_int(exp.status_in[i])
+      if exp.status_in[i] == resp.status { matched = true }
+    }
+    (inout list_b).push_str("]")
+    if !matched { all_ok = false }
+    (inout results).push(AssertionResult(
+      label: "status in " + list_b.as_string(),
+      passed: matched,
+      detail: if matched { "got " + String.from_int(resp.status) }
+        else { "expected one of " + list_b.as_string() + ", got " + String.from_int(resp.status) }
+    ))
+  }
+
+  if exp.has_max_ms {
+    let ok = elapsed_ms <= exp.max_ms
+    if !ok { all_ok = false }
+    (inout results).push(AssertionResult(
+      label: "latency <= " + String.from_u64(exp.max_ms) + "ms",
+      passed: ok,
+      detail: "took " + String.from_u64(elapsed_ms) + "ms"
+    ))
+  }
+
+  for pair in exp.headers {
+    let (hname, raw_val) = pair
+    let expected = interpolate(raw_val, vars, env_src, true)?
+    match lookup_resp_header_ci(resp.headers, hname) {
+      .some(actual) {
+        let ok = header_value_matches(hname, actual, expected)
+        if !ok { all_ok = false }
+        let safe_act = vault.redact_header_value(hname, actual)
+        let safe_exp = vault.redact_header_value(hname, expected)
+        (inout results).push(AssertionResult(
+          label: "header " + hname,
+          passed: ok,
+          detail: if ok { safe_act } else { "expected " + safe_exp + ", got " + safe_act }
+        ))
+      }
+      .none {
+        all_ok = false
+        (inout results).push(AssertionResult(
+          label: "header " + hname,
+          passed: false,
+          detail: "missing response header '" + hname + "'"
+        ))
+      }
+    }
+  }
+
+  for raw_needle in exp.body_contains {
+    let needle = interpolate(raw_needle, vars, env_src, true)?
+    let ok = resp.body.contains(needle)
+    if !ok { all_ok = false }
+    let safe_n = vault.redact_text(needle)
+    (inout results).push(AssertionResult(
+      label: "body contains " + safe_n.json_quote(),
+      passed: ok,
+      detail: if ok { "matched" } else { "substring not found in body" }
+    ))
+  }
+
+  if !exp.json_checks.is_empty() {
+    match parse_unique_bounded(resp.body, MAX_JSON_NODES) {
+      .err(jerr) {
+        all_ok = false
+        (inout results).push(AssertionResult(
+          label: "json body parse",
+          passed: false,
+          detail: "response body is not valid JSON: " + jerr
+        ))
+      }
+      .ok(doc) {
+        for rule in exp.json_checks {
+          let resolved_exp = match rule.expected {
+            .str(v: sv) { ExpectJsonVal.str(v: interpolate(sv, vars, env_src, true)?) }
+            other { other }
+          }
+          let hit = eval_jsonpath(doc, rule.path)
+          let (ok, raw_detail) = check_json_expectation(doc, hit, resolved_exp)
+          if !ok { all_ok = false }
+          (inout results).push(AssertionResult(
+            label: "json " + rule.path,
+            passed: ok,
+            detail: vault.redact_text(raw_detail)
+          ))
+        }
+      }
+    }
+  }
+
+  (all_ok, results)
+}
+
+fn has_any_matching_tag(ref req_tags: List[String], ref filter_tags: List[String]) -> Bool {
+  if filter_tags.is_empty() { return true }
+  for ft in filter_tags {
+    for rt in req_tags {
+      if rt == ft { return true }
+    }
+  }
+  false
+}
+
+fn redact_result_with_vault(ref res: RequestResult, ref vault: SecretVault) -> RequestResult {
+  var req_h: List[(String, String)] = List.empty()
+  for pair in res.req_headers_redacted {
+    (inout req_h).push((pair.0, vault.redact_header_value(pair.0, pair.1)))
+  }
+  var resp_h: List[(String, String)] = List.empty()
+  for pair in res.resp_headers_redacted {
+    (inout resp_h).push((pair.0, vault.redact_header_value(pair.0, pair.1)))
+  }
+  var asserts: List[AssertionResult] = List.empty()
+  for a in res.assertions {
+    (inout asserts).push(AssertionResult(
+      label: vault.redact_text(a.label),
+      passed: a.passed,
+      detail: vault.redact_text(a.detail)
+    ))
+  }
+  RequestResult(
+    name: res.name,
+    method: res.method,
+    url_redacted: vault.redact_text(res.url_redacted),
+    req_headers_redacted: req_h,
+    req_body_redacted: vault.redact_text(res.req_body_redacted),
+    ok: res.ok,
+    transport_error: vault.redact_text(res.transport_error),
+    status: res.status,
+    status_text: res.status_text,
+    elapsed_ms: res.elapsed_ms,
+    response_bytes: res.response_bytes,
+    resp_headers_redacted: resp_h,
+    resp_body_redacted: vault.redact_text(res.resp_body_redacted),
+    assertions: asserts,
+    extracted_keys: res.extracted_keys
+  )
+}
+
+/// Executes one or all requests in `col` with chained extractions, assertions, and secret redaction.
+pub fn run_collection(
+  ref col: Collection,
+  target_request: String,
+  ref opts: RunOptions,
+  ref env_src: EnvSources
+) io fails SreqError -> RunReport {
+  var vault = SecretVault.empty()
+  var vars = init_runtime_vars(col.env, opts.cli_vars, env_src, true, inout vault)?
+
+  var effective_policy = opts.policy
+  if !opts.policy_max_bytes_override && col.env.max_bytes > 0usize {
+    effective_policy.max_bytes = col.env.max_bytes
+  }
+
+  var selected: List[RequestSpec] = List.empty()
+  if !target_request.is_empty() {
+    var found = false
+    for r in col.requests {
+      if r.name == target_request {
+        (inout selected).push(r)
+        found = true
+        break
+      }
+    }
+    if !found {
+      fail SreqError.usage("request '" + target_request + "' not found in collection '" + col.name + "'")
+    }
+  } else {
+    for r in col.requests {
+      if has_any_matching_tag(r.tags, opts.filter_tags) {
+        (inout selected).push(r)
+      }
+    }
+  }
+
+  var raw_results: List[RequestResult] = List.empty()
+  var passed_cnt: USize = 0usize
+  var failed_cnt: USize = 0usize
+  var total_ms: U64 = 0u64
+
+  for spec in selected {
+    let resolved = match resolve_request(col, spec, vars, env_src, true, inout vault) {
+      .ok(r) { r }
+      .err(e) { fail vault.redact_error(e) }
+    }
+    // Validate security policy (SSRF, allow-host, header injection) before sending; exit code 2 on violation.
+    match validate_url_for_connect(resolved.url, effective_policy) {
+      .ok(_) {}
+      .err(e) { fail vault.redact_error(e) }
+    }
+    for hpair in resolved.headers {
+      match validate_header_pair(hpair.0, hpair.1) {
+        .ok(_) {}
+        .err(e) { fail vault.redact_error(e) }
+      }
+    }
+
+    let req_hdrs_red = vault.redact_headers(resolved.headers)
+    let req_body_red = vault.redact_text(resolved.body)
+    let url_red = vault.redact_text(resolved.url)
+
+    match send_http_checked(
+      resolved.method,
+      resolved.url,
+      resolved.headers,
+      resolved.sensitive_headers,
+      resolved.body,
+      resolved.timeout_ms,
+      resolved.follow_redirects,
+      effective_policy
+    ) {
+      .err(err) {
+        let safe_err = vault.redact_error(err)
+        if safe_err.exit_code == 2 {
+          fail safe_err
+        }
+        failed_cnt += 1usize
+        (inout raw_results).push(RequestResult(
+          name: spec.name,
+          method: resolved.method,
+          url_redacted: url_red,
+          req_headers_redacted: req_hdrs_red,
+          req_body_redacted: req_body_red,
+          ok: false,
+          transport_error: safe_err.message,
+          status: 0,
+          status_text: "",
+          elapsed_ms: 0u64,
+          response_bytes: 0usize,
+          resp_headers_redacted: List.empty(),
+          resp_body_redacted: "",
+          assertions: List.empty(),
+          extracted_keys: List.empty()
+        ))
+      }
+      .ok(pair) {
+        let (resp, elapsed_ms) = pair
+        total_ms += elapsed_ms
+        var extracted_keys: List[String] = List.empty()
+        var asserts: List[AssertionResult] = List.empty()
+        let ext_ok = run_extractions(
+          spec.extracts, resp, col.env.secret_names, inout vars, inout vault,
+          inout extracted_keys, inout asserts
+        )
+        let (exp_ok, exp_asserts) = match evaluate_expectations(spec.expect, resp, elapsed_ms, vars, env_src, vault) {
+          .ok(v) { v }
+          .err(e) { fail vault.redact_error(e) }
+        }
+        for ea in exp_asserts { (inout asserts).push(ea) }
+        let req_ok = ext_ok && exp_ok
+        if req_ok { passed_cnt += 1usize } else { failed_cnt += 1usize }
+        let sorted_resp_h = response_headers_sorted(resp.headers)
+        (inout raw_results).push(RequestResult(
+          name: spec.name,
+          method: resolved.method,
+          url_redacted: vault.redact_text(resolved.url),
+          req_headers_redacted: vault.redact_headers(resolved.headers),
+          req_body_redacted: vault.redact_text(resolved.body),
+          ok: req_ok,
+          transport_error: "",
+          status: resp.status,
+          status_text: resp.status_text,
+          elapsed_ms: elapsed_ms,
+          response_bytes: resp.body.len(),
+          resp_headers_redacted: vault.redact_headers(sorted_resp_h),
+          resp_body_redacted: vault.redact_text(resp.body),
+          assertions: asserts,
+          extracted_keys: extracted_keys
+        ))
+      }
+    }
+  }
+
+  // Final pass with complete accumulated vault so tokens extracted in step 1 and used in step 2's auth
+  // are masked uniformly across every step's output, JSON report, and snapshot.
+  var final_results: List[RequestResult] = List.empty()
+  for r in raw_results {
+    (inout final_results).push(redact_result_with_vault(r, vault))
+  }
+
+  RunReport(
+    collection_name: col.name,
+    total: final_results.len(),
+    passed: passed_cnt,
+    failed: failed_cnt,
+    total_ms: total_ms,
+    results: final_results,
+    snapshot_diff: SnapshotDiff.none()
+  )
+}
+
+/* =========================================================================
+   Snapshots (Save & Structural Diff)
+   ========================================================================= */
+
+/// Serializes a secret-redacted snapshot JSON document for `--save-snapshot`.
+pub fn format_snapshot_json(ref report: RunReport) -> String {
+  var b = Builder.with_capacity(512usize)
+  (inout b).push_str("{\n  \"version\": 1,\n  \"collection\": ")
+  (inout b).append_json_quoted(report.collection_name)
+  (inout b).push_str(",\n  \"requests\": [\n")
+  for i in 0usize..report.results.len() {
+    let r = report.results[i]
+    if i > 0usize { (inout b).push_str(",\n") }
+    (inout b).push_str("    {\n      \"name\": ")
+    (inout b).append_json_quoted(r.name)
+    (inout b).push_str(",\n      \"method\": ")
+    (inout b).append_json_quoted(r.method)
+    (inout b).push_str(",\n      \"status\": ")
+    (inout b).append_int(r.status)
+    (inout b).push_str(",\n      \"headers\": {")
+    for hi in 0usize..r.resp_headers_redacted.len() {
+      if hi > 0usize { (inout b).push_str(", ") }
+      (inout b).append_json_quoted(r.resp_headers_redacted[hi].0)
+      (inout b).push_str(": ")
+      (inout b).append_json_quoted(r.resp_headers_redacted[hi].1)
+    }
+    (inout b).push_str("},\n      \"body\": ")
+    (inout b).append_json_quoted(r.resp_body_redacted)
+    (inout b).push_str("\n    }")
+  }
+  (inout b).push_str("\n  ]\n}\n")
+  b.as_string()
+}
+
+/// Atomically writes a secret-redacted snapshot file, rejecting symlinks.
+pub fn save_snapshot(path: String, ref report: RunReport) io fails SreqError -> Unit {
+  let content = format_snapshot_json(report)
+  safe_atomic_write(path, content)?
+}
+
+/// Compares `report` against a baseline snapshot JSON file (symlink-safe bounded read).
+pub fn diff_snapshot(path: String, ref report: RunReport) io fails SreqError -> SnapshotDiff {
+  let raw = safe_read_file_bounded(path, MAX_SAFE_FILE_BYTES)?
+  let doc = match parse_unique_bounded(raw, MAX_JSON_NODES) {
+    .ok(d) { d }
+    .err(err) { fail SreqError.parse("invalid snapshot JSON in '" + path + "': " + err) }
+  }
+  let reqs_id = doc.obj_get(doc.root, "requests") else {
+    fail SreqError.parse("snapshot file missing 'requests' array: " + path)
+  }
+  let base_len = doc.arr_len(reqs_id)
+  var base_status: Map[String, Int] = Map.empty()
+  var base_body: Map[String, String] = Map.empty()
+  var base_names: List[String] = List.empty()
+  for i in 0usize..base_len {
+    let item_id = doc.arr_get(reqs_id, i) else { continue }
+    let nm = opt_node_str(doc.obj_get(item_id, "name"), doc) else { continue }
+    let st = match doc.obj_get(item_id, "status") {
+      .some(sid) { doc.as_int(sid) else 0 }
+      .none { 0 }
+    }
+    let bd = match doc.obj_get(item_id, "body") {
+      .some(bid) { doc.as_str(bid) else "" }
+      .none { "" }
+    }
+    (inout base_status).set(nm, st)
+    (inout base_body).set(nm, bd)
+    (inout base_names).push(nm)
+  }
+
+  var diffs: List[String] = List.empty()
+  var seen: Map[String, Bool] = Map.empty()
+  for r in report.results {
+    (inout seen).set(r.name, true)
+    match base_status.get(r.name) {
+      .none {
+        (inout diffs).push("request '" + r.name + "': not present in baseline snapshot")
+      }
+      .some(exp_st) {
+        if r.status != exp_st {
+          (inout diffs).push(
+            "request '" + r.name + "': status changed (baseline=" + String.from_int(exp_st) +
+            ", actual=" + String.from_int(r.status) + ")"
+          )
+        }
+        let exp_body = base_body.get(r.name) else ""
+        if !bodies_structurally_equal(exp_body, r.resp_body_redacted) {
+          (inout diffs).push(
+            "request '" + r.name + "': body mismatch (baseline=" + exp_body.json_quote() +
+            ", actual=" + r.resp_body_redacted.json_quote() + ")"
+          )
+        }
+      }
+    }
+  }
+  if report.results.len() != base_names.len() {
+    for bn in base_names {
+      if seen.get(bn).is_none() {
+        (inout diffs).push("request '" + bn + "': missing from current run")
+      }
+    }
+  }
+  SnapshotDiff(
+    enabled: true,
+    matched: diffs.is_empty(),
+    baseline_path: path,
+    diffs: diffs
+  )
+}
+
+/* =========================================================================
+   Formatters: CLI Human Summary, JSON Report, JUnit XML
+   ========================================================================= */
+
+fn format_seconds_3dp(ms: U64) -> String {
+  let secs = ms / 1000u64
+  let rem = ms % 1000u64
+  let pad = if rem < 10u64 { "00" } else if rem < 100u64 { "0" } else { "" }
+  String.from_u64(secs) + "." + pad + String.from_u64(rem)
+}
+
+/// Formats a JUnit XML report (secret-redacted and XML-escaped).
+pub fn format_junit_xml(ref report: RunReport) -> String {
+  var b = Builder.with_capacity(512usize)
+  let total_s = format_seconds_3dp(report.total_ms)
+  let fail_total = report.failed + (if report.snapshot_diff.enabled && !report.snapshot_diff.matched { 1usize } else { 0usize })
+  let tests_total = report.total + (if report.snapshot_diff.enabled { 1usize } else { 0usize })
+  (inout b).push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+  (inout b).push_str("<testsuites name=\"" + xml_escape(report.collection_name) + "\" tests=\"")
+  (inout b).append_u64(to_u64(tests_total))
+  (inout b).push_str("\" failures=\"")
+  (inout b).append_u64(to_u64(fail_total))
+  (inout b).push_str("\" time=\"" + total_s + "\">\n")
+  (inout b).push_str("  <testsuite name=\"" + xml_escape(report.collection_name) + "\" tests=\"")
+  (inout b).append_u64(to_u64(tests_total))
+  (inout b).push_str("\" failures=\"")
+  (inout b).append_u64(to_u64(fail_total))
+  (inout b).push_str("\" time=\"" + total_s + "\">\n")
+  let cls = "sreq." + report.collection_name
+  for r in report.results {
+    (inout b).push_str(
+      "    <testcase classname=\"" + xml_escape(cls) + "\" name=\"" + xml_escape(r.name) +
+      "\" time=\"" + format_seconds_3dp(r.elapsed_ms) + "\""
+    )
+    if r.ok {
+      (inout b).push_str("/>\n")
+    } else {
+      (inout b).push_str(">\n")
+      var msg_b = Builder.with_capacity(128usize)
+      if !r.transport_error.is_empty() {
+        (inout msg_b).push_str(r.transport_error)
+      }
+      for a in r.assertions {
+        if !a.passed {
+          if !msg_b.is_empty() { (inout msg_b).push_str("; ") }
+          (inout msg_b).push_str(a.label + ": " + a.detail)
+        }
+      }
+      let msg = msg_b.as_string()
+      (inout b).push_str("      <failure message=\"" + xml_escape(msg) + "\">" + xml_escape(msg) + "</failure>\n")
+      (inout b).push_str("    </testcase>\n")
+    }
+  }
+  if report.snapshot_diff.enabled {
+    (inout b).push_str("    <testcase classname=\"" + xml_escape(cls) + "\" name=\"snapshot_diff\" time=\"0.000\"")
+    if report.snapshot_diff.matched {
+      (inout b).push_str("/>\n")
+    } else {
+      (inout b).push_str(">\n")
+      var db = Builder.with_capacity(128usize)
+      for d in report.snapshot_diff.diffs {
+        if !db.is_empty() { (inout db).push_str("\n") }
+        (inout db).push_str(d)
+      }
+      let dm = db.as_string()
+      (inout b).push_str("      <failure message=\"snapshot diff mismatch\">" + xml_escape(dm) + "</failure>\n")
+      (inout b).push_str("    </testcase>\n")
+    }
+  }
+  (inout b).push_str("  </testsuite>\n</testsuites>\n")
+  b.as_string()
+}
+
+/// Writes JUnit XML safely (symlink-free atomic write).
+pub fn write_junit_report(path: String, ref report: RunReport) io fails SreqError -> Unit {
+  let xml = format_junit_xml(report)
+  safe_atomic_write(path, xml)?
+}
+
+/// Formats a `RequestResult` as JSON (`html_safe` escapes `<`, `>`, `&` for Web UI responses).
+pub fn format_request_result_json(ref r: RequestResult, html_safe: Bool) -> String {
+  let q = fn(s: String) -> String {
+    if html_safe { json_quote_html_safe(s) } else { s.json_quote() }
+  }
+  var b = Builder.with_capacity(512usize)
+  (inout b).push_str("{\"name\":" + q(r.name))
+  (inout b).push_str(",\"method\":" + q(r.method))
+  (inout b).push_str(",\"url\":" + q(r.url_redacted))
+  (inout b).push_str(",\"ok\":" + (if r.ok { "true" } else { "false" }))
+  (inout b).push_str(",\"status\":")
+  (inout b).append_int(r.status)
+  (inout b).push_str(",\"status_text\":" + q(r.status_text))
+  (inout b).push_str(",\"elapsed_ms\":")
+  (inout b).append_u64(r.elapsed_ms)
+  (inout b).push_str(",\"bytes\":")
+  (inout b).append_u64(to_u64(r.response_bytes))
+  (inout b).push_str(",\"error\":" + q(r.transport_error))
+  (inout b).push_str(",\"request_headers\":{")
+  for i in 0usize..r.req_headers_redacted.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(q(r.req_headers_redacted[i].0) + ":" + q(r.req_headers_redacted[i].1))
+  }
+  (inout b).push_str("},\"headers\":{")
+  for i in 0usize..r.resp_headers_redacted.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(q(r.resp_headers_redacted[i].0) + ":" + q(r.resp_headers_redacted[i].1))
+  }
+  (inout b).push_str("},\"body\":" + q(r.resp_body_redacted))
+  let pretty = pretty_print_json(r.resp_body_redacted, 262144usize) else r.resp_body_redacted
+  (inout b).push_str(",\"pretty_body\":" + q(pretty))
+  (inout b).push_str(",\"extracted\":[")
+  for i in 0usize..r.extracted_keys.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(q(r.extracted_keys[i]))
+  }
+  (inout b).push_str("],\"assertions\":[")
+  for i in 0usize..r.assertions.len() {
+    let a = r.assertions[i]
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(
+      "{\"label\":" + q(a.label) + ",\"passed\":" + (if a.passed { "true" } else { "false" }) +
+      ",\"detail\":" + q(a.detail) + "}"
+    )
+  }
+  (inout b).push_str("]}")
+  b.as_string()
+}
+
+/// Formats a full `RunReport` as JSON (`html_safe` escapes `<`, `>`, `&` for Web UI responses).
+pub fn format_run_report_json(ref report: RunReport, html_safe: Bool) -> String {
+  let q = fn(s: String) -> String {
+    if html_safe { json_quote_html_safe(s) } else { s.json_quote() }
+  }
+  var b = Builder.with_capacity(1024usize)
+  (inout b).push_str("{\"collection\":" + q(report.collection_name))
+  (inout b).push_str(",\"ok\":" + (if report.all_passed() { "true" } else { "false" }))
+  (inout b).push_str(",\"total\":")
+  (inout b).append_u64(to_u64(report.total))
+  (inout b).push_str(",\"passed\":")
+  (inout b).append_u64(to_u64(report.passed))
+  (inout b).push_str(",\"failed\":")
+  (inout b).append_u64(to_u64(report.failed))
+  (inout b).push_str(",\"total_ms\":")
+  (inout b).append_u64(report.total_ms)
+  (inout b).push_str(",\"results\":[")
+  for i in 0usize..report.results.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(format_request_result_json(report.results[i], html_safe))
+  }
+  (inout b).push_str("],\"snapshot_diff\":{\"enabled\":")
+  (inout b).push_str(if report.snapshot_diff.enabled { "true" } else { "false" })
+  (inout b).push_str(",\"matched\":")
+  (inout b).push_str(if report.snapshot_diff.matched { "true" } else { "false" })
+  (inout b).push_str(",\"diffs\":[")
+  for i in 0usize..report.snapshot_diff.diffs.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(q(report.snapshot_diff.diffs[i]))
+  }
+  (inout b).push_str("]}}")
+  b.as_string()
+}
+
+/// Formats a human-readable CLI summary for `sreq run`.
+pub fn format_run_report_text(ref report: RunReport) -> String {
+  var b = Builder.with_capacity(512usize)
+  (inout b).push_str("Collection: " + report.collection_name + "\n")
+  for r in report.results {
+    let tag = if r.ok { "PASS" } else { "FAIL" }
+    (inout b).push_str("[" + tag + "] " + r.name + "  " + r.method + " " + r.url_redacted)
+    if r.transport_error.is_empty() {
+      (inout b).push_str(
+        "  -> " + String.from_int(r.status) + " " + r.status_text +
+        " (" + String.from_u64(r.elapsed_ms) + "ms, " + String.from_u64(to_u64(r.response_bytes)) + " B)\n"
+      )
+    } else {
+      (inout b).push_str("  -> ERROR: " + r.transport_error + "\n")
+    }
+    for a in r.assertions {
+      let mark = if a.passed { "  ok  " } else { "  FAIL" }
+      (inout b).push_str(mark + " " + a.label + " (" + a.detail + ")\n")
+    }
+  }
+  if report.snapshot_diff.enabled {
+    if report.snapshot_diff.matched {
+      (inout b).push_str("[PASS] snapshot diff matched (" + report.snapshot_diff.baseline_path + ")\n")
+    } else {
+      (inout b).push_str("[FAIL] snapshot diff mismatches:\n")
+      for d in report.snapshot_diff.diffs {
+        (inout b).push_str("  - " + d + "\n")
+      }
+    }
+  }
+  (inout b).push_str(
+    "Summary: " + String.from_u64(to_u64(report.passed)) + "/" +
+    String.from_u64(to_u64(report.total)) + " passed, " +
+    String.from_u64(to_u64(report.failed)) + " failed (" +
+    String.from_u64(report.total_ms) + "ms)\n"
+  )
+  b.as_string()
+}
+
+fn opt_node_str(opt: Option[Int], ref doc: std.json.JsonDoc) -> Option[String] {
+  match opt {
+    .some(id) { doc.as_str(id) }
+    .none { Option.none }
+  }
+}
+
+test "format_junit_xml escapes XML characters and includes failures" {
+  var asserts: List[AssertionResult] = List.empty()
+  (inout asserts).push(AssertionResult(label: "status == 200", passed: false, detail: "got 500 <err> & \"bad\""))
+  var res: List[RequestResult] = List.empty()
+  (inout res).push(RequestResult(
+    name: "bad_req",
+    method: "GET",
+    url_redacted: "http://127.0.0.1/fail",
+    req_headers_redacted: List.empty(),
+    req_body_redacted: "",
+    ok: false,
+    transport_error: "",
+    status: 500,
+    status_text: "Internal Server Error",
+    elapsed_ms: 42u64,
+    response_bytes: 5usize,
+    resp_headers_redacted: List.empty(),
+    resp_body_redacted: "error",
+    assertions: asserts,
+    extracted_keys: List.empty()
+  ))
+  let rep = RunReport(
+    collection_name: "demo",
+    total: 1usize,
+    passed: 0usize,
+    failed: 1usize,
+    total_ms: 42u64,
+    results: res,
+    snapshot_diff: SnapshotDiff.none()
+  )
+  let xml = format_junit_xml(rep)
+  assert xml.contains("<?xml version=\"1.0\"")
+  assert xml.contains("&lt;err&gt; &amp; &quot;bad&quot;")
+  assert xml.contains("time=\"0.042\"")
+}

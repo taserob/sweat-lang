@@ -1,0 +1,2434 @@
+module net_async.tls
+
+@forbid(unsafe)
+
+// Non-Blocking Async TLS 1.3 over Sweat's Multi-Core Fiber Runtime (`fibers`).
+//
+// 100% `@forbid(unsafe)`, zero-libc, RFC 8446 wire-compatible:
+// - Handshakes (ClientHello, ServerHello, EncryptedExtensions, Certificate,
+//   CertificateVerify, Finished) and encrypted AEAD record reads/writes suspend
+//   the calling fiber cleanly on `EAGAIN` via `FiberStream` — never blocking an
+//   OS worker thread.
+// - Supports TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384, X25519 plus
+//   optional ML-KEM-1024 and X25519+ML-KEM-1024 hybrid key exchange, Ed25519
+//   and ML-DSA-87 certificates, SNI, ALPN negotiation (`h2`, `http/1.1`, ...),
+//   X.509 chain & hostname verification, SHA-256 SPKI pinning, RFC 8446 §4.1.3
+//   downgrade sentinel rejection, clean `close_notify` shutdown, and automatic
+//   key zeroization on `Drop`.
+
+use fibers (Fiber, FiberListener, FiberStream)
+use std.dns (parse_ipv4, parse_ipv6)
+use std.net (SHUT_WR)
+use std.pqc (
+  aes128_gcm_decrypt, aes128_gcm_encrypt,
+  aes256_gcm_decrypt, aes256_gcm_encrypt,
+  ct_eq, ct_eq_mask,
+  ed25519_sign, ed25519_verify,
+  hkdf_sha256_expand, hkdf_sha256_extract,
+  hkdf_sha384_expand, hkdf_sha384_extract,
+  hmac_sha256, hmac_sha384,
+  mldsa87_sign, mldsa87_verify,
+  mlkem1024_decaps_checked, mlkem1024_encaps, mlkem1024_keygen, mlkem1024_validate_ek,
+  random_bytes, secure_zero,
+  sha256_bytes, sha384_bytes,
+  x25519_public_key, x25519_shared_secret_checked
+)
+use std.rt (to_int, to_u8, to_u32, to_u64, to_usize, zeroed_bytes)
+use std.time (now_unix_sec)
+use std.tls (
+  TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+  TLS_GROUP_MLKEM1024, TLS_GROUP_X25519, TLS_GROUP_X25519MLKEM1024,
+  TLS_SIG_ED25519, TLS_SIG_MLDSA87,
+  TlsConfig, TlsServerConfig, X509Cert,
+  tls_check_seq_limit, tls_has_downgrade_sentinel,
+  x509_parse, x509_verify_chain
+)
+
+const TLS_REC_CCS: U8 = 20u8
+const TLS_REC_ALERT: U8 = 21u8
+const TLS_REC_HANDSHAKE: U8 = 22u8
+const TLS_REC_APPDATA: U8 = 23u8
+
+const TLS_HS_CLIENT_HELLO: U8 = 1u8
+const TLS_HS_SERVER_HELLO: U8 = 2u8
+const TLS_HS_ENC_EXT: U8 = 8u8
+const TLS_HS_CERT: U8 = 11u8
+const TLS_HS_CERT_VERIFY: U8 = 15u8
+const TLS_HS_FINISHED: U8 = 20u8
+
+const TLS_MAX_PLAINTEXT: USize = 16384usize
+const TLS_MAX_CIPHERTEXT: USize = 16640usize
+const TLS_MAX_HS_MSG: USize = 262144usize
+const TLS_MAX_EMPTY_RECORDS: USize = 64usize
+
+// ============================================================================
+// Byte / Integer Helpers
+// ============================================================================
+
+fn push_u16(inout out: Bytes, v: U32) -> Unit {
+  (inout out).push(to_u8((v >> 8u32) & 255u32))
+  (inout out).push(to_u8(v & 255u32))
+}
+
+fn push_u24(inout out: Bytes, v: USize) -> Unit {
+  (inout out).push(to_u8((v >> 16usize) & 255usize))
+  (inout out).push(to_u8((v >> 8usize) & 255usize))
+  (inout out).push(to_u8(v & 255usize))
+}
+
+fn read_u16(ref b: Bytes, off: USize) -> U32 {
+  (to_u32(b[off]) << 8u32) | to_u32(b[off + 1usize])
+}
+
+fn read_u24(ref b: Bytes, off: USize) -> USize {
+  (to_usize(b[off]) << 16usize) | (to_usize(b[off + 1usize]) << 8usize) | to_usize(b[off + 2usize])
+}
+
+fn append_slice(inout dst: Bytes, ref src: Bytes, off: USize, len: USize) -> Unit {
+  if len == 0usize { return }
+  (inout dst).extend(src.copy_range(off, len))
+}
+
+// ============================================================================
+// TLS 1.3 Cryptographic Primitives & Key Schedule (RFC 8446 §7.1)
+// ============================================================================
+
+fn tls_hash_len(cipher: U32) -> USize {
+  if cipher == TLS_AES_128_GCM_SHA256 { 32usize } else { 48usize }
+}
+
+fn tls_key_len(cipher: U32) -> USize {
+  if cipher == TLS_AES_128_GCM_SHA256 { 16usize } else { 32usize }
+}
+
+fn tls_hash(cipher: U32, ref data: Bytes) -> Bytes {
+  if cipher == TLS_AES_128_GCM_SHA256 {
+    sha256_bytes(data)
+  } else {
+    sha384_bytes(data)
+  }
+}
+
+fn tls_hmac(cipher: U32, ref key: Bytes, ref data: Bytes) -> Bytes {
+  if cipher == TLS_AES_128_GCM_SHA256 {
+    hmac_sha256(key, data)
+  } else {
+    hmac_sha384(key, data)
+  }
+}
+
+fn tls_hkdf_extract(cipher: U32, ref salt: Bytes, ref ikm: Bytes) -> Bytes {
+  if cipher == TLS_AES_128_GCM_SHA256 {
+    hkdf_sha256_extract(salt, ikm)
+  } else {
+    hkdf_sha384_extract(salt, ikm)
+  }
+}
+
+fn tls_hkdf_expand_label(cipher: U32, ref secret: Bytes, label: String, ref ctx: Bytes, out_len: USize) -> Bytes {
+  let full_label = "tls13 " + label
+  let lb = full_label.as_bytes()
+  var info = Bytes.with_capacity(4usize + lb.len() + ctx.len())
+  push_u16(inout info, to_u32(out_len))
+  (inout info).push(to_u8(lb.len()))
+  (inout info).extend(lb)
+  (inout info).push(to_u8(ctx.len()))
+  (inout info).extend(ctx)
+  if cipher == TLS_AES_128_GCM_SHA256 {
+    hkdf_sha256_expand(secret, info, out_len)
+  } else {
+    hkdf_sha384_expand(secret, info, out_len)
+  }
+}
+
+fn tls_derive_secret(cipher: U32, ref secret: Bytes, label: String, ref transcript: Bytes) -> Bytes {
+  let h = tls_hash(cipher, transcript)
+  tls_hkdf_expand_label(cipher, secret, label, h, tls_hash_len(cipher))
+}
+
+fn tls_build_nonce(ref iv: Bytes, seq: U64) -> Bytes {
+  var nonce = iv.copy_range(0usize, 12usize)
+  var i: USize = 0usize
+  while i < 8usize {
+    let shift = to_u64((7usize - i) * 8usize)
+    let sb = to_u8((seq >> shift) & 255u64)
+    nonce[4usize + i] = nonce[4usize + i] ^ sb
+    i += 1usize
+  }
+  nonce
+}
+
+fn tls_aead_encrypt(cipher: U32, ref key: Bytes, ref nonce: Bytes, ref aad: Bytes, ref pt: Bytes) -> Bytes {
+  if cipher == TLS_AES_128_GCM_SHA256 {
+    aes128_gcm_encrypt(key, nonce, aad, pt)
+  } else {
+    aes256_gcm_encrypt(key, nonce, aad, pt)
+  }
+}
+
+fn tls_aead_decrypt(cipher: U32, ref key: Bytes, ref nonce: Bytes, ref aad: Bytes, ref ct: Bytes) -> Option[Bytes] {
+  if cipher == TLS_AES_128_GCM_SHA256 {
+    aes128_gcm_decrypt(key, nonce, aad, ct)
+  } else {
+    aes256_gcm_decrypt(key, nonce, aad, ct)
+  }
+}
+
+fn tls_build_encrypted_record(
+  cipher: U32,
+  ref key: Bytes,
+  ref iv: Bytes,
+  inout seq: U64,
+  inner_type: U8,
+  ref payload: Bytes,
+  off: USize,
+  plen: USize
+) fails IoError -> Bytes {
+  if plen > TLS_MAX_PLAINTEXT || off > payload.len() || plen > payload.len() - off {
+    fail IoError(code: 71, message: "tls record plaintext exceeds 16384 bytes")
+  }
+  tls_check_seq_limit(seq)?
+  var inner = Bytes.with_capacity(plen + 1usize)
+  if plen > 0usize {
+    append_slice(inout inner, ref payload, off, plen)
+  }
+  (inout inner).push(inner_type)
+  let ct_len = inner.len() + 16usize
+  if ct_len > TLS_MAX_CIPHERTEXT {
+    fail IoError(code: 71, message: "tls encrypted record exceeds 16640 bytes")
+  }
+  var aad = Bytes.with_capacity(5usize)
+  (inout aad).push(TLS_REC_APPDATA)
+  (inout aad).push(3u8)
+  (inout aad).push(3u8)
+  push_u16(inout aad, to_u32(ct_len))
+  var nonce = tls_build_nonce(ref iv, seq)
+  let ct = tls_aead_encrypt(cipher, ref key, ref nonce, ref aad, ref inner)
+  secure_zero(inout nonce)
+  seq += 1u64
+  var wire = Bytes.with_capacity(5usize + ct.len())
+  (inout wire).extend(aad)
+  (inout wire).extend(ct)
+  wire
+}
+
+struct DecryptedRecord {
+  inner_type: U8
+  data: Bytes
+}
+
+fn tls_decrypt_record_payload(
+  cipher: U32,
+  ref key: Bytes,
+  ref iv: Bytes,
+  inout seq: U64,
+  ref hdr5: Bytes,
+  ref ct: Bytes
+) fails IoError -> DecryptedRecord {
+  if ct.len() < 17usize || ct.len() > TLS_MAX_CIPHERTEXT {
+    fail IoError(code: 71, message: "tls ciphertext record length invalid")
+  }
+  tls_check_seq_limit(seq)?
+  var nonce = tls_build_nonce(ref iv, seq)
+  let pt_opt = tls_aead_decrypt(cipher, ref key, ref nonce, ref hdr5, ref ct)
+  secure_zero(inout nonce)
+  var pt = match pt_opt {
+    .some(p) { p }
+    .none { fail IoError(code: 71, message: "tls AEAD authentication failed") }
+  }
+  seq += 1u64
+  // Strip RFC 8446 §5.4 trailing zero padding to locate the inner content type.
+  var end = pt.len()
+  while end > 0usize && pt[end - 1usize] == 0u8 {
+    end -= 1usize
+  }
+  if end == 0usize {
+    fail IoError(code: 71, message: "tls decrypted inner plaintext missing content type")
+  }
+  let inner_type = pt[end - 1usize]
+  let content_len = end - 1usize
+  if content_len > TLS_MAX_PLAINTEXT {
+    fail IoError(code: 71, message: "tls decrypted inner plaintext exceeds 16384 bytes")
+  }
+  (inout pt).truncate(content_len)
+  DecryptedRecord(inner_type: inner_type, data: pt)
+}
+
+// ============================================================================
+// Safe DER SPKI Extractor & Hostname Verification (for SPKI Pinning & X.509)
+// ============================================================================
+
+struct DerSpan {
+  tag: U8
+  start: USize
+  content: USize
+  end: USize
+}
+
+fn der_read_tlv(ref data: Bytes, off: USize, limit: USize) -> Option[DerSpan] {
+  if off >= limit || off + 2usize > limit { return Option.none }
+  let tag = data[off]
+  let b1 = data[off + 1usize]
+  var pos = off + 2usize
+  var len: USize = 0usize
+  if (b1 & 0x80u8) == 0u8 {
+    len = to_usize(b1)
+  } else {
+    let nbytes = to_usize(b1 & 0x7fu8)
+    if nbytes == 0usize || nbytes > 4usize || pos + nbytes > limit { return Option.none }
+    // DER requires minimal-length encoding: no leading 0x00 and long form only for len >= 128
+    if data[pos] == 0u8 { return Option.none }
+    var i: USize = 0usize
+    while i < nbytes {
+      len = (len << 8usize) | to_usize(data[pos + i])
+      i += 1usize
+    }
+    if len < 128usize { return Option.none }
+    pos += nbytes
+  }
+  if len > limit - pos { return Option.none }
+  Option.some(DerSpan(tag: tag, start: off, content: pos, end: pos + len))
+}
+
+/// Extract the SHA-256 digest of the DER-encoded `SubjectPublicKeyInfo` from an X.509 certificate.
+/// Usable directly with `TlsConfig.spki_pins`.
+pub fn spki_sha256_from_cert_der(ref der: Bytes) -> Option[Bytes] {
+  let cert = der_read_tlv(ref der, 0usize, der.len()) else { return Option.none }
+  if cert.tag != 0x30u8 || cert.end != der.len() { return Option.none }
+  let tbs = der_read_tlv(ref der, cert.content, cert.end) else { return Option.none }
+  if tbs.tag != 0x30u8 { return Option.none }
+  var p = tbs.content
+  // Optional [0] EXPLICIT version
+  let first = der_read_tlv(ref der, p, tbs.end) else { return Option.none }
+  if first.tag == 0xa0u8 {
+    p = first.end
+  }
+  // Skip: serialNumber, signature, issuer, validity, subject (5 fields)
+  var skip: USize = 0usize
+  while skip < 5usize {
+    let f = der_read_tlv(ref der, p, tbs.end) else { return Option.none }
+    p = f.end
+    skip += 1usize
+  }
+  let spki = der_read_tlv(ref der, p, tbs.end) else { return Option.none }
+  if spki.tag != 0x30u8 { return Option.none }
+  let spki_bytes = der.copy_range(spki.start, spki.end - spki.start)
+  Option.some(sha256_bytes(spki_bytes))
+}
+
+fn ascii_lower_str(s: String) -> String {
+  s.to_lower()
+}
+
+fn hostname_matches_pattern(host: String, pattern: String) -> Bool {
+  let h = ascii_lower_str(host)
+  let p = ascii_lower_str(pattern)
+  if h.len() == 0usize || p.len() == 0usize { return false }
+  if p.starts_with(".") || p.ends_with(".") || p.contains("..") { return false }
+  if p.starts_with("*.") {
+    let rest = p.slice(2usize, p.len())
+    if rest.len() == 0usize || !rest.contains(".") || rest.starts_with(".") || rest.ends_with(".") || rest.contains("*") {
+      return false
+    }
+    let suffix = p.slice(1usize, p.len())
+    if h.ends_with(suffix) && h.len() > suffix.len() {
+      let prefix = h.slice(0usize, h.len() - suffix.len())
+      return prefix.len() > 0usize && !prefix.contains(".")
+    }
+    return false
+  }
+  if p.contains("*") { return false }
+  h == p
+}
+
+fn verify_cert_hostname(ref cert: X509Cert, server_name: String) -> Bool {
+  if server_name.len() == 0usize || server_name.len() > 253usize { return false }
+  if let ip4 = parse_ipv4(server_name) {
+    var i: USize = 0usize
+    while i < cert.san_ips.len() {
+      let sip = cert.san_ips[i]
+      if sip.len() == 4usize && sip[0] == ip4.a && sip[1] == ip4.b && sip[2] == ip4.c && sip[3] == ip4.d {
+        return true
+      }
+      i += 1usize
+    }
+    return false
+  }
+  if let ip6 = parse_ipv6(server_name) {
+    let ip6b = ip6.to_bytes()
+    var i: USize = 0usize
+    while i < cert.san_ips.len() {
+      if ct_eq(cert.san_ips[i], ip6b) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  var i: USize = 0usize
+  while i < cert.san_dns.len() {
+    if hostname_matches_pattern(server_name, cert.san_dns[i]) { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn is_valid_sni_hostname(name: String) -> Bool {
+  if name.len() == 0usize || name.len() > 253usize { return false }
+  if parse_ipv4(name).is_some() || parse_ipv6(name).is_some() { return false }
+  var i: USize = 0usize
+  while i < name.len() {
+    let c = name.byte_at(i)
+    if c <= 32u8 || c >= 127u8 { return false }
+    i += 1usize
+  }
+  true
+}
+
+// ============================================================================
+// Non-Blocking Async Record Framing Helpers over `FiberStream`
+// ============================================================================
+
+fn send_plaintext_record(
+  ref stream: FiberStream,
+  ref fiber: Fiber,
+  rec_type: U8,
+  minor_ver: U8,
+  ref payload: Bytes
+) async io fails IoError -> Unit {
+  var off: USize = 0usize
+  while off < payload.len() || (payload.len() == 0usize && off == 0usize) {
+    var chunk_len = payload.len() - off
+    if chunk_len > TLS_MAX_PLAINTEXT { chunk_len = TLS_MAX_PLAINTEXT }
+    var rec = Bytes.with_capacity(5usize + chunk_len)
+    (inout rec).push(rec_type)
+    (inout rec).push(3u8)
+    (inout rec).push(minor_ver)
+    push_u16(inout rec, to_u32(chunk_len))
+    if chunk_len > 0usize {
+      append_slice(inout rec, ref payload, off, chunk_len)
+    }
+    stream.write_all(ref fiber, ref rec, 0usize, rec.len())?
+    off += chunk_len
+    if payload.len() == 0usize { break }
+  }
+}
+
+fn send_encrypted_hs(
+  ref stream: FiberStream,
+  ref fiber: Fiber,
+  cipher: U32,
+  ref key: Bytes,
+  ref iv: Bytes,
+  inout seq: U64,
+  ref msg: Bytes
+) async io fails IoError -> Unit {
+  var off: USize = 0usize
+  while off < msg.len() {
+    var n = msg.len() - off
+    if n > 16000usize { n = 16000usize }
+    let wire = tls_build_encrypted_record(cipher, ref key, ref iv, inout seq, TLS_REC_HANDSHAKE, ref msg, off, n)?
+    stream.write_all(ref fiber, ref wire, 0usize, wire.len())?
+    off += n
+  }
+}
+
+fn send_plaintext_fatal_alert(ref stream: FiberStream, ref fiber: Fiber, desc: U8) async io -> Unit {
+  var pl = Bytes.with_capacity(2usize)
+  (inout pl).push(2u8)
+  (inout pl).push(desc)
+  let _ = send_plaintext_record(ref stream, ref fiber, TLS_REC_ALERT, 3u8, ref pl)
+}
+
+fn read_exact_or_eof(
+  ref stream: FiberStream,
+  ref fiber: Fiber,
+  len: USize
+) async io fails IoError -> Option[Bytes] {
+  var buf = zeroed_bytes(len)
+  var got: USize = 0usize
+  while got < len {
+    let n = stream.read(ref fiber, inout buf, got, len - got)?
+    if n == 0usize {
+      if got == 0usize { return Option.none }
+      fail IoError(code: 104, message: "tls unexpected EOF mid-record")
+    }
+    got += n
+  }
+  Option.some(buf)
+}
+
+struct AsyncHsReader {
+  buf: Bytes
+  pos: USize
+  ccs_seen: USize
+}
+
+impl AsyncHsReader {
+  fn new() -> AsyncHsReader {
+    AsyncHsReader(buf: Bytes.empty(), pos: 0usize, ccs_seen: 0usize)
+  }
+
+  fn has_trailing(ref self) -> Bool {
+    self.pos < self.buf.len()
+  }
+
+  fn next_message(
+    inout self,
+    ref stream: FiberStream,
+    ref fiber: Fiber,
+    encrypted: Bool,
+    cipher: U32,
+    ref key: Bytes,
+    ref iv: Bytes,
+    inout seq: U64
+  ) async io fails IoError -> Bytes {
+    loop {
+      let avail = self.buf.len() - self.pos
+      if avail >= 4usize {
+        let mlen = read_u24(ref self.buf, self.pos + 1usize)
+        if mlen > TLS_MAX_HS_MSG {
+          fail IoError(code: 71, message: "tls handshake message exceeds limit")
+        }
+        if avail >= 4usize + mlen {
+          let msg = self.buf.copy_range(self.pos, 4usize + mlen)
+          self.pos += 4usize + mlen
+          if self.pos == self.buf.len() {
+            self.buf = Bytes.empty()
+            self.pos = 0usize
+          }
+          return msg
+        }
+      }
+      let hdr_opt = read_exact_or_eof(ref stream, ref fiber, 5usize)?
+      let hdr = match hdr_opt {
+        .some(h) { h }
+        .none { fail IoError(code: 104, message: "tls EOF during handshake") }
+      }
+      let rtype = hdr[0]
+      let rver_maj = hdr[1]
+      let rver_min = hdr[2]
+      let rlen = to_usize(read_u16(ref hdr, 3usize))
+      if rtype == TLS_REC_CCS {
+        if rver_maj != 3u8 || (rver_min != 1u8 && rver_min != 2u8 && rver_min != 3u8) {
+          fail IoError(code: 71, message: "tls invalid ChangeCipherSpec record version")
+        }
+        if rlen != 1usize {
+          fail IoError(code: 71, message: "tls invalid ChangeCipherSpec length")
+        }
+        let body_opt = read_exact_or_eof(ref stream, ref fiber, 1usize)?
+        let body = match body_opt {
+          .some(b) { b }
+          .none { fail IoError(code: 104, message: "tls EOF reading CCS") }
+        }
+        if body[0] != 1u8 {
+          fail IoError(code: 71, message: "tls invalid ChangeCipherSpec payload")
+        }
+        self.ccs_seen += 1usize
+        if self.ccs_seen > 4usize {
+          fail IoError(code: 71, message: "tls too many ChangeCipherSpec records")
+        }
+        continue
+      }
+      if rtype == TLS_REC_ALERT {
+        if rlen < 2usize || rlen > 64usize {
+          fail IoError(code: 71, message: "tls malformed alert record")
+        }
+        let _ = read_exact_or_eof(ref stream, ref fiber, rlen)?
+        fail IoError(code: 71, message: "tls peer sent handshake alert")
+      }
+      if !encrypted {
+        if rver_maj != 3u8 || (rver_min != 1u8 && rver_min != 2u8 && rver_min != 3u8) {
+          fail IoError(code: 71, message: "tls invalid plaintext handshake record version")
+        }
+        if rtype != TLS_REC_HANDSHAKE || rlen == 0usize || rlen > TLS_MAX_PLAINTEXT {
+          fail IoError(code: 71, message: "tls expected plaintext handshake record")
+        }
+        let body_opt = read_exact_or_eof(ref stream, ref fiber, rlen)?
+        let body = match body_opt {
+          .some(b) { b }
+          .none { fail IoError(code: 104, message: "tls EOF reading plaintext handshake record") }
+        }
+        if (self.buf.len() - self.pos) + body.len() > TLS_MAX_HS_MSG + 4usize {
+          fail IoError(code: 71, message: "tls handshake buffer limit exceeded")
+        }
+        (inout self.buf).extend(body)
+      } else {
+        if rver_maj != 3u8 || rver_min != 3u8 {
+          fail IoError(code: 71, message: "tls invalid encrypted handshake legacy_record_version")
+        }
+        if rtype != TLS_REC_APPDATA || rlen == 0usize || rlen > TLS_MAX_CIPHERTEXT {
+          fail IoError(code: 71, message: "tls expected encrypted handshake record")
+        }
+        let ct_opt = read_exact_or_eof(ref stream, ref fiber, rlen)?
+        let ct = match ct_opt {
+          .some(b) { b }
+          .none { fail IoError(code: 104, message: "tls EOF reading encrypted handshake record") }
+        }
+        let dec = tls_decrypt_record_payload(cipher, ref key, ref iv, inout seq, ref hdr, ref ct)?
+        if dec.inner_type == TLS_REC_ALERT {
+          fail IoError(code: 71, message: "tls peer sent encrypted alert during handshake")
+        }
+        if dec.inner_type != TLS_REC_HANDSHAKE {
+          fail IoError(code: 71, message: "tls unexpected inner record type during handshake")
+        }
+        if dec.data.len() == 0usize {
+          fail IoError(code: 71, message: "tls empty encrypted handshake fragment")
+        }
+        if (self.buf.len() - self.pos) + dec.data.len() > TLS_MAX_HS_MSG + 4usize {
+          fail IoError(code: 71, message: "tls handshake buffer limit exceeded")
+        }
+        (inout self.buf).extend(dec.data)
+      }
+    }
+  }
+}
+
+// ============================================================================
+// ClientHello / ServerHello / Extensions Codec
+// ============================================================================
+
+fn build_client_hello_msg(
+  ref cfg: TlsConfig,
+  ref rnd32: Bytes,
+  ref sid32: Bytes,
+  ref x_pk: Bytes,
+  ref mlkem_ek: Bytes
+) fails IoError -> Bytes {
+  var exts = Bytes.empty()
+
+  // 1. SNI (0x0000)
+  if is_valid_sni_hostname(cfg.server_name) {
+    let nb = cfg.server_name.as_bytes()
+    push_u16(inout exts, 0x0000u32)
+    push_u16(inout exts, to_u32(nb.len() + 5usize))
+    push_u16(inout exts, to_u32(nb.len() + 3usize))
+    (inout exts).push(0u8)
+    push_u16(inout exts, to_u32(nb.len()))
+    (inout exts).extend(nb)
+  }
+
+  // 2. supported_versions (0x002b): TLS 1.3 (0x0304)
+  push_u16(inout exts, 0x002bu32)
+  push_u16(inout exts, 3u32)
+  (inout exts).push(2u8)
+  push_u16(inout exts, 0x0304u32)
+
+  // 3. supported_groups (0x000a)
+  var groups = Bytes.empty()
+  if cfg.enable_hybrid_mlkem1024 && mlkem_ek.len() == 1568usize {
+    push_u16(inout groups, TLS_GROUP_X25519MLKEM1024)
+  }
+  if cfg.enable_mlkem1024 && mlkem_ek.len() == 1568usize {
+    push_u16(inout groups, TLS_GROUP_MLKEM1024)
+  }
+  push_u16(inout groups, TLS_GROUP_X25519)
+  push_u16(inout exts, 0x000au32)
+  push_u16(inout exts, to_u32(groups.len() + 2usize))
+  push_u16(inout exts, to_u32(groups.len()))
+  (inout exts).extend(groups)
+
+  // 4. key_share (0x0033)
+  var ks = Bytes.empty()
+  if cfg.enable_hybrid_mlkem1024 && mlkem_ek.len() == 1568usize {
+    push_u16(inout ks, TLS_GROUP_X25519MLKEM1024)
+    push_u16(inout ks, 1600u32)
+    (inout ks).extend(mlkem_ek)
+    (inout ks).extend(x_pk)
+  } else if cfg.enable_mlkem1024 && mlkem_ek.len() == 1568usize {
+    push_u16(inout ks, TLS_GROUP_MLKEM1024)
+    push_u16(inout ks, 1568u32)
+    (inout ks).extend(mlkem_ek)
+  }
+  push_u16(inout ks, TLS_GROUP_X25519)
+  push_u16(inout ks, to_u32(x_pk.len()))
+  (inout ks).extend(x_pk)
+  push_u16(inout exts, 0x0033u32)
+  push_u16(inout exts, to_u32(ks.len() + 2usize))
+  push_u16(inout exts, to_u32(ks.len()))
+  (inout exts).extend(ks)
+
+  // 5. signature_algorithms (0x000d)
+  push_u16(inout exts, 0x000du32)
+  push_u16(inout exts, 6u32)
+  push_u16(inout exts, 4u32)
+  push_u16(inout exts, TLS_SIG_ED25519)
+  push_u16(inout exts, TLS_SIG_MLDSA87)
+
+  // 6. ALPN (0x0010)
+  if cfg.alpn_protocols.len() > 0usize {
+    var alpn_list = Bytes.empty()
+    var i: USize = 0usize
+    while i < cfg.alpn_protocols.len() {
+      let proto = cfg.alpn_protocols[i]
+      if proto.len() == 0usize || proto.len() > 255usize {
+        fail IoError(code: 22, message: "tls invalid client ALPN protocol")
+      }
+      (inout alpn_list).push(to_u8(proto.len()))
+      (inout alpn_list).extend(proto.as_bytes())
+      i += 1usize
+    }
+    push_u16(inout exts, 0x0010u32)
+    push_u16(inout exts, to_u32(alpn_list.len() + 2usize))
+    push_u16(inout exts, to_u32(alpn_list.len()))
+    (inout exts).extend(alpn_list)
+  }
+
+  var body = Bytes.with_capacity(64usize + exts.len())
+  // legacy_version = 0x0303
+  (inout body).push(3u8)
+  (inout body).push(3u8)
+  (inout body).extend(rnd32)
+  (inout body).push(to_u8(sid32.len()))
+  (inout body).extend(sid32)
+  // cipher_suites: AES_256_GCM_SHA384, AES_128_GCM_SHA256
+  push_u16(inout body, 4u32)
+  push_u16(inout body, TLS_AES_256_GCM_SHA384)
+  push_u16(inout body, TLS_AES_128_GCM_SHA256)
+  // legacy_compression_methods: [0]
+  (inout body).push(1u8)
+  (inout body).push(0u8)
+  push_u16(inout body, to_u32(exts.len()))
+  (inout body).extend(exts)
+
+  var msg = Bytes.with_capacity(4usize + body.len())
+  (inout msg).push(TLS_HS_CLIENT_HELLO)
+  push_u24(inout msg, body.len())
+  (inout msg).extend(body)
+  msg
+}
+
+struct ParsedClientHello {
+  ok: Bool
+  has_tls13: Bool
+  has_aes128: Bool
+  has_aes256: Bool
+  has_sig_ed25519: Bool
+  has_sig_mldsa87: Bool
+  sid: Bytes
+  sni: String
+  alpn_list: List[String]
+  share_x25519: Bytes
+  share_mlkem1024: Bytes
+  share_hybrid: Bytes
+}
+
+fn parse_client_hello_msg(ref msg: Bytes) -> ParsedClientHello {
+  var out = ParsedClientHello(
+    ok: false,
+    has_tls13: false,
+    has_aes128: false,
+    has_aes256: false,
+    has_sig_ed25519: false,
+    has_sig_mldsa87: false,
+    sid: Bytes.empty(),
+    sni: "",
+    alpn_list: List.empty(),
+    share_x25519: Bytes.empty(),
+    share_mlkem1024: Bytes.empty(),
+    share_hybrid: Bytes.empty()
+  )
+  if msg.len() < 44usize || msg[0] != TLS_HS_CLIENT_HELLO { return out }
+  if read_u24(ref msg, 1usize) + 4usize != msg.len() { return out }
+  if msg[4] != 3u8 || msg[5] != 3u8 { return out }
+  let sid_len = to_usize(msg[38])
+  if sid_len > 32usize || 39usize + sid_len + 2usize > msg.len() { return out }
+  out.sid = msg.copy_range(39usize, sid_len)
+  var off = 39usize + sid_len
+  let cs_len = to_usize(read_u16(ref msg, off))
+  off += 2usize
+  if cs_len == 0usize || (cs_len & 1usize) != 0usize || off + cs_len > msg.len() { return out }
+  var ci: USize = 0usize
+  while ci < cs_len {
+    let cs = read_u16(ref msg, off + ci)
+    if cs == TLS_AES_128_GCM_SHA256 { out.has_aes128 = true }
+    if cs == TLS_AES_256_GCM_SHA384 { out.has_aes256 = true }
+    ci += 2usize
+  }
+  off += cs_len
+  if off >= msg.len() { return out }
+  let comp_len = to_usize(msg[off])
+  off += 1usize
+  // RFC 8446 §4.1.2: legacy_compression_methods MUST be a single zero byte.
+  if comp_len != 1usize || off + 3usize > msg.len() || msg[off] != 0u8 { return out }
+  off += 1usize
+  let ext_len = to_usize(read_u16(ref msg, off))
+  off += 2usize
+  if off + ext_len != msg.len() { return out }
+  let ext_end = msg.len()
+  var seen_exts: List[U32] = List.empty()
+  while off + 4usize <= ext_end {
+    let etype = read_u16(ref msg, off)
+    let elen = to_usize(read_u16(ref msg, off + 2usize))
+    off += 4usize
+    if off + elen > ext_end { return out }
+    // RFC 8446 §4.2: duplicate extensions in a single extension block are illegal.
+    var se: USize = 0usize
+    while se < seen_exts.len() {
+      if seen_exts[se] == etype { return out }
+      se += 1usize
+    }
+    (inout seen_exts).push(etype)
+    if etype == 0x0000u32 {
+      // SNI
+      if elen < 5usize { return out }
+      let list_len = to_usize(read_u16(ref msg, off))
+      if list_len + 2usize != elen || msg[off + 2usize] != 0u8 { return out }
+      let nlen = to_usize(read_u16(ref msg, off + 3usize))
+      if nlen == 0usize || nlen + 5usize != elen { return out }
+      out.sni = String.from_bytes(msg.copy_range(off + 5usize, nlen))
+    } else if etype == 0x002bu32 {
+      // supported_versions
+      if elen < 3usize { return out }
+      let vlen = to_usize(msg[off])
+      if vlen < 2usize || vlen + 1usize != elen || (vlen & 1usize) != 0usize { return out }
+      var vi: USize = 0usize
+      while vi < vlen {
+        if read_u16(ref msg, off + 1usize + vi) == 0x0304u32 { out.has_tls13 = true }
+        vi += 2usize
+      }
+    } else if etype == 0x000du32 {
+      // signature_algorithms
+      if elen < 4usize { return out }
+      let slen = to_usize(read_u16(ref msg, off))
+      if slen < 2usize || slen + 2usize != elen || (slen & 1usize) != 0usize { return out }
+      var si: USize = 0usize
+      while si < slen {
+        let sig = read_u16(ref msg, off + 2usize + si)
+        if sig == TLS_SIG_ED25519 { out.has_sig_ed25519 = true }
+        if sig == TLS_SIG_MLDSA87 { out.has_sig_mldsa87 = true }
+        si += 2usize
+      }
+    } else if etype == 0x0033u32 {
+      // key_share
+      if elen < 2usize { return out }
+      let kslen = to_usize(read_u16(ref msg, off))
+      if kslen + 2usize != elen { return out }
+      var kp = off + 2usize
+      let kend = off + elen
+      var seen_groups: List[U32] = List.empty()
+      while kp < kend {
+        if kp + 4usize > kend { return out }
+        let grp = read_u16(ref msg, kp)
+        let dlen = to_usize(read_u16(ref msg, kp + 2usize))
+        kp += 4usize
+        if dlen == 0usize || kp + dlen > kend { return out }
+        var sg: USize = 0usize
+        while sg < seen_groups.len() {
+          if seen_groups[sg] == grp { return out }
+          sg += 1usize
+        }
+        (inout seen_groups).push(grp)
+        if grp == TLS_GROUP_X25519 {
+          if dlen != 32usize { return out }
+          out.share_x25519 = msg.copy_range(kp, dlen)
+        } else if grp == TLS_GROUP_MLKEM1024 {
+          if dlen != 1568usize { return out }
+          out.share_mlkem1024 = msg.copy_range(kp, dlen)
+        } else if grp == TLS_GROUP_X25519MLKEM1024 {
+          if dlen != 1600usize { return out }
+          out.share_hybrid = msg.copy_range(kp, dlen)
+        }
+        kp += dlen
+      }
+    } else if etype == 0x0010u32 {
+      // ALPN
+      if elen < 3usize { return out }
+      let alen = to_usize(read_u16(ref msg, off))
+      if alen < 2usize || alen + 2usize != elen { return out }
+      var ap = off + 2usize
+      let aend = off + elen
+      while ap < aend {
+        let plen = to_usize(msg[ap])
+        ap += 1usize
+        if plen == 0usize || ap + plen > aend { return out }
+        (inout out.alpn_list).push(String.from_bytes(msg.copy_range(ap, plen)))
+        ap += plen
+      }
+    }
+    off += elen
+  }
+  if off != ext_end { return out }
+  out.ok = true
+  out
+}
+
+fn build_server_hello_msg(
+  ref rnd32: Bytes,
+  ref sid: Bytes,
+  cipher: U32,
+  group: U32,
+  ref share: Bytes
+) -> Bytes {
+  var exts = Bytes.with_capacity(16usize + share.len())
+  // supported_versions (0x002b): 0x0304
+  push_u16(inout exts, 0x002bu32)
+  push_u16(inout exts, 2u32)
+  push_u16(inout exts, 0x0304u32)
+  // key_share (0x0033)
+  push_u16(inout exts, 0x0033u32)
+  push_u16(inout exts, to_u32(4usize + share.len()))
+  push_u16(inout exts, group)
+  push_u16(inout exts, to_u32(share.len()))
+  (inout exts).extend(share)
+
+  var body = Bytes.with_capacity(44usize + sid.len() + exts.len())
+  (inout body).push(3u8)
+  (inout body).push(3u8)
+  (inout body).extend(rnd32)
+  (inout body).push(to_u8(sid.len()))
+  (inout body).extend(sid)
+  push_u16(inout body, cipher)
+  (inout body).push(0u8)
+  push_u16(inout body, to_u32(exts.len()))
+  (inout body).extend(exts)
+
+  var msg = Bytes.with_capacity(4usize + body.len())
+  (inout msg).push(TLS_HS_SERVER_HELLO)
+  push_u24(inout msg, body.len())
+  (inout msg).extend(body)
+  msg
+}
+
+struct ParsedServerHello {
+  cipher: U32
+  group: U32
+  share: Bytes
+}
+
+fn parse_server_hello_msg(ref ch_sid: Bytes, ref sh: Bytes) fails IoError -> ParsedServerHello {
+  if sh.len() < 44usize || sh[0] != TLS_HS_SERVER_HELLO {
+    fail IoError(code: 71, message: "tls expected ServerHello")
+  }
+  if read_u24(ref sh, 1usize) + 4usize != sh.len() {
+    fail IoError(code: 71, message: "tls malformed ServerHello length")
+  }
+  if sh[4] != 3u8 || sh[5] != 3u8 {
+    fail IoError(code: 71, message: "tls invalid ServerHello legacy_version")
+  }
+  let rnd = sh.copy_range(6usize, 32usize)
+  if tls_has_downgrade_sentinel(rnd) {
+    fail IoError(code: 71, message: "tls RFC 8446 §4.1.3 downgrade sentinel detected")
+  }
+  let sid_len = to_usize(sh[38])
+  var off = 39usize + sid_len
+  if off + 5usize > sh.len() || sid_len != ch_sid.len() || !ct_eq(sh.copy_range(39usize, sid_len), ch_sid) {
+    fail IoError(code: 71, message: "tls ServerHello session_id mismatch")
+  }
+  let cipher = read_u16(ref sh, off)
+  if cipher != TLS_AES_128_GCM_SHA256 && cipher != TLS_AES_256_GCM_SHA384 {
+    fail IoError(code: 71, message: "tls unsupported cipher suite selected")
+  }
+  if sh[off + 2usize] != 0u8 {
+    fail IoError(code: 71, message: "tls non-zero ServerHello compression")
+  }
+  off += 3usize
+  let ext_len = to_usize(read_u16(ref sh, off))
+  off += 2usize
+  if off + ext_len != sh.len() {
+    fail IoError(code: 71, message: "tls truncated ServerHello extensions")
+  }
+  var got_tls13 = false
+  var group: U32 = 0u32
+  var share = Bytes.empty()
+  while off + 4usize <= sh.len() {
+    let etype = read_u16(ref sh, off)
+    let elen = to_usize(read_u16(ref sh, off + 2usize))
+    off += 4usize
+    if off + elen > sh.len() {
+      fail IoError(code: 71, message: "tls ServerHello extension overflow")
+    }
+    if etype == 0x002bu32 && elen == 2usize && !got_tls13 {
+      if read_u16(ref sh, off) != 0x0304u32 {
+        fail IoError(code: 71, message: "tls ServerHello did not negotiate TLS 1.3")
+      }
+      got_tls13 = true
+    } else if etype == 0x0033u32 && elen >= 4usize && share.len() == 0usize {
+      group = read_u16(ref sh, off)
+      let klen = to_usize(read_u16(ref sh, off + 2usize))
+      if klen == 0usize || 4usize + klen != elen {
+        fail IoError(code: 71, message: "tls malformed ServerHello key_share")
+      }
+      share = sh.copy_range(off + 4usize, klen)
+    } else {
+      fail IoError(code: 71, message: "tls unexpected ServerHello extension")
+    }
+    off += elen
+  }
+  if off != sh.len() {
+    fail IoError(code: 71, message: "tls trailing garbage in ServerHello extensions")
+  }
+  if !got_tls13 || share.len() == 0usize {
+    fail IoError(code: 71, message: "tls ServerHello missing TLS 1.3 version or key_share")
+  }
+  ParsedServerHello(cipher: cipher, group: group, share: share)
+}
+
+fn build_cert_verify_input(cipher: U32, ref transcript: Bytes) -> Bytes {
+  var signed = Bytes.with_capacity(160usize)
+  var i: USize = 0usize
+  while i < 64usize {
+    (inout signed).push(32u8)
+    i += 1usize
+  }
+  (inout signed).extend("TLS 1.3, server CertificateVerify".as_bytes())
+  (inout signed).push(0u8)
+  (inout signed).extend(tls_hash(cipher, ref transcript))
+  signed
+}
+
+fn parse_encrypted_extensions_alpn(ref cfg: TlsConfig, ref msg: Bytes) fails IoError -> String {
+  if msg.len() < 6usize || msg[0] != TLS_HS_ENC_EXT {
+    fail IoError(code: 71, message: "tls malformed EncryptedExtensions")
+  }
+  let ext_len = to_usize(read_u16(ref msg, 4usize))
+  if 6usize + ext_len != msg.len() {
+    fail IoError(code: 71, message: "tls truncated EncryptedExtensions")
+  }
+  var off: USize = 6usize
+  var selected = ""
+  var seen_exts: List[U32] = List.empty()
+  while off + 4usize <= msg.len() {
+    let etype = read_u16(ref msg, off)
+    let elen = to_usize(read_u16(ref msg, off + 2usize))
+    off += 4usize
+    if off + elen > msg.len() {
+      fail IoError(code: 71, message: "tls EncryptedExtensions extension overflow")
+    }
+    var se: USize = 0usize
+    while se < seen_exts.len() {
+      if seen_exts[se] == etype {
+        fail IoError(code: 71, message: "tls duplicate extension in EncryptedExtensions")
+      }
+      se += 1usize
+    }
+    (inout seen_exts).push(etype)
+    if etype == 0x0010u32 {
+      if cfg.alpn_protocols.len() == 0usize || selected.len() > 0usize || elen < 4usize {
+        fail IoError(code: 71, message: "tls unsolicited or malformed server ALPN")
+      }
+      let list_len = to_usize(read_u16(ref msg, off))
+      let plen = to_usize(msg[off + 2usize])
+      if list_len + 2usize != elen || plen + 1usize != list_len || plen == 0usize {
+        fail IoError(code: 71, message: "tls server ALPN must contain exactly one protocol")
+      }
+      selected = String.from_bytes(msg.copy_range(off + 3usize, plen))
+      var matched = false
+      var i: USize = 0usize
+      while i < cfg.alpn_protocols.len() {
+        if cfg.alpn_protocols[i] == selected { matched = true; break }
+        i += 1usize
+      }
+      if !matched {
+        fail IoError(code: 71, message: "tls server selected unoffered ALPN protocol")
+      }
+    }
+    off += elen
+  }
+  if off != msg.len() {
+    fail IoError(code: 71, message: "tls trailing garbage in EncryptedExtensions")
+  }
+  selected
+}
+
+fn parse_certificate_msg(ref msg: Bytes) fails IoError -> List[Bytes] {
+  if msg.len() < 8usize || msg[0] != TLS_HS_CERT {
+    fail IoError(code: 71, message: "tls malformed Certificate message")
+  }
+  let ctx_len = to_usize(msg[4])
+  var off = 5usize + ctx_len
+  if off + 3usize > msg.len() {
+    fail IoError(code: 71, message: "tls truncated Certificate list header")
+  }
+  let list_len = read_u24(ref msg, off)
+  off += 3usize
+  if off + list_len != msg.len() {
+    fail IoError(code: 71, message: "tls truncated Certificate list")
+  }
+  var certs: List[Bytes] = List.empty()
+  while off < msg.len() {
+    if off + 3usize > msg.len() { fail IoError(code: 71, message: "tls truncated cert entry") }
+    let dlen = read_u24(ref msg, off)
+    off += 3usize
+    if dlen == 0usize || off + dlen + 2usize > msg.len() {
+      fail IoError(code: 71, message: "tls invalid cert DER length")
+    }
+    (inout certs).push(msg.copy_range(off, dlen))
+    off += dlen
+    let elen = to_usize(read_u16(ref msg, off))
+    off += 2usize
+    if off + elen > msg.len() { fail IoError(code: 71, message: "tls truncated cert extensions") }
+    off += elen
+    if certs.len() > 8usize { fail IoError(code: 71, message: "tls certificate chain too long") }
+  }
+  if certs.len() == 0usize {
+    fail IoError(code: 71, message: "tls server sent empty certificate chain")
+  }
+  certs
+}
+
+fn verify_peer_certs_and_pins(ref cfg: TlsConfig, ref peer_certs: List[Bytes]) io fails IoError -> X509Cert {
+  let leaf = match x509_parse(peer_certs[0usize]) {
+    .some(c) { c }
+    .none { fail IoError(code: 71, message: "tls failed to parse server leaf certificate") }
+  }
+  let now_unix = to_int(now_unix_sec())
+  if cfg.spki_pins.len() > 0usize {
+    if !cfg.verify || cfg.insecure_skip_verify {
+      fail IoError(code: 22, message: "tls SPKI pins require verification")
+    }
+    // Enforce X509_TLS_LEAF role (reject CA certs, bad EKU, unknown critical extensions) and time validity.
+    var single_leaf: List[Bytes] = List.empty()
+    (inout single_leaf).push(peer_certs[0usize])
+    if !x509_verify_chain(single_leaf, single_leaf, now_unix) {
+      fail IoError(code: 71, message: "tls pinned leaf certificate failed X.509 TLS leaf or validity check")
+    }
+    let spki_digest = match spki_sha256_from_cert_der(ref peer_certs[0usize]) {
+      .some(d) { d }
+      .none { fail IoError(code: 71, message: "tls unable to extract server SPKI for pinning") }
+    }
+    var mask: U8 = 0u8
+    var i: USize = 0usize
+    while i < cfg.spki_pins.len() {
+      let pin = cfg.spki_pins[i]
+      if pin.len() != 32usize {
+        fail IoError(code: 22, message: "tls SPKI pin must be 32-byte SHA-256 digest")
+      }
+      mask = mask | ct_eq_mask(pin, spki_digest)
+      i += 1usize
+    }
+    if mask == 0u8 {
+      fail IoError(code: 71, message: "tls server certificate SPKI pin mismatch")
+    }
+    // If trusted CAs are also configured alongside SPKI pins, enforce chain + hostname verification too.
+    if cfg.ca_certs_der.len() > 0usize && cfg.verify && !cfg.insecure_skip_verify {
+      if !x509_verify_chain(peer_certs, cfg.ca_certs_der, now_unix) {
+        fail IoError(code: 71, message: "tls server certificate chain verification failed")
+      }
+      if !verify_cert_hostname(ref leaf, cfg.server_name) {
+        fail IoError(code: 71, message: "tls server certificate hostname mismatch")
+      }
+    }
+    return leaf
+  }
+  if cfg.verify && !cfg.insecure_skip_verify {
+    if cfg.ca_certs_der.len() == 0usize {
+      fail IoError(code: 71, message: "tls verify enabled with no trusted CA certificates")
+    }
+    if !x509_verify_chain(peer_certs, cfg.ca_certs_der, now_unix) {
+      fail IoError(code: 71, message: "tls server certificate chain verification failed")
+    }
+    if !verify_cert_hostname(ref leaf, cfg.server_name) {
+      fail IoError(code: 71, message: "tls server certificate hostname mismatch")
+    }
+  }
+  leaf
+}
+
+// ============================================================================
+// FiberTlsStream & FiberTlsListener
+// ============================================================================
+
+/// Unified non-blocking async transport (`TCP` or `TLS 1.3`) running over `fibers.FiberStream`.
+/// Zeroizes all TLS session keys and closes the underlying socket cleanly on `Drop`.
+pub resource struct AsyncStream {
+  stream: FiberStream
+  is_tls: Bool
+  cipher_suite_id: U32
+  negotiated_group_id: U32
+  peer_sig_alg_id: U32
+  peer_cn_val: String
+  sni_val: String
+  alpn_val: String
+  tx_key: Bytes
+  tx_iv: Bytes
+  tx_seq: U64
+  rx_key: Bytes
+  rx_iv: Bytes
+  rx_seq: U64
+  cipher_rx: Bytes
+  cipher_pos: USize
+  plain_rx: Bytes
+  plain_pos: USize
+  empty_records: USize
+  post_hs_records: USize
+  got_close_notify: Bool
+  failed: Bool
+  tx_closed: Bool
+  rx_closed: Bool
+}
+
+impl Drop for AsyncStream {
+  fn drop(inout self) io -> Unit {
+    if self.is_tls {
+      secure_zero(inout self.tx_key)
+      secure_zero(inout self.tx_iv)
+      secure_zero(inout self.rx_key)
+      secure_zero(inout self.rx_iv)
+    }
+    self.cipher_rx = Bytes.empty()
+    self.plain_rx = Bytes.empty()
+    (inout self.stream).close()
+  }
+}
+
+impl AsyncStream {
+  pub fn from_tcp(s: FiberStream) -> AsyncStream {
+    AsyncStream(
+      stream: s,
+      is_tls: false,
+      cipher_suite_id: 0u32,
+      negotiated_group_id: 0u32,
+      peer_sig_alg_id: 0u32,
+      peer_cn_val: "",
+      sni_val: "",
+      alpn_val: "",
+      tx_key: Bytes.empty(),
+      tx_iv: Bytes.empty(),
+      tx_seq: 0u64,
+      rx_key: Bytes.empty(),
+      rx_iv: Bytes.empty(),
+      rx_seq: 0u64,
+      cipher_rx: Bytes.empty(),
+      cipher_pos: 0usize,
+      plain_rx: Bytes.empty(),
+      plain_pos: 0usize,
+      empty_records: 0usize,
+      post_hs_records: 0usize,
+      got_close_notify: false,
+      failed: false,
+      tx_closed: false,
+      rx_closed: false
+    )
+  }
+
+  pub fn connect_tcp_ipv4(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32) async io fails IoError -> AsyncStream {
+    let tcp = FiberStream.connect_ipv4(ref fiber, a, b, c, d, port)?
+    let _ = tcp.set_nodelay(true)
+    AsyncStream.from_tcp(tcp)
+  }
+
+  pub fn connect_tls_ipv4(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32, cfg: TlsConfig) async io fails IoError -> AsyncStream {
+    let tcp = FiberStream.connect_ipv4(ref fiber, a, b, c, d, port)?
+    let _ = tcp.set_nodelay(true)
+    AsyncStream.connect_tls_stream(tcp, ref fiber, cfg)?
+  }
+
+  pub fn connect_tls_stream(tcp: FiberStream, ref fiber: Fiber, cfg: TlsConfig) async io fails IoError -> AsyncStream {
+    tls_handshake_client_into_async(tcp, ref fiber, cfg)?
+  }
+
+  pub fn accept_tls_stream(tcp: FiberStream, ref fiber: Fiber, ref cfg: TlsServerConfig) async io fails IoError -> AsyncStream {
+    tls_handshake_server_into_async(tcp, ref fiber, ref cfg)?
+  }
+
+  pub fn is_encrypted(ref self) -> Bool { self.is_tls }
+  pub fn alpn(ref self) -> String { self.alpn_val }
+  pub fn sni(ref self) -> String { self.sni_val }
+  pub fn cipher_suite(ref self) -> U32 { self.cipher_suite_id }
+  pub fn negotiated_group(ref self) -> U32 { self.negotiated_group_id }
+  pub fn peer_sig_alg(ref self) -> U32 { self.peer_sig_alg_id }
+  pub fn peer_cn(ref self) -> String { self.peer_cn_val }
+  pub fn as_raw_fd(ref self) -> I32 { self.stream.as_raw_fd() }
+  pub fn is_closed(ref self) -> Bool { self.tx_closed && self.rx_closed }
+  pub fn peer_closed(ref self) -> Bool { self.rx_closed }
+
+  pub fn has_buffered_data(ref self) -> Bool {
+    if !self.is_tls { return false }
+    if self.plain_pos < self.plain_rx.len() { return true }
+    if self.rx_closed || self.failed { return false }
+    let rem = self.cipher_rx.len() - self.cipher_pos
+    if rem >= 5usize {
+      let rlen = to_usize(read_u16(ref self.cipher_rx, self.cipher_pos + 3usize))
+      if rem >= 5usize + rlen { return true }
+    }
+    false
+  }
+
+  fn compact_cipher_rx(inout self) -> Unit {
+    if self.cipher_pos == 0usize { return }
+    let rem = self.cipher_rx.len() - self.cipher_pos
+    if rem == 0usize {
+      self.cipher_rx = Bytes.empty()
+      self.cipher_pos = 0usize
+    } else if self.cipher_pos >= 8192usize && self.cipher_pos * 2usize >= self.cipher_rx.len() {
+      let _ = (inout self.cipher_rx).try_copy_within(self.cipher_pos, rem, 0usize)
+      (inout self.cipher_rx).truncate(rem)
+      self.cipher_pos = 0usize
+    }
+  }
+
+  fn poison(inout self) -> Unit {
+    self.failed = true
+    self.tx_closed = true
+    self.rx_closed = true
+    self.cipher_rx = Bytes.empty()
+    self.cipher_pos = 0usize
+    self.plain_rx = Bytes.empty()
+    self.plain_pos = 0usize
+    if self.is_tls {
+      secure_zero(inout self.tx_key)
+      secure_zero(inout self.tx_iv)
+      secure_zero(inout self.rx_key)
+      secure_zero(inout self.rx_iv)
+    }
+  }
+
+  fn drain_complete_records(inout self) fails IoError -> Unit {
+    if self.failed {
+      fail IoError(code: 71, message: "tls stream poisoned after prior error")
+    }
+    loop {
+      let rem = self.cipher_rx.len() - self.cipher_pos
+      if rem < 5usize { break }
+      let rtype = self.cipher_rx[self.cipher_pos]
+      let rver_maj = self.cipher_rx[self.cipher_pos + 1usize]
+      let rver_min = self.cipher_rx[self.cipher_pos + 2usize]
+      let rlen = to_usize(read_u16(ref self.cipher_rx, self.cipher_pos + 3usize))
+      if rtype == TLS_REC_CCS {
+        (inout self).poison()
+        fail IoError(code: 71, message: "tls unexpected post-handshake ChangeCipherSpec")
+      }
+      if rtype != TLS_REC_APPDATA || rver_maj != 3u8 || rver_min != 3u8 || rlen == 0usize || rlen > TLS_MAX_CIPHERTEXT {
+        (inout self).poison()
+        fail IoError(code: 71, message: "tls invalid encrypted application record header")
+      }
+      if rem < 5usize + rlen { break }
+      let hdr = self.cipher_rx.copy_range(self.cipher_pos, 5usize)
+      let ct = self.cipher_rx.copy_range(self.cipher_pos + 5usize, rlen)
+      self.cipher_pos += 5usize + rlen
+      let dec = match tls_decrypt_record_payload(
+        self.cipher_suite_id,
+        ref self.rx_key,
+        ref self.rx_iv,
+        inout self.rx_seq,
+        ref hdr,
+        ref ct
+      ) {
+        .ok(d) { d }
+        .err(e) { (inout self).poison(); fail e }
+      }
+      if dec.inner_type == TLS_REC_HANDSHAKE {
+        if dec.data.len() == 0usize {
+          (inout self).poison()
+          fail IoError(code: 71, message: "tls empty post-handshake handshake record")
+        }
+        self.post_hs_records += 1usize
+        if self.post_hs_records > 16usize {
+          (inout self).poison()
+          fail IoError(code: 71, message: "tls too many post-handshake handshake records")
+        }
+        continue
+      }
+      if dec.inner_type == TLS_REC_ALERT {
+        if dec.data.len() == 2usize && (dec.data[0] == 1u8 || dec.data[0] == 2u8) && dec.data[1] == 0u8 {
+          self.got_close_notify = true
+          self.rx_closed = true
+          break
+        }
+        (inout self).poison()
+        fail IoError(code: 71, message: "tls peer sent fatal or malformed alert")
+      }
+      if dec.inner_type == TLS_REC_APPDATA {
+        if dec.data.len() == 0usize {
+          self.empty_records += 1usize
+          if self.empty_records > TLS_MAX_EMPTY_RECORDS {
+            (inout self).poison()
+            fail IoError(code: 71, message: "tls too many empty application records")
+          }
+          continue
+        }
+        self.empty_records = 0usize
+        if self.plain_pos == self.plain_rx.len() {
+          self.plain_rx = dec.data
+          self.plain_pos = 0usize
+        } else {
+          (inout self.plain_rx).extend(dec.data)
+        }
+        continue
+      }
+      (inout self).poison()
+      fail IoError(code: 71, message: "tls unknown encrypted inner content type")
+    }
+    (inout self).compact_cipher_rx()
+  }
+
+  pub fn pump_once(inout self, ref fiber: Fiber, inout out: Bytes) async io fails IoError -> Bool {
+    if !self.is_tls {
+      var tmp = zeroed_bytes(16384usize)
+      let n = self.stream.read(ref fiber, inout tmp, 0usize, tmp.len())?
+      if n == 0usize {
+        self.rx_closed = true
+        return false
+      }
+      (inout tmp).truncate(n)
+      (inout out).extend(tmp)
+      return true
+    }
+    if self.failed {
+      fail IoError(code: 71, message: "tls stream poisoned after prior error")
+    }
+    if self.plain_pos < self.plain_rx.len() {
+      let avail = self.plain_rx.len() - self.plain_pos
+      append_slice(inout out, ref self.plain_rx, self.plain_pos, avail)
+      self.plain_rx = Bytes.empty()
+      self.plain_pos = 0usize
+      return true
+    }
+    if self.rx_closed {
+      if self.got_close_notify { return false }
+      fail IoError(code: 104, message: "tls peer closed connection without close_notify")
+    }
+    (inout self).drain_complete_records()?
+    if self.plain_pos < self.plain_rx.len() {
+      let avail = self.plain_rx.len() - self.plain_pos
+      append_slice(inout out, ref self.plain_rx, self.plain_pos, avail)
+      self.plain_rx = Bytes.empty()
+      self.plain_pos = 0usize
+      return true
+    }
+    if self.rx_closed {
+      if self.got_close_notify { return false }
+      fail IoError(code: 104, message: "tls peer closed connection without close_notify")
+    }
+    var tmp = zeroed_bytes(16645usize)
+    let n = self.stream.read(ref fiber, inout tmp, 0usize, tmp.len())?
+    if n == 0usize {
+      (inout self).poison()
+      fail IoError(code: 104, message: "tls peer closed connection without close_notify")
+    }
+    (inout tmp).truncate(n)
+    (inout self.cipher_rx).extend(tmp)
+    (inout self).drain_complete_records()?
+    if self.plain_pos < self.plain_rx.len() {
+      let avail = self.plain_rx.len() - self.plain_pos
+      append_slice(inout out, ref self.plain_rx, self.plain_pos, avail)
+      self.plain_rx = Bytes.empty()
+      self.plain_pos = 0usize
+    }
+    !self.rx_closed || out.len() > 0usize
+  }
+
+  pub fn read(inout self, ref fiber: Fiber, inout buf: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    if !self.is_tls {
+      let n = self.stream.read(ref fiber, inout buf, off, len)?
+      if n == 0usize { self.rx_closed = true }
+      return n
+    }
+    if self.failed {
+      fail IoError(code: 71, message: "tls stream poisoned after prior error")
+    }
+    if off > buf.len() || len > buf.len() - off {
+      fail IoError(code: 22, message: "tls read range outside buffer")
+    }
+    if len == 0usize { return 0usize }
+    loop {
+      let avail = self.plain_rx.len() - self.plain_pos
+      if avail > 0usize {
+        let take = if avail < len { avail } else { len }
+        var i: USize = 0usize
+        while i < take {
+          buf[off + i] = self.plain_rx[self.plain_pos + i]
+          i += 1usize
+        }
+        self.plain_pos += take
+        if self.plain_pos == self.plain_rx.len() {
+          self.plain_rx = Bytes.empty()
+          self.plain_pos = 0usize
+        }
+        return take
+      }
+      if self.rx_closed {
+        if self.got_close_notify { return 0usize }
+        fail IoError(code: 104, message: "tls peer closed connection without close_notify")
+      }
+      (inout self).drain_complete_records()?
+      if self.plain_pos < self.plain_rx.len() { continue }
+      if self.rx_closed {
+        if self.got_close_notify { return 0usize }
+        fail IoError(code: 104, message: "tls peer closed connection without close_notify")
+      }
+      var tmp = zeroed_bytes(16645usize)
+      let n = self.stream.read(ref fiber, inout tmp, 0usize, tmp.len())?
+      if n == 0usize {
+        (inout self).poison()
+        fail IoError(code: 104, message: "tls peer closed connection without close_notify")
+      }
+      (inout tmp).truncate(n)
+      (inout self.cipher_rx).extend(tmp)
+    }
+  }
+
+  pub fn read_exact(inout self, ref fiber: Fiber, inout buf: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    var done: USize = 0usize
+    while done < len {
+      let n = (inout self).read(ref fiber, inout buf, off + done, len - done)?
+      if n == 0usize { break }
+      done += n
+    }
+    done
+  }
+
+  pub fn read_chunk(inout self, ref fiber: Fiber, max_len: USize) async io fails IoError -> Bytes {
+    if max_len == 0usize { return Bytes.empty() }
+    var buf = zeroed_bytes(max_len)
+    let n = (inout self).read(ref fiber, inout buf, 0usize, max_len)?
+    (inout buf).truncate(n)
+    buf
+  }
+
+  pub fn write_all(inout self, ref fiber: Fiber, ref data: Bytes, off: USize, len: USize) async io fails IoError -> Unit {
+    if !self.is_tls {
+      if self.tx_closed { fail IoError(code: 32, message: "stream write side is closed") }
+      self.stream.write_all(ref fiber, ref data, off, len)?
+      return
+    }
+    if self.failed || self.tx_closed {
+      fail IoError(code: 32, message: "tls stream write side is closed or poisoned")
+    }
+    if off > data.len() || len > data.len() - off {
+      fail IoError(code: 22, message: "tls write range outside buffer")
+    }
+    var sent: USize = 0usize
+    while sent < len {
+      var chunk = len - sent
+      if chunk > TLS_MAX_PLAINTEXT { chunk = TLS_MAX_PLAINTEXT }
+      let wire = match tls_build_encrypted_record(
+        self.cipher_suite_id,
+        ref self.tx_key,
+        ref self.tx_iv,
+        inout self.tx_seq,
+        TLS_REC_APPDATA,
+        ref data,
+        off + sent,
+        chunk
+      ) {
+        .ok(w) { w }
+        .err(e) { (inout self).poison(); fail e }
+      }
+      match self.stream.write_all(ref fiber, ref wire, 0usize, wire.len()) {
+        .ok(_) {}
+        .err(e) { (inout self).poison(); fail e }
+      }
+      sent += chunk
+    }
+  }
+
+  pub fn write_bytes(inout self, ref fiber: Fiber, ref data: Bytes) async io fails IoError -> Unit {
+    (inout self).write_all(ref fiber, ref data, 0usize, data.len())?
+  }
+
+  pub fn shutdown(inout self, ref fiber: Fiber) async io fails IoError -> Unit {
+    if self.tx_closed || self.failed { return }
+    self.tx_closed = true
+    if self.is_tls {
+      var alert = Bytes.with_capacity(2usize)
+      (inout alert).push(1u8)
+      (inout alert).push(0u8)
+      let wire = match tls_build_encrypted_record(
+        self.cipher_suite_id,
+        ref self.tx_key,
+        ref self.tx_iv,
+        inout self.tx_seq,
+        TLS_REC_ALERT,
+        ref alert,
+        0usize,
+        2usize
+      ) {
+        .ok(w) { w }
+        .err(e) { (inout self).poison(); fail e }
+      }
+      match self.stream.write_all(ref fiber, ref wire, 0usize, wire.len()) {
+        .ok(_) {}
+        .err(e) { (inout self).poison(); fail e }
+      }
+    }
+    let _ = self.stream.shutdown(SHUT_WR)
+  }
+
+  pub fn close(inout self, ref fiber: Fiber) async io -> Unit {
+    let _ = (inout self).shutdown(ref fiber)
+    self.rx_closed = true
+    if self.is_tls {
+      secure_zero(inout self.tx_key)
+      secure_zero(inout self.tx_iv)
+      secure_zero(inout self.rx_key)
+      secure_zero(inout self.rx_iv)
+    }
+    (inout self.stream).close()
+  }
+}
+
+/// Non-blocking RFC 8446 TLS 1.3 stream running over `fibers.FiberStream`.
+/// Suspends the fiber cleanly on `EAGAIN`, supports full ALPN/SNI/X.509/SPKI-pin
+/// verification, graceful `close_notify` teardown, and automatic key zeroization on `Drop`.
+pub resource struct FiberTlsStream {
+  inner: AsyncStream
+}
+
+impl FiberTlsStream {
+  pub fn alpn(ref self) -> String { self.inner.alpn() }
+  pub fn sni(ref self) -> String { self.inner.sni() }
+  pub fn cipher_suite(ref self) -> U32 { self.inner.cipher_suite() }
+  pub fn negotiated_group(ref self) -> U32 { self.inner.negotiated_group() }
+  pub fn peer_sig_alg(ref self) -> U32 { self.inner.peer_sig_alg() }
+  pub fn peer_cn(ref self) -> String { self.inner.peer_cn() }
+  pub fn as_raw_fd(ref self) -> I32 { self.inner.as_raw_fd() }
+  pub fn is_closed(ref self) -> Bool { self.inner.is_closed() }
+  pub fn peer_closed(ref self) -> Bool { self.inner.peer_closed() }
+  pub fn has_buffered_data(ref self) -> Bool { self.inner.has_buffered_data() }
+
+  pub fn pump_once(inout self, ref fiber: Fiber, inout out: Bytes) async io fails IoError -> Bool {
+    (inout self.inner).pump_once(ref fiber, inout out)?
+  }
+
+  pub fn read(inout self, ref fiber: Fiber, inout buf: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    (inout self.inner).read(ref fiber, inout buf, off, len)?
+  }
+
+  pub fn read_exact(inout self, ref fiber: Fiber, inout buf: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    (inout self.inner).read_exact(ref fiber, inout buf, off, len)?
+  }
+
+  pub fn read_chunk(inout self, ref fiber: Fiber, max_len: USize) async io fails IoError -> Bytes {
+    (inout self.inner).read_chunk(ref fiber, max_len)?
+  }
+
+  pub fn write_all(inout self, ref fiber: Fiber, ref data: Bytes, off: USize, len: USize) async io fails IoError -> Unit {
+    (inout self.inner).write_all(ref fiber, ref data, off, len)?
+  }
+
+  pub fn write_bytes(inout self, ref fiber: Fiber, ref data: Bytes) async io fails IoError -> Unit {
+    (inout self.inner).write_bytes(ref fiber, ref data)?
+  }
+
+  pub fn shutdown(inout self, ref fiber: Fiber) async io fails IoError -> Unit {
+    (inout self.inner).shutdown(ref fiber)?
+  }
+
+  pub fn close(inout self, ref fiber: Fiber) async io -> Unit {
+    (inout self.inner).close(ref fiber)
+  }
+
+  /// Connect TCP + run non-blocking TLS 1.3 client handshake over IPv4.
+  pub fn connect_ipv4(
+    ref fiber: Fiber,
+    a: U8,
+    b: U8,
+    c: U8,
+    d: U8,
+    port: U32,
+    cfg: TlsConfig
+  ) async io fails IoError -> FiberTlsStream {
+    let tcp = FiberStream.connect_ipv4(ref fiber, a, b, c, d, port)?
+    let _ = tcp.set_nodelay(true)
+    FiberTlsStream.connect_stream(tcp, ref fiber, cfg)?
+  }
+
+  /// Perform a non-blocking TLS 1.3 client handshake over an already-connected `FiberStream`.
+  pub fn connect_stream(
+    tcp: FiberStream,
+    ref fiber: Fiber,
+    cfg: TlsConfig
+  ) async io fails IoError -> FiberTlsStream {
+    let inner = tls_handshake_client_into_async(tcp, ref fiber, cfg)?
+    FiberTlsStream(inner: inner)
+  }
+
+  /// Perform a non-blocking TLS 1.3 server handshake over an accepted `FiberStream`.
+  pub fn accept_stream(
+    tcp: FiberStream,
+    ref fiber: Fiber,
+    ref cfg: TlsServerConfig
+  ) async io fails IoError -> FiberTlsStream {
+    let inner = tls_handshake_server_into_async(tcp, ref fiber, ref cfg)?
+    FiberTlsStream(inner: inner)
+  }
+}
+
+fn tls_handshake_client_into_async(
+  tcp: FiberStream,
+  ref fiber: Fiber,
+  cfg: TlsConfig
+) async io fails IoError -> AsyncStream {
+    var x_sk = random_bytes(32usize)?
+    let x_pk = x25519_public_key(x_sk)
+    var mlkem_ek = Bytes.empty()
+    var mlkem_dk = Bytes.empty()
+    if cfg.enable_mlkem1024 || cfg.enable_hybrid_mlkem1024 {
+      match mlkem1024_keygen() {
+        .ok(mkp) {
+          mlkem_ek = mkp.ek
+          mlkem_dk = mkp.dk
+        }
+        .err(e) {
+          secure_zero(inout x_sk)
+          fail e
+        }
+      }
+    }
+    let rnd = match random_bytes(32usize) {
+      .ok(v) { v }
+      .err(e) { secure_zero(inout x_sk); secure_zero(inout mlkem_dk); fail e }
+    }
+    let sid = match random_bytes(32usize) {
+      .ok(v) { v }
+      .err(e) { secure_zero(inout x_sk); secure_zero(inout mlkem_dk); fail e }
+    }
+    let ch = match build_client_hello_msg(ref cfg, ref rnd, ref sid, ref x_pk, ref mlkem_ek) {
+      .ok(v) { v }
+      .err(e) { secure_zero(inout x_sk); secure_zero(inout mlkem_dk); fail e }
+    }
+    match send_plaintext_record(ref tcp, ref fiber, TLS_REC_HANDSHAKE, 1u8, ref ch) {
+      .ok(_) {}
+      .err(e) { secure_zero(inout x_sk); secure_zero(inout mlkem_dk); fail e }
+    }
+    var transcript = ch.copy_range(0usize, ch.len())
+
+    // Read ServerHello
+    var hr = AsyncHsReader.new()
+    let empty_b = Bytes.empty()
+    var dummy_seq: U64 = 0u64
+    let sh = match (inout hr).next_message(ref tcp, ref fiber, false, TLS_AES_256_GCM_SHA384, ref empty_b, ref empty_b, inout dummy_seq) {
+      .ok(v) { v }
+      .err(e) { secure_zero(inout x_sk); secure_zero(inout mlkem_dk); fail e }
+    }
+    if hr.has_trailing() {
+      secure_zero(inout x_sk)
+      secure_zero(inout mlkem_dk)
+      fail IoError(code: 71, message: "tls trailing plaintext bytes after ServerHello")
+    }
+    let psh = match parse_server_hello_msg(ref sid, ref sh) {
+      .ok(v) { v }
+      .err(e) { secure_zero(inout x_sk); secure_zero(inout mlkem_dk); fail e }
+    }
+    let cipher = psh.cipher
+    let neg_group = psh.group
+    var shared_secret = Bytes.empty()
+    if neg_group == TLS_GROUP_X25519 && psh.share.len() == 32usize {
+      match x25519_shared_secret_checked(x_sk, psh.share) {
+        .some(ss) { shared_secret = ss }
+        .none {
+          secure_zero(inout x_sk)
+          secure_zero(inout mlkem_dk)
+          fail IoError(code: 71, message: "tls invalid server X25519 key share")
+        }
+      }
+    } else if cfg.enable_mlkem1024 && neg_group == TLS_GROUP_MLKEM1024 && psh.share.len() == 1568usize && mlkem_dk.len() == 3168usize {
+      match mlkem1024_decaps_checked(mlkem_dk, psh.share) {
+        .some(ss) { shared_secret = ss }
+        .none {
+          secure_zero(inout x_sk)
+          secure_zero(inout mlkem_dk)
+          fail IoError(code: 71, message: "tls ML-KEM-1024 decapsulation failed")
+        }
+      }
+    } else if cfg.enable_hybrid_mlkem1024 && neg_group == TLS_GROUP_X25519MLKEM1024 && psh.share.len() == 1600usize && mlkem_dk.len() == 3168usize {
+      let ct_part = psh.share.copy_range(0usize, 1568usize)
+      let xpk_part = psh.share.copy_range(1568usize, 32usize)
+      var kss = match mlkem1024_decaps_checked(mlkem_dk, ct_part) {
+        .some(v) { v }
+        .none {
+          secure_zero(inout x_sk)
+          secure_zero(inout mlkem_dk)
+          fail IoError(code: 71, message: "tls hybrid ML-KEM-1024 decapsulation failed")
+        }
+      }
+      var xss = match x25519_shared_secret_checked(x_sk, xpk_part) {
+        .some(v) { v }
+        .none {
+          secure_zero(inout kss)
+          secure_zero(inout x_sk)
+          secure_zero(inout mlkem_dk)
+          fail IoError(code: 71, message: "tls hybrid X25519 agreement failed")
+        }
+      }
+      (inout shared_secret).extend(kss)
+      (inout shared_secret).extend(xss)
+      secure_zero(inout kss)
+      secure_zero(inout xss)
+    } else {
+      secure_zero(inout x_sk)
+      secure_zero(inout mlkem_dk)
+      fail IoError(code: 71, message: "tls unsupported server key_share group")
+    }
+    secure_zero(inout x_sk)
+    secure_zero(inout mlkem_dk)
+    (inout transcript).extend(sh)
+
+    // Handshake traffic keys
+    let hlen = tls_hash_len(cipher)
+    let klen = tls_key_len(cipher)
+    let zeros = zeroed_bytes(hlen)
+    let empty_h = tls_hash(cipher, ref empty_b)
+    var early = tls_hkdf_extract(cipher, ref zeros, ref zeros)
+    var d0 = tls_hkdf_expand_label(cipher, ref early, "derived", ref empty_h, hlen)
+    var hs_secret = tls_hkdf_extract(cipher, ref d0, ref shared_secret)
+    secure_zero(inout shared_secret)
+    secure_zero(inout early)
+    secure_zero(inout d0)
+
+    var c_hs_tr = tls_derive_secret(cipher, ref hs_secret, "c hs traffic", ref transcript)
+    var s_hs_tr = tls_derive_secret(cipher, ref hs_secret, "s hs traffic", ref transcript)
+    var c_hs_key = tls_hkdf_expand_label(cipher, ref c_hs_tr, "key", ref empty_b, klen)
+    var c_hs_iv = tls_hkdf_expand_label(cipher, ref c_hs_tr, "iv", ref empty_b, 12usize)
+    var s_hs_key = tls_hkdf_expand_label(cipher, ref s_hs_tr, "key", ref empty_b, klen)
+    var s_hs_iv = tls_hkdf_expand_label(cipher, ref s_hs_tr, "iv", ref empty_b, 12usize)
+    var s_hs_seq: U64 = 0u64
+    var c_hs_seq: U64 = 0u64
+
+    // Read Encrypted Server Flight: EE -> Certificate -> CertificateVerify -> Finished
+    var stage: Int = 0
+    var neg_alpn = ""
+    var peer_cn = ""
+    var peer_sig_alg: U32 = 0u32
+    var leaf_opt: Option[X509Cert] = Option.none
+    var hs_err = ""
+    var hs_err_code: Int = 71
+
+    loop {
+      let mres = (inout hr).next_message(ref tcp, ref fiber, true, cipher, ref s_hs_key, ref s_hs_iv, inout s_hs_seq)
+      let msg = match mres {
+        .ok(m) { m }
+        .err(e) { hs_err = e.message; hs_err_code = e.code; break }
+      }
+      let mtype = msg[0]
+      if mtype == TLS_HS_ENC_EXT {
+        if stage != 0 { hs_err = "tls unexpected EncryptedExtensions"; break }
+        match parse_encrypted_extensions_alpn(ref cfg, ref msg) {
+          .ok(a) { neg_alpn = a }
+          .err(e) { hs_err = e.message; hs_err_code = e.code; break }
+        }
+        (inout transcript).extend(msg)
+        stage = 1
+      } else if mtype == TLS_HS_CERT {
+        if stage != 1 { hs_err = "tls unexpected Certificate order"; break }
+        let certs = match parse_certificate_msg(ref msg) {
+          .ok(cs) { cs }
+          .err(e) { hs_err = e.message; hs_err_code = e.code; break }
+        }
+        match verify_peer_certs_and_pins(ref cfg, ref certs) {
+          .ok(leaf) {
+            peer_cn = leaf.subject_cn
+            leaf_opt = Option.some(leaf)
+          }
+          .err(e) { hs_err = e.message; hs_err_code = e.code; break }
+        }
+        (inout transcript).extend(msg)
+        stage = 2
+      } else if mtype == TLS_HS_CERT_VERIFY {
+        if stage != 2 { hs_err = "tls unexpected CertificateVerify order"; break }
+        if msg.len() < 8usize { hs_err = "tls truncated CertificateVerify"; break }
+        let sig_alg = read_u16(ref msg, 4usize)
+        let sig_len = to_usize(read_u16(ref msg, 6usize))
+        if 8usize + sig_len != msg.len() { hs_err = "tls malformed CertificateVerify length"; break }
+        let sig_bytes = msg.copy_range(8usize, sig_len)
+        let signed = build_cert_verify_input(cipher, ref transcript)
+        let sig_ok = match leaf_opt {
+          .none { false }
+          .some(leaf) {
+            if sig_alg == TLS_SIG_ED25519 && leaf.spki_alg == "ed25519" {
+              ed25519_verify(leaf.spki_pubkey, signed, sig_bytes)
+            } else if sig_alg == TLS_SIG_MLDSA87 && leaf.spki_alg == "mldsa87" {
+              mldsa87_verify(leaf.spki_pubkey, signed, sig_bytes)
+            } else {
+              false
+            }
+          }
+        }
+        if !sig_ok { hs_err = "tls server CertificateVerify signature failed"; break }
+        peer_sig_alg = sig_alg
+        (inout transcript).extend(msg)
+        stage = 3
+      } else if mtype == TLS_HS_FINISHED {
+        if stage != 3 || msg.len() != 4usize + hlen {
+          hs_err = "tls unexpected or malformed server Finished"
+          break
+        }
+        var sf_key = tls_hkdf_expand_label(cipher, ref s_hs_tr, "finished", ref empty_b, hlen)
+        var exp_sf = tls_hmac(cipher, ref sf_key, ref tls_hash(cipher, ref transcript))
+        secure_zero(inout sf_key)
+        let got_sf = msg.copy_range(4usize, hlen)
+        let ok = ct_eq(got_sf, exp_sf)
+        secure_zero(inout exp_sf)
+        if !ok { hs_err = "tls server Finished verification failed"; break }
+        (inout transcript).extend(msg)
+        stage = 4
+        break
+      } else {
+        hs_err = "tls unexpected handshake message type from server"
+        break
+      }
+    }
+
+    secure_zero(inout s_hs_tr)
+    secure_zero(inout s_hs_key)
+    secure_zero(inout s_hs_iv)
+
+    if hs_err.len() > 0usize || stage != 4 {
+      secure_zero(inout hs_secret)
+      secure_zero(inout c_hs_tr)
+      secure_zero(inout c_hs_key)
+      secure_zero(inout c_hs_iv)
+      fail IoError(code: hs_err_code, message: hs_err)
+    }
+    if hr.has_trailing() {
+      secure_zero(inout hs_secret)
+      secure_zero(inout c_hs_tr)
+      secure_zero(inout c_hs_key)
+      secure_zero(inout c_hs_iv)
+      fail IoError(code: 71, message: "tls trailing bytes after server Finished")
+    }
+
+    // Derive Application Traffic Keys (from transcript through server Finished)
+    var d1 = tls_hkdf_expand_label(cipher, ref hs_secret, "derived", ref empty_h, hlen)
+    var master = tls_hkdf_extract(cipher, ref d1, ref zeros)
+    secure_zero(inout d1)
+    secure_zero(inout hs_secret)
+    var c_ap_tr = tls_derive_secret(cipher, ref master, "c ap traffic", ref transcript)
+    var s_ap_tr = tls_derive_secret(cipher, ref master, "s ap traffic", ref transcript)
+    secure_zero(inout master)
+    var c_ap_key = tls_hkdf_expand_label(cipher, ref c_ap_tr, "key", ref empty_b, klen)
+    var c_ap_iv = tls_hkdf_expand_label(cipher, ref c_ap_tr, "iv", ref empty_b, 12usize)
+    var s_ap_key = tls_hkdf_expand_label(cipher, ref s_ap_tr, "key", ref empty_b, klen)
+    var s_ap_iv = tls_hkdf_expand_label(cipher, ref s_ap_tr, "iv", ref empty_b, 12usize)
+    secure_zero(inout c_ap_tr)
+    secure_zero(inout s_ap_tr)
+
+    // Send middlebox CCS + Client Finished
+    var ccs = Bytes.with_capacity(1usize)
+    (inout ccs).push(1u8)
+    let ccs_res = send_plaintext_record(ref tcp, ref fiber, TLS_REC_CCS, 3u8, ref ccs)
+    var cf_key = tls_hkdf_expand_label(cipher, ref c_hs_tr, "finished", ref empty_b, hlen)
+    secure_zero(inout c_hs_tr)
+    var cf_mac = tls_hmac(cipher, ref cf_key, ref tls_hash(cipher, ref transcript))
+    secure_zero(inout cf_key)
+    var cf_msg = Bytes.with_capacity(4usize + hlen)
+    (inout cf_msg).push(TLS_HS_FINISHED)
+    push_u24(inout cf_msg, hlen)
+    (inout cf_msg).extend(cf_mac)
+    secure_zero(inout cf_mac)
+
+    let send_res = match ccs_res {
+      .err(e) { Result.err(e) }
+      .ok(_) { send_encrypted_hs(ref tcp, ref fiber, cipher, ref c_hs_key, ref c_hs_iv, inout c_hs_seq, ref cf_msg) }
+    }
+    secure_zero(inout c_hs_key)
+    secure_zero(inout c_hs_iv)
+    match send_res {
+      .ok(_) {}
+      .err(e) {
+        secure_zero(inout c_ap_key)
+        secure_zero(inout c_ap_iv)
+        secure_zero(inout s_ap_key)
+        secure_zero(inout s_ap_iv)
+        fail e
+      }
+    }
+
+    AsyncStream(
+      stream: tcp,
+      is_tls: true,
+      cipher_suite_id: cipher,
+      negotiated_group_id: neg_group,
+      peer_sig_alg_id: peer_sig_alg,
+      peer_cn_val: peer_cn,
+      sni_val: cfg.server_name,
+      alpn_val: neg_alpn,
+      tx_key: c_ap_key,
+      tx_iv: c_ap_iv,
+      tx_seq: 0u64,
+      rx_key: s_ap_key,
+      rx_iv: s_ap_iv,
+      rx_seq: 0u64,
+      cipher_rx: Bytes.empty(),
+      cipher_pos: 0usize,
+      plain_rx: Bytes.empty(),
+      plain_pos: 0usize,
+      empty_records: 0usize,
+      post_hs_records: 0usize,
+      got_close_notify: false,
+      failed: false,
+      tx_closed: false,
+      rx_closed: false
+    )
+  }
+
+fn tls_handshake_server_into_async(
+  tcp: FiberStream,
+  ref fiber: Fiber,
+  ref cfg: TlsServerConfig
+) async io fails IoError -> AsyncStream {
+    if cfg.cert_chain_der.len() == 0usize || (cfg.key_alg != "ed25519" && cfg.key_alg != "mldsa87") {
+      fail IoError(code: 22, message: "tls server config missing valid certificate or private key")
+    }
+    let _ = tcp.set_nodelay(true)
+    var hr = AsyncHsReader.new()
+    let empty_b = Bytes.empty()
+    var dummy_seq: U64 = 0u64
+    let ch = (inout hr).next_message(ref tcp, ref fiber, false, TLS_AES_256_GCM_SHA384, ref empty_b, ref empty_b, inout dummy_seq)?
+    if hr.has_trailing() {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 10u8)
+      fail IoError(code: 71, message: "tls trailing plaintext bytes after ClientHello")
+    }
+    let pch = parse_client_hello_msg(ref ch)
+    if !pch.ok || !pch.has_tls13 {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 70u8)
+      fail IoError(code: 71, message: "tls client did not offer TLS 1.3")
+    }
+    var cipher: U32 = 0u32
+    if cfg.prefer_aes256 && pch.has_aes256 {
+      cipher = TLS_AES_256_GCM_SHA384
+    } else if pch.has_aes128 {
+      cipher = TLS_AES_128_GCM_SHA256
+    } else if pch.has_aes256 {
+      cipher = TLS_AES_256_GCM_SHA384
+    } else {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 40u8)
+      fail IoError(code: 71, message: "tls no mutually supported cipher suite")
+    }
+    if cfg.key_alg == "ed25519" && !pch.has_sig_ed25519 {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 40u8)
+      fail IoError(code: 71, message: "tls client does not support Ed25519")
+    }
+    if cfg.key_alg == "mldsa87" && !pch.has_sig_mldsa87 {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 40u8)
+      fail IoError(code: 71, message: "tls client does not support ML-DSA-87")
+    }
+
+    // ALPN negotiation (server preference order)
+    var selected_alpn = ""
+    var si: USize = 0usize
+    while si < cfg.alpn_protocols.len() && selected_alpn.len() == 0usize {
+      var ci: USize = 0usize
+      while ci < pch.alpn_list.len() {
+        if cfg.alpn_protocols[si] == pch.alpn_list[ci] {
+          selected_alpn = cfg.alpn_protocols[si]
+          break
+        }
+        ci += 1usize
+      }
+      si += 1usize
+    }
+    if cfg.alpn_protocols.len() > 0usize && pch.alpn_list.len() > 0usize && selected_alpn.len() == 0usize {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 120u8)
+      fail IoError(code: 71, message: "tls no mutually supported ALPN protocol")
+    }
+
+    // Key share negotiation
+    var neg_group: U32 = 0u32
+    var srv_share = Bytes.empty()
+    var shared_secret = Bytes.empty()
+    if pch.share_hybrid.len() == 1600usize {
+      neg_group = TLS_GROUP_X25519MLKEM1024
+      let cli_ek = pch.share_hybrid.copy_range(0usize, 1568usize)
+      let cli_xpk = pch.share_hybrid.copy_range(1568usize, 32usize)
+      if !mlkem1024_validate_ek(cli_ek) {
+        send_plaintext_fatal_alert(ref tcp, ref fiber, 47u8)
+        fail IoError(code: 71, message: "tls invalid client ML-KEM-1024 key")
+      }
+      let enc = mlkem1024_encaps(cli_ek)?
+      var kem_ss = enc.ss
+      var s_sk = match random_bytes(32usize) {
+        .ok(v) { v }
+        .err(e) { secure_zero(inout kem_ss); fail e }
+      }
+      let s_xpk = x25519_public_key(s_sk)
+      let x_opt = x25519_shared_secret_checked(s_sk, cli_xpk)
+      secure_zero(inout s_sk)
+      var x_ss = match x_opt {
+        .some(v) { v }
+        .none {
+          secure_zero(inout kem_ss)
+          send_plaintext_fatal_alert(ref tcp, ref fiber, 47u8)
+          fail IoError(code: 71, message: "tls invalid hybrid X25519 share")
+        }
+      }
+      (inout srv_share).extend(enc.ct)
+      (inout srv_share).extend(s_xpk)
+      (inout shared_secret).extend(kem_ss)
+      (inout shared_secret).extend(x_ss)
+      secure_zero(inout kem_ss)
+      secure_zero(inout x_ss)
+    } else if pch.share_mlkem1024.len() == 1568usize {
+      neg_group = TLS_GROUP_MLKEM1024
+      if !mlkem1024_validate_ek(pch.share_mlkem1024) {
+        send_plaintext_fatal_alert(ref tcp, ref fiber, 47u8)
+        fail IoError(code: 71, message: "tls invalid ML-KEM-1024 key")
+      }
+      let enc = mlkem1024_encaps(pch.share_mlkem1024)?
+      srv_share = enc.ct
+      shared_secret = enc.ss
+    } else if pch.share_x25519.len() == 32usize {
+      neg_group = TLS_GROUP_X25519
+      var s_sk = random_bytes(32usize)?
+      srv_share = x25519_public_key(s_sk)
+      let x_opt = x25519_shared_secret_checked(s_sk, pch.share_x25519)
+      secure_zero(inout s_sk)
+      shared_secret = match x_opt {
+        .some(v) { v }
+        .none {
+          send_plaintext_fatal_alert(ref tcp, ref fiber, 47u8)
+          fail IoError(code: 71, message: "tls invalid client X25519 share")
+        }
+      }
+    } else {
+      send_plaintext_fatal_alert(ref tcp, ref fiber, 40u8)
+      fail IoError(code: 71, message: "tls no supported key_share offered")
+    }
+
+    let srv_rnd = match random_bytes(32usize) {
+      .ok(v) { v }
+      .err(e) { secure_zero(inout shared_secret); fail e }
+    }
+    let sh = build_server_hello_msg(ref srv_rnd, ref pch.sid, cipher, neg_group, ref srv_share)
+    match send_plaintext_record(ref tcp, ref fiber, TLS_REC_HANDSHAKE, 3u8, ref sh) {
+      .ok(_) {}
+      .err(e) { secure_zero(inout shared_secret); fail e }
+    }
+    var ccs = Bytes.with_capacity(1usize)
+    (inout ccs).push(1u8)
+    match send_plaintext_record(ref tcp, ref fiber, TLS_REC_CCS, 3u8, ref ccs) {
+      .ok(_) {}
+      .err(e) { secure_zero(inout shared_secret); fail e }
+    }
+
+    var transcript = ch.copy_range(0usize, ch.len())
+    (inout transcript).extend(sh)
+
+    // Handshake traffic keys
+    let hlen = tls_hash_len(cipher)
+    let klen = tls_key_len(cipher)
+    let zeros = zeroed_bytes(hlen)
+    let empty_h = tls_hash(cipher, ref empty_b)
+    var early = tls_hkdf_extract(cipher, ref zeros, ref zeros)
+    var d0 = tls_hkdf_expand_label(cipher, ref early, "derived", ref empty_h, hlen)
+    var hs_secret = tls_hkdf_extract(cipher, ref d0, ref shared_secret)
+    secure_zero(inout shared_secret)
+    secure_zero(inout early)
+    secure_zero(inout d0)
+
+    var c_hs_tr = tls_derive_secret(cipher, ref hs_secret, "c hs traffic", ref transcript)
+    var s_hs_tr = tls_derive_secret(cipher, ref hs_secret, "s hs traffic", ref transcript)
+    var c_hs_key = tls_hkdf_expand_label(cipher, ref c_hs_tr, "key", ref empty_b, klen)
+    var c_hs_iv = tls_hkdf_expand_label(cipher, ref c_hs_tr, "iv", ref empty_b, 12usize)
+    var s_hs_key = tls_hkdf_expand_label(cipher, ref s_hs_tr, "key", ref empty_b, klen)
+    var s_hs_iv = tls_hkdf_expand_label(cipher, ref s_hs_tr, "iv", ref empty_b, 12usize)
+    var s_hs_seq: U64 = 0u64
+    var c_hs_seq: U64 = 0u64
+
+    // Build Encrypted Server Flight: EE + Certificate + CertificateVerify + Finished
+    let flight_start = transcript.len()
+    var ee_exts = Bytes.empty()
+    if selected_alpn.len() > 0usize {
+      let ab = selected_alpn.as_bytes()
+      push_u16(inout ee_exts, 0x0010u32)
+      push_u16(inout ee_exts, to_u32(ab.len() + 3usize))
+      push_u16(inout ee_exts, to_u32(ab.len() + 1usize))
+      (inout ee_exts).push(to_u8(ab.len()))
+      (inout ee_exts).extend(ab)
+    }
+    (inout transcript).push(TLS_HS_ENC_EXT)
+    push_u24(inout transcript, 2usize + ee_exts.len())
+    push_u16(inout transcript, to_u32(ee_exts.len()))
+    (inout transcript).extend(ee_exts)
+
+    // Certificate
+    var entries = Bytes.empty()
+    var ci: USize = 0usize
+    while ci < cfg.cert_chain_der.len() {
+      let der = cfg.cert_chain_der[ci]
+      push_u24(inout entries, der.len())
+      (inout entries).extend(der)
+      push_u16(inout entries, 0u32)
+      ci += 1usize
+    }
+    (inout transcript).push(TLS_HS_CERT)
+    push_u24(inout transcript, entries.len() + 4usize)
+    (inout transcript).push(0u8)
+    push_u24(inout transcript, entries.len())
+    (inout transcript).extend(entries)
+
+    // CertificateVerify
+    let cv_input = build_cert_verify_input(cipher, ref transcript)
+    var sig_alg = TLS_SIG_ED25519
+    var sig_res: Result[Bytes, IoError] = Result.ok(Bytes.empty())
+    if cfg.key_alg == "mldsa87" {
+      sig_alg = TLS_SIG_MLDSA87
+      sig_res = mldsa87_sign(cfg.private_key, cv_input)
+    } else {
+      sig_res = Result.ok(ed25519_sign(cfg.private_key, cv_input))
+    }
+    let sig_bytes = match sig_res {
+      .ok(s) { s }
+      .err(e) {
+        secure_zero(inout hs_secret)
+        secure_zero(inout c_hs_tr)
+        secure_zero(inout s_hs_tr)
+        secure_zero(inout c_hs_key)
+        secure_zero(inout c_hs_iv)
+        secure_zero(inout s_hs_key)
+        secure_zero(inout s_hs_iv)
+        fail e
+      }
+    }
+    (inout transcript).push(TLS_HS_CERT_VERIFY)
+    push_u24(inout transcript, 4usize + sig_bytes.len())
+    push_u16(inout transcript, sig_alg)
+    push_u16(inout transcript, to_u32(sig_bytes.len()))
+    (inout transcript).extend(sig_bytes)
+
+    // Server Finished
+    var sf_key = tls_hkdf_expand_label(cipher, ref s_hs_tr, "finished", ref empty_b, hlen)
+    let sf_mac = tls_hmac(cipher, ref sf_key, ref tls_hash(cipher, ref transcript))
+    secure_zero(inout sf_key)
+    secure_zero(inout s_hs_tr)
+    (inout transcript).push(TLS_HS_FINISHED)
+    push_u24(inout transcript, sf_mac.len())
+    (inout transcript).extend(sf_mac)
+
+    let flight = transcript.copy_range(flight_start, transcript.len() - flight_start)
+    let f_send = send_encrypted_hs(ref tcp, ref fiber, cipher, ref s_hs_key, ref s_hs_iv, inout s_hs_seq, ref flight)
+    secure_zero(inout s_hs_key)
+    secure_zero(inout s_hs_iv)
+    match f_send {
+      .ok(_) {}
+      .err(e) {
+        secure_zero(inout hs_secret)
+        secure_zero(inout c_hs_tr)
+        secure_zero(inout c_hs_key)
+        secure_zero(inout c_hs_iv)
+        fail e
+      }
+    }
+
+    // Derive Application Traffic Keys
+    var d1 = tls_hkdf_expand_label(cipher, ref hs_secret, "derived", ref empty_h, hlen)
+    var master = tls_hkdf_extract(cipher, ref d1, ref zeros)
+    secure_zero(inout d1)
+    secure_zero(inout hs_secret)
+    var c_ap_tr = tls_derive_secret(cipher, ref master, "c ap traffic", ref transcript)
+    var s_ap_tr = tls_derive_secret(cipher, ref master, "s ap traffic", ref transcript)
+    secure_zero(inout master)
+    var c_ap_key = tls_hkdf_expand_label(cipher, ref c_ap_tr, "key", ref empty_b, klen)
+    var c_ap_iv = tls_hkdf_expand_label(cipher, ref c_ap_tr, "iv", ref empty_b, 12usize)
+    var s_ap_key = tls_hkdf_expand_label(cipher, ref s_ap_tr, "key", ref empty_b, klen)
+    var s_ap_iv = tls_hkdf_expand_label(cipher, ref s_ap_tr, "iv", ref empty_b, 12usize)
+    secure_zero(inout c_ap_tr)
+    secure_zero(inout s_ap_tr)
+
+    // Read & Verify Client Finished
+    let cf_res = (inout hr).next_message(ref tcp, ref fiber, true, cipher, ref c_hs_key, ref c_hs_iv, inout c_hs_seq)
+    var cf_key = tls_hkdf_expand_label(cipher, ref c_hs_tr, "finished", ref empty_b, hlen)
+    secure_zero(inout c_hs_tr)
+    secure_zero(inout c_hs_key)
+    secure_zero(inout c_hs_iv)
+
+    let cf_msg = match cf_res {
+      .ok(m) { m }
+      .err(e) {
+        secure_zero(inout cf_key)
+        secure_zero(inout c_ap_key)
+        secure_zero(inout c_ap_iv)
+        secure_zero(inout s_ap_key)
+        secure_zero(inout s_ap_iv)
+        fail e
+      }
+    }
+    if cf_msg.len() != 4usize + hlen || cf_msg[0] != TLS_HS_FINISHED || hr.has_trailing() {
+      secure_zero(inout cf_key)
+      secure_zero(inout c_ap_key)
+      secure_zero(inout c_ap_iv)
+      secure_zero(inout s_ap_key)
+      secure_zero(inout s_ap_iv)
+      fail IoError(code: 71, message: "tls expected valid client Finished")
+    }
+    var exp_cf = tls_hmac(cipher, ref cf_key, ref tls_hash(cipher, ref transcript))
+    secure_zero(inout cf_key)
+    let cf_ok = ct_eq(cf_msg.copy_range(4usize, hlen), exp_cf)
+    secure_zero(inout exp_cf)
+    if !cf_ok {
+      secure_zero(inout c_ap_key)
+      secure_zero(inout c_ap_iv)
+      secure_zero(inout s_ap_key)
+      secure_zero(inout s_ap_iv)
+      fail IoError(code: 71, message: "tls client Finished HMAC mismatch")
+    }
+
+    // Server sends with s_ap and receives with c_ap
+    AsyncStream(
+      stream: tcp,
+      is_tls: true,
+      cipher_suite_id: cipher,
+      negotiated_group_id: neg_group,
+      peer_sig_alg_id: sig_alg,
+      peer_cn_val: "",
+      sni_val: pch.sni,
+      alpn_val: selected_alpn,
+      tx_key: s_ap_key,
+      tx_iv: s_ap_iv,
+      tx_seq: 0u64,
+      rx_key: c_ap_key,
+      rx_iv: c_ap_iv,
+      rx_seq: 0u64,
+      cipher_rx: Bytes.empty(),
+      cipher_pos: 0usize,
+      plain_rx: Bytes.empty(),
+      plain_pos: 0usize,
+      empty_records: 0usize,
+      post_hs_records: 0usize,
+      got_close_notify: false,
+      failed: false,
+      tx_closed: false,
+      rx_closed: false
+    )
+  }
+
+/// Non-blocking multi-core TLS 1.3 listener built on `fibers.FiberListener` (`SO_REUSEPORT`).
+pub resource struct FiberTlsListener {
+  listener: FiberListener
+  cfg: TlsServerConfig
+}
+
+impl Drop for FiberTlsListener {
+  fn drop(inout self) io -> Unit {
+    (inout self.listener).close()
+  }
+}
+
+impl FiberTlsListener {
+  pub fn bind_ipv4(a: U8, b: U8, c: U8, d: U8, port: U32, cfg: TlsServerConfig) io fails IoError -> FiberTlsListener {
+    let ln = FiberListener.bind_ipv4(a, b, c, d, port)?
+    FiberTlsListener(listener: ln, cfg: cfg)
+  }
+
+  pub fn local_port(ref self) -> U32 { self.listener.local_port() }
+  pub fn as_raw_fd(ref self) -> I32 { self.listener.as_raw_fd() }
+  pub fn server_config(ref self) -> TlsServerConfig { self.cfg }
+
+  /// Accept a raw TCP `FiberStream` without blocking the accept loop on the TLS handshake.
+  /// Pass the accepted stream to `FiberTlsStream.accept_stream` inside a spawned fiber for
+  /// concurrent multi-client TLS handshakes.
+  pub fn accept_tcp(ref self, ref fiber: Fiber) async io fails IoError -> FiberStream {
+    self.listener.accept(ref fiber)?
+  }
+
+  /// Accept and complete the non-blocking TLS 1.3 server handshake inline.
+  pub fn accept(ref self, ref fiber: Fiber) async io fails IoError -> FiberTlsStream {
+    let tcp = self.listener.accept(ref fiber)?
+    FiberTlsStream.accept_stream(tcp, ref fiber, ref self.cfg)?
+  }
+
+  pub fn close(inout self) io -> Unit {
+    (inout self.listener).close()
+  }
+}
+
+// ============================================================================
+// Inline Unit Tests
+// ============================================================================
+
+test "tls spki extraction and hostname matching" {
+  let srv = TlsServerConfig.self_signed_ed25519("api.example.test") else {
+    assert false
+    return
+  }
+  let leaf = srv.leaf_cert_der()
+  let pin = spki_sha256_from_cert_der(ref leaf)
+  assert pin.is_some()
+  if let p = pin {
+    assert p.len() == 32usize
+  }
+  assert hostname_matches_pattern("api.example.test", "api.example.test")
+  assert hostname_matches_pattern("sub.example.test", "*.example.test")
+  assert !hostname_matches_pattern("a.b.example.test", "*.example.test")
+  assert !hostname_matches_pattern("example.test", "*.example.test")
+}
+
+test "tls 1.3 record AEAD round-trip and tamper rejection" {
+  let key = zeroed_bytes(16usize)
+  let iv = zeroed_bytes(12usize)
+  var tx_seq: U64 = 0u64
+  var rx_seq: U64 = 0u64
+  let pt = b"hello async tls 1.3"
+  let wire = tls_build_encrypted_record(TLS_AES_128_GCM_SHA256, ref key, ref iv, inout tx_seq, TLS_REC_APPDATA, ref pt, 0usize, pt.len()) else {
+    assert false
+    return
+  }
+  assert tx_seq == 1u64
+  let hdr = wire.copy_range(0usize, 5usize)
+  let ct = wire.copy_range(5usize, wire.len() - 5usize)
+  let dec = tls_decrypt_record_payload(TLS_AES_128_GCM_SHA256, ref key, ref iv, inout rx_seq, ref hdr, ref ct) else {
+    assert false
+    return
+  }
+  assert dec.inner_type == TLS_REC_APPDATA
+  assert ct_eq(dec.data, pt)
+  assert rx_seq == 1u64
+  // Tamper one ciphertext byte -> must fail AEAD
+  var bad_ct = ct.copy_range(0usize, ct.len())
+  bad_ct[0] = bad_ct[0] ^ 1u8
+  var seq2: U64 = 0u64
+  let bad = tls_decrypt_record_payload(TLS_AES_128_GCM_SHA256, ref key, ref iv, inout seq2, ref hdr, ref bad_ct)
+  assert bad.is_err()
+}
+
+test "tls canonical DER lengths, ClientHello validation, and empty server_name rejection" {
+  // Non-minimal long-form DER length 0x81 0x05 (< 128) MUST be rejected
+  let non_min = b"\x30\x81\x05\x02\x01\x01\x02\x01\x02"
+  assert der_read_tlv(ref non_min, 0usize, non_min.len()).is_none()
+  // Leading zero byte in DER length 0x82 0x00 0x80 MUST be rejected
+  var lead_zero = Bytes.with_capacity(132usize)
+  (inout lead_zero).push(0x30u8)
+  (inout lead_zero).push(0x82u8)
+  (inout lead_zero).push(0x00u8)
+  (inout lead_zero).push(0x80u8)
+  var i: USize = 0usize
+  while i < 128usize { (inout lead_zero).push(0u8); i += 1usize }
+  assert der_read_tlv(ref lead_zero, 0usize, lead_zero.len()).is_none()
+
+  // Empty server_name MUST fail hostname verification
+  let srv = TlsServerConfig.self_signed_ed25519("api.example.test") else { assert false; return }
+  let leaf_der = srv.leaf_cert_der()
+  let leaf = x509_parse(leaf_der) else { assert false; return }
+  assert !verify_cert_hostname(ref leaf, "")
+  assert verify_cert_hostname(ref leaf, "api.example.test")
+
+  // ClientHello with non-zero compression method MUST be rejected
+  let cfg = TlsConfig(
+    server_name: "api.example.test",
+    verify: true,
+    insecure_skip_verify: false,
+    ca_certs_der: List.empty(),
+    enable_mlkem1024: false,
+    enable_hybrid_mlkem1024: false,
+    alpn_protocols: List.empty(),
+    spki_pins: List.empty()
+  )
+  let rnd = zeroed_bytes(32usize)
+  let sid = zeroed_bytes(32usize)
+  let xpk = zeroed_bytes(32usize)
+  let empty = Bytes.empty()
+  let valid_ch = build_client_hello_msg(ref cfg, ref rnd, ref sid, ref xpk, ref empty) else { assert false; return }
+  assert parse_client_hello_msg(ref valid_ch).ok
+  // Mutate compression method byte (4 + 2 + 32 + 1 + 32 + 2 + 4 + 1 = offset 78) from 0x00 to 0x01
+  var bad_comp = valid_ch.copy_range(0usize, valid_ch.len())
+  assert bad_comp[77usize] == 1u8 && bad_comp[78usize] == 0u8
+  bad_comp[78usize] = 1u8
+  assert !parse_client_hello_msg(ref bad_comp).ok
+
+  // ClientHello with duplicate extension MUST be rejected
+  var dup_ext = Bytes.empty()
+  let old_ext_len = to_usize(read_u16(ref valid_ch, 79usize))
+  let new_ext_len = old_ext_len + 7usize
+  let new_body_len = valid_ch.len() - 4usize + 7usize
+  (inout dup_ext).push(TLS_HS_CLIENT_HELLO)
+  push_u24(inout dup_ext, new_body_len)
+  append_slice(inout dup_ext, ref valid_ch, 4usize, 75usize)
+  push_u16(inout dup_ext, to_u32(new_ext_len))
+  append_slice(inout dup_ext, ref valid_ch, 81usize, old_ext_len)
+  // Append duplicate supported_versions (0x002b)
+  push_u16(inout dup_ext, 0x002bu32)
+  push_u16(inout dup_ext, 3u32)
+  (inout dup_ext).push(2u8)
+  push_u16(inout dup_ext, 0x0304u32)
+  assert !parse_client_hello_msg(ref dup_ext).ok
+}

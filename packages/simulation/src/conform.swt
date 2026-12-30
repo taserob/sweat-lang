@@ -1,0 +1,769 @@
+@forbid(unsafe)
+module simulation.conform
+
+use simulation (StateModel)
+use simulation.reach (ReachObserver, ReachReport, ReachTracker)
+use simulation.tape (Pick, Tape, MAX_CHOICES, decode, draw, encode, run_seed)
+use simulation.trace (StateObj)
+use simulation.virtual_time (SimClock)
+use std.json (JsonDoc, parse_unique_bounded, J_NULL, J_BOOL, J_INT, J_STR, J_ARR, J_OBJ, J_NUMBER)
+use std.rt (to_u64, to_usize)
+use std.strings (Builder)
+
+// SUT Conformance Driver (`pkg/verify` `conform` parity).
+//
+// Steps a real System Under Test (`ConformanceSut`) lockstep alongside its
+// abstract specification (`StateModel[S]`) under deterministic seeded
+// virtual time (`SimClock`). Every scheduling pick is recorded in a
+// `simulation.tape` `tpbt1_` token so any detected divergence is 100%
+// replayable AND automatically shrunk to a minimal counterexample sequence!
+//
+// Divergence kinds detected:
+// - `init_mismatch`: initial SUT state disagrees with `model.encode(init)`.
+// - `sut_error`: SUT returned `Result.err(...)` on an enabled model action.
+// - `model_invariant`: abstract `model.check(state)` failed.
+// - `state_mismatch`: SUT `observe_state()` diverged from `model.encode(state)`
+//   (when both are JSON objects, pinpoints the exact first diverged key,
+//   expected value, and actual value; supports subset or `--strict-state`).
+
+/// Real implementation under conformance testing alongside a `StateModel`.
+pub trait ConformanceSut {
+  fn reset(inout self, seed: U64)
+  fn apply(inout self, action: String, now_ms: U64) -> Result[String, String]
+  fn observe_state(ref self) -> String
+}
+
+/// Configuration for seeded SUT conformance testing.
+pub struct ConformConfig {
+  pub seed: U64
+  pub runs: USize
+  pub max_steps: USize
+  pub planted: Bool
+  pub strict_state: Bool
+  pub start_ms: U64
+  pub min_step_ms: U64
+  pub max_step_ms: U64
+  pub shrink: Bool
+  pub max_shrink_trials: USize
+}
+
+impl ConformConfig {
+  pub fn defaults() -> ConformConfig {
+    ConformConfig(
+      seed: 1u64,
+      runs: 50usize,
+      max_steps: 40usize,
+      planted: false,
+      strict_state: false,
+      start_ms: 0u64,
+      min_step_ms: 0u64,
+      max_step_ms: 0u64,
+      shrink: true,
+      max_shrink_trials: 500usize
+    )
+  }
+}
+
+/// One executed step in a lockstep Model + SUT conformance trace.
+pub struct ConformStep {
+  pub index: USize
+  pub now_ms: U64
+  pub action: String
+  pub model_state: String
+  pub sut_state: String
+  pub sut_output: String
+  pub error: String
+}
+
+/// Exact divergence recorded when a SUT disagrees with its abstract `StateModel`.
+pub struct Divergence {
+  pub kind: String
+  pub step_index: USize
+  pub now_ms: U64
+  pub action: String
+  pub field: String
+  pub expected: String
+  pub actual: String
+  pub message: String
+}
+
+/// Outcome of lockstep SUT conformance verification.
+pub struct ConformResult {
+  pub status: String
+  pub seed: U64
+  pub runs: USize
+  pub total_steps: USize
+  pub final_clock_ms: U64
+  pub replay_token: String
+  pub unshrunk_steps: USize
+  pub shrink_trials: USize
+  pub init_model_state: String
+  pub init_sut_state: String
+  pub divergence: Option[Divergence]
+  pub steps: List[ConformStep]
+  pub reach: Option[ReachReport]
+}
+
+struct StateDiff {
+  field: String
+  expected: String
+  actual: String
+}
+
+fn json_eq(ref a: JsonDoc, id_a: Int, ref b: JsonDoc, id_b: Int, depth: USize) -> Bool {
+  if depth > 64usize { return false }
+  let na = a.nodes[to_usize(id_a)]
+  let nb = b.nodes[to_usize(id_b)]
+  if na.kind == J_NULL && nb.kind == J_NULL { return true }
+  if na.kind == J_BOOL && nb.kind == J_BOOL { return na.bval == nb.bval }
+  if na.kind == J_INT && nb.kind == J_INT { return na.ival == nb.ival }
+  if (na.kind == J_INT || na.kind == J_NUMBER) && (nb.kind == J_INT || nb.kind == J_NUMBER) {
+    return a.serialize_node(id_a) == b.serialize_node(id_b)
+  }
+  if na.kind == J_STR && nb.kind == J_STR { return na.sval == nb.sval }
+  if na.kind == J_ARR && nb.kind == J_ARR {
+    if na.items.len() != nb.items.len() { return false }
+    var i = 0usize
+    while i < na.items.len() {
+      if !json_eq(a, na.items[i], b, nb.items[i], depth + 1usize) { return false }
+      i += 1usize
+    }
+    return true
+  }
+  if na.kind == J_OBJ && nb.kind == J_OBJ {
+    if na.keys.len() != nb.keys.len() { return false }
+    var i = 0usize
+    while i < na.keys.len() {
+      let key = na.keys[i]
+      let vb = b.obj_get(id_b, key) else { return false }
+      if !json_eq(a, na.vals[i], b, vb, depth + 1usize) { return false }
+      i += 1usize
+    }
+    return true
+  }
+  false
+}
+
+fn diff_states(ref model_s: String, ref sut_s: String, strict: Bool) -> Option[StateDiff] {
+  if model_s == sut_s { return Option.none }
+  // When both states are JSON objects, perform structural field-level diffing.
+  if model_s.starts_with("{") && sut_s.starts_with("{") {
+    match parse_unique_bounded(model_s, 4096usize) {
+      .ok(exp_doc) {
+        match parse_unique_bounded(sut_s, 4096usize) {
+          .ok(obs_doc) {
+            if exp_doc.nodes[to_usize(exp_doc.root)].kind == J_OBJ && obs_doc.nodes[to_usize(obs_doc.root)].kind == J_OBJ {
+              let obs_node = obs_doc.nodes[to_usize(obs_doc.root)]
+              var i = 0usize
+              while i < obs_node.keys.len() {
+                let key = obs_node.keys[i]
+                let oval = obs_node.vals[i]
+                match exp_doc.obj_get(exp_doc.root, key) {
+                  .none {
+                    return Option.some(StateDiff(field: key, expected: "<absent>", actual: obs_doc.serialize_node(oval)))
+                  }
+                  .some(eval_id) {
+                    if !json_eq(exp_doc, eval_id, obs_doc, oval, 0usize) {
+                      return Option.some(StateDiff(field: key, expected: exp_doc.serialize_node(eval_id), actual: obs_doc.serialize_node(oval)))
+                    }
+                  }
+                }
+                i += 1usize
+              }
+              if strict {
+                let exp_node = exp_doc.nodes[to_usize(exp_doc.root)]
+                var j = 0usize
+                while j < exp_node.keys.len() {
+                  let key = exp_node.keys[j]
+                  if obs_doc.obj_get(obs_doc.root, key).is_none() {
+                    return Option.some(StateDiff(field: key, expected: exp_doc.serialize_node(exp_node.vals[j]), actual: "<missing>"))
+                  }
+                  j += 1usize
+                }
+              }
+              return Option.none
+            }
+          }
+          .err(_) {}
+        }
+      }
+      .err(_) {}
+    }
+  }
+  Option.some(StateDiff(field: "$state", expected: model_s, actual: sut_s))
+}
+
+struct TrialOut {
+  tape: Tape
+  clock_ms: U64
+  init_model: String
+  init_sut: String
+  steps: List[ConformStep]
+  divergence: Option[Divergence]
+}
+
+fn draw_step_dt(inout rng: U64, min_ms: U64, max_ms: U64) -> U64 {
+  if max_ms <= min_ms { return min_ms }
+  let span = max_ms - min_ms + 1u64
+  let off = to_u64(draw(inout rng, to_usize(span)))
+  min_ms + off
+}
+
+fn play_trial[S, M: StateModel[S], U: ConformanceSut](
+  ref model: M,
+  inout sut: U,
+  ref cfg: ConformConfig,
+  ref input: Tape,
+  generate: USize,
+  strict_replay: Bool,
+  record_steps: Bool
+) fails String -> TrialOut {
+  var state = model.init(cfg.planted)
+  (inout sut).reset(input.seed)
+  var clock = SimClock.new(cfg.start_ms)
+  var rng = input.seed
+  var dt_rng = input.seed ^ 0x9e3779b97f4a7c15u64
+
+  let init_m = model.encode(state)
+  let init_u = sut.observe_state()
+  var picks: List[Pick] = List.empty()
+  var steps: List[ConformStep] = List.empty()
+
+  let init_inv = model.check(state)
+  if init_inv != "" {
+    let div = Divergence(kind: "model_invariant", step_index: 0usize, now_ms: clock.now_ms(),
+      action: "<init>", field: "", expected: "", actual: "",
+      message: "initial state violated model invariant: " + init_inv)
+    return TrialOut(tape: Tape(seed: input.seed, drain: false, picks: picks), clock_ms: clock.now_ms(),
+      init_model: init_m, init_sut: init_u, steps: steps, divergence: Option.some(div))
+  }
+
+  match diff_states(init_m, init_u, cfg.strict_state) {
+    .some(d) {
+      let div = Divergence(kind: "init_mismatch", step_index: 0usize, now_ms: clock.now_ms(),
+        action: "<init>", field: d.field, expected: d.expected, actual: d.actual,
+        message: "initial SUT state field `" + d.field + "` diverged (expected " + d.expected + ", got " + d.actual + ")")
+      return TrialOut(tape: Tape(seed: input.seed, drain: false, picks: picks), clock_ms: clock.now_ms(),
+        init_model: init_m, init_sut: init_u, steps: steps, divergence: Option.some(div))
+    }
+    .none {}
+  }
+
+  let limit = if generate > 0usize { generate } else { input.picks.len() }
+  var i = 0usize
+  var div: Option[Divergence] = Option.none
+
+  while i < limit && div.is_none() {
+    let choices = model.actions(state)
+    let width = choices.len()
+    if width == 0usize { break }
+    if width > MAX_CHOICES { fail "too many choices" }
+
+    var idx = 0usize
+    if generate > 0usize {
+      idx = draw(inout rng, width)
+    } else if i < input.picks.len() {
+      let pk = input.picks[i]
+      if strict_replay && pk.width != width { fail "choice width changed during conform replay" }
+      idx = pk.index
+      if idx >= width { idx = width - 1usize }
+    }
+    let action = choices[idx]
+    if action == "" { fail "empty action name" }
+    (inout picks).push(Pick(index: idx, width: width))
+
+    let dt = draw_step_dt(inout dt_rng, cfg.min_step_ms, cfg.max_step_ms)
+    let now = (inout clock).advance_ms(dt)
+
+    state = model.step(state, action)
+    let m_enc = model.encode(state)
+    let sut_res = (inout sut).apply(action, now)
+    let u_enc = sut.observe_state()
+
+    var out_str = ""
+    var err_str = ""
+    match sut_res {
+      .ok(v) { out_str = v }
+      .err(e) {
+        err_str = e
+        div = Option.some(Divergence(
+          kind: "sut_error",
+          step_index: i,
+          now_ms: now,
+          action: action,
+          field: "",
+          expected: "ok",
+          actual: e,
+          message: "step {i} (t={now}ms): SUT returned error on enabled action `" + action + "`: " + e
+        ))
+      }
+    }
+
+    if div.is_none() {
+      let inv = model.check(state)
+      if inv != "" {
+        err_str = inv
+        div = Option.some(Divergence(
+          kind: "model_invariant",
+          step_index: i,
+          now_ms: now,
+          action: action,
+          field: "",
+          expected: "",
+          actual: "",
+          message: "step {i} (t={now}ms): model invariant failed after `" + action + "`: " + inv
+        ))
+      }
+    }
+
+    if div.is_none() {
+      match diff_states(m_enc, u_enc, cfg.strict_state) {
+        .some(d) {
+          err_str = "field `" + d.field + "` expected " + d.expected + " got " + d.actual
+          div = Option.some(Divergence(
+            kind: "state_mismatch",
+            step_index: i,
+            now_ms: now,
+            action: action,
+            field: d.field,
+            expected: d.expected,
+            actual: d.actual,
+            message: "step {i} (t={now}ms): SUT state field `" + d.field + "` diverged after `" + action + "` (expected " + d.expected + ", got " + d.actual + ")"
+          ))
+        }
+        .none {}
+      }
+    }
+
+    if record_steps {
+      (inout steps).push(ConformStep(
+        index: i,
+        now_ms: now,
+        action: action,
+        model_state: m_enc,
+        sut_state: u_enc,
+        sut_output: out_str,
+        error: err_str
+      ))
+    }
+    i += 1usize
+  }
+
+  if strict_replay && i != limit { fail "stale conform replay token, model ended early" }
+  TrialOut(tape: Tape(seed: input.seed, drain: false, picks: picks), clock_ms: clock.now_ms(),
+    init_model: init_m, init_sut: init_u, steps: steps, divergence: div)
+}
+
+fn same_divergence_kind(ref a: Option[Divergence], ref b: Option[Divergence]) -> Bool {
+  match a {
+    .some(da) {
+      match b {
+        .some(db) { da.kind == db.kind && da.field == db.field }
+        .none { false }
+      }
+    }
+    .none { false }
+  }
+}
+
+fn shrink_conform[S, M: StateModel[S], U: ConformanceSut](
+  ref model: M,
+  inout sut: U,
+  ref cfg: ConformConfig,
+  inout best: TrialOut
+) fails String -> USize {
+  var trials = 0usize
+  var changed = true
+  while changed && trials < cfg.max_shrink_trials && best.tape.picks.len() > 1usize {
+    changed = false
+    var chunk = best.tape.picks.len() / 2usize
+    if chunk == 0usize { chunk = 1usize }
+    while chunk > 0usize && trials < cfg.max_shrink_trials {
+      var cursor = best.tape.picks.len()
+      while cursor >= chunk && trials < cfg.max_shrink_trials {
+        let pos = cursor - chunk
+        var sub: List[Pick] = List.empty()
+        var j = 0usize
+        while j < best.tape.picks.len() {
+          if j < pos || j >= cursor { (inout sub).push(best.tape.picks[j]) }
+          j += 1usize
+        }
+        trials += 1usize
+        let cand_tape = Tape(seed: best.tape.seed, drain: false, picks: sub)
+        let cand = play_trial.[S, M, U](model, inout sut, cfg, cand_tape, 0usize, false, false)?
+        if same_divergence_kind(cand.divergence, best.divergence) && cand.tape.picks.len() < best.tape.picks.len() {
+          best = cand
+          changed = true
+          if cursor > best.tape.picks.len() { cursor = best.tape.picks.len() }
+        } else {
+          cursor -= 1usize
+        }
+      }
+      chunk = chunk / 2usize
+    }
+  }
+  trials
+}
+
+/// Step `sut` alongside `model` across `cfg.runs` seeded virtual-time trials.
+/// Shrinks the first divergence and returns a deterministic `tpbt1_` replay token.
+pub fn conform_seeded[S, M: StateModel[S], U: ConformanceSut](
+  ref model: M,
+  inout sut: U,
+  ref cfg: ConformConfig
+) fails String -> ConformResult {
+  if cfg.runs == 0usize { fail "conform runs must be at least 1" }
+  if cfg.max_steps == 0usize { fail "conform max_steps must be at least 1" }
+
+  var total_steps = 0usize
+  var last_trial = TrialOut(tape: Tape(seed: cfg.seed, drain: false, picks: List.empty()),
+    clock_ms: cfg.start_ms, init_model: "", init_sut: "", steps: List.empty(), divergence: Option.none)
+
+  var run_i = 0usize
+  while run_i < cfg.runs {
+    let trial_seed = if cfg.runs > 1usize { run_seed(cfg.seed, run_i) } else { cfg.seed }
+    let input = Tape(seed: trial_seed, drain: false, picks: List.empty())
+    let is_last = run_i + 1usize == cfg.runs
+    var cur = play_trial.[S, M, U](model, inout sut, cfg, input, cfg.max_steps, false, is_last)?
+    total_steps += cur.tape.picks.len()
+    run_i += 1usize
+
+    if cur.divergence.is_some() {
+      let unshrunk = cur.tape.picks.len()
+      var shrink_trials = 0usize
+      if cfg.shrink {
+        shrink_trials = shrink_conform.[S, M, U](model, inout sut, cfg, inout cur)?
+      }
+      // Replay final tape with full step recording to prove 100% reproducibility.
+      let final_rec = play_trial.[S, M, U](model, inout sut, cfg, cur.tape, 0usize, true, true)?
+      if !same_divergence_kind(final_rec.divergence, cur.divergence) {
+        fail "non-reproducible conformance divergence during verification replay"
+      }
+      return ConformResult(
+        status: "fail",
+        seed: final_rec.tape.seed,
+        runs: run_i,
+        total_steps: total_steps,
+        final_clock_ms: final_rec.clock_ms,
+        replay_token: encode(final_rec.tape),
+        unshrunk_steps: unshrunk,
+        shrink_trials: shrink_trials,
+        init_model_state: final_rec.init_model,
+        init_sut_state: final_rec.init_sut,
+        divergence: final_rec.divergence,
+        steps: final_rec.steps,
+        reach: Option.none
+      )
+    }
+    last_trial = cur
+  }
+
+  ConformResult(
+    status: "pass",
+    seed: last_trial.tape.seed,
+    runs: cfg.runs,
+    total_steps: total_steps,
+    final_clock_ms: last_trial.clock_ms,
+    replay_token: encode(last_trial.tape),
+    unshrunk_steps: last_trial.tape.picks.len(),
+    shrink_trials: 0usize,
+    init_model_state: last_trial.init_model,
+    init_sut_state: last_trial.init_sut,
+    divergence: Option.none,
+    steps: last_trial.steps,
+    reach: Option.none
+  )
+}
+
+/// Replay a previously recorded `tpbt1_` conformance token deterministically.
+pub fn conform_replay[S, M: StateModel[S], U: ConformanceSut](
+  ref model: M,
+  inout sut: U,
+  ref cfg: ConformConfig,
+  token: String
+) fails String -> ConformResult {
+  let tape = decode(token)?
+  let rec = play_trial.[S, M, U](model, inout sut, cfg, tape, 0usize, true, true)?
+  let status = if rec.divergence.is_some() { "fail" } else { "pass" }
+  ConformResult(
+    status: status,
+    seed: rec.tape.seed,
+    runs: 1usize,
+    total_steps: rec.tape.picks.len(),
+    final_clock_ms: rec.clock_ms,
+    replay_token: encode(rec.tape),
+    unshrunk_steps: rec.tape.picks.len(),
+    shrink_trials: 0usize,
+    init_model_state: rec.init_model,
+    init_sut_state: rec.init_sut,
+    divergence: rec.divergence,
+    steps: rec.steps,
+    reach: Option.none
+  )
+}
+
+/// Run seeded SUT conformance AND evaluate an anti-vacuity `ReachObserver` across
+/// every visited model state across all trials. Fails if EITHER divergence occurs
+/// OR any `sometimes`/`always`/`unreachable` reachability assertion fails!
+pub fn conform_with_reach[S, M: StateModel[S], U: ConformanceSut, O: ReachObserver[S]](
+  ref model: M,
+  inout sut: U,
+  ref observer: O,
+  ref cfg: ConformConfig
+) fails String -> ConformResult {
+  var res = conform_seeded.[S, M, U](model, inout sut, cfg)?
+  var tracker = ReachTracker.new()
+  observer.register(inout tracker)
+
+  // Replay all executed trial seeds to collect complete state reachability coverage.
+  var run_i = 0usize
+  while run_i < res.runs {
+    let trial_seed = if cfg.runs > 1usize { run_seed(cfg.seed, run_i) } else { cfg.seed }
+    var rng = trial_seed
+    var st = model.init(cfg.planted)
+    observer.observe(st, inout tracker)
+    var step_i = 0usize
+    while step_i < cfg.max_steps {
+      let acts = model.actions(st)
+      if acts.is_empty() { break }
+      let idx = draw(inout rng, acts.len())
+      st = model.step(st, acts[idx])
+      observer.observe(st, inout tracker)
+      step_i += 1usize
+    }
+    run_i += 1usize
+  }
+
+  let report = tracker.verify()
+  if res.status == "pass" && !report.passed {
+    res.status = "fail"
+  }
+  res.reach = Option.some(report)
+  res
+}
+
+/// Format a `ConformResult` as JSON.
+pub fn format_conform_json(ref res: ConformResult, name: String) -> String {
+  var steps_b = Builder.new()
+  var i = 0usize
+  while i < res.steps.len() {
+    if i > 0usize { (inout steps_b).push_str(",") }
+    let s = res.steps[i]
+    (inout steps_b).push_str(
+      "{\"index\":" + "{s.index}" +
+      ",\"nowMs\":" + "{s.now_ms}" +
+      ",\"action\":" + s.action.json_quote() +
+      ",\"modelState\":" + s.model_state.json_quote() +
+      ",\"sutState\":" + s.sut_state.json_quote() +
+      ",\"output\":" + s.sut_output.json_quote() +
+      ",\"error\":" + s.error.json_quote() + "}"
+    )
+    i += 1usize
+  }
+  var div_json = "null"
+  match res.divergence {
+    .some(d) {
+      div_json = (
+        "{\"kind\":" + d.kind.json_quote() +
+        ",\"stepIndex\":" + "{d.step_index}" +
+        ",\"nowMs\":" + "{d.now_ms}" +
+        ",\"action\":" + d.action.json_quote() +
+        ",\"field\":" + d.field.json_quote() +
+        ",\"expected\":" + d.expected.json_quote() +
+        ",\"actual\":" + d.actual.json_quote() +
+        ",\"message\":" + d.message.json_quote() + "}"
+      )
+    }
+    .none {}
+  }
+  ("{\"operation\":\"conform\",\"testId\":" + name.json_quote() +
+    ",\"status\":" + res.status.json_quote() +
+    ",\"seed\":" + "{res.seed}" +
+    ",\"runs\":" + "{res.runs}" +
+    ",\"totalSteps\":" + "{res.total_steps}" +
+    ",\"finalClockMs\":" + "{res.final_clock_ms}" +
+    ",\"replayToken\":" + res.replay_token.json_quote() +
+    ",\"unshrunkSteps\":" + "{res.unshrunk_steps}" +
+    ",\"shrinkTrials\":" + "{res.shrink_trials}" +
+    ",\"divergence\":" + div_json +
+    ",\"steps\":[" + steps_b.as_string() + "]}")
+}
+
+// --- Inline unit tests: Virtual-Time Token Bucket Model vs Real Implementation ---
+
+struct BucketState {
+  tokens: Int
+  cap: Int
+  accepted: Int
+  rejected: Int
+}
+
+struct BucketModel {
+  cap: Int
+}
+
+impl StateModel[BucketState] for BucketModel {
+  fn init(ref self, planted: Bool) -> BucketState {
+    let _ = planted
+    BucketState(tokens: self.cap, cap: self.cap, accepted: 0, rejected: 0)
+  }
+
+  fn actions(ref self, ref state: BucketState) -> List[String] {
+    let _ = state
+    List.from(["take", "refill", "burst2"])
+  }
+
+  fn step(ref self, ref state: BucketState, action: String) -> BucketState {
+    if action == "take" {
+      if state.tokens > 0 {
+        return BucketState(tokens: state.tokens - 1, cap: state.cap, accepted: state.accepted + 1, rejected: state.rejected)
+      }
+      return BucketState(tokens: state.tokens, cap: state.cap, accepted: state.accepted, rejected: state.rejected + 1)
+    }
+    if action == "burst2" {
+      if state.tokens >= 2 {
+        return BucketState(tokens: state.tokens - 2, cap: state.cap, accepted: state.accepted + 2, rejected: state.rejected)
+      }
+      return BucketState(tokens: state.tokens, cap: state.cap, accepted: state.accepted, rejected: state.rejected + 1)
+    }
+    if action == "refill" {
+      let nt = if state.tokens < state.cap { state.tokens + 1 } else { state.cap }
+      return BucketState(tokens: nt, cap: state.cap, accepted: state.accepted, rejected: state.rejected)
+    }
+    state
+  }
+
+  fn check(ref self, ref state: BucketState) -> String {
+    if state.tokens < 0 || state.tokens > state.cap { return "tokens out of bounds" }
+    ""
+  }
+
+  fn encode(ref self, ref state: BucketState) -> String {
+    var obj = StateObj.new()
+    (inout obj).int("tokens", state.tokens)
+    (inout obj).int("accepted", state.accepted)
+    (inout obj).int("rejected", state.rejected)
+    obj.to_json()
+  }
+}
+
+struct RealTokenBucketSut {
+  cap: Int
+  tokens: Int
+  accepted: Int
+  rejected: Int
+  buggy_overflow: Bool
+  last_ts: U64
+}
+
+impl ConformanceSut for RealTokenBucketSut {
+  fn reset(inout self, seed: U64) {
+    let _ = seed
+    self.tokens = self.cap
+    self.accepted = 0
+    self.rejected = 0
+    self.last_ts = 0u64
+  }
+
+  fn apply(inout self, action: String, now_ms: U64) -> Result[String, String] {
+    self.last_ts = now_ms
+    if action == "take" {
+      if self.tokens > 0 {
+        self.tokens -= 1
+        self.accepted += 1
+        return Result.ok("accepted")
+      }
+      self.rejected += 1
+      return Result.ok("rejected")
+    }
+    if action == "burst2" {
+      if self.tokens >= 2 {
+        self.tokens -= 2
+        self.accepted += 2
+        return Result.ok("burst-ok")
+      }
+      self.rejected += 1
+      return Result.ok("burst-rejected")
+    }
+    if action == "refill" {
+      // Subtle planted bug: forgets to cap tokens at `self.cap` on refill!
+      if self.buggy_overflow {
+        self.tokens += 1
+      } else if self.tokens < self.cap {
+        self.tokens += 1
+      }
+      return Result.ok("refilled")
+    }
+    Result.err("unknown action: " + action)
+  }
+
+  fn observe_state(ref self) -> String {
+    var obj = StateObj.new()
+    (inout obj).int("tokens", self.tokens)
+    (inout obj).int("accepted", self.accepted)
+    (inout obj).int("rejected", self.rejected)
+    obj.to_json()
+  }
+}
+
+struct BucketReachObserver {}
+
+impl ReachObserver[BucketState] for BucketReachObserver {
+  fn register(ref self, inout tracker: ReachTracker) {
+    (inout tracker).register_sometimes("bucket_drained")
+    (inout tracker).register_sometimes("request_rejected")
+    (inout tracker).register_always("non_negative_tokens")
+  }
+
+  fn observe(ref self, ref state: BucketState, inout tracker: ReachTracker) {
+    (inout tracker).sometimes("bucket_drained", state.tokens == 0)
+    (inout tracker).sometimes("request_rejected", state.rejected > 0)
+    (inout tracker).always("non_negative_tokens", state.tokens >= 0 && state.tokens <= state.cap)
+  }
+}
+
+test "conform driver passes faithful TTL bucket and shrinks buggy SUT divergence with replay" {
+  let model = BucketModel(cap: 3)
+  var cfg = ConformConfig.defaults()
+  cfg.seed = 42u64
+  cfg.runs = 20usize
+  cfg.max_steps = 25usize
+  cfg.min_step_ms = 5u64
+  cfg.max_step_ms = 15u64
+  cfg.strict_state = true
+
+  // 1. Faithful SUT passes all 20 seeded virtual-time runs + anti-vacuity reach checks!
+  var good_sut = RealTokenBucketSut(cap: 3, tokens: 3, accepted: 0, rejected: 0, buggy_overflow: false, last_ts: 0u64)
+  let obs = BucketReachObserver()
+  let r_ok = conform_with_reach.[BucketState, BucketModel, RealTokenBucketSut, BucketReachObserver](model, inout good_sut, obs, cfg) else panic("conform ok failed")
+  assert r_ok.status == "pass" && r_ok.runs == 20usize && r_ok.total_steps == 500usize
+  assert r_ok.final_clock_ms > 0u64 && r_ok.divergence.is_none()
+  match r_ok.reach {
+    .some(rr) { assert rr.passed && rr.sometimes_hit == 2usize && rr.always_passed == 1usize }
+    .none { panic("expected reach report") }
+  }
+
+  // 2. Buggy SUT (missing cap clamp on refill): caught, shrunk to 1 step (`refill`), and replayable!
+  var bad_sut = RealTokenBucketSut(cap: 3, tokens: 3, accepted: 0, rejected: 0, buggy_overflow: true, last_ts: 0u64)
+  let r_bad = conform_seeded.[BucketState, BucketModel, RealTokenBucketSut](model, inout bad_sut, cfg) else panic("conform bad failed")
+  assert r_bad.status == "fail" && r_bad.steps.len() == 1usize
+  match r_bad.divergence {
+    .some(d) {
+      assert d.kind == "state_mismatch" && d.field == "tokens" && d.expected == "3" && d.actual == "4"
+      assert d.action == "refill"
+    }
+    .none { panic("expected state_mismatch divergence") }
+  }
+  let js = format_conform_json(r_bad, "token-bucket")
+  assert js.contains("\"kind\":\"state_mismatch\"") && js.contains("\"field\":\"tokens\"")
+
+  // 3. Replaying the exact shrunk token reproduces the exact divergence on buggy SUT,
+  //    and PASSES cleanly on the fixed SUT!
+  var replay_bad = RealTokenBucketSut(cap: 3, tokens: 3, accepted: 0, rejected: 0, buggy_overflow: true, last_ts: 0u64)
+  let rep_fail = conform_replay.[BucketState, BucketModel, RealTokenBucketSut](model, inout replay_bad, cfg, r_bad.replay_token) else panic("replay fail errored")
+  assert rep_fail.status == "fail" && rep_fail.steps.len() == 1usize
+
+  var replay_good = RealTokenBucketSut(cap: 3, tokens: 3, accepted: 0, rejected: 0, buggy_overflow: false, last_ts: 0u64)
+  let rep_pass = conform_replay.[BucketState, BucketModel, RealTokenBucketSut](model, inout replay_good, cfg, r_bad.replay_token) else panic("replay pass errored")
+  assert rep_pass.status == "pass" && rep_pass.divergence.is_none()
+}

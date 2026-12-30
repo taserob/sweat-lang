@@ -405,8 +405,9 @@ output to reduce write calls. It flushes when full and on successful exit;
 a panic can discard earlier lines still in the buffer.
 
 Build with the documented ``sweat build --release --strip`` mode. The
-additional ``--forbid-unsafe`` enforces safe source and ``--no-cache``
-ensures a fresh build. Neither selects a code generation optimization.
+additional ``--forbid-unsafe`` enforces safe source, ``--no-cache``
+ensures a fresh build, and ``--human`` selects human-readable compiler
+diagnostics. None of these selects a code generation optimization.
 
 The supported trees have integer variables and Boolean conditions. Invalid
 bindings and reads of undeclared names are rejected.
@@ -425,7 +426,7 @@ from . import step
 
 NOTE = "Self-hosted zero-libc native compiler (`--release --strip`, static PIE). Checked 64-bit Int, zero unsafe."
 SOURCE, LICENSE, TOOL = "https://github.com/taserob/sweat-lang", "MIT", "bin/sweat"
-NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "", "", ""
+NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "1.2.9", "7461231a3e7617948254de28e2825d3395c57c92", "4d5fa73a82c56ad562cbae336ff4104abe6e9275e03211952dc61b7d4e016c12"
 ARTIFACT, LAUNCH, RUN_ENV = "suite", ["./suite"], {}
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 INT_MIN_LITERAL = 2**63

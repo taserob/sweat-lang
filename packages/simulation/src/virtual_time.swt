@@ -1,3 +1,4 @@
+@forbid(unsafe)
 module simulation.virtual_time
 
 use simulation.tape (Pick, Tape, draw, encode, decode)
@@ -625,4 +626,334 @@ test "virtual custom task yields, joins at t=0 and honours the step limit" {
   let _ = (inout spinning).add("counter", CountdownTask(left: 100usize, cleanups: 0usize))
   assert (inout spinning).run_seeded(5u64, 10usize).is_err()
   assert (inout spinning).cleanups_of(0usize) == 1usize
+}
+
+// --- Deterministic Virtual-Time Clock (`SimClock`) & Seeded Actor/Fiber Scheduler ---
+
+/// One scheduled virtual-time timer managed by `SimClock`.
+pub struct TimerEntry {
+  pub id: U64
+  pub fire_at_ms: U64
+  pub tag: String
+}
+
+/// Deterministic virtual-time clock with timer queue (zero OS clock reads).
+pub struct SimClock {
+  now: U64
+  next_id: U64
+  timers: List[TimerEntry]
+}
+
+impl SimClock {
+  pub fn new(start_ms: U64) -> SimClock {
+    SimClock(now: start_ms, next_id: 1u64, timers: List.empty())
+  }
+
+  pub fn now_ms(ref self) -> U64 { self.now }
+
+  pub fn now_ns(ref self) -> U64 {
+    if self.now > 18446744073709u64 { return 18446744073709551615u64 }
+    self.now * 1000000u64
+  }
+
+  /// Advance the virtual clock by `delta_ms` milliseconds (saturating).
+  pub fn advance_ms(inout self, delta_ms: U64) -> U64 {
+    self.now = sat_add(self.now, delta_ms)
+    self.now
+  }
+
+  /// Jump the virtual clock forward to `target_ms` (never moves backwards).
+  pub fn advance_to_ms(inout self, target_ms: U64) -> U64 {
+    if target_ms > self.now { self.now = target_ms }
+    self.now
+  }
+
+  /// Schedule a virtual timer firing `delay_ms` from `now_ms()`.
+  pub fn schedule_timer(inout self, delay_ms: U64, tag: String) -> U64 {
+    let id = self.next_id
+    self.next_id += 1u64
+    let fire_at = sat_add(self.now, delay_ms)
+    (inout self.timers).push(TimerEntry(id: id, fire_at_ms: fire_at, tag: tag))
+    id
+  }
+
+  /// Cancel a pending timer by id; returns true if removed.
+  pub fn cancel_timer(inout self, id: U64) -> Bool {
+    var kept: List[TimerEntry] = List.empty()
+    var removed = false
+    for t in self.timers {
+      if t.id == id { removed = true } else { (inout kept).push(t) }
+    }
+    self.timers = kept
+    removed
+  }
+
+  pub fn pending_timers(ref self) -> USize { self.timers.len() }
+
+  /// Earliest pending timer deadline, or `Option.none` if empty.
+  pub fn next_timer_ms(ref self) -> Option[U64] {
+    if self.timers.is_empty() { return Option.none }
+    var best = self.timers[0usize].fire_at_ms
+    var i = 1usize
+    while i < self.timers.len() {
+      if self.timers[i].fire_at_ms < best { best = self.timers[i].fire_at_ms }
+      i += 1usize
+    }
+    Option.some(best)
+  }
+
+  /// Advance to the nearest pending timer (if any) and return the new time.
+  pub fn jump_to_next_timer(inout self) -> Option[U64] {
+    match self.next_timer_ms() {
+      .some(t) {
+        let _ = (inout self).advance_to_ms(t)
+        Option.some(self.now)
+      }
+      .none { Option.none }
+    }
+  }
+
+  /// Pop all timers with `fire_at_ms <= now_ms()`, ordered deterministically by `(fire_at_ms, id)`.
+  pub fn pop_due_timers(inout self) -> List[TimerEntry] {
+    var due: List[TimerEntry] = List.empty()
+    var keep: List[TimerEntry] = List.empty()
+    for t in self.timers {
+      if t.fire_at_ms <= self.now {
+        (inout due).push(t)
+      } else {
+        (inout keep).push(t)
+      }
+    }
+    self.timers = keep
+    // Stable sort due timers by (fire_at_ms, id)
+    var i = 1usize
+    while i < due.len() {
+      let cur = due[i]
+      var j = i
+      while j > 0usize && (due[j - 1usize].fire_at_ms > cur.fire_at_ms ||
+          (due[j - 1usize].fire_at_ms == cur.fire_at_ms && due[j - 1usize].id > cur.id)) {
+        due[j] = due[j - 1usize]
+        j -= 1usize
+      }
+      due[j] = cur
+      i += 1usize
+    }
+    due
+  }
+}
+
+/// One in-flight message between deterministic virtual-time actors.
+pub struct SimMessage {
+  pub from: USize
+  pub to: USize
+  pub kind: String
+  pub payload: String
+  pub deliver_at_ms: U64
+}
+
+/// Deterministic actor driven by `ActorSystem` under `SimClock`.
+pub trait SimActor {
+  fn on_message(inout self, ref msg: SimMessage, now_ms: U64) -> List[SimMessage]
+  fn snapshot(ref self) -> String
+}
+
+/// Summary of one deterministic `ActorSystem` virtual-time run.
+pub struct ActorReport {
+  pub now_ms: U64
+  pub delivered: USize
+  pub dropped: USize
+  pub choices: List[Pick]
+  pub replay_token: String
+  pub trace: List[String]
+}
+
+/// Deterministic seeded virtual-time actor/fiber scheduler with message delay
+/// and reproducible `tpbt1_` scheduling tapes.
+pub struct ActorSystem[A: SimActor] {
+  actors: List[A]
+  names: List[String]
+  in_flight: List[SimMessage]
+  clock: SimClock
+  choices: List[Pick]
+  trace: List[String]
+  delivered: USize
+  dropped: USize
+}
+
+impl[A: SimActor] ActorSystem[A] {
+  pub fn new(start_ms: U64) -> ActorSystem[A] {
+    ActorSystem(
+      actors: List.empty(),
+      names: List.empty(),
+      in_flight: List.empty(),
+      clock: SimClock.new(start_ms),
+      choices: List.empty(),
+      trace: List.empty(),
+      delivered: 0usize,
+      dropped: 0usize
+    )
+  }
+
+  pub fn add_actor(inout self, name: String, actor: A) -> USize {
+    let id = self.actors.len()
+    (inout self.actors).push(actor)
+    (inout self.names).push(name)
+    id
+  }
+
+  pub fn now_ms(ref self) -> U64 { self.clock.now_ms() }
+
+  pub fn pending_messages(ref self) -> USize { self.in_flight.len() }
+
+  pub fn snapshot_of(ref self, id: USize) -> String {
+    if id >= self.actors.len() { return "" }
+    self.actors[id].snapshot()
+  }
+
+  /// Enqueue a message with virtual latency `delay_ms` from current `SimClock`.
+  pub fn send(inout self, from: USize, to: USize, kind: String, payload: String, delay_ms: U64) {
+    let deliver = sat_add(self.clock.now_ms(), delay_ms)
+    (inout self.in_flight).push(SimMessage(from: from, to: to, kind: kind, payload: payload, deliver_at_ms: deliver))
+  }
+
+  /// Run until all messages settle or `max_steps` deliveries occur.
+  /// When multiple messages are deliverable at the current virtual time, picks
+  /// deterministically via `seed` (or exact `replay_picks` when `use_replay`).
+  fn run_internal(inout self, seed: U64, ref replay_picks: List[Pick], use_replay: Bool, max_steps: USize) fails String -> ActorReport {
+    var rng = seed
+    var cursor = 0usize
+    while !self.in_flight.is_empty() && self.delivered < max_steps {
+      var ready: List[USize] = List.empty()
+      var i = 0usize
+      let now = self.clock.now_ms()
+      while i < self.in_flight.len() {
+        if self.in_flight[i].deliver_at_ms <= now { (inout ready).push(i) }
+        i += 1usize
+      }
+      if ready.is_empty() {
+        var next_t = self.in_flight[0usize].deliver_at_ms
+        var j = 1usize
+        while j < self.in_flight.len() {
+          if self.in_flight[j].deliver_at_ms < next_t { next_t = self.in_flight[j].deliver_at_ms }
+          j += 1usize
+        }
+        let _ = (inout self.clock).advance_to_ms(next_t)
+        (inout self.trace).push("t={self.clock.now_ms()} advance")
+        continue
+      }
+      let width = ready.len()
+      var pos = 0usize
+      if use_replay {
+        if cursor >= replay_picks.len() { fail "actor replay tape exhausted" }
+        let pk = replay_picks[cursor]
+        cursor += 1usize
+        if pk.width != width || pk.index >= width { fail "actor replay tape mismatch" }
+        pos = pk.index
+      } else {
+        pos = draw(inout rng, width)
+      }
+      (inout self.choices).push(Pick(index: pos, width: width))
+      let msg_idx = ready[pos]
+      let msg = self.in_flight[msg_idx]
+      var rest: List[SimMessage] = List.empty()
+      var k = 0usize
+      while k < self.in_flight.len() {
+        if k != msg_idx { (inout rest).push(self.in_flight[k]) }
+        k += 1usize
+      }
+      self.in_flight = rest
+      if msg.to >= self.actors.len() {
+        self.dropped += 1usize
+        continue
+      }
+      let t_now = self.clock.now_ms()
+      (inout self.trace).push("t={t_now} deliver {msg.kind}->{self.names[msg.to]}({msg.payload})")
+      let replies = (inout self.actors[msg.to]).on_message(msg, t_now)
+      self.delivered += 1usize
+      for rep in replies {
+        let deliver_at = if rep.deliver_at_ms < t_now { t_now } else { rep.deliver_at_ms }
+        (inout self.in_flight).push(SimMessage(
+          from: rep.from, to: rep.to, kind: rep.kind, payload: rep.payload, deliver_at_ms: deliver_at
+        ))
+      }
+    }
+    let token = encode(Tape(seed: seed, drain: false, picks: self.choices))
+    ActorReport(
+      now_ms: self.clock.now_ms(),
+      delivered: self.delivered,
+      dropped: self.dropped,
+      choices: self.choices,
+      replay_token: token,
+      trace: self.trace
+    )
+  }
+
+  pub fn run_seeded(inout self, seed: U64, max_steps: USize) fails String -> ActorReport {
+    let empty: List[Pick] = List.empty()
+    (inout self).run_internal(seed, empty, false, max_steps)?
+  }
+
+  pub fn run_token(inout self, token: String, max_steps: USize) fails String -> ActorReport {
+    let tape = decode(token)?
+    (inout self).run_internal(tape.seed, tape.picks, true, max_steps)?
+  }
+}
+
+struct PingPongActor {
+  id: USize
+  log: List[String]
+}
+
+impl SimActor for PingPongActor {
+  fn on_message(inout self, ref msg: SimMessage, now_ms: U64) -> List[SimMessage] {
+    (inout self.log).push("{msg.kind}:{msg.payload}@{now_ms}")
+    var out: List[SimMessage] = List.empty()
+    if msg.kind == "ping" {
+      (inout out).push(SimMessage(from: self.id, to: msg.from, kind: "pong", payload: msg.payload, deliver_at_ms: now_ms + 5u64))
+    }
+    out
+  }
+
+  fn snapshot(ref self) -> String {
+    self.log.join(",")
+  }
+}
+
+test "SimClock timers and deterministic ActorSystem replay identically across seeds" {
+  var clk = SimClock.new(100u64)
+  assert clk.now_ms() == 100u64 && clk.now_ns() == 100000000u64
+  let t1 = (inout clk).schedule_timer(25u64, "late")
+  let t2 = (inout clk).schedule_timer(10u64, "early")
+  let t3 = (inout clk).schedule_timer(10u64, "early2")
+  assert clk.pending_timers() == 3usize
+  assert (inout clk).cancel_timer(t3) && clk.pending_timers() == 2usize
+  match (inout clk).jump_to_next_timer() {
+    .some(t) { assert t == 110u64 }
+    .none { panic("expected next timer") }
+  }
+  let due1 = (inout clk).pop_due_timers()
+  assert due1.len() == 1usize && due1[0usize].id == t2 && due1[0usize].tag == "early"
+  let _ = (inout clk).advance_ms(20u64)
+  let due2 = (inout clk).pop_due_timers()
+  assert due2.len() == 1usize && due2[0usize].id == t1 && clk.pending_timers() == 0usize
+
+  // Deterministic ActorSystem with concurrent messages at t=10ms -> replay matches bit-for-bit.
+  var sys1: ActorSystem[PingPongActor] = ActorSystem.new(0u64)
+  let a = (inout sys1).add_actor("alpha", PingPongActor(id: 0usize, log: List.empty()))
+  let b = (inout sys1).add_actor("beta", PingPongActor(id: 1usize, log: List.empty()))
+  (inout sys1).send(a, b, "ping", "m1", 10u64)
+  (inout sys1).send(a, b, "ping", "m2", 10u64)
+  let rep1 = (inout sys1).run_seeded(77u64, 100usize) else panic("actor run failed")
+  assert rep1.delivered == 4usize && rep1.now_ms == 15u64
+
+  var sys2: ActorSystem[PingPongActor] = ActorSystem.new(0u64)
+  let a2 = (inout sys2).add_actor("alpha", PingPongActor(id: 0usize, log: List.empty()))
+  let b2 = (inout sys2).add_actor("beta", PingPongActor(id: 1usize, log: List.empty()))
+  (inout sys2).send(a2, b2, "ping", "m1", 10u64)
+  (inout sys2).send(a2, b2, "ping", "m2", 10u64)
+  let rep2 = (inout sys2).run_token(rep1.replay_token, 100usize) else panic("actor replay failed")
+  assert rep2.delivered == rep1.delivered && rep2.now_ms == rep1.now_ms
+  assert sys1.snapshot_of(a) == sys2.snapshot_of(a2)
+  assert sys1.snapshot_of(b) == sys2.snapshot_of(b2)
+  assert same_trace(rep1.trace, rep2.trace)
 }

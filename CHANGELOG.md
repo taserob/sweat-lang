@@ -1,5 +1,39 @@
 # Changelog
 
+## Alpha 1.3 · 1.3.0
+
+### Highlights & Benchmarks
+
+- **2.07× `hbench` speedup (`3.099×` → `1.494×` vs `gcc -O3`, 20/20 exact parity)** with zero LLVM and zero libc: ST `1.506×`, MT `1.458×` (`3.32×` faster MT), outright wins over `gcc -O3` on `08_binary_trees` (`0.94×`), `03_matmul` (`0.96×`), and `17_mt_matmul` (`0.97×`), all-20 RSS geomean **`0.763×` C**, and `20_mt_binary_trees` peak RSS cut `3.0×` (`164.0 MiB` → **`55.2 MiB`**, beating C).
+- **Language Index Edition 17**: beats Metal across all 4 groups, CLI/Matched v1 (`Time`, `Memory`, `Kernels`), and Startup, with `6/6` Checks at `100` (`--human` and `--json`), `clean` RSS cut to `~1.1 MiB` (`4.3 MiB` full project check), and `suite96_repo` compact 3-LOAD PIE (`0x1000 | 0x1000 | 0x1ef9`).
+- **Expanded ecosystem**: **78** stdlib modules (`8,087` symbols), **42** offline packages, **71** cross-platform SDK commands (`+sreq`), **69** standalone `sweat-mcp` tools + 5 resources, and **115** diagnostics — while keeping `examples/hello --release --strip` at exact **840 B (x86-64)** / **792 B (AArch64)** (`0 PT_INTERP`, `0 RWX`, NX `PT_GNU_STACK`, `0 .note.stapsdt`).
+
+### Language, Type System & Metaprogramming
+
+- **Linear & affine types (`linear struct` / `linear enum`)**: compile-time single-consumption enforcement (`E1051`/`E1052`), including `while`/`loop` `break`/`continue` escape checks and non-consuming borrow formatting for `Drop`/`linear` resources; `SecretBytes` & `Secret[T]` in `std.pqc`/`std.crypto` require explicit `.wipe()` / `.expose_and_wipe(...)` and forbid `Debug`/`Json`/`Eq`/raw formatting.
+- **Ergonomic error handling & refinements**: `errdefer` (LIFO cleanup strictly on `fail`/`?`/nested `try-catch`, `E0652` forbids `fail` inside `errdefer`), target-typed `.Variant` / `.Variant(args...)` shorthand inference (including unique match across `fails { E1, E2 }` error sets), and nominal refinement types (`type Name = Base where pred` with `.check()`, `.new()`, `.value()`, contract verification, and `@derive`/`@deriver` forwarding).
+- **Declarative DI & effect safety**: `provide { L1, L2, ... } { body }` multi-layer scoped dependency injection (LIFO teardown, composing `std.caps`, `std.alloc`, and inline `with Effect { ... }`) and `shareable effect E` enforcement across `spawn` (`E1203`), `all(pool)` (`E0661`), and `par for` (`E0661`).
+- **Tagged template literals, wrapping arithmetic & pure-Sweat derivers**: contextual `sql"..."` (`packages/sql` `SqlQuery.from_template`), `html"..."` (`std.safe.SafeHtml` XSS-safe escaping), and `<tag>"..."` (`<tag>_template(parts, args)`) with full effect/access/`@forbid(unsafe)`/`@realtime` checking; per-function `@overflow(wrap)` / `@overflow(trap)`; built-in `@derive(SoA, Cli, SqlRow, Abi)` (`c_header()` + `wgsl_struct()`) and user-defined pure-Sweat `@deriver(comptime_fn)` (`E1302`-bounded, visible in `sweat expand`); list/map comprehensions and `is` pattern predicates.
+
+### Security, Sandboxing, C-ABI & Runtime Diagnostics
+
+- **Static manifest-enforced dependency capabilities (`E2350`–`E2354`)**: `caps`, `test_caps`, `allow_unsafe`, `allow_ffi`, exact `ffi_symbols` allowlists, transitive `via` `grants`, and SHA-256-verified `native_archives` (symlink/FIFO/TOCTOU-safe `O_NOFOLLOW | O_NONBLOCK`, duplicate-JSON-key rejection) across `sweat.json` & `sweat.scfg` in `check`/`build`/`test`/`run`/`lint`/`--workspace`.
+- **C11 ABI header & pure-Sweat static libraries**: `--emit-header <out.h>` (C11/C++17 keyword sanitization, topological `@repr(C)`/`@align(N)`/`_Static_assert` checks, symlink/FIFO/clobber protection), pure-Sweat zero-external-`ar` `--staticlib` deterministic Unix archives, and `--rt-prefix <pfx>` ELF64 `ET_REL` runtime symbol prefixing for multi-library linking.
+- **Zero-dependency `GuardAllocator` & opt-in runtime Lockdep**: `std.alloc.GuardAllocator` (`GuardMode.overflow`/`underflow`, `PROT_NONE` guard pages + 64-slot UAF quarantine ring, `with_guard_alloc` DI handler) and `SWEAT_RT_LOCKDEP=1|strict` cycle detector (`RtMutex`, `RwLock`, per-fiber `AsyncRwLock`, zero-syscall fast path when unset).
+- **Zero-overhead ELF USDT probes, tracing & telemetry**: `std.trace` (W3C `traceparent`, spans, Perfetto/JSONL, `.note.stapsdt` USDT probes when enabled, zero bytes when unused) and `std.telemetry` (counters/histograms, Prometheus, cardinality caps, OTLP/JSON).
+
+### Compiler, Optimizer, Prover & Tooling
+
+- **General x86-64 codegen & allocator optimizations**: non-async closure `XMM8..15`/`R8`/`R9` unlock, borrow-in-place `match` on `ref`/`Box.get()`, lean `Box` (`_SW_alloc_raw`, unused `Weak` RC elision, 24 B slab, niche-packed enum `Box`), MT TLS slab cache (`TLS_CACHE_CAP` 2048, `rt.need_thread`-gated), offset-indexed BCE, inline CoW fast-path & loop CoW hoisting, AVX2/SSE2 AXPY, 4-byte LE/BE load fusion, cross-inline SROA & `alias_ref` GPR promotion, `while p.pos < n` field register promotion, ARX `rotr(v^x,K)`/`xorshift`, dead stack-array zero-init elision, 8B-XOR `bsf64` byte match, fast `_SW_list_extend`, and multi-arm dispatch inline guard preserving frameless call-table dispatch.
+- **Relational DBM prover & proof scorecard**: difference-bound graph (DBM) relational verification (`--verify-traps`, `--verify-contracts`, `api-check --contracts`), loop-header induction refinement, explicit `skipped_fns` bounds, and PGO-weighted `hot_open_traps` ranking; fixed `int_magnitude` `SIGN_ONLY` upper-bound leak on signed ranges near `Int.max`.
+- **Compiler speed/RSS diet**: 4-LOAD `.text` / `.rodata` / `.text.cold` / `.bss` split with `0` `.data` bytes, hot `.text <= 0x212000`, and `cold_tail == 0` across all Wave 4–8B `@cold` helpers.
+- **Developer & profiling tools**: `sweat profile --against` (paired rival benchmarking), `--folded` flamegraphs, `--heap-live`, `--hw` PMU counters, `sweat fuzz`, performance/dead-code lints (`L2401`–`L2403`, `--dead`), and new `sreq` HTTP/API client SDK binary.
+
+### Standard Library & Offline Packages (`65 → 78` Modules, `33 → 42` Packages)
+
+- **New stdlib modules**: `std.runtime` (M:N multi-core work-stealing async fibers + deterministic scheduler), `std.par` (`par_map`/`par_sort`/parallel reductions with compile-time `E1205` `Send` safety), `std.crypto` (composable Crypto DI with opt-in AWS-LC / OpenSSL providers, fail-closed defaults, Wycheproof/x509-limbo/BoGo/Welch-t conformance), `std.scfg`, `std.web` (with auto-instrumentation), `std.video`, `std.safe` (`SafeHtml`/`SafePath`), `std.resilience`, `std.gen`, `std.trace`, `std.telemetry`, and `std.migrate`.
+- **New & upgraded offline packages (42 total)**: added `audio-dsp`, `kv` (BLAKE3 WAL + LSM-tree), `mcp` (JSON-RPC 2.0 stdio/HTTP/SSE + OAuth 2.1 PKCE), `net-async` (async TLS 1.3/HTTP2/DNS/RPC), `physics` (2D/3D SIMD rigid-body + ECS), `sql` (typed `Db` effect + SQLite/Postgres/`MockDb`), `sweat-web` (v2 SSR, VDOM-free `slots` WASM islands, HMR, SSG, WinterCG Edge), `tensor` (quantized Q8_0/Q4_0, Safetensors/GGUF, Transformer inference), and `window`; upgraded `simulation` v2 (Tarjan SCC liveness lassos, symmetry reduction, WGL linearizability shrinking, interactive zero-CDN HTML explorers) and `sweat-gpu` (pure-Sweat SPIR-V 1.3 compute compiler & `ComputeGraph`).
+
 ## Alpha 1.2 · 1.2.9
 
 ### Language & Standard Library

@@ -273,3 +273,12 @@ In a source checkout, `make check-simulation` runs the offline checks.
 With a local copy of the upstream CLI, run
 `make check-simulation-tear TEAR=/absolute/path/to/tear` for differential
 tests. These targets do not install dependencies.
+
+## Verification v2 Modules (`@forbid(unsafe)`)
+
+- **`simulation.liveness`** — Iterative Tarjan SCC liveness & fairness model checking (`eventually` / `infinitely_often`) with Weak Fairness (`WF`) and Strong Fairness (`SF`) acceptance pruning and executable `[prefix -> cycle]` lasso witnesses.
+- **`simulation.symmetry`** — `SymmetricModel[S]` quotient-graph BFS exploration, `SymmetryTable`, `canonical_multiset_key`, `canonical_indexed_key`, `canonical_matrix_key`, and `compare_symmetry` reduction measurement.
+- **`simulation.linearizable`** — Generic Wing & Gong / Lowe (WGL) concurrent history linearizability checker over any `SeqSpec[S, Op, Res]`, with O(1) minimal-operation pruning, state memoization, pending-op handling, and 1-minimal non-linearizable witness shrinking.
+- **`simulation.reach`** — Anti-vacuity `ReachTracker` (`sometimes`, `always`, `unreachable`, `register_*`, `merge`, `explore_with_reach`) failing loudly when expected paths are never exercised.
+- **`simulation.conform` & `simulation.virtual_time`** — Lockstep SUT conformance driver (`ConformanceSut` vs `StateModel[S]`) with `SimClock` virtual-time timers, seeded `ActorSystem` scheduling, JSON field-level divergence detection, shrinking, and `tpbt1_` replay.
+- **`simulation.explorer`** — Self-contained, zero-CDN interactive HTML5 branch explorer (`render_explorer_html` / `write_explorer_html`) featuring an interactive SVG state graph, lasso cycle viewer, step-by-step trace scrubber with field diffs, and side-by-side branch diffing.

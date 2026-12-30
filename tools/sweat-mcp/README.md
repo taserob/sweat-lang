@@ -6,7 +6,7 @@ The [signed SDK](https://sweat.sh/downloads/) includes its own reference.
 
 | Server | Host | Tools | Purpose |
 |---|---|---:|---|
-| `sweat-mcp` | All SDK hosts | 66 | Onboarding, dictionary, source edits, compiler workflows, model checking, lightweight `sgit` worktrees, `sgpu` shaders/renders, `seval` suites, OCI images and motion |
+| `sweat-mcp` | All SDK hosts | 69 | Onboarding, dictionary, source edits, compiler workflows, model checking, lightweight `sgit` worktrees, `sgpu` shaders/renders, `seval` suites, OCI images and motion |
 | [`sweat mcp`](#built-in-compiler-server-deprecated) *(deprecated)* | All SDK hosts | 10 | Legacy compiler-only subset; use `sweat-mcp` or `sweat query` |
 
 The standalone server also provides five reference resources on every host.
@@ -98,7 +98,7 @@ x86-64 Linux.
 
 - **Discover installed commands.** Call `sweat_tools` with
   `{"available_only":true}`, then `sweat_tool_help` with
-  `{"name":"spack"}` for a command's usage. The [70 SDK commands](../README.md#sdk-command-index)
+  `{"name":"spack"}` for a command's usage. The [71 SDK commands](../README.md#sdk-command-index)
   include utilities without dedicated MCP operations. The server exposes
   specific operations and help, with no general shell interface.
 - **Isolate parallel edits with `sgit` worktrees.** When `sgit` is
@@ -586,7 +586,7 @@ links to the same reference files over HTTPS.
 ## Built-in compiler server *(deprecated)*
 
 `sweat mcp` is deprecated and prints a warning to stderr on startup. Use
-`sweat-mcp` for MCP integrations (66 tools and five reference resources)
+`sweat-mcp` for MCP integrations (69 tools and five reference resources)
 or `sweat query` for direct CLI queries.
 
 For backwards compatibility, set the client command to `sweat` (or

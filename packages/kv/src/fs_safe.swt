@@ -1,0 +1,239 @@
+@forbid(unsafe)
+module kv.fs_safe
+
+use std.fs (Directory, File, OpenFlags, exists, is_dir, is_symlink)
+use std.io (BufReader)
+use kv.codec (KvError)
+
+/// Convert an `IoError` into a `KvError`.
+pub(pkg) fn map_io_err(ref e: IoError, context: String) -> KvError {
+  if e.code == 40 || e.code == 18 {
+    return KvError.invalid_path(message: context + ": " + e.message)
+  }
+  KvError.io_err(code: e.code, message: context + ": " + e.message)
+}
+
+/// Validate a single child filename inside the pinned database directory.
+pub(pkg) fn validate_child_name(ref name: String) fails KvError -> Unit {
+  if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+    fail KvError.invalid_path(message: "invalid database child name: " + name)
+  }
+}
+
+/// Lexically validate a database directory path and reject any symlink component
+/// or `..` traversal before creating or opening the directory.
+pub(pkg) fn validate_and_open_db_dir(ref raw_path: String) io fails KvError -> (Directory, String) {
+  if raw_path.is_empty() || raw_path.contains("\0") {
+    fail KvError.invalid_path(message: "database path must be non-empty without NUL bytes")
+  }
+  var clean = raw_path
+  while clean.len() > 1usize && clean.ends_with("/") {
+    clean = clean.slice(0usize, clean.len() - 1usize)
+  }
+  if clean == "/" {
+    fail KvError.invalid_path(message: "refusing filesystem root as database directory")
+  }
+  let is_abs = clean.starts_with("/")
+  var segs: List[String] = List.empty()
+  for seg in clean.split("/") {
+    if seg.is_empty() || seg == "." { continue }
+    if seg == ".." {
+      fail KvError.invalid_path(message: "refusing '..' traversal in database path: " + raw_path)
+    }
+    (inout segs).push(seg)
+  }
+  if segs.is_empty() {
+    fail KvError.invalid_path(message: "database path has no components: " + raw_path)
+  }
+
+  // Check every existing ancestor component for symlinks before touching the filesystem.
+  var prefix = if is_abs { "/" } else { "" }
+  var first_missing: USize = segs.len()
+  for i in 0usize..segs.len() {
+    let seg = segs[i]
+    let next_p = if prefix.is_empty() { seg } else if prefix == "/" { "/" + seg } else { prefix + "/" + seg }
+    if is_symlink(next_p) {
+      fail KvError.invalid_path(message: "refusing symlink component in database path: " + next_p)
+    }
+    if exists(next_p) {
+      if !is_dir(next_p) {
+        fail KvError.invalid_path(message: "database path component is not a directory: " + next_p)
+      }
+      prefix = next_p
+    } else {
+      first_missing = i
+      break
+    }
+  }
+
+  // Open the deepest existing ancestor strictly without following symlinks (openat2 RESOLVE_NO_SYMLINKS).
+  let anchor = if first_missing == 0usize {
+    if is_abs { "/" } else { "." }
+  } else {
+    prefix
+  }
+  var cur = match Directory.open(anchor) {
+    .ok(d) { d }
+    .err(e) { fail map_io_err(e, "cannot open database directory anchor " + anchor) }
+  }
+
+  // Create any missing leaf subdirectories safely under the pinned descriptor without symlink/xdev traversal.
+  var idx = first_missing
+  while idx < segs.len() {
+    let seg = segs[idx]
+    let next_dir = match cur.ensure_child(seg, 448u32) {
+      .ok(d) { d }
+      .err(e) { fail map_io_err(e, "cannot create database directory component " + seg) }
+    }
+    let _ = cur.sync_all()
+    cur = next_dir
+    idx += 1usize
+  }
+
+  // Reconstruct normalized path string for optional Linux mapped-file verification.
+  var norm = if is_abs { "/" } else { "" }
+  for seg in segs {
+    norm = if norm.is_empty() { seg } else if norm == "/" { "/" + seg } else { norm + "/" + seg }
+  }
+  (cur, norm)
+}
+
+/// Atomically publish `data` as `name` inside the pinned `dir` (temp file + fsync + rename + dir sync).
+/// Never follows symlinks or crosses mount points.
+pub(pkg) fn atomic_write_in_dir(ref dir: Directory, name: String, ref data: Bytes) io fails KvError -> Unit {
+  validate_child_name(name)?
+  // First attempt Linux O_TMPFILE unnamed file + fsync + atomic replace.
+  match dir.create_file(name, 384u32) {
+    .ok(nf_val) {
+      var nf = nf_val
+      match (inout nf).write_all(data) {
+        .ok(_) {}
+        .err(e) { fail map_io_err(e, "atomic write data failed for " + name) }
+      }
+      match (inout nf).commit_replace(384u32) {
+        .ok(_) {}
+        .err(e) { fail map_io_err(e, "atomic commit failed for " + name) }
+      }
+      match dir.sync_all() {
+        .ok(_) {}
+        .err(e) { fail map_io_err(e, "directory sync failed after publishing " + name) }
+      }
+      return
+    }
+    .err(e) {
+      // Only fall back to exclusive temp-file rename when O_TMPFILE is unsupported (EOPNOTSUPP=95, EINVAL=22, ENOENT=2).
+      if e.code != 95 && e.code != 22 && e.code != 2 {
+        fail map_io_err(e, "cannot stage temp file for " + name)
+      }
+    }
+  }
+
+  // Safe openat2 O_CREAT | O_EXCL | O_NOFOLLOW fallback for filesystems without O_TMPFILE.
+  var attempt: Int = 0
+  while attempt < 32 {
+    let tmp_name = ".swkv_tmp_" + name + "_" + String.from_int(attempt)
+    let flags = OpenFlags.create_new(384u32)
+    match dir.open_at(tmp_name, flags) {
+      .ok(f_val) {
+        var f = f_val
+        match (inout f).write_all(data) {
+          .ok(_) {}
+          .err(we) {
+            (inout f).close()
+            let _ = dir.unlink(tmp_name)
+            fail map_io_err(we, "temp file write failed for " + name)
+          }
+        }
+        match f.sync_all() {
+          .ok(_) {}
+          .err(se) {
+            (inout f).close()
+            let _ = dir.unlink(tmp_name)
+            fail map_io_err(se, "temp file fsync failed for " + name)
+          }
+        }
+        (inout f).close()
+        match dir.replace_child(tmp_name, name) {
+          .ok(_) {}
+          .err(re) {
+            let _ = dir.unlink(tmp_name)
+            fail map_io_err(re, "atomic rename failed for " + name)
+          }
+        }
+        match dir.sync_all() {
+          .ok(_) {}
+          .err(e) { fail map_io_err(e, "directory sync failed after renaming " + name) }
+        }
+        return
+      }
+      .err(oe) {
+        if oe.code != 17 {
+          fail map_io_err(oe, "cannot create temp file for " + name)
+        }
+      }
+    }
+    attempt += 1
+  }
+  fail KvError.io_err(code: 17, message: "exhausted temp file attempts for " + name)
+}
+
+/// Open a regular file strictly beneath `dir` with openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV).
+pub(pkg) fn open_regular_reader_in_dir(ref dir: Directory, name: String) io fails KvError -> BufReader {
+  validate_child_name(name)?
+  match BufReader.open_regular_at(dir.as_raw_fd(), name) {
+    .ok(r) { r }
+    .err(e) { fail map_io_err(e, "cannot open regular file " + name) }
+  }
+}
+
+/// Read an entire bounded regular file beneath `dir`, returning Option.none if ENOENT.
+pub(pkg) fn read_optional_regular_in_dir(ref dir: Directory, name: String, max_bytes: USize) io fails KvError -> Option[Bytes] {
+  validate_child_name(name)?
+  match BufReader.open_regular_at(dir.as_raw_fd(), name) {
+    .ok(r_val) {
+      var r = r_val
+      let res = (inout r).read_all_bytes_bounded(max_bytes)
+      (inout r).close()
+      match res {
+        .ok(bs) { Option.some(bs) }
+        .err(e) { fail map_io_err(e, "cannot read " + name) }
+      }
+    }
+    .err(e) {
+      if e.code == 2 { return Option.none }
+      fail map_io_err(e, "cannot open " + name)
+    }
+  }
+}
+
+/// Open or create a regular append-only file strictly beneath `dir` with O_NOFOLLOW + openat2 confinement.
+pub(pkg) fn open_append_in_dir(ref dir: Directory, name: String) io fails KvError -> File {
+  validate_child_name(name)?
+  // Verify existing entry (if any) is a regular file and NOT a symlink/FIFO/directory.
+  match dir.stat_at_nofollow(name) {
+    .ok(st) {
+      let ftype = st.mode & 61440u32
+      if ftype == 40960u32 {
+        fail KvError.invalid_path(message: "refusing symlink file: " + name)
+      }
+      if ftype != 32768u32 {
+        fail KvError.invalid_path(message: "expected regular file: " + name)
+      }
+    }
+    .err(e) {
+      if e.code != 2 {
+        fail map_io_err(e, "cannot stat " + name)
+      }
+    }
+  }
+  var flags = OpenFlags.write_only()
+  flags.create = true
+  flags.append = true
+  flags.no_follow = true
+  flags.resolve_beneath = true
+  flags.mode = 384u32
+  match dir.open_at(name, flags) {
+    .ok(f) { f }
+    .err(e) { fail map_io_err(e, "cannot open append file " + name) }
+  }
+}

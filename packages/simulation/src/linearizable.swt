@@ -1,0 +1,768 @@
+@forbid(unsafe)
+module simulation.linearizable
+
+use std.strings (Builder)
+
+// Generic Concurrent History Linearizability Checker (Wing & Gong / Lowe WGL).
+//
+// Verifies whether a concurrent history of `(invoke, response)` events is
+// linearizable with respect to ANY sequential specification `SeqSpec[S, Op, Res]`:
+// - Real-time order: completed op `a` precedes `b` iff `a.return_time < b.invoke_time`
+//   (equal timestamps are concurrent).
+// - O(1) WGL minimal-operation pruning: an unlinearized operation `e` has no
+//   unlinearized real-time predecessor iff `e.invoke_time <= M`, where `M` is
+//   the minimum `return_time` among all remaining unlinearized completed ops.
+// - Memoized search cache keyed by `(used_mask, excluded_mask, spec.encode_state)`.
+// - Pending (incomplete) operations (`return_time == -1`): if a candidate
+//   response is attached (`Option.some(r)`), the solver tries both linearizing
+//   it and excluding it; if `Option.none`, it is cleanly excluded.
+// - Minimal Witness Extraction: when a history is NOT linearizable, 1-minimal
+//   delta-debugging shrinks the failing history down to the smallest subset of
+//   operations that STILL has no valid linearization!
+
+/// Sequential specification for a data structure or service under test.
+/// `step` returns `Option.some(next_state)` iff applying `op` to `state` may
+/// legally produce `observed`, or `Option.none` if `observed` contradicts the spec.
+pub trait SeqSpec[S, Op, Res] {
+  fn init(ref self) -> S
+  fn step(ref self, ref state: S, ref op: Op, ref observed: Res) -> Option[S]
+  fn encode_state(ref self, ref state: S) -> String
+}
+
+/// One concurrent invocation/response interval in a recorded history.
+/// Set `return_time = -1` for an incomplete/pending invocation.
+pub struct LinEvent[Op, Res] {
+  pub id: Int
+  pub client: Int
+  pub label: String
+  pub op: Op
+  pub response: Option[Res]
+  pub invoke_time: Int
+  pub return_time: Int
+}
+
+impl[Op, Res] LinEvent[Op, Res] {
+  pub fn completed(id: Int, client: Int, label: String, op: Op, response: Res, invoke_time: Int, return_time: Int) -> LinEvent[Op, Res] {
+    LinEvent(id: id, client: client, label: label, op: op, response: Option.some(response),
+      invoke_time: invoke_time, return_time: return_time)
+  }
+
+  pub fn pending(id: Int, client: Int, label: String, op: Op, invoke_time: Int) -> LinEvent[Op, Res] {
+    LinEvent(id: id, client: client, label: label, op: op, response: Option.none,
+      invoke_time: invoke_time, return_time: -1)
+  }
+
+  pub fn pending_with_result(id: Int, client: Int, label: String, op: Op, candidate: Res, invoke_time: Int) -> LinEvent[Op, Res] {
+    LinEvent(id: id, client: client, label: label, op: op, response: Option.some(candidate),
+      invoke_time: invoke_time, return_time: -1)
+  }
+}
+
+/// Configuration for the generic WGL linearizability checker.
+pub struct LinConfig {
+  pub max_ops: USize
+  pub max_search_nodes: USize
+  pub minimize_witness: Bool
+}
+
+impl LinConfig {
+  pub fn defaults() -> LinConfig {
+    LinConfig(max_ops: 32usize, max_search_nodes: 250000usize, minimize_witness: true)
+  }
+}
+
+/// Outcome of generic WGL linearizability verification.
+pub struct LinResult {
+  pub status: String
+  pub coverage: String
+  pub linearizable: Bool
+  pub linearization: List[Int]
+  pub best_prefix: List[Int]
+  pub minimal_witness: List[Int]
+  pub witness_labels: List[String]
+  pub search_nodes: USize
+  pub ops_considered: USize
+  pub completed_ops: USize
+  pub pending_ops: USize
+  pub message: String
+}
+
+struct WglState[S, Op, Res] {
+  events: List[LinEvent[Op, Res]]
+  used: List[Bool]
+  order: List[Int]
+  best_prefix: List[Int]
+  nodes: USize
+  budget: USize
+  visited: Map[String, U8]
+  aborted: Bool
+}
+
+fn ev_completed[Op, Res](ref e: LinEvent[Op, Res]) -> Bool {
+  e.return_time >= 0
+}
+
+fn validate_events[Op, Res](ref events: List[LinEvent[Op, Res]], ref cfg: LinConfig) fails String -> Unit {
+  if cfg.max_ops == 0usize { fail "max_ops must be at least 1" }
+  if cfg.max_search_nodes == 0usize { fail "max_search_nodes must be at least 1" }
+  var i = 0usize
+  while i < events.len() {
+    let e = events[i]
+    if e.return_time < -1 { fail "invalid return_time for event {e.id}" }
+    if e.return_time >= 0 {
+      if e.return_time < e.invoke_time {
+        fail "return_time before invoke_time for event {e.id}"
+      }
+      if e.response.is_none() {
+        fail "completed event {e.id} must carry a response value"
+      }
+    }
+    var j = i + 1usize
+    while j < events.len() {
+      if events[j].id == e.id { fail "duplicate event id {e.id}" }
+      j += 1usize
+    }
+    i += 1usize
+  }
+  ()
+}
+
+fn count_completed_events[Op, Res](ref events: List[LinEvent[Op, Res]]) -> USize {
+  var c = 0usize
+  var i = 0usize
+  while i < events.len() {
+    if ev_completed(events[i]) { c += 1usize }
+    i += 1usize
+  }
+  c
+}
+
+fn all_completed_linearized[S, Op, Res](ref st: WglState[S, Op, Res]) -> Bool {
+  var i = 0usize
+  while i < st.events.len() {
+    if ev_completed(st.events[i]) && !st.used[i] { return false }
+    i += 1usize
+  }
+  true
+}
+
+// Compute the WGL minimum return_time across all remaining unlinearized completed ops.
+// An op `e` is minimal (no unlinearized real-time predecessor) iff `e.invoke_time <= M`.
+fn min_remaining_return[S, Op, Res](ref st: WglState[S, Op, Res]) -> (Bool, Int) {
+  var found = false
+  var min_ret = 0
+  var i = 0usize
+  while i < st.events.len() {
+    if !st.used[i] && ev_completed(st.events[i]) {
+      let rt = st.events[i].return_time
+      if !found || rt < min_ret {
+        min_ret = rt
+        found = true
+      }
+    }
+    i += 1usize
+  }
+  (found, min_ret)
+}
+
+fn wgl_memo_key[S, Op, Res](ref st: WglState[S, Op, Res], ref state_key: String) -> String {
+  var b = Builder.new()
+  var i = 0usize
+  while i < st.events.len() {
+    (inout b).push_str(st.used[i] ? "1" : "0")
+    i += 1usize
+  }
+  (inout b).push_str("|")
+  (inout b).push_str(state_key)
+  b.as_string()
+}
+
+fn wgl_search[S, Op, Res, Spec: SeqSpec[S, Op, Res]](ref spec: Spec, inout st: WglState[S, Op, Res], state: S) -> Bool {
+  if st.aborted { return false }
+  st.nodes += 1usize
+  if st.nodes > st.budget {
+    st.aborted = true
+    return false
+  }
+  if st.order.len() > st.best_prefix.len() {
+    st.best_prefix = st.order
+  }
+  if all_completed_linearized(st) { return true }
+
+  let sk = spec.encode_state(state)
+  let mk = wgl_memo_key(st, sk)
+  if st.visited.contains(mk) { return false }
+
+  let (has_min, min_ret) = min_remaining_return(st)
+
+  var idx = 0usize
+  while idx < st.events.len() {
+    if !st.used[idx] {
+      let ev = st.events[idx]
+      // WGL O(1) minimality condition: no unlinearized completed op returned before ev.invoke_time.
+      // Pending operations left unchosen naturally model "did not take effect" without 2^p branching!
+      if !has_min || ev.invoke_time <= min_ret {
+        match ev.response {
+          .some(res) {
+            match spec.step(state, ev.op, res) {
+              .some(next_state) {
+                let saved_order = st.order
+                st.used[idx] = true
+                (inout st.order).push(ev.id)
+                if wgl_search.[S, Op, Res, Spec](spec, inout st, next_state) { return true }
+                st.used[idx] = false
+                st.order = saved_order
+                if st.aborted { return false }
+              }
+              .none {}
+            }
+          }
+          .none {}
+        }
+      }
+    }
+    idx += 1usize
+  }
+
+  (inout st.visited).set(mk, 1u8)
+  false
+}
+
+struct SolveOutcome {
+  passed: Bool
+  aborted: Bool
+  nodes: USize
+  order: List[Int]
+  best_prefix: List[Int]
+}
+
+fn run_wgl_once[S, Op, Res, Spec: SeqSpec[S, Op, Res]](ref spec: Spec, ref events: List[LinEvent[Op, Res]], budget: USize) -> SolveOutcome {
+  var st: WglState[S, Op, Res] = WglState(
+    events: events,
+    used: List.filled(events.len(), false),
+    order: List.empty(),
+    best_prefix: List.empty(),
+    nodes: 0usize,
+    budget: budget,
+    visited: Map.empty(),
+    aborted: false
+  )
+  let init_s = spec.init()
+  let ok = wgl_search.[S, Op, Res, Spec](spec, inout st, init_s)
+  SolveOutcome(passed: ok, aborted: st.aborted, nodes: st.nodes, order: st.order, best_prefix: st.best_prefix)
+}
+
+// 1-minimal delta-debugging shrinker: remove individual events while the remaining
+// sub-history still has at least one completed event and still fails exhaustively.
+fn shrink_witness[S, Op, Res, Spec: SeqSpec[S, Op, Res]](ref spec: Spec, ref events: List[LinEvent[Op, Res]], budget: USize) -> (List[Int], List[String]) {
+  var cur = events
+  var changed = true
+  while changed && cur.len() > 1usize {
+    changed = false
+    var drop_i = 0usize
+    while drop_i < cur.len() {
+      var cand: List[LinEvent[Op, Res]] = List.empty()
+      var j = 0usize
+      while j < cur.len() {
+        if j != drop_i { (inout cand).push(cur[j]) }
+        j += 1usize
+      }
+      if count_completed_events(cand) > 0usize {
+        let out = run_wgl_once.[S, Op, Res, Spec](spec, cand, budget)
+        if !out.passed && !out.aborted {
+          cur = cand
+          changed = true
+          break
+        }
+      }
+      drop_i += 1usize
+    }
+  }
+  var ids: List[Int] = List.empty()
+  var labels: List[String] = List.empty()
+  var k = 0usize
+  while k < cur.len() {
+    (inout ids).push(cur[k].id)
+    (inout labels).push(cur[k].label)
+    k += 1usize
+  }
+  (ids, labels)
+}
+
+/// Check whether `events` is linearizable against `spec` using the WGL algorithm.
+/// On non-linearizable histories, automatically extracts a 1-minimal conflicting
+/// witness sub-history when `cfg.minimize_witness` is enabled.
+pub fn check_linearizable[S, Op, Res, Spec: SeqSpec[S, Op, Res]](ref spec: Spec, ref events: List[LinEvent[Op, Res]], ref cfg: LinConfig) fails String -> LinResult {
+  validate_events(events, cfg)?
+  let completed = count_completed_events(events)
+  let pending = events.len() - completed
+
+  if events.len() > cfg.max_ops {
+    return LinResult(
+      status: "incomplete",
+      coverage: "bound_reached",
+      linearizable: false,
+      linearization: List.empty(),
+      best_prefix: List.empty(),
+      minimal_witness: List.empty(),
+      witness_labels: List.empty(),
+      search_nodes: 0usize,
+      ops_considered: events.len(),
+      completed_ops: completed,
+      pending_ops: pending,
+      message: "{events.len()} operations exceed max_ops {cfg.max_ops}"
+    )
+  }
+
+  if completed == 0usize {
+    return LinResult(
+      status: "unreachable",
+      coverage: "unreachable",
+      linearizable: false,
+      linearization: List.empty(),
+      best_prefix: List.empty(),
+      minimal_witness: List.empty(),
+      witness_labels: List.empty(),
+      search_nodes: 0usize,
+      ops_considered: events.len(),
+      completed_ops: 0usize,
+      pending_ops: pending,
+      message: "no completed operations; history cannot witness linearizability"
+    )
+  }
+
+  let out = run_wgl_once.[S, Op, Res, Spec](spec, events, cfg.max_search_nodes)
+  if out.passed {
+    return LinResult(
+      status: "pass",
+      coverage: "exhaustive",
+      linearizable: true,
+      linearization: out.order,
+      best_prefix: out.order,
+      minimal_witness: List.empty(),
+      witness_labels: List.empty(),
+      search_nodes: out.nodes,
+      ops_considered: events.len(),
+      completed_ops: completed,
+      pending_ops: pending,
+      message: "history is linearizable ({out.order.len()} operations linearized in {out.nodes} search nodes)"
+    )
+  }
+
+  if out.aborted {
+    return LinResult(
+      status: "incomplete",
+      coverage: "bound_reached",
+      linearizable: false,
+      linearization: List.empty(),
+      best_prefix: out.best_prefix,
+      minimal_witness: List.empty(),
+      witness_labels: List.empty(),
+      search_nodes: out.nodes,
+      ops_considered: events.len(),
+      completed_ops: completed,
+      pending_ops: pending,
+      message: "WGL search exceeded max_search_nodes {cfg.max_search_nodes}"
+    )
+  }
+
+  var wit_ids: List[Int] = List.empty()
+  var wit_labels: List[String] = List.empty()
+  if cfg.minimize_witness {
+    let (ids, labels) = shrink_witness.[S, Op, Res, Spec](spec, events, cfg.max_search_nodes)
+    wit_ids = ids
+    wit_labels = labels
+  } else {
+    for ev in events {
+      (inout wit_ids).push(ev.id)
+      (inout wit_labels).push(ev.label)
+    }
+  }
+
+  LinResult(
+    status: "fail",
+    coverage: "exhaustive",
+    linearizable: false,
+    linearization: List.empty(),
+    best_prefix: out.best_prefix,
+    minimal_witness: wit_ids,
+    witness_labels: wit_labels,
+    search_nodes: out.nodes,
+    ops_considered: events.len(),
+    completed_ops: completed,
+    pending_ops: pending,
+    message: "non-linearizable history: minimal conflicting witness has {wit_ids.len()} operation(s)"
+  )
+}
+
+/// Helper to record logical-clock concurrent `(invoke, response)` histories.
+pub struct HistoryRecorder[Op, Res] {
+  events: List[LinEvent[Op, Res]]
+  clock: Int
+  next_id: Int
+}
+
+impl[Op, Res] HistoryRecorder[Op, Res] {
+  pub fn new() -> HistoryRecorder[Op, Res] {
+    HistoryRecorder(events: List.empty(), clock: 0, next_id: 1)
+  }
+
+  pub fn invoke(inout self, client: Int, label: String, op: Op) -> USize {
+    let t = self.clock
+    self.clock += 1
+    let id = self.next_id
+    self.next_id += 1
+    let idx = self.events.len()
+    (inout self.events).push(LinEvent.pending(id, client, label, op, t))
+    idx
+  }
+
+  pub fn respond(inout self, handle: USize, response: Res) {
+    if handle >= self.events.len() { return }
+    let t = self.clock
+    self.clock += 1
+    let old = self.events[handle]
+    self.events[handle] = LinEvent(
+      id: old.id,
+      client: old.client,
+      label: old.label,
+      op: old.op,
+      response: Option.some(response),
+      invoke_time: old.invoke_time,
+      return_time: t
+    )
+  }
+
+  pub fn finish(ref self) -> List[LinEvent[Op, Res]] {
+    self.events
+  }
+}
+
+fn int_list_json(ref xs: List[Int]) -> String {
+  var b = Builder.new()
+  var i = 0usize
+  while i < xs.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str("{xs[i]}")
+    i += 1usize
+  }
+  "[" + b.as_string() + "]"
+}
+
+fn str_list_json(ref xs: List[String]) -> String {
+  var b = Builder.new()
+  var i = 0usize
+  while i < xs.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    (inout b).push_str(xs[i].json_quote())
+    i += 1usize
+  }
+  "[" + b.as_string() + "]"
+}
+
+/// Format a `LinResult` as JSON.
+pub fn format_linearizable_json(ref res: LinResult, name: String) -> String {
+  ("{\"operation\":\"linearizable\",\"testId\":" + name.json_quote() +
+    ",\"status\":" + res.status.json_quote() +
+    ",\"coverage\":" + res.coverage.json_quote() +
+    ",\"linearizable\":" + String.from_bool(res.linearizable) +
+    ",\"linearization\":" + int_list_json(res.linearization) +
+    ",\"bestPrefix\":" + int_list_json(res.best_prefix) +
+    ",\"minimalWitness\":" + int_list_json(res.minimal_witness) +
+    ",\"witnessLabels\":" + str_list_json(res.witness_labels) +
+    ",\"searchNodes\":" + "{res.search_nodes}" +
+    ",\"opsConsidered\":" + "{res.ops_considered}" +
+    ",\"completedOps\":" + "{res.completed_ops}" +
+    ",\"pendingOps\":" + "{res.pending_ops}" +
+    ",\"message\":" + res.message.json_quote() + "}")
+}
+
+// --- Built-in Reusable Sequential Specifications ---
+
+/// Atomic Read/Write/CAS integer register specification.
+pub enum RegOp {
+  read
+  write(val: Int)
+  cas(expected: Int, next: Int)
+}
+
+/// Response observed for a `RegOp`.
+pub enum RegRes {
+  val(v: Int)
+  ok
+  cas_res(swapped: Bool)
+}
+
+/// Sequential specification for a single atomic integer register.
+pub struct IntRegisterSpec {
+  pub initial: Int
+}
+
+impl SeqSpec[Int, RegOp, RegRes] for IntRegisterSpec {
+  fn init(ref self) -> Int { self.initial }
+
+  fn step(ref self, ref state: Int, ref op: RegOp, ref observed: RegRes) -> Option[Int] {
+    match op {
+      .read {
+        match observed {
+          .val(v: v) { if v == state { Option.some(state) } else { Option.none } }
+          _ { Option.none }
+        }
+      }
+      .write(val: nv) {
+        match observed {
+          .ok { Option.some(nv) }
+          _ { Option.none }
+        }
+      }
+      .cas(expected: exp, next: nxt) {
+        match observed {
+          .cas_res(swapped: sw) {
+            if state == exp {
+              if sw { Option.some(nxt) } else { Option.none }
+            } else {
+              if sw { Option.none } else { Option.some(state) }
+            }
+          }
+          _ { Option.none }
+        }
+      }
+    }
+  }
+
+  fn encode_state(ref self, ref state: Int) -> String { "{state}" }
+}
+
+/// LIFO stack sequential specification (great for catching ABA / concurrent push-pop bugs!).
+pub enum StackOp {
+  push(val: Int)
+  pop
+}
+
+/// Response observed for a `StackOp`.
+pub enum StackRes {
+  pushed
+  popped(val: Option[Int])
+}
+
+/// Sequential specification for an unbounded LIFO integer stack.
+pub struct IntStackSpec {}
+
+impl SeqSpec[List[Int], StackOp, StackRes] for IntStackSpec {
+  fn init(ref self) -> List[Int] { List.empty() }
+
+  fn step(ref self, ref state: List[Int], ref op: StackOp, ref observed: StackRes) -> Option[List[Int]] {
+    match op {
+      .push(val: v) {
+        match observed {
+          .pushed {
+            var nxt = state
+            (inout nxt).push(v)
+            Option.some(nxt)
+          }
+          _ { Option.none }
+        }
+      }
+      .pop {
+        match observed {
+          .popped(val: opt) {
+            if state.is_empty() {
+              if opt.is_none() { Option.some(state) } else { Option.none }
+            } else {
+              let top = state[state.len() - 1usize]
+              match opt {
+                .some(v) {
+                  if v != top { return Option.none }
+                  var nxt: List[Int] = List.empty()
+                  var i = 0usize
+                  while i + 1usize < state.len() {
+                    (inout nxt).push(state[i])
+                    i += 1usize
+                  }
+                  Option.some(nxt)
+                }
+                .none { Option.none }
+              }
+            }
+          }
+          _ { Option.none }
+        }
+      }
+    }
+  }
+
+  fn encode_state(ref self, ref state: List[Int]) -> String {
+    var b = Builder.new()
+    var i = 0usize
+    while i < state.len() {
+      if i > 0usize { (inout b).push_str(",") }
+      (inout b).push_str("{state[i]}")
+      i += 1usize
+    }
+    b.as_string()
+  }
+}
+
+/// Set sequential specification (`insert`, `remove`, `contains`).
+pub enum SetOp {
+  insert(val: Int)
+  remove(val: Int)
+  contains(val: Int)
+}
+
+/// Sequential specification for an integer set.
+pub struct IntSetSpec {}
+
+fn set_has(ref xs: List[Int], v: Int) -> Bool {
+  for x in xs { if x == v { return true } }
+  false
+}
+
+fn set_insert_sorted(ref xs: List[Int], v: Int) -> List[Int] {
+  var out: List[Int] = List.empty()
+  var placed = false
+  for x in xs {
+    if !placed && v < x { (inout out).push(v); placed = true }
+    if x != v { (inout out).push(x) }
+  }
+  if !placed { (inout out).push(v) }
+  out
+}
+
+fn set_remove_val(ref xs: List[Int], v: Int) -> List[Int] {
+  var out: List[Int] = List.empty()
+  for x in xs { if x != v { (inout out).push(x) } }
+  out
+}
+
+impl SeqSpec[List[Int], SetOp, Bool] for IntSetSpec {
+  fn init(ref self) -> List[Int] { List.empty() }
+
+  fn step(ref self, ref state: List[Int], ref op: SetOp, ref observed: Bool) -> Option[List[Int]] {
+    match op {
+      .insert(val: v) {
+        let existed = set_has(state, v)
+        if observed != !existed { return Option.none }
+        if existed { Option.some(state) } else { Option.some(set_insert_sorted(state, v)) }
+      }
+      .remove(val: v) {
+        let existed = set_has(state, v)
+        if observed != existed { return Option.none }
+        if existed { Option.some(set_remove_val(state, v)) } else { Option.some(state) }
+      }
+      .contains(val: v) {
+        if observed == set_has(state, v) { Option.some(state) } else { Option.none }
+      }
+    }
+  }
+
+  fn encode_state(ref self, ref state: List[Int]) -> String {
+    var b = Builder.new()
+    var i = 0usize
+    while i < state.len() {
+      if i > 0usize { (inout b).push_str(",") }
+      (inout b).push_str("{state[i]}")
+      i += 1usize
+    }
+    b.as_string()
+  }
+}
+
+// --- Inline unit tests ---
+
+test "WGL linearizable accepts concurrent register overlaps and shrinks stale-read witness" {
+  let spec = IntRegisterSpec(initial: 0)
+  let cfg = LinConfig.defaults()
+
+  // Valid concurrent history: Write(1) overlaps Read(0) and Read(1), then Read(1) after.
+  var rec: HistoryRecorder[RegOp, RegRes] = HistoryRecorder.new()
+  let h_w1 = (inout rec).invoke(1, "write(1)", RegOp.write(val: 1))
+  let h_r0 = (inout rec).invoke(2, "read()->0", RegOp.read)
+  (inout rec).respond(h_r0, RegRes.val(v: 0))
+  let h_r1 = (inout rec).invoke(3, "read()->1", RegOp.read)
+  (inout rec).respond(h_w1, RegRes.ok)
+  (inout rec).respond(h_r1, RegRes.val(v: 1))
+  let h_r2 = (inout rec).invoke(2, "read()->1", RegOp.read)
+  (inout rec).respond(h_r2, RegRes.val(v: 1))
+  let ok_res = check_linearizable.[Int, RegOp, RegRes, IntRegisterSpec](spec, rec.finish(), cfg) else panic("wgl ok failed")
+  assert ok_res.status == "pass" && ok_res.linearizable && ok_res.linearization.len() == 4usize
+  // Read(0) (id 2) must linearize BEFORE Write(1) (id 1)!
+  assert ok_res.linearization[0usize] == 2 && ok_res.linearization[1usize] == 1
+
+  // Non-linearizable stale-read bug buried inside valid surrounding traffic:
+  // Every single operation is individually valid from initial state 0, and
+  // the surrounding reads/writes are valid; ONLY the pair (write(1)@[4,5], read_stale(0)@[8,9])
+  // violates real-time order. The shrinker MUST isolate exact 2-op witness [3, 5]!
+  var bad: List[LinEvent[RegOp, RegRes]] = List.empty()
+  (inout bad).push(LinEvent.completed(1, 0, "r_init_a", RegOp.read, RegRes.val(v: 0), 0, 1))
+  (inout bad).push(LinEvent.completed(2, 0, "r_init_b", RegOp.read, RegRes.val(v: 0), 2, 3))
+  (inout bad).push(LinEvent.completed(3, 1, "write(1)", RegOp.write(val: 1), RegRes.ok, 4, 5))
+  (inout bad).push(LinEvent.completed(4, 2, "cas_fail(9->2)", RegOp.cas(expected: 9, next: 2), RegRes.cas_res(swapped: false), 6, 7))
+  (inout bad).push(LinEvent.completed(5, 3, "read_stale(0)", RegOp.read, RegRes.val(v: 0), 8, 9))
+  (inout bad).push(LinEvent.completed(6, 1, "write(2)", RegOp.write(val: 2), RegRes.ok, 10, 11))
+  let bad_res = check_linearizable.[Int, RegOp, RegRes, IntRegisterSpec](spec, bad, cfg) else panic("wgl bad failed")
+  assert bad_res.status == "fail" && !bad_res.linearizable && bad_res.coverage == "exhaustive"
+  // Minimal witness MUST shrink 6 ops down to exact 2-op conflict: write(1) [id 3] and read_stale(0) [id 5]!
+  assert bad_res.minimal_witness.len() == 2usize
+  assert bad_res.minimal_witness[0usize] == 3 && bad_res.minimal_witness[1usize] == 5
+  assert bad_res.witness_labels[0usize] == "write(1)" && bad_res.witness_labels[1usize] == "read_stale(0)"
+  let js = format_linearizable_json(bad_res, "reg-stale")
+  assert js.contains("\"minimalWitness\":[3,5]")
+}
+
+test "WGL linearizable verifies concurrent stack and set specs and catches LIFO and lost-push bugs" {
+  let stack_spec = IntStackSpec()
+  let cfg = LinConfig.defaults()
+
+  // Valid concurrent stack: Push(10) and Push(20) overlap, Pop()->10 then Pop()->20 is valid
+  // because Push(20) can linearize before Push(10).
+  var ok_stack: List[LinEvent[StackOp, StackRes]] = List.empty()
+  (inout ok_stack).push(LinEvent.completed(1, 1, "push(10)", StackOp.push(val: 10), StackRes.pushed, 0, 5))
+  (inout ok_stack).push(LinEvent.completed(2, 2, "push(20)", StackOp.push(val: 20), StackRes.pushed, 1, 6))
+  (inout ok_stack).push(LinEvent.completed(3, 1, "pop()->10", StackOp.pop, StackRes.popped(val: Option.some(10)), 7, 8))
+  (inout ok_stack).push(LinEvent.completed(4, 2, "pop()->20", StackOp.pop, StackRes.popped(val: Option.some(20)), 9, 10))
+  let rs = check_linearizable.[List[Int], StackOp, StackRes, IntStackSpec](stack_spec, ok_stack, cfg) else panic("stack ok failed")
+  assert rs.status == "pass" && rs.linearizable
+  assert rs.linearization[0usize] == 2 && rs.linearization[1usize] == 1
+
+  // Invalid stack (LIFO violation): Push(10) completes BEFORE Push(20) starts, yet Pop()->10 returns bottom!
+  var bad_stack: List[LinEvent[StackOp, StackRes]] = List.empty()
+  (inout bad_stack).push(LinEvent.completed(1, 1, "push(10)", StackOp.push(val: 10), StackRes.pushed, 0, 1))
+  (inout bad_stack).push(LinEvent.completed(2, 2, "push(20)", StackOp.push(val: 20), StackRes.pushed, 2, 3))
+  (inout bad_stack).push(LinEvent.completed(3, 1, "pop()->10", StackOp.pop, StackRes.popped(val: Option.some(10)), 4, 5))
+  let rb = check_linearizable.[List[Int], StackOp, StackRes, IntStackSpec](stack_spec, bad_stack, cfg) else panic("stack bad failed")
+  assert rb.status == "fail" && !rb.linearizable && !rb.minimal_witness.is_empty()
+
+  // Lost-push bug buried in valid ops: push(10) completes, then pop()->none!
+  // Both push(10) and pop()->none are individually valid, so minimal witness is exact pair [2, 3]!
+  var lost_push: List[LinEvent[StackOp, StackRes]] = List.empty()
+  (inout lost_push).push(LinEvent.completed(1, 0, "pop_empty", StackOp.pop, StackRes.popped(val: Option.none), 0, 1))
+  (inout lost_push).push(LinEvent.completed(2, 1, "push(10)", StackOp.push(val: 10), StackRes.pushed, 2, 3))
+  (inout lost_push).push(LinEvent.completed(3, 2, "pop_lost", StackOp.pop, StackRes.popped(val: Option.none), 4, 5))
+  (inout lost_push).push(LinEvent.completed(4, 1, "push(20)", StackOp.push(val: 20), StackRes.pushed, 6, 7))
+  let rl = check_linearizable.[List[Int], StackOp, StackRes, IntStackSpec](stack_spec, lost_push, cfg) else panic("lost push failed")
+  assert rl.status == "fail" && !rl.linearizable && rl.minimal_witness.len() == 2usize
+  assert rl.minimal_witness[0usize] == 2 && rl.minimal_witness[1usize] == 3
+
+  // Concurrent set with pending insert that takes effect so a concurrent contains(7)==true succeeds!
+  let set_spec = IntSetSpec()
+  var set_ops: List[LinEvent[SetOp, Bool]] = List.empty()
+  (inout set_ops).push(LinEvent.pending_with_result(1, 1, "insert(7)?", SetOp.insert(val: 7), true, 0))
+  (inout set_ops).push(LinEvent.completed(2, 2, "contains(7)->true", SetOp.contains(val: 7), true, 1, 2))
+  let rset = check_linearizable.[List[Int], SetOp, Bool, IntSetSpec](set_spec, set_ops, cfg) else panic("set ok failed")
+  assert rset.status == "pass" && rset.linearizable && rset.pending_ops == 1usize
+
+  // Regression: 19 pending Option.none ops + non-linearizable pair MUST NOT blow up 2^p!
+  let rspec = IntRegisterSpec(initial: 0)
+  var many_pending: List[LinEvent[RegOp, RegRes]] = List.empty()
+  var pid = 1
+  while pid <= 19 {
+    (inout many_pending).push(LinEvent.pending(pid, pid, "pend_{pid}", RegOp.read, 0))
+    pid += 1
+  }
+  (inout many_pending).push(LinEvent.completed(20, 20, "write(1)", RegOp.write(val: 1), RegRes.ok, 1, 2))
+  (inout many_pending).push(LinEvent.completed(21, 21, "read_stale(0)", RegOp.read, RegRes.val(v: 0), 3, 4))
+  let rpend = check_linearizable.[Int, RegOp, RegRes, IntRegisterSpec](rspec, many_pending, cfg) else panic("pending reg failed")
+  assert rpend.status == "fail" && rpend.coverage == "exhaustive" && rpend.search_nodes < 64usize
+  assert rpend.minimal_witness.len() == 2usize && rpend.minimal_witness[0usize] == 20 && rpend.minimal_witness[1usize] == 21
+}

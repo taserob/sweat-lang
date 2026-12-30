@@ -6,6 +6,7 @@ as `chart_input` can resolve their sibling dependencies.
 
 | Import | Directory | Use |
 |---|---|---|
+| `audio_dsp` | [audio-dsp](audio-dsp/) | `@realtime`-verified zero-alloc audio DSP engine (biquads, FFT, mixer, spatializer, resampler, synth, WAV/ALSA output) |
 | `chart_input` | [chart-input](chart-input/) | Read delimited, JSON, columnar and PostgreSQL data into reports |
 | `charts` | [charts](charts/) | Build interactive charts, tables and dashboards |
 | `codeccli` | [codeccli](codeccli/) | Parse codec options and enforce input and output limits |
@@ -18,8 +19,12 @@ as `chart_input` can resolve their sibling dependencies.
 | `frame_metrics` | [frame-metrics](frame-metrics/) | Record frame times without allocating during recording |
 | `hashcli` | [hashcli](hashcli/) | Stream SHA-256 and BLAKE3 checksums and verify manifests |
 | `jobs` | [jobs](jobs/) | Prepare direct child commands and handle exit status and intervals |
+| `kv` | [kv](kv/) | Crash-safe embedded BLAKE3-checksummed WAL + LSM-tree KV and time-series store |
 | `lineio` | [lineio](lineio/) | Read LF or NUL records while preserving partial final lines |
+| `mcp` | [mcp](mcp/) | Zero-libc `@forbid(unsafe)` Model Context Protocol (MCP) JSON-RPC 2.0 client and server SDK with stdio, Streamable HTTP/SSE, and OAuth 2.1 Bearer/PKCE S256 |
+| `net_async` | [net-async](net-async/) | Zero-libc async TLS 1.3, HTTP/2, pooled HTTP client, UDP DNS, and binary RPC suite |
 | `numeric` | [numeric](numeric/) | Compute exact integers and decimal amounts |
+| `physics` | [physics](physics/) | Deterministic `std.simd`-accelerated 2D and 3D rigid-body physics engine with ECS bridge |
 | `pipeline` | [pipeline](pipeline/) | Use bounded multi-producer queues with deadlines |
 | `pool` | [pool](pool/) | Reuse fixed-capacity storage with checked handles |
 | `postgres` | [postgres](postgres/) | Connect to PostgreSQL and manage pooled connections |
@@ -31,14 +36,18 @@ as `chart_input` can resolve their sibling dependencies.
 | `service` | [service](service/) | Add background jobs, retries, health checks and telemetry |
 | `shader_reload` | [shader-reload](shader-reload/) | Watch and verify signed shader changes |
 | `simulation` | [simulation](simulation/) | Generate, minimize and replay deterministic model tests |
+| `sql` | [sql](sql/) | Zero-libc `@forbid(unsafe)` unified typed SQL facade with `Db` effect, injection-safe `SqlQuery`, SQLite, PostgreSQL extended-query adapter, and `MockDb` |
 | `sweat_eval` | [sweat-eval](sweat-eval/) | Deterministic evaluation framework with 35 checks, Sweat quality gates, `sgit` worktree isolation, comparison and 6 report formats |
 | `sweat_gpu` | [sweat-gpu](sweat-gpu/) | Native GPU/shader layer with SPIR-V reflection, typed uniform codegen, shader bundling, motion tracks, deterministic mock and Vulkan 1.3 headless rendering |
 | `sweat_motion` | [sweat-motion](sweat-motion/) | Compose and edit Vulkan motion graphics with video, 3D models, effects and audio |
 | `sweat_ui` | [sweat-ui](sweat-ui/) | Build native interfaces |
 | `sweat_vcs` | [sweat-vcs](sweat-vcs/) | Native BLAKE3/Zstd VCS with AST merge, PQC signing, GitHub sync, 100k-agent hub and Cortex feed |
+| `sweat_web` | [sweat-web](sweat-web/) | Full-stack web framework with SSR, VDOM-free islands, HMR, SSG, and WinterCG edge workers |
+| `tensor` | [tensor](tensor/) | Zero-libc local AI tensors, quantized Q8_0/Q4_0 kernels, Safetensors & GGUF v2/v3 reader, and Transformer inference |
 | `uring` | [uring](uring/) | Submit batches of Linux file operations |
 | `vector_search` | [vector-search](vector-search/) | Find exact or approximate cosine matches with flat and HNSW indexes |
 | `walk` | [walk](walk/) | Traverse Linux directory entries and metadata |
+| `window` | [window](window/) | Cross-platform application window, input state, fixed-timestep loop, RGBA surface handoff, and headless CI driver |
 
 ## Try a package
 

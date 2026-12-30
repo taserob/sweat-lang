@@ -1,0 +1,1453 @@
+module fibers.sync
+
+@forbid(unsafe)
+
+// Zero-FD Tokio/myaku-grade async synchronization primitives:
+// - Notify (1-permit + cancellation-safe permit handoff, unique per-primitive waiter IDs)
+// - Semaphore + RAII SemaphorePermit (fair FIFO, saturating add_permits, 0-permit safe)
+// - Watch[T] (WatchSender / WatchReceiver, zero waiter leak on cancel/timeout)
+// - Broadcast[T] (BroadcastSender with last-sender-drop close / resource BroadcastReceiver
+//   with Drop receiver-count decrement + lagged(U64) + zero waiter leak)
+// - AsyncChannel[T] (bounded MPMC + AsyncSender / AsyncReceiver, cancel lost-wakeup
+//   handoff, zero-alloc single-waiter fast path, zero waiter leak)
+//
+// Zero FDs per primitive. Zero `unsafe`. Cross-core safe via `Waker`.
+
+use fibers.core (Fiber, Waker)
+use std.rt (to_int, to_u64, to_usize)
+use std.thread (AtomicInt, SyncMutex)
+
+const USIZE_MAX: USize = 0xffffffffffffffffusize
+
+struct WaiterSlot {
+  id: U64
+  waker: Waker
+}
+
+fn waiter_slots_remove(inout ws: List[WaiterSlot], start: USize, target_id: U64) -> Bool {
+  var i = start
+  while i < ws.len() {
+    if ws[i].id == target_id {
+      let last = ws.len() - 1usize
+      if i != last { ws[i] = ws[last] }
+      let _ = (inout ws).pop()
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn waiter_slots_remove_fifo(inout ws: List[WaiterSlot], start: USize, target_id: U64) -> (List[WaiterSlot], USize) {
+  var i = start
+  while i < ws.len() {
+    if ws[i].id == target_id {
+      var nw: List[WaiterSlot] = List.with_capacity(ws.len() - start)
+      var j = start
+      while j < ws.len() {
+        if j != i { (inout nw).push(ws[j]) }
+        j += 1usize
+      }
+      return (nw, 0usize)
+    }
+    i += 1usize
+  }
+  (ws, start)
+}
+
+// ============================================================================
+// 1. Notify
+// ============================================================================
+
+struct NotifyWaiter {
+  id: U64
+  waker: Waker
+  // 0 = waiting, 1 = handed permit by notify_one, 2 = woken by notify_waiters
+  notified: AtomicInt
+}
+
+struct NotifyState {
+  permit: Bool
+  next_id: U64
+  waiters: List[NotifyWaiter]
+  head: USize
+}
+
+impl NotifyState {
+  fn new() -> NotifyState {
+    NotifyState(permit: false, next_id: 1u64, waiters: List.empty(), head: 0usize)
+  }
+
+  fn alloc_id(inout self) -> U64 {
+    let id = self.next_id
+    self.next_id = if id == 0xffffffffffffffffu64 { 1u64 } else { id + 1u64 }
+    id
+  }
+
+  fn compact_if_needed(inout self) -> Unit {
+    if self.head == 0usize { return }
+    if self.head >= self.waiters.len() {
+      self.waiters = List.empty()
+      self.head = 0usize
+      return
+    }
+    if self.head >= 32usize && self.head * 2usize >= self.waiters.len() {
+      var nw: List[NotifyWaiter] = List.with_capacity(self.waiters.len() - self.head)
+      var i = self.head
+      while i < self.waiters.len() {
+        (inout nw).push(self.waiters[i])
+        i += 1usize
+      }
+      self.waiters = nw
+      self.head = 0usize
+    }
+  }
+
+  fn remove_id(inout self, target_id: U64) -> Unit {
+    var i = self.head
+    while i < self.waiters.len() {
+      if self.waiters[i].id == target_id {
+        var nw: List[NotifyWaiter] = List.with_capacity(self.waiters.len() - self.head)
+        var j = self.head
+        while j < self.waiters.len() {
+          if j != i { (inout nw).push(self.waiters[j]) }
+          j += 1usize
+        }
+        self.waiters = nw
+        self.head = 0usize
+        return
+      }
+      i += 1usize
+    }
+  }
+}
+
+/// Zero-FD single-task / broadcast notification primitive with Tokio-style
+/// single stored permit and cancellation permit handoff.
+pub struct Notify {
+  state: SyncMutex[NotifyState]
+}
+
+impl Notify {
+  pub fn new() -> Notify {
+    Notify(state: SyncMutex.new(NotifyState.new()))
+  }
+
+  /// Wake one waiting fiber, or store a single permit if no fiber is waiting.
+  pub fn notify_one(ref self) io -> Unit {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(NotifyState.new())
+    var woke = false
+    while st.head < st.waiters.len() {
+      let w = st.waiters[st.head]
+      st.head += 1usize
+      if w.notified.compare_exchange(0, 1) {
+        if w.waker.wake() {
+          woke = true
+          break
+        }
+        // Waiter was already cancelled/timed out before wake() claimed it;
+        // clear notified back to 0 under lock so it will NOT hand off a duplicate permit.
+        w.notified.store(0)
+      }
+    }
+    if !woke {
+      st.permit = true
+    }
+    (inout st).compact_if_needed()
+    self.state.set(st)
+    self.state.unlock()
+  }
+
+  /// Fast-path wake from an async fiber (direct same-core unpark when local).
+  pub fn notify_one_async(ref self) async io -> Unit {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(NotifyState.new())
+    var woke = false
+    while st.head < st.waiters.len() {
+      let w = st.waiters[st.head]
+      st.head += 1usize
+      if w.notified.compare_exchange(0, 1) {
+        if w.waker.wake_async() {
+          woke = true
+          break
+        }
+        w.notified.store(0)
+      }
+    }
+    if !woke {
+      st.permit = true
+    }
+    (inout st).compact_if_needed()
+    self.state.set(st)
+    self.state.unlock()
+  }
+
+  /// Wake all currently waiting fibers (does not store a permit for future waiters).
+  pub fn notify_waiters(ref self) io -> Unit {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(NotifyState.new())
+    let ws = st.waiters
+    let start = st.head
+    st.waiters = List.empty()
+    st.head = 0usize
+    self.state.set(st)
+    self.state.unlock()
+    var i = start
+    while i < ws.len() {
+      let w = ws[i]
+      // Mark as broadcast-woken (2, NOT 1) so cancelled waiters never fabricate a stored permit.
+      if w.notified.compare_exchange(0, 2) {
+        let _ = w.waker.wake()
+      }
+      i += 1usize
+    }
+  }
+
+  /// Wait asynchronously until notified. Respects cancellation and deadlines;
+  /// hands off any concurrently delivered `notify_one` permit on cancellation.
+  pub fn notified(ref self, ref fiber: Fiber) async io fails IoError -> Unit {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    fiber.check_cancelled_or_expired()?
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(NotifyState.new())
+    if st.permit {
+      st.permit = false
+      self.state.set(st)
+      self.state.unlock()
+      return
+    }
+    let my_id = (inout st).alloc_id()
+    let (wgen, waker) = fiber.begin_wait()
+    let notified_flag = AtomicInt.new(0)
+    (inout st.waiters).push(NotifyWaiter(id: my_id, waker: waker, notified: notified_flag))
+    self.state.set(st)
+    self.state.unlock()
+
+    match fiber.commit_wait(wgen) {
+      .ok(_) { return }
+      .err(e) {
+        self.state.lock()
+        var st2 = self.state.get()
+        self.state.set(NotifyState.new())
+        (inout st2).remove_id(my_id)
+        let had_one_permit = notified_flag.load() == 1
+        self.state.set(st2)
+        self.state.unlock()
+        // Permit handoff ONLY if notify_one() genuinely delivered its permit to us.
+        if had_one_permit {
+          self.notify_one()
+        }
+        fail e
+      }
+    }
+  }
+
+  /// Wait asynchronously until notified or `timeout_ms` elapses (`IoError(code: 110)`).
+  pub fn notified_timeout_ms(ref self, ref fiber: Fiber, timeout_ms: U64) async io fails IoError -> Unit {
+    let f2 = fiber.with_timeout_ms(timeout_ms)
+    self.notified(ref f2)?
+  }
+
+  /// Internal uninterruptible wait used by structured combinators (`select2`/`join2`)
+  /// while draining already-cancelled child scopes.
+  pub(pkg) fn notified_uninterruptible(ref self, ref fiber: Fiber) async io -> Unit {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(NotifyState.new())
+    if st.permit {
+      st.permit = false
+      self.state.set(st)
+      self.state.unlock()
+      return
+    }
+    let my_id = (inout st).alloc_id()
+    let (wgen, waker) = fiber.begin_wait()
+    let notified_flag = AtomicInt.new(0)
+    (inout st.waiters).push(NotifyWaiter(id: my_id, waker: waker, notified: notified_flag))
+    self.state.set(st)
+    self.state.unlock()
+    fiber.commit_wait_uninterruptible(wgen)
+  }
+}
+
+// ============================================================================
+// 2. Semaphore + RAII SemaphorePermit (Fair FIFO)
+// ============================================================================
+
+struct SemWaiter {
+  id: U64
+  needed: USize
+  granted: AtomicInt
+  waker: Waker
+}
+
+struct SemState {
+  permits: USize
+  closed: Bool
+  next_id: U64
+  waiters: List[SemWaiter]
+  head: USize
+}
+
+impl SemState {
+  fn new(permits: USize) -> SemState {
+    SemState(permits: permits, closed: false, next_id: 1u64, waiters: List.empty(), head: 0usize)
+  }
+
+  fn alloc_id(inout self) -> U64 {
+    let id = self.next_id
+    self.next_id = if id == 0xffffffffffffffffu64 { 1u64 } else { id + 1u64 }
+    id
+  }
+
+  fn compact_if_needed(inout self) -> Unit {
+    if self.head == 0usize { return }
+    if self.head >= self.waiters.len() {
+      self.waiters = List.empty()
+      self.head = 0usize
+      return
+    }
+    if self.head >= 32usize && self.head * 2usize >= self.waiters.len() {
+      var nw: List[SemWaiter] = List.with_capacity(self.waiters.len() - self.head)
+      var i = self.head
+      while i < self.waiters.len() {
+        (inout nw).push(self.waiters[i])
+        i += 1usize
+      }
+      self.waiters = nw
+      self.head = 0usize
+    }
+  }
+
+  fn remove_id(inout self, target_id: U64) -> Unit {
+    var i = self.head
+    while i < self.waiters.len() {
+      if self.waiters[i].id == target_id {
+        var nw: List[SemWaiter] = List.with_capacity(self.waiters.len() - self.head)
+        var j = self.head
+        while j < self.waiters.len() {
+          if j != i { (inout nw).push(self.waiters[j]) }
+          j += 1usize
+        }
+        self.waiters = nw
+        self.head = 0usize
+        return
+      }
+      i += 1usize
+    }
+  }
+
+  fn wake_eligible(inout self) io -> Unit {
+    while self.head < self.waiters.len() {
+      let w = self.waiters[self.head]
+      if w.needed > self.permits { break }
+      self.head += 1usize
+      w.granted.store(1)
+      if w.waker.wake() {
+        self.permits -= w.needed
+      } else {
+        w.granted.store(0)
+      }
+    }
+    (inout self).compact_if_needed()
+  }
+}
+
+/// Zero-FD fair FIFO counting semaphore.
+pub struct Semaphore {
+  state: SyncMutex[SemState]
+}
+
+/// RAII permit returned by `Semaphore.acquire` / `try_acquire`.
+/// Automatically returns its permits to the semaphore on drop unless `forget()` is called.
+pub resource struct SemaphorePermit {
+  sem: Semaphore
+  permits: USize
+}
+
+impl Drop for SemaphorePermit {
+  fn drop(inout self) io -> Unit {
+    if self.permits > 0usize {
+      let n = self.permits
+      self.permits = 0usize
+      self.sem.add_permits(n)
+    }
+  }
+}
+
+impl SemaphorePermit {
+  pub fn count(ref self) -> USize { self.permits }
+
+  /// Permanently consume these permits without returning them on drop.
+  pub fn forget(inout self) -> USize {
+    let n = self.permits
+    self.permits = 0usize
+    n
+  }
+}
+
+impl Semaphore {
+  pub fn new(permits: USize) -> Semaphore {
+    Semaphore(state: SyncMutex.new(SemState.new(permits)))
+  }
+
+  pub fn available_permits(ref self) -> USize {
+    self.state.lock()
+    let p = self.state.get().permits
+    self.state.unlock()
+    p
+  }
+
+  pub fn is_closed(ref self) -> Bool {
+    self.state.lock()
+    let c = self.state.get().closed
+    self.state.unlock()
+    c
+  }
+
+  pub fn close(ref self) io -> Unit {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(SemState.new(0usize))
+    st.closed = true
+    let ws = st.waiters
+    let start = st.head
+    st.waiters = List.empty()
+    st.head = 0usize
+    self.state.set(st)
+    self.state.unlock()
+    var i = start
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+  }
+
+  pub fn add_permits(ref self, n: USize) io -> Unit {
+    if n == 0usize { return }
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(SemState.new(0usize))
+    if n > USIZE_MAX - st.permits {
+      st.permits = USIZE_MAX
+    } else {
+      st.permits += n
+    }
+    if !st.closed {
+      (inout st).wake_eligible()
+    }
+    self.state.set(st)
+    self.state.unlock()
+  }
+
+  pub fn try_acquire_many(ref self, n: USize) -> Option[SemaphorePermit] {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(SemState.new(0usize))
+    var ok = false
+    if !st.closed && (n == 0usize || (st.head >= st.waiters.len() && st.permits >= n)) {
+      st.permits -= n
+      ok = true
+    }
+    self.state.set(st)
+    self.state.unlock()
+    if ok { Option.some(SemaphorePermit(sem: Semaphore(state: self.state), permits: n)) }
+    else { Option.none }
+  }
+
+  pub fn try_acquire(ref self) -> Option[SemaphorePermit] {
+    self.try_acquire_many(1usize)
+  }
+
+  pub fn acquire_many(ref self, ref fiber: Fiber, n: USize) async io fails IoError -> SemaphorePermit {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    fiber.check_cancelled_or_expired()?
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(SemState.new(0usize))
+    if st.closed {
+      self.state.set(st)
+      self.state.unlock()
+      fail IoError(code: 32, message: "semaphore closed")
+    }
+    if n == 0usize || (st.head >= st.waiters.len() && st.permits >= n) {
+      st.permits -= n
+      self.state.set(st)
+      self.state.unlock()
+      return SemaphorePermit(sem: Semaphore(state: self.state), permits: n)
+    }
+    let my_id = (inout st).alloc_id()
+    let (wgen, waker) = fiber.begin_wait()
+    let granted = AtomicInt.new(0)
+    (inout st.waiters).push(SemWaiter(id: my_id, needed: n, granted: granted, waker: waker))
+    self.state.set(st)
+    self.state.unlock()
+
+    match fiber.commit_wait(wgen) {
+      .ok(_) {
+        if granted.load() != 0 {
+          return SemaphorePermit(sem: Semaphore(state: self.state), permits: n)
+        }
+        fail IoError(code: 32, message: "semaphore closed")
+      }
+      .err(e) {
+        self.state.lock()
+        var st2 = self.state.get()
+        self.state.set(SemState.new(0usize))
+        (inout st2).remove_id(my_id)
+        let was_granted = granted.load() != 0
+        if !st2.closed {
+          (inout st2).wake_eligible()
+        }
+        self.state.set(st2)
+        self.state.unlock()
+        if was_granted {
+          self.add_permits(n)
+        }
+        fail e
+      }
+    }
+  }
+
+  pub fn acquire(ref self, ref fiber: Fiber) async io fails IoError -> SemaphorePermit {
+    self.acquire_many(ref fiber, 1usize)?
+  }
+}
+
+// ============================================================================
+// 3. Watch[T] (Single-Producer, Multi-Consumer Latest-Value Channel)
+// ============================================================================
+
+struct WatchInner[T] {
+  value: T
+  version: U64
+  closed: Bool
+  next_id: U64
+  waiters: List[WaiterSlot]
+}
+
+struct WatchShared[T] {
+  inner: SyncMutex[WatchInner[T]]
+}
+
+/// Sender half of a `Watch[T]` channel. Dropping it closes the channel and wakes all receivers.
+pub resource struct WatchSender[T] {
+  shared: WatchShared[T]
+}
+
+impl[T] Drop for WatchSender[T] {
+  fn drop(inout self) io -> Unit {
+    self.close()
+  }
+}
+
+/// Receiver half of a `Watch[T]` channel. Cheaply subscribable and zero-FD.
+pub struct WatchReceiver[T] {
+  shared: WatchShared[T]
+  seen: AtomicInt
+}
+
+impl[T] WatchSender[T] {
+  pub fn close(ref self) io -> Unit {
+    self.shared.inner.lock()
+    var st = self.shared.inner.get()
+    if st.closed {
+      self.shared.inner.unlock()
+      return
+    }
+    st.closed = true
+    let ws = st.waiters
+    st.waiters = List.empty.[WaiterSlot]()
+    self.shared.inner.set(st)
+    self.shared.inner.unlock()
+    var i: USize = 0usize
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+  }
+
+  pub fn is_closed(ref self) -> Bool {
+    self.shared.inner.lock()
+    let c = self.shared.inner.get().closed
+    self.shared.inner.unlock()
+    c
+  }
+
+  pub fn send(ref self, value: T) io fails IoError -> Unit {
+    self.shared.inner.lock()
+    var st = self.shared.inner.get()
+    if st.closed {
+      self.shared.inner.unlock()
+      fail IoError(code: 32, message: "watch channel closed")
+    }
+    st.value = value
+    st.version += 1u64
+    let ws = st.waiters
+    st.waiters = List.empty.[WaiterSlot]()
+    self.shared.inner.set(st)
+    self.shared.inner.unlock()
+    var i: USize = 0usize
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+  }
+
+  pub fn send_replace(ref self, value: T) io -> T {
+    self.shared.inner.lock()
+    var st = self.shared.inner.get()
+    let old = st.value
+    st.value = value
+    st.version += 1u64
+    let ws = st.waiters
+    st.waiters = List.empty.[WaiterSlot]()
+    self.shared.inner.set(st)
+    self.shared.inner.unlock()
+    var i: USize = 0usize
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+    old
+  }
+
+  pub fn borrow(ref self) -> T {
+    self.shared.inner.lock()
+    let v = self.shared.inner.get().value
+    self.shared.inner.unlock()
+    v
+  }
+
+  pub fn subscribe(ref self) -> WatchReceiver[T] {
+    self.shared.inner.lock()
+    let ver = self.shared.inner.get().version
+    self.shared.inner.unlock()
+    WatchReceiver(shared: self.shared, seen: AtomicInt.new(to_int(ver)))
+  }
+}
+
+impl[T] WatchReceiver[T] {
+  pub fn borrow(ref self) -> T {
+    self.shared.inner.lock()
+    let v = self.shared.inner.get().value
+    self.shared.inner.unlock()
+    v
+  }
+
+  pub fn borrow_and_update(ref self) -> T {
+    self.shared.inner.lock()
+    let st = self.shared.inner.get()
+    let v = st.value
+    let ver = st.version
+    self.shared.inner.unlock()
+    self.seen.store(to_int(ver))
+    v
+  }
+
+  pub fn has_changed(ref self) -> Bool {
+    self.shared.inner.lock()
+    let ver = self.shared.inner.get().version
+    self.shared.inner.unlock()
+    ver != to_u64(self.seen.load())
+  }
+
+  /// Wait until a newer value has been sent, or fail `EPIPE` (32) if sender closed.
+  pub fn changed(ref self, ref fiber: Fiber) async io fails IoError -> Unit {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      fiber.check_cancelled_or_expired()?
+      self.shared.inner.lock()
+      var st = self.shared.inner.get()
+      let seen_v = to_u64(self.seen.load())
+      if st.version != seen_v {
+        let nv = st.version
+        self.shared.inner.unlock()
+        self.seen.store(to_int(nv))
+        return
+      }
+      if st.closed {
+        self.shared.inner.unlock()
+        fail IoError(code: 32, message: "watch sender closed")
+      }
+      let my_id = st.next_id
+      st.next_id = if my_id == 0xffffffffffffffffu64 { 1u64 } else { my_id + 1u64 }
+      let (wgen, waker) = fiber.begin_wait()
+      var ws = st.waiters
+      st.waiters = List.empty.[WaiterSlot]()
+      self.shared.inner.set(st)
+      (inout ws).push(WaiterSlot(id: my_id, waker: waker))
+      st.waiters = ws
+      self.shared.inner.set(st)
+      self.shared.inner.unlock()
+
+      match fiber.commit_wait(wgen) {
+        .ok(_) {}
+        .err(e) {
+          self.shared.inner.lock()
+          var st2 = self.shared.inner.get()
+          var ws2 = st2.waiters
+          st2.waiters = List.empty.[WaiterSlot]()
+          self.shared.inner.set(st2)
+          let _ = waiter_slots_remove(inout ws2, 0usize, my_id)
+          st2.waiters = ws2
+          self.shared.inner.set(st2)
+          self.shared.inner.unlock()
+          fail e
+        }
+      }
+    }
+  }
+}
+
+/// Create a zero-FD single-producer, multi-consumer latest-value `Watch` channel.
+pub fn watch_channel[T](init: T) -> (WatchSender[T], WatchReceiver[T]) {
+  let empty_w: List[WaiterSlot] = List.empty()
+  let inner = WatchInner.[T](value: init, version: 0u64, closed: false, next_id: 1u64, waiters: empty_w)
+  let shared = WatchShared.[T](inner: SyncMutex.new(inner))
+  let tx = WatchSender.[T](shared: shared)
+  let rx = WatchReceiver.[T](shared: shared, seen: AtomicInt.new(0))
+  (tx, rx)
+}
+
+// ============================================================================
+// 4. Broadcast[T] (Multi-Producer, Multi-Consumer Bounded Ring with Lag Detection)
+// ============================================================================
+
+/// Error returned by `BroadcastReceiver.recv` / `try_recv`.
+pub enum BroadcastRecvError {
+  closed
+  lagged(U64)
+  cancelled
+  timed_out
+}
+
+struct BcastInner[T] {
+  cap: USize
+  tail_seq: U64
+  ring: List[Option[T]]
+  closed: Bool
+  next_id: U64
+  waiters: List[WaiterSlot]
+  receivers: USize
+}
+
+impl[T] BcastInner[T] {
+  fn empty_placeholder() -> BcastInner[T] {
+    BcastInner.[T](
+      cap: 0usize,
+      tail_seq: 0u64,
+      ring: List.empty.[Option[T]](),
+      closed: false,
+      next_id: 1u64,
+      waiters: List.empty.[WaiterSlot](),
+      receivers: 0usize
+    )
+  }
+}
+
+resource struct BcastSenderGuard[T] {
+  inner: SyncMutex[BcastInner[T]]
+}
+
+impl[T] Drop for BcastSenderGuard[T] {
+  fn drop(inout self) io -> Unit {
+    self.inner.lock()
+    var st = self.inner.get()
+    self.inner.set(BcastInner.empty_placeholder.[T]())
+    st.closed = true
+    let ws = st.waiters
+    st.waiters = List.empty.[WaiterSlot]()
+    self.inner.set(st)
+    self.inner.unlock()
+    var i: USize = 0usize
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+  }
+}
+
+/// Cloneable sender half of a bounded zero-FD MPMC broadcast ring channel.
+/// When the last `BroadcastSender` drops, the channel closes and wakes all waiting receivers.
+pub struct BroadcastSender[T] {
+  inner: SyncMutex[BcastInner[T]]
+  guard: Box[BcastSenderGuard[T]]
+}
+
+/// Owned receiver half of a bounded zero-FD MPMC broadcast ring channel with lag detection.
+/// Dropping a receiver automatically decrements the active subscriber count.
+pub resource struct BroadcastReceiver[T] {
+  inner: SyncMutex[BcastInner[T]]
+  next_seq: AtomicInt
+}
+
+impl[T] Drop for BroadcastReceiver[T] {
+  fn drop(inout self) -> Unit {
+    self.inner.lock()
+    var st = self.inner.get()
+    self.inner.set(BcastInner.empty_placeholder.[T]())
+    if st.receivers > 0usize { st.receivers -= 1usize }
+    self.inner.set(st)
+    self.inner.unlock()
+  }
+}
+
+impl[T] BroadcastSender[T] {
+  pub fn capacity(ref self) -> USize {
+    self.inner.lock()
+    let c = self.inner.get().cap
+    self.inner.unlock()
+    c
+  }
+
+  pub fn receiver_count(ref self) -> USize {
+    self.inner.lock()
+    let r = self.inner.get().receivers
+    self.inner.unlock()
+    r
+  }
+
+  pub fn is_closed(ref self) -> Bool {
+    self.inner.lock()
+    let c = self.inner.get().closed
+    self.inner.unlock()
+    c
+  }
+
+  pub fn close(ref self) io -> Unit {
+    self.inner.lock()
+    var st = self.inner.get()
+    self.inner.set(BcastInner.empty_placeholder.[T]())
+    st.closed = true
+    let ws = st.waiters
+    st.waiters = List.empty.[WaiterSlot]()
+    self.inner.set(st)
+    self.inner.unlock()
+    var i: USize = 0usize
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+  }
+
+  pub fn subscribe(ref self) -> BroadcastReceiver[T] {
+    self.inner.lock()
+    var st = self.inner.get()
+    self.inner.set(BcastInner.empty_placeholder.[T]())
+    let seq = st.tail_seq
+    st.receivers += 1usize
+    self.inner.set(st)
+    self.inner.unlock()
+    BroadcastReceiver.[T](inner: self.inner, next_seq: AtomicInt.new(to_int(seq)))
+  }
+
+  /// Broadcast `value` to all active subscribers. Returns active receiver count.
+  pub fn send(ref self, value: T) io fails IoError -> USize {
+    self.inner.lock()
+    var st = self.inner.get()
+    self.inner.set(BcastInner.empty_placeholder.[T]())
+    if st.closed {
+      self.inner.set(st)
+      self.inner.unlock()
+      fail IoError(code: 32, message: "broadcast channel closed")
+    }
+    let pos = to_usize(st.tail_seq % to_u64(st.cap))
+    st.ring[pos] = Option.some(value)
+    st.tail_seq += 1u64
+    let rcnt = st.receivers
+    let ws = st.waiters
+    st.waiters = List.empty.[WaiterSlot]()
+    self.inner.set(st)
+    self.inner.unlock()
+    var i: USize = 0usize
+    while i < ws.len() {
+      let _ = ws[i].waker.wake()
+      i += 1usize
+    }
+    rcnt
+  }
+}
+
+impl[T] BroadcastReceiver[T] {
+  pub fn try_recv(ref self) fails BroadcastRecvError -> Option[T] {
+    self.inner.lock()
+    let st = self.inner.get()
+    let want = to_u64(self.next_seq.load())
+    let cap_u = to_u64(st.cap)
+    let oldest = if st.tail_seq > cap_u { st.tail_seq - cap_u } else { 0u64 }
+    if want < oldest {
+      let skipped = oldest - want
+      self.inner.unlock()
+      self.next_seq.store(to_int(oldest))
+      fail BroadcastRecvError.lagged(skipped)
+    }
+    if want < st.tail_seq {
+      let pos = to_usize(want % cap_u)
+      let item = st.ring[pos]
+      self.inner.unlock()
+      self.next_seq.store(to_int(want + 1u64))
+      return item
+    }
+    let is_c = st.closed
+    self.inner.unlock()
+    if is_c { fail BroadcastRecvError.closed }
+    Option.none
+  }
+
+  pub fn recv(ref self, ref fiber: Fiber) async io fails BroadcastRecvError -> T {
+    if !fiber.current() { fail BroadcastRecvError.cancelled }
+    loop {
+      match fiber.check_cancelled_or_expired() {
+        .ok(_) {}
+        .err(e) {
+          if e.code == 110 { fail BroadcastRecvError.timed_out }
+          fail BroadcastRecvError.cancelled
+        }
+      }
+      self.inner.lock()
+      var st = self.inner.get()
+      self.inner.set(BcastInner.empty_placeholder.[T]())
+      let want = to_u64(self.next_seq.load())
+      let cap_u = to_u64(st.cap)
+      let oldest = if st.tail_seq > cap_u { st.tail_seq - cap_u } else { 0u64 }
+      if want < oldest {
+        let skipped = oldest - want
+        self.inner.set(st)
+        self.inner.unlock()
+        self.next_seq.store(to_int(oldest))
+        fail BroadcastRecvError.lagged(skipped)
+      }
+      if want < st.tail_seq {
+        let pos = to_usize(want % cap_u)
+        let item = st.ring[pos]
+        self.inner.set(st)
+        self.inner.unlock()
+        self.next_seq.store(to_int(want + 1u64))
+        match item {
+          .some(v) { return v }
+          .none { continue }
+        }
+      }
+      if st.closed {
+        self.inner.set(st)
+        self.inner.unlock()
+        fail BroadcastRecvError.closed
+      }
+      let my_id = st.next_id
+      st.next_id = if my_id == 0xffffffffffffffffu64 { 1u64 } else { my_id + 1u64 }
+      let (wgen, waker) = fiber.begin_wait()
+      (inout st.waiters).push(WaiterSlot(id: my_id, waker: waker))
+      self.inner.set(st)
+      self.inner.unlock()
+
+      match fiber.commit_wait(wgen) {
+        .ok(_) {}
+        .err(e) {
+          self.inner.lock()
+          var st2 = self.inner.get()
+          self.inner.set(BcastInner.empty_placeholder.[T]())
+          let _ = waiter_slots_remove(inout st2.waiters, 0usize, my_id)
+          self.inner.set(st2)
+          self.inner.unlock()
+          if e.code == 110 { fail BroadcastRecvError.timed_out }
+          fail BroadcastRecvError.cancelled
+        }
+      }
+    }
+  }
+}
+
+/// Create a bounded zero-FD MPMC broadcast channel with the given ring capacity.
+pub fn broadcast_channel[T](capacity: USize) fails IoError -> (BroadcastSender[T], BroadcastReceiver[T]) {
+  if capacity == 0usize || capacity > 1048576usize {
+    fail IoError(code: 22, message: "broadcast capacity must be 1..=1048576")
+  }
+  var ring: List[Option[T]] = List.with_capacity(capacity)
+  var i: USize = 0usize
+  while i < capacity {
+    let none_v: Option[T] = Option.none
+    (inout ring).push(none_v)
+    i += 1usize
+  }
+  let inner = BcastInner.[T](
+    cap: capacity,
+    tail_seq: 0u64,
+    ring: ring,
+    closed: false,
+    next_id: 1u64,
+    waiters: List.empty.[WaiterSlot](),
+    receivers: 1usize
+  )
+  let mtx = SyncMutex.new(inner)
+  let guard = Box.new(BcastSenderGuard.[T](inner: mtx))
+  (BroadcastSender.[T](inner: mtx, guard: guard), BroadcastReceiver.[T](inner: mtx, next_seq: AtomicInt.new(0)))
+}
+
+// ============================================================================
+// 5. AsyncChannel[T] (Bounded Zero-FD MPMC Channel + AsyncSender / AsyncReceiver)
+// ============================================================================
+
+struct ChanState[T] {
+  buf: List[Option[T]]
+  cap: USize
+  head: USize
+  tail: USize
+  len: USize
+  closed: Bool
+  next_id: U64
+  fast_send_waiter: Option[WaiterSlot]
+  fast_recv_waiter: Option[WaiterSlot]
+  send_waiters: List[WaiterSlot]
+  send_head: USize
+  recv_waiters: List[WaiterSlot]
+  recv_head: USize
+}
+
+impl[T] ChanState[T] {
+  fn empty_placeholder() -> ChanState[T] {
+    let no_w1: Option[WaiterSlot] = Option.none
+    let no_w2: Option[WaiterSlot] = Option.none
+    ChanState.[T](
+      buf: List.empty.[Option[T]](),
+      cap: 0usize,
+      head: 0usize,
+      tail: 0usize,
+      len: 0usize,
+      closed: false,
+      next_id: 1u64,
+      fast_send_waiter: no_w1,
+      fast_recv_waiter: no_w2,
+      send_waiters: List.empty.[WaiterSlot](),
+      send_head: 0usize,
+      recv_waiters: List.empty.[WaiterSlot](),
+      recv_head: 0usize
+    )
+  }
+
+  fn alloc_id(inout self) -> U64 {
+    let id = self.next_id
+    self.next_id = if id == 0xffffffffffffffffu64 { 1u64 } else { id + 1u64 }
+    id
+  }
+
+  fn compact_send_waiters(inout self) -> Unit {
+    if self.send_head == 0usize { return }
+    if self.send_head >= self.send_waiters.len() {
+      self.send_waiters = List.empty.[WaiterSlot]()
+      self.send_head = 0usize
+      return
+    }
+    if self.send_head >= 32usize && self.send_head * 2usize >= self.send_waiters.len() {
+      var nw: List[WaiterSlot] = List.with_capacity(self.send_waiters.len() - self.send_head)
+      var i = self.send_head
+      while i < self.send_waiters.len() {
+        (inout nw).push(self.send_waiters[i])
+        i += 1usize
+      }
+      self.send_waiters = nw
+      self.send_head = 0usize
+    }
+  }
+
+  fn compact_recv_waiters(inout self) -> Unit {
+    if self.recv_head == 0usize { return }
+    if self.recv_head >= self.recv_waiters.len() {
+      self.recv_waiters = List.empty.[WaiterSlot]()
+      self.recv_head = 0usize
+      return
+    }
+    if self.recv_head >= 32usize && self.recv_head * 2usize >= self.recv_waiters.len() {
+      var nw: List[WaiterSlot] = List.with_capacity(self.recv_waiters.len() - self.recv_head)
+      var i = self.recv_head
+      while i < self.recv_waiters.len() {
+        (inout nw).push(self.recv_waiters[i])
+        i += 1usize
+      }
+      self.recv_waiters = nw
+      self.recv_head = 0usize
+    }
+  }
+
+  fn push_send_waiter(inout self, ws: WaiterSlot) -> Unit {
+    if self.fast_send_waiter.is_none() && self.send_head >= self.send_waiters.len() {
+      self.fast_send_waiter = Option.some(ws)
+    } else {
+      (inout self.send_waiters).push(ws)
+    }
+  }
+
+  fn push_recv_waiter(inout self, ws: WaiterSlot) -> Unit {
+    if self.fast_recv_waiter.is_none() && self.recv_head >= self.recv_waiters.len() {
+      self.fast_recv_waiter = Option.some(ws)
+    } else {
+      (inout self.recv_waiters).push(ws)
+    }
+  }
+
+  fn remove_send_waiter(inout self, target_id: U64) -> Unit {
+    if let fw = self.fast_send_waiter {
+      if fw.id == target_id {
+        let no_w: Option[WaiterSlot] = Option.none
+        self.fast_send_waiter = no_w
+        return
+      }
+    }
+    if self.send_head < self.send_waiters.len() {
+      let (nw, nh) = waiter_slots_remove_fifo(inout self.send_waiters, self.send_head, target_id)
+      self.send_waiters = nw
+      self.send_head = nh
+    }
+  }
+
+  fn remove_recv_waiter(inout self, target_id: U64) -> Unit {
+    if let fw = self.fast_recv_waiter {
+      if fw.id == target_id {
+        let no_w: Option[WaiterSlot] = Option.none
+        self.fast_recv_waiter = no_w
+        return
+      }
+    }
+    if self.recv_head < self.recv_waiters.len() {
+      let (nw, nh) = waiter_slots_remove_fifo(inout self.recv_waiters, self.recv_head, target_id)
+      self.recv_waiters = nw
+      self.recv_head = nh
+    }
+  }
+
+  fn wake_one_receiver(inout self) io -> Unit {
+    if let fw = self.fast_recv_waiter {
+      let no_w: Option[WaiterSlot] = Option.none
+      self.fast_recv_waiter = no_w
+      if fw.waker.wake() { return }
+    }
+    while self.recv_head < self.recv_waiters.len() {
+      let w = self.recv_waiters[self.recv_head]
+      self.recv_head += 1usize
+      if w.waker.wake() { break }
+    }
+    (inout self).compact_recv_waiters()
+  }
+
+  fn wake_one_receiver_async(inout self) async io -> Unit {
+    if let fw = self.fast_recv_waiter {
+      let no_w: Option[WaiterSlot] = Option.none
+      self.fast_recv_waiter = no_w
+      if fw.waker.wake_async() { return }
+    }
+    while self.recv_head < self.recv_waiters.len() {
+      let w = self.recv_waiters[self.recv_head]
+      self.recv_head += 1usize
+      if w.waker.wake_async() { break }
+    }
+    (inout self).compact_recv_waiters()
+  }
+
+  fn wake_one_sender(inout self) io -> Unit {
+    if let fw = self.fast_send_waiter {
+      let no_w: Option[WaiterSlot] = Option.none
+      self.fast_send_waiter = no_w
+      if fw.waker.wake() { return }
+    }
+    while self.send_head < self.send_waiters.len() {
+      let w = self.send_waiters[self.send_head]
+      self.send_head += 1usize
+      if w.waker.wake() { break }
+    }
+    (inout self).compact_send_waiters()
+  }
+
+  fn wake_one_sender_async(inout self) async io -> Unit {
+    if let fw = self.fast_send_waiter {
+      let no_w: Option[WaiterSlot] = Option.none
+      self.fast_send_waiter = no_w
+      if fw.waker.wake_async() { return }
+    }
+    while self.send_head < self.send_waiters.len() {
+      let w = self.send_waiters[self.send_head]
+      self.send_head += 1usize
+      if w.waker.wake_async() { break }
+    }
+    (inout self).compact_send_waiters()
+  }
+}
+
+/// Zero-FD bounded MPMC async channel with direct same-core unpark fast path,
+/// cross-core eventfd wakeups, and cancellation-safe wakeup handoff.
+pub struct AsyncChannel[T] {
+  state: SyncMutex[ChanState[T]]
+  cap: USize
+}
+
+impl[T] AsyncChannel[T] {
+  pub fn new(capacity: USize) fails IoError -> AsyncChannel[T] {
+    if capacity == 0usize || capacity > 1048576usize {
+      fail IoError(code: 22, message: "AsyncChannel capacity must be 1..=1048576")
+    }
+    var buf: List[Option[T]] = List.with_capacity(capacity)
+    var i: USize = 0usize
+    while i < capacity {
+      let none_v: Option[T] = Option.none
+      (inout buf).push(none_v)
+      i += 1usize
+    }
+    let no_w1: Option[WaiterSlot] = Option.none
+    let no_w2: Option[WaiterSlot] = Option.none
+    let st = ChanState.[T](
+      buf: buf,
+      cap: capacity,
+      head: 0usize,
+      tail: 0usize,
+      len: 0usize,
+      closed: false,
+      next_id: 1u64,
+      fast_send_waiter: no_w1,
+      fast_recv_waiter: no_w2,
+      send_waiters: List.empty.[WaiterSlot](),
+      send_head: 0usize,
+      recv_waiters: List.empty.[WaiterSlot](),
+      recv_head: 0usize
+    )
+    AsyncChannel.[T](state: SyncMutex.new(st), cap: capacity)
+  }
+
+  pub fn capacity(ref self) -> USize { self.cap }
+
+  pub fn len(ref self) -> USize {
+    self.state.lock()
+    let n = self.state.get().len
+    self.state.unlock()
+    n
+  }
+
+  pub fn is_closed(ref self) -> Bool {
+    self.state.lock()
+    let c = self.state.get().closed
+    self.state.unlock()
+    c
+  }
+
+  pub fn close(ref self) io -> Unit {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(ChanState.empty_placeholder.[T]())
+    st.closed = true
+    let fsw = st.fast_send_waiter
+    let frw = st.fast_recv_waiter
+    let no_w1: Option[WaiterSlot] = Option.none
+    let no_w2: Option[WaiterSlot] = Option.none
+    st.fast_send_waiter = no_w1
+    st.fast_recv_waiter = no_w2
+    let sw = st.send_waiters
+    let sh = st.send_head
+    let rw = st.recv_waiters
+    let rh = st.recv_head
+    st.send_waiters = List.empty.[WaiterSlot]()
+    st.send_head = 0usize
+    st.recv_waiters = List.empty.[WaiterSlot]()
+    st.recv_head = 0usize
+    self.state.set(st)
+    self.state.unlock()
+    if let w = fsw { let _ = w.waker.wake() }
+    if let w = frw { let _ = w.waker.wake() }
+    var i = sh
+    while i < sw.len() {
+      let _ = sw[i].waker.wake()
+      i += 1usize
+    }
+    i = rh
+    while i < rw.len() {
+      let _ = rw[i].waker.wake()
+      i += 1usize
+    }
+  }
+
+  pub fn try_send(ref self, value: T) io fails IoError -> Bool {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(ChanState.empty_placeholder.[T]())
+    if st.closed {
+      self.state.set(st)
+      self.state.unlock()
+      fail IoError(code: 32, message: "AsyncChannel closed")
+    }
+    if st.len >= st.cap {
+      self.state.set(st)
+      self.state.unlock()
+      return false
+    }
+    st.buf[st.tail] = Option.some(value)
+    st.tail = (st.tail + 1usize) % st.cap
+    st.len += 1usize
+    (inout st).wake_one_receiver()
+    self.state.set(st)
+    self.state.unlock()
+    true
+  }
+
+  pub fn try_recv(ref self) io fails IoError -> Option[T] {
+    self.state.lock()
+    var st = self.state.get()
+    self.state.set(ChanState.empty_placeholder.[T]())
+    if st.len == 0usize {
+      let is_c = st.closed
+      self.state.set(st)
+      self.state.unlock()
+      if is_c { fail IoError(code: 32, message: "AsyncChannel closed") }
+      return Option.none
+    }
+    let item = st.buf[st.head]
+    let none_v: Option[T] = Option.none
+    st.buf[st.head] = none_v
+    st.head = (st.head + 1usize) % st.cap
+    st.len -= 1usize
+    (inout st).wake_one_sender()
+    self.state.set(st)
+    self.state.unlock()
+    item
+  }
+
+  pub fn send(ref self, ref fiber: Fiber, value: T) async io fails IoError -> Unit {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      fiber.check_cancelled_or_expired()?
+      self.state.lock()
+      var st = self.state.get()
+      self.state.set(ChanState.empty_placeholder.[T]())
+      if st.closed {
+        self.state.set(st)
+        self.state.unlock()
+        fail IoError(code: 32, message: "AsyncChannel closed")
+      }
+      if st.len < st.cap {
+        st.buf[st.tail] = Option.some(value)
+        st.tail = (st.tail + 1usize) % st.cap
+        st.len += 1usize
+        (inout st).wake_one_receiver_async()
+        self.state.set(st)
+        self.state.unlock()
+        return
+      }
+      let my_id = (inout st).alloc_id()
+      let (wgen, waker) = fiber.begin_wait()
+      (inout st).push_send_waiter(WaiterSlot(id: my_id, waker: waker))
+      self.state.set(st)
+      self.state.unlock()
+
+      match fiber.commit_wait(wgen) {
+        .ok(_) {}
+        .err(e) {
+          self.state.lock()
+          var st2 = self.state.get()
+          self.state.set(ChanState.empty_placeholder.[T]())
+          (inout st2).remove_send_waiter(my_id)
+          // Handoff wakeup if space became available while we were cancelled.
+          if !st2.closed && st2.len < st2.cap {
+            (inout st2).wake_one_sender_async()
+          }
+          self.state.set(st2)
+          self.state.unlock()
+          fail e
+        }
+      }
+    }
+  }
+
+  pub fn recv(ref self, ref fiber: Fiber) async io fails IoError -> T {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      fiber.check_cancelled_or_expired()?
+      self.state.lock()
+      var st = self.state.get()
+      self.state.set(ChanState.empty_placeholder.[T]())
+      if st.len > 0usize {
+        let item = st.buf[st.head]
+        let none_v: Option[T] = Option.none
+        st.buf[st.head] = none_v
+        st.head = (st.head + 1usize) % st.cap
+        st.len -= 1usize
+        (inout st).wake_one_sender_async()
+        self.state.set(st)
+        self.state.unlock()
+        match item {
+          .some(v) { return v }
+          .none { continue }
+        }
+      }
+      if st.closed {
+        self.state.set(st)
+        self.state.unlock()
+        fail IoError(code: 32, message: "AsyncChannel closed")
+      }
+      let my_id = (inout st).alloc_id()
+      let (wgen, waker) = fiber.begin_wait()
+      (inout st).push_recv_waiter(WaiterSlot(id: my_id, waker: waker))
+      self.state.set(st)
+      self.state.unlock()
+
+      match fiber.commit_wait(wgen) {
+        .ok(_) {}
+        .err(e) {
+          self.state.lock()
+          var st2 = self.state.get()
+          self.state.set(ChanState.empty_placeholder.[T]())
+          (inout st2).remove_recv_waiter(my_id)
+          // Handoff wakeup if an item was enqueued for us before we observed cancellation.
+          if st2.len > 0usize {
+            (inout st2).wake_one_receiver_async()
+          }
+          self.state.set(st2)
+          self.state.unlock()
+          fail e
+        }
+      }
+    }
+  }
+}
+
+/// Cloneable sending half of a zero-FD bounded MPMC `AsyncChannel[T]`.
+pub struct AsyncSender[T] {
+  chan: AsyncChannel[T]
+}
+
+/// Cloneable receiving half of a zero-FD bounded MPMC `AsyncChannel[T]`.
+pub struct AsyncReceiver[T] {
+  chan: AsyncChannel[T]
+}
+
+impl[T] AsyncSender[T] {
+  pub fn send(ref self, ref fiber: Fiber, value: T) async io fails IoError -> Unit {
+    self.chan.send(ref fiber, value)?
+  }
+  pub fn try_send(ref self, value: T) io fails IoError -> Bool {
+    self.chan.try_send(value)?
+  }
+  pub fn close(ref self) io -> Unit { self.chan.close() }
+  pub fn is_closed(ref self) -> Bool { self.chan.is_closed() }
+  pub fn len(ref self) -> USize { self.chan.len() }
+  pub fn capacity(ref self) -> USize { self.chan.capacity() }
+}
+
+impl[T] AsyncReceiver[T] {
+  pub fn recv(ref self, ref fiber: Fiber) async io fails IoError -> T {
+    self.chan.recv(ref fiber)?
+  }
+  pub fn try_recv(ref self) io fails IoError -> Option[T] {
+    self.chan.try_recv()?
+  }
+  pub fn close(ref self) io -> Unit { self.chan.close() }
+  pub fn is_closed(ref self) -> Bool { self.chan.is_closed() }
+  pub fn len(ref self) -> USize { self.chan.len() }
+  pub fn capacity(ref self) -> USize { self.chan.capacity() }
+}
+
+/// Create a bounded zero-FD MPMC async channel split into `(AsyncSender[T], AsyncReceiver[T])`.
+pub fn async_channel[T](capacity: USize) fails IoError -> (AsyncSender[T], AsyncReceiver[T]) {
+  let ch = AsyncChannel.new.[T](capacity)?
+  (AsyncSender.[T](chan: ch), AsyncReceiver.[T](chan: ch))
+}

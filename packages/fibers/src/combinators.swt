@@ -1,0 +1,358 @@
+module fibers.combinators
+
+@forbid(unsafe)
+
+// Structured async combinators:
+// - Either[A, B]
+// - timeout_ms (zero extra fibers, virtual-clock compatible)
+// - select2 (structured loser cancellation + mandatory join, 0 orphan fibers, deterministic tie-breaking)
+// - race (homogeneous select2)
+// - join2 / try_join2 (structured concurrent fan-out with fail-fast cancellation)
+
+use fibers.core (Fiber)
+use fibers.sync (Notify)
+use std.thread (AtomicInt, SyncMutex)
+use std.uring (CancelSource)
+
+/// Result returned by `select2`, indicating whether the left or right branch completed first.
+pub enum Either[A, B] {
+  left(A)
+  right(B)
+}
+
+/// Bound an async operation by `duration_ms` with zero extra fibers and zero FDs.
+/// Fails with `IoError(code: 110)` (`ETIMEDOUT`) if the deadline expires first.
+pub fn timeout_ms[T](
+  ref fiber: Fiber,
+  duration_ms: U64,
+  body: fn(Fiber) drops(io) async io fails IoError -> T
+) async io fails IoError -> T {
+  if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+  fiber.check_cancelled_or_expired()?
+  let scoped = fiber.with_timeout_ms(duration_ms)
+  body(scoped)?
+}
+
+fn attach_parent_cancel(ref fiber: Fiber, ref parent_src: CancelSource) io -> (U64, U64, U64) {
+  let (wid, aid) = fiber.register_child_cancel(parent_src)
+  var hook_id: U64 = 0u64
+  if let tok = fiber.cancel_token() {
+    let ps = parent_src
+    hook_id = tok.register_wake_hook(fn() io -> Unit {
+      ps.cancel()
+    })
+  }
+  (hook_id, wid, aid)
+}
+
+fn detach_parent_cancel(ref fiber: Fiber, ids: (U64, U64, U64)) io -> Unit {
+  if ids.0 != 0u64 {
+    if let tok = fiber.cancel_token() {
+      tok.unregister_wake_hook(ids.0)
+    }
+  }
+  fiber.unregister_child_cancel(ids.1, ids.2)
+}
+
+fn run_select_branch[T](
+  fib_init: Fiber,
+  body: fn(Fiber) drops(io) async io fails IoError -> T,
+  win_ok_code: Int,
+  win_err_code: Int,
+  winner: AtomicInt,
+  done_cnt: AtomicInt,
+  all_done: Notify,
+  out_val: SyncMutex[Option[T]],
+  out_err: SyncMutex[Option[IoError]],
+  other_src: CancelSource
+) async io -> Unit {
+  var f = fib_init
+  (inout f).bind_current_task()
+  match body(f) {
+    .ok(v) {
+      if winner.compare_exchange(0, win_ok_code) {
+        out_val.lock()
+        out_val.set(Option.some(v))
+        out_val.unlock()
+        other_src.cancel()
+      }
+    }
+    .err(e) {
+      if winner.compare_exchange(0, win_err_code) {
+        out_err.lock()
+        out_err.set(Option.some(e))
+        out_err.unlock()
+        other_src.cancel()
+      }
+    }
+  }
+  if done_cnt.fetch_add(1) == 1 {
+    all_done.notify_one_async()
+  }
+}
+
+/// Concurrently run two async branches and return the first to finish.
+/// Immediately cancels the losing branch via its child `CancelToken` and waits
+/// for BOTH branches to exit cleanly before returning (guaranteed 0 orphan fibers).
+/// In deterministic mode, breaks simultaneous ties using the runtime's seeded PRNG.
+pub fn select2[A, B](
+  ref fiber: Fiber,
+  left: fn(Fiber) drops(io) async io fails IoError -> A,
+  right: fn(Fiber) drops(io) async io fails IoError -> B
+) async io fails IoError -> Either[A, B] {
+  if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+  fiber.check_cancelled_or_expired()?
+
+  let parent_src = CancelSource.new()
+  let hook_id = attach_parent_cancel(ref fiber, ref parent_src)
+  let left_src = parent_src.child()
+  let right_src = parent_src.child()
+  let eff_dl = fiber.effective_deadline_ms()
+  let left_fib = fiber.alloc_child_fiber(left_src.token(), eff_dl)
+  let right_fib = fiber.alloc_child_fiber(right_src.token(), eff_dl)
+
+  let winner = AtomicInt.new(0)
+  let done_cnt = AtomicInt.new(0)
+  let all_done = Notify.new()
+  let no_a: Option[A] = Option.none
+  let no_b: Option[B] = Option.none
+  let no_e1: Option[IoError] = Option.none
+  let no_e2: Option[IoError] = Option.none
+  let left_val = SyncMutex.new(no_a)
+  let right_val = SyncMutex.new(no_b)
+  let left_err = SyncMutex.new(no_e1)
+  let right_err = SyncMutex.new(no_e2)
+
+  let flip = fiber.deterministic_coin_flip()
+
+  scope {
+    if flip {
+      spawn run_select_branch(right_fib, right, 2, 4, winner, done_cnt, all_done, right_val, right_err, left_src)
+      spawn run_select_branch(left_fib, left, 1, 3, winner, done_cnt, all_done, left_val, left_err, right_src)
+    } else {
+      spawn run_select_branch(left_fib, left, 1, 3, winner, done_cnt, all_done, left_val, left_err, right_src)
+      spawn run_select_branch(right_fib, right, 2, 4, winner, done_cnt, all_done, right_val, right_err, left_src)
+    }
+    while done_cnt.load() < 2 {
+      all_done.notified_uninterruptible(ref fiber)
+    }
+  }
+
+  detach_parent_cancel(ref fiber, hook_id)
+  fiber.free_child_fiber(left_fib)
+  fiber.free_child_fiber(right_fib)
+
+  let w = winner.load()
+  if w == 1 {
+    left_val.lock()
+    let vopt = left_val.get()
+    left_val.unlock()
+    match vopt {
+      .some(v) { return Either.left(v) }
+      .none { fail IoError(code: 5, message: "select2 left result missing") }
+    }
+  }
+  if w == 2 {
+    right_val.lock()
+    let vopt = right_val.get()
+    right_val.unlock()
+    match vopt {
+      .some(v) { return Either.right(v) }
+      .none { fail IoError(code: 5, message: "select2 right result missing") }
+    }
+  }
+  if w == 3 {
+    left_err.lock()
+    let eopt = left_err.get()
+    left_err.unlock()
+    match eopt {
+      .some(e) { fail e }
+      .none { fail IoError(code: 125, message: "select2 left failed") }
+    }
+  }
+  right_err.lock()
+  let eopt = right_err.get()
+  right_err.unlock()
+  match eopt {
+    .some(e) { fail e }
+    .none { fail IoError(code: 125, message: "select2 right failed") }
+  }
+}
+
+/// Race two branches returning the same type `T`. Cancels and drains the loser.
+pub fn race[T](
+  ref fiber: Fiber,
+  a: fn(Fiber) drops(io) async io fails IoError -> T,
+  b: fn(Fiber) drops(io) async io fails IoError -> T
+) async io fails IoError -> T {
+  match select2(ref fiber, a, b)? {
+    .left(v) { v }
+    .right(v) { v }
+  }
+}
+
+fn run_join_branch[T](
+  fib_init: Fiber,
+  body: fn(Fiber) drops(io) async io -> T,
+  done_cnt: AtomicInt,
+  all_done: Notify,
+  out_val: SyncMutex[Option[T]]
+) async io -> Unit {
+  var f = fib_init
+  (inout f).bind_current_task()
+  let v = body(f)
+  out_val.lock()
+  out_val.set(Option.some(v))
+  out_val.unlock()
+  if done_cnt.fetch_add(1) == 1 {
+    all_done.notify_one_async()
+  }
+}
+
+/// Run two infallible branches concurrently and wait for both to finish (0 orphan fibers).
+pub fn join2[A, B](
+  ref fiber: Fiber,
+  left: fn(Fiber) drops(io) async io -> A,
+  right: fn(Fiber) drops(io) async io -> B
+) async io fails IoError -> (A, B) {
+  if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+  fiber.check_cancelled_or_expired()?
+
+  let parent_src = CancelSource.new()
+  let hook_id = attach_parent_cancel(ref fiber, ref parent_src)
+  let eff_dl = fiber.effective_deadline_ms()
+  let left_fib = fiber.alloc_child_fiber(parent_src.token(), eff_dl)
+  let right_fib = fiber.alloc_child_fiber(parent_src.token(), eff_dl)
+
+  let done_cnt = AtomicInt.new(0)
+  let all_done = Notify.new()
+  let no_a: Option[A] = Option.none
+  let no_b: Option[B] = Option.none
+  let left_val = SyncMutex.new(no_a)
+  let right_val = SyncMutex.new(no_b)
+
+  scope {
+    spawn run_join_branch(left_fib, left, done_cnt, all_done, left_val)
+    spawn run_join_branch(right_fib, right, done_cnt, all_done, right_val)
+    while done_cnt.load() < 2 {
+      all_done.notified_uninterruptible(ref fiber)
+    }
+  }
+
+  detach_parent_cancel(ref fiber, hook_id)
+  fiber.free_child_fiber(left_fib)
+  fiber.free_child_fiber(right_fib)
+
+  left_val.lock()
+  let aopt = left_val.get()
+  left_val.unlock()
+  right_val.lock()
+  let bopt = right_val.get()
+  right_val.unlock()
+  match aopt {
+    .some(a) {
+      match bopt {
+        .some(b) { (a, b) }
+        .none { fail IoError(code: 5, message: "join2 right result missing") }
+      }
+    }
+    .none { fail IoError(code: 5, message: "join2 left result missing") }
+  }
+}
+
+fn run_try_join_branch[T](
+  fib_init: Fiber,
+  body: fn(Fiber) drops(io) async io fails IoError -> T,
+  err_flag: AtomicInt,
+  first_err: SyncMutex[Option[IoError]],
+  parent_src: CancelSource,
+  done_cnt: AtomicInt,
+  all_done: Notify,
+  out_val: SyncMutex[Option[T]]
+) async io -> Unit {
+  var f = fib_init
+  (inout f).bind_current_task()
+  match body(f) {
+    .ok(v) {
+      out_val.lock()
+      out_val.set(Option.some(v))
+      out_val.unlock()
+    }
+    .err(e) {
+      if err_flag.compare_exchange(0, 1) {
+        first_err.lock()
+        first_err.set(Option.some(e))
+        first_err.unlock()
+        parent_src.cancel()
+      }
+    }
+  }
+  if done_cnt.fetch_add(1) == 1 {
+    all_done.notify_one_async()
+  }
+}
+
+/// Run two fallible branches concurrently. On the first error, immediately cancels
+/// the sibling and waits for both to exit cleanly before returning the first error.
+pub fn try_join2[A, B](
+  ref fiber: Fiber,
+  left: fn(Fiber) drops(io) async io fails IoError -> A,
+  right: fn(Fiber) drops(io) async io fails IoError -> B
+) async io fails IoError -> (A, B) {
+  if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+  fiber.check_cancelled_or_expired()?
+
+  let parent_src = CancelSource.new()
+  let hook_id = attach_parent_cancel(ref fiber, ref parent_src)
+  let eff_dl = fiber.effective_deadline_ms()
+  let left_fib = fiber.alloc_child_fiber(parent_src.token(), eff_dl)
+  let right_fib = fiber.alloc_child_fiber(parent_src.token(), eff_dl)
+
+  let err_flag = AtomicInt.new(0)
+  let done_cnt = AtomicInt.new(0)
+  let all_done = Notify.new()
+  let no_a: Option[A] = Option.none
+  let no_b: Option[B] = Option.none
+  let no_e: Option[IoError] = Option.none
+  let left_val = SyncMutex.new(no_a)
+  let right_val = SyncMutex.new(no_b)
+  let first_err = SyncMutex.new(no_e)
+
+  scope {
+    spawn run_try_join_branch(left_fib, left, err_flag, first_err, parent_src, done_cnt, all_done, left_val)
+    spawn run_try_join_branch(right_fib, right, err_flag, first_err, parent_src, done_cnt, all_done, right_val)
+    while done_cnt.load() < 2 {
+      all_done.notified_uninterruptible(ref fiber)
+    }
+  }
+
+  detach_parent_cancel(ref fiber, hook_id)
+  fiber.free_child_fiber(left_fib)
+  fiber.free_child_fiber(right_fib)
+
+  if err_flag.load() != 0 {
+    first_err.lock()
+    let eopt = first_err.get()
+    first_err.unlock()
+    match eopt {
+      .some(e) { fail e }
+      .none { fail IoError(code: 125, message: "try_join2 failed") }
+    }
+  }
+
+  left_val.lock()
+  let aopt = left_val.get()
+  left_val.unlock()
+  right_val.lock()
+  let bopt = right_val.get()
+  right_val.unlock()
+  match aopt {
+    .some(a) {
+      match bopt {
+        .some(b) { (a, b) }
+        .none { fail IoError(code: 5, message: "try_join2 right result missing") }
+      }
+    }
+    .none { fail IoError(code: 5, message: "try_join2 left result missing") }
+  }
+}

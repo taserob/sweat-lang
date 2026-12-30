@@ -20,7 +20,7 @@ CLI_APPS = sfd sdu sjq sawk swc scat $(PIPELINE_APPS) $(EXTRA_CLI_APPS)
 SWEAT_UI = build/sweat-ui-demo
 GTK_CAP_SO = examples/tase-browser/native/libtase_browser_gtk_caption.so
 
-.PHONY: all stage0 bootstrap browser pqc sgrep sprof sapi $(CLI_APPS) cli-tools test-cli-tools test-sweat-vcs test-sweat-eval test-sweat-gpu sweat-ui smotion sgpu test-sgrep test-sweat-ui test-sweat-motion fuzz test bench bench-rust check-spec agent-dict clean
+.PHONY: all stage0 bootstrap browser pqc sgrep sprof sapi sreq $(CLI_APPS) cli-tools test-cli-tools test-sweat-vcs test-sweat-eval test-sweat-gpu test-sreq sweat-ui smotion sgpu test-sgrep test-sweat-ui test-sweat-motion fuzz test bench bench-rust check-spec agent-dict clean
 .PHONY: test-performance test-sawk bench-workloads analytics studio
 .PHONY: dev-tools sweat-mcp check-dev-tools test-charts test-chart-browser
 
@@ -139,6 +139,14 @@ test-sweat-gpu: sgpu
 	./$(STAGE2) test packages/sweat-gpu --check-leaks --human
 	./$(STAGE2) safety-audit apps/sgpu --strict
 	python3 tests/test_sweat_gpu_e2e.py
+
+sreq: bootstrap
+	./$(STAGE2) build apps/sreq --no-cache --release --strip --forbid-unsafe -o build/sreq --human
+
+test-sreq: sreq
+	./$(STAGE2) test apps/sreq --check-leaks --human
+	./$(STAGE2) safety-audit apps/sreq --strict
+	python3 tests/test_sreq.py
 
 .PHONY: test-sjq
 test-sjq: sjq
@@ -443,7 +451,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.9
+RELEASE_BASE = sweat-1.3.0
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -461,9 +469,10 @@ RELEASE_FILES += $(RELEASE_BASE)-linux-x86_64-sdk.tar.gz $(RELEASE_BASE)-linux-a
 RELEASE_SUMS = $(RELEASE_BASE).sha256
 endif
 PREVIEW = $(RELEASE)-$(PREVIEW_ARCH)
-PREVIEW_PACKAGES = chart-input charts codeccli concurrency-check dataframe dispatch download ecs fibers \
-	frame-metrics hashcli jobs lineio numeric pipeline pool postgres procview property records redis \
-	render-graph service shader-reload simulation sweat-eval sweat-gpu sweat-motion sweat-ui sweat-vcs uring vector-search walk
+PREVIEW_PACKAGES = audio-dsp chart-input charts codeccli concurrency-check dataframe dispatch download ecs fibers \
+	frame-metrics hashcli jobs kv lineio mcp net-async numeric physics pipeline pool postgres procview property records redis \
+	render-graph service shader-reload simulation sql sweat-eval sweat-gpu sweat-motion sweat-ui sweat-vcs sweat-web tensor \
+	uring vector-search walk window
 ifeq ($(PREVIEW_ARCH),x86_64)
 PREVIEW_COMPILER = build/sweat
 PREVIEW_INSTALLER = build/sweat-install
@@ -546,7 +555,7 @@ SDK_TARGET ?= linux-x86_64
 SDK_BIN = build/sdk-$(SDK_TARGET)/bin
 SDK_SUFFIX =
 SDK_FLAGS =
-SDK_APPS = sgrep sprof sapi $(CLI_APPS) spack smotion sgpu
+SDK_APPS = sgrep sprof sapi $(CLI_APPS) spack smotion sgpu sreq
 SDK_TOOLS = $(notdir $(DEV_TOOLS))
 AARCH64_CC ?= aarch64-linux-gnu-gcc
 ifeq ($(SDK_TARGET),linux-aarch64)

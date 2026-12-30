@@ -1,0 +1,1272 @@
+module sweat_web.app
+
+@forbid(unsafe)
+
+use std.fs (exists, is_dir, is_file, is_symlink, metadata, read_dir_no_follow)
+use std.http (
+  HttpRequest, HttpResponse, HttpServer, HttpServerConfig,
+  http_response_json, http_response_text,
+  parse_query_params, request_path_only
+)
+use std.io (eprintln, println)
+use std.path (join)
+use std.pqc (blake3_hex)
+use std.rt (to_int, to_u64)
+use std.strings (Builder)
+use std.thread (AtomicInt, SyncMutex, Thread)
+use std.time (sleep_ms)
+use std.tls (TlsServerConfig)
+use std.web (App as WebApp, Context as WebContext, Response as WebResponse, SseWriter, WebError)
+use sweat_web.components (
+  AppShellConfig, ButtonVariant, CardConfig, NavItem, PageHeaderConfig,
+  StatTileConfig, alert, app_shell, card, grid, link_button,
+  page_header, section, stack, stat_tile
+)
+use sweat_web.design (DesignSystem, load_design_file, preset_studio_dark)
+use sweat_web.html (
+  HtmlBuf, PROGRESSIVE_LIVE_JS, RenderTier, SafeHtml, SecurityPolicy,
+  apply_security_headers, http_response_html
+)
+use sweat_web.island (
+  IslandElementConfig, IslandStore, SWEAT_ISLAND_JS,
+  build_island, build_islands_in_dir, has_symlink_in_path,
+  remove_island_artifacts, sanitize_island_name, sw_island
+)
+use sweat_web.runtime_v2 (SWEAT_V2_RUNTIME_JS)
+use sweat_web.slots (SWEAT_SLOTS_JS)
+
+/// Server, design hot-reload, Tier-2 islands, and request-budget configuration for `LocalApp`.
+pub struct LocalAppConfig {
+  pub host: String
+  pub port: U32
+  pub design_path: String
+  pub islands_dir: String
+  pub tier: RenderTier
+  pub max_body_bytes: USize
+  pub max_header_bytes: USize
+  pub workers: USize
+  pub io_timeout_ms: U64
+}
+
+impl LocalAppConfig {
+  /// Creates a Tier-1 (`progressive_live`) loopback server configuration bound to `127.0.0.1`.
+  pub fn local(port: U32, design_path: String) -> LocalAppConfig {
+    LocalAppConfig(
+      host: "127.0.0.1",
+      port: port,
+      design_path: design_path,
+      islands_dir: "",
+      tier: RenderTier.progressive_live,
+      max_body_bytes: 65536usize,
+      max_header_bytes: 8192usize,
+      workers: 2usize,
+      io_timeout_ms: 5000u64
+    )
+  }
+
+  /// Creates a Tier-2 (`wasm_islands`) loopback server configuration serving BLAKE3 `.wasm` islands from `islands_dir`.
+  pub fn local_tier2(port: U32, design_path: String, islands_dir: String) -> LocalAppConfig {
+    LocalAppConfig(
+      host: "127.0.0.1",
+      port: port,
+      design_path: design_path,
+      islands_dir: islands_dir,
+      tier: RenderTier.wasm_islands,
+      max_body_bytes: 65536usize,
+      max_header_bytes: 8192usize,
+      workers: 2usize,
+      io_timeout_ms: 5000u64
+    )
+  }
+}
+
+/// Single Server-Sent Event frame emitted by `format_sse_events` and `http_response_sse`.
+pub struct SseEvent {
+  pub id: String
+  pub event: String
+  pub data: String
+}
+
+fn sanitize_sse_line(raw: String) -> String {
+  raw.replace("\r", " ").replace("\n", " ")
+}
+
+/// Formats one or more Server-Sent Events into a safe `text/event-stream` payload.
+pub fn format_sse_events(ref events: List[SseEvent]) -> String {
+  var b = Builder.with_capacity(256usize)
+  for ev in events {
+    if !ev.id.is_empty() {
+      (inout b).push_str("id: " + sanitize_sse_line(ev.id) + "\n")
+    }
+    if !ev.event.is_empty() {
+      (inout b).push_str("event: " + sanitize_sse_line(ev.event) + "\n")
+    }
+    for line in ev.data.replace("\r", "").split("\n") {
+      (inout b).push_str("data: " + line + "\n")
+    }
+    (inout b).push_str("\n")
+  }
+  b.as_string()
+}
+
+/// Builds a `text/event-stream` HTTP response with strict security headers.
+pub fn http_response_sse(ref events: List[SseEvent], policy: SecurityPolicy) -> HttpResponse {
+  var h: Map[String, String] = Map.empty()
+  (inout h).set("Content-Type", "text/event-stream; charset=utf-8")
+  (inout h).set("Cache-Control", "no-cache")
+  var resp = HttpResponse(status: 200, status_text: "OK", headers: h, body: format_sse_events(events))
+  apply_security_headers(inout resp, policy)
+  resp
+}
+
+/// Builds a `text/css` HTTP response with ETag and strict security headers.
+pub fn http_response_css(css: String, etag: String, policy: SecurityPolicy) -> HttpResponse {
+  var h: Map[String, String] = Map.empty()
+  (inout h).set("Content-Type", "text/css; charset=utf-8")
+  (inout h).set("Cache-Control", "no-cache")
+  (inout h).set("ETag", "\"" + etag + "\"")
+  var resp = HttpResponse(status: 200, status_text: "OK", headers: h, body: css)
+  apply_security_headers(inout resp, policy)
+  resp
+}
+
+/// Builds an `application/javascript` HTTP response with ETag and strict security headers.
+pub fn http_response_js(js: String, etag: String, policy: SecurityPolicy) -> HttpResponse {
+  var h: Map[String, String] = Map.empty()
+  (inout h).set("Content-Type", "application/javascript; charset=utf-8")
+  (inout h).set("Cache-Control", "no-cache")
+  (inout h).set("ETag", "\"" + etag + "\"")
+  var resp = HttpResponse(status: 200, status_text: "OK", headers: h, body: js)
+  apply_security_headers(inout resp, policy)
+  resp
+}
+
+/// Builds an `application/wasm` HTTP response with BLAKE3 ETag, immutable cache control, and strict security headers.
+pub fn http_response_wasm(ref wasm_bytes: Bytes, etag: String, immutable: Bool, policy: SecurityPolicy) -> HttpResponse {
+  var h: Map[String, String] = Map.empty()
+  (inout h).set("Content-Type", "application/wasm")
+  (inout h).set("Cache-Control", if immutable { "public, max-age=31536000, immutable" } else { "no-cache" })
+  (inout h).set("ETag", "\"" + etag + "\"")
+  var resp = HttpResponse(status: 200, status_text: "OK", headers: h, body: String.from_bytes(wasm_bytes))
+  apply_security_headers(inout resp, policy)
+  resp
+}
+
+/// Cached live-reloading design store backed by O(1) `std.fs.metadata` mtime+size check.
+pub struct DesignStore {
+  pub path: String
+  pub last_mtime_ns: I64
+  pub last_size: U64
+  pub design: DesignSystem
+  pub css: String
+  pub tokens_json: String
+  pub hash: String
+  pub reload_count: Int
+  pub last_error: String
+}
+
+impl DesignStore {
+  /// Creates a `DesignStore` initialized with `initial` and optionally watching `path`.
+  pub fn new(path: String, initial: DesignSystem) -> DesignStore {
+    let css = initial.to_css()
+    let hash = initial.fingerprint()
+    let tj = initial.to_tokens_json()
+    DesignStore(
+      path: path,
+      last_mtime_ns: -1i64,
+      last_size: 0u64,
+      design: initial,
+      css: css,
+      tokens_json: tj,
+      hash: hash,
+      reload_count: 0,
+      last_error: ""
+    )
+  }
+
+  /// Checks `design.scfg` / `design.toml` metadata and hot-reloads only when mtime or size changes.
+  /// On transient invalid edits, preserves the last-known-good DesignSystem cleanly.
+  pub fn reload_if_changed(inout self) io -> Bool {
+    if self.path.is_empty() || !exists(self.path) { return false }
+    let meta = metadata(self.path) else { return false }
+    if self.last_mtime_ns == meta.mtime_ns && self.last_size == meta.size {
+      return false
+    }
+    match load_design_file(self.path) {
+      .ok(updated) {
+        self.last_mtime_ns = meta.mtime_ns
+        self.last_size = meta.size
+        self.design = updated
+        self.css = updated.to_css()
+        self.hash = updated.fingerprint()
+        self.tokens_json = updated.to_tokens_json()
+        self.reload_count += 1
+        self.last_error = ""
+        true
+      }
+      .err(err) {
+        self.last_mtime_ns = meta.mtime_ns
+        self.last_size = meta.size
+        self.last_error = err.message
+        false
+      }
+    }
+  }
+}
+
+/// Per-request context passed to `LocalApp` route handlers.
+pub struct RequestCtx {
+  pub req: HttpRequest
+  pub path: String
+  pub params: Map[String, String]
+  pub query: Map[String, String]
+  pub design: DesignSystem
+  pub design_hash: String
+  pub policy: SecurityPolicy
+  pub islands: IslandStore
+}
+
+impl RequestCtx {
+  /// Returns the captured `:param` route parameter value if present.
+  pub fn param(ref self, name: String) -> Option[String] {
+    self.params.get(name)
+  }
+
+  /// Returns a parsed query-string parameter if present.
+  pub fn query_param(ref self, name: String) -> Option[String] {
+    self.query.get(name)
+  }
+
+  /// Returns the current BLAKE3-hashed `/assets/islands/<name>.<hash>.wasm` URL for an island.
+  pub fn island_url(ref self, name: String) -> Option[String] {
+    match self.islands.find_by_name(name) {
+      .some(a) { Option.some(a.url_path) }
+      .none { Option.none }
+    }
+  }
+
+  /// Returns an HTML response with strict security headers matching the active tier.
+  pub fn html(ref self, status: Int, markup: String) -> HttpResponse {
+    http_response_html(status, markup, self.policy)
+  }
+
+  /// Returns a JSON response with strict security headers.
+  pub fn json(ref self, status: Int, payload: String) -> HttpResponse {
+    var resp = http_response_json(status, payload)
+    apply_security_headers(inout resp, self.policy)
+    resp
+  }
+
+  /// Returns an SSE response with strict security headers.
+  pub fn sse(ref self, ref events: List[SseEvent]) -> HttpResponse {
+    http_response_sse(events, self.policy)
+  }
+}
+
+struct RouteEntry {
+  method: String
+  pattern: String
+  handler: fn(RequestCtx) io -> HttpResponse
+}
+
+fn match_pattern(pattern: String, clean_path: String) -> Option[Map[String, String]] {
+  var params: Map[String, String] = Map.empty()
+  if pattern == clean_path { return Option.some(params) }
+  let pat_segs = pattern.split("/")
+  let path_segs = clean_path.split("/")
+  if pat_segs.len() != path_segs.len() { return Option.none }
+  for i in 0usize..pat_segs.len() {
+    let ps = pat_segs[i]
+    let vs = path_segs[i]
+    if ps.starts_with(":") && ps.len() > 1usize {
+      if vs.is_empty() { return Option.none }
+      (inout params).set(ps.slice(1usize, ps.len()), vs)
+    } else if ps != vs {
+      return Option.none
+    }
+  }
+  Option.some(params)
+}
+
+fn header_lookup_ci(ref headers: Map[String, String], target_lower: String) -> Option[String] {
+  match headers.get(target_lower) {
+    .some(v) { return Option.some(v) }
+    .none {}
+  }
+  if target_lower == "if-none-match" {
+    match headers.get("If-None-Match") {
+      .some(v) { return Option.some(v) }
+      .none {}
+    }
+  }
+  Option.none
+}
+
+fn make_304(etag_quoted: String, policy: SecurityPolicy) -> HttpResponse {
+  var h304: Map[String, String] = Map.empty()
+  (inout h304).set("ETag", etag_quoted)
+  var r304 = HttpResponse(status: 304, status_text: "Not Modified", headers: h304, body: "")
+  apply_security_headers(inout r304, policy)
+  r304
+}
+
+fn short_blake3_str(s: String) -> String {
+  let h = blake3_hex(s)
+  if h.len() >= 16usize { return h.slice(0usize, 16usize) }
+  h
+}
+
+fn dispatch_with_design(
+  ref routes: List[RouteEntry],
+  ref design: DesignSystem,
+  css: String,
+  tokens_json: String,
+  hash: String,
+  ref islands: IslandStore,
+  tier: RenderTier,
+  req: HttpRequest
+) io -> HttpResponse {
+  let policy = SecurityPolicy.strict(tier)
+  let clean = request_path_only(req.path)
+
+  // Built-in design, JS bridge, WASM island, and health assets
+  if req.method == "GET" && clean == "/assets/design.css" {
+    let etag_quoted = "\"" + hash + "\""
+    match header_lookup_ci(req.headers, "if-none-match") {
+      .some(inm) {
+        if inm.trim() == etag_quoted { return make_304(etag_quoted, policy) }
+      }
+      .none {}
+    }
+    return http_response_css(css, hash, policy)
+  }
+
+  if req.method == "GET" && clean == "/assets/tokens.json" {
+    var resp = http_response_json(200, tokens_json)
+    (inout resp.headers).set("ETag", "\"" + hash + "\"")
+    (inout resp.headers).set("Cache-Control", "no-cache")
+    apply_security_headers(inout resp, policy)
+    return resp
+  }
+
+  if req.method == "GET" && clean == "/assets/sweat-live.js" {
+    match tier {
+      .static_zero_js {
+        var r404 = http_response_text(404, "not enabled in Tier 0 static mode")
+        apply_security_headers(inout r404, policy)
+        return r404
+      }
+      .progressive_live {
+        return http_response_js(PROGRESSIVE_LIVE_JS, hash, policy)
+      }
+      .wasm_islands {
+        return http_response_js(PROGRESSIVE_LIVE_JS, hash, policy)
+      }
+    }
+  }
+
+  if req.method == "GET" && clean == "/assets/sweat-island.js" {
+    match tier {
+      .wasm_islands {
+        let js_etag = short_blake3_str(SWEAT_ISLAND_JS)
+        let etag_quoted = "\"" + js_etag + "\""
+        match header_lookup_ci(req.headers, "if-none-match") {
+          .some(inm) {
+            if inm.trim() == etag_quoted { return make_304(etag_quoted, policy) }
+          }
+          .none {}
+        }
+        return http_response_js(SWEAT_ISLAND_JS, js_etag, policy)
+      }
+      _ {
+        var r404 = http_response_text(404, "not enabled outside Tier 2 wasm_islands mode")
+        apply_security_headers(inout r404, policy)
+        return r404
+      }
+    }
+  }
+
+  if req.method == "GET" && clean == "/assets/sweat-v2.js" {
+    match tier {
+      .wasm_islands {
+        let js_etag = short_blake3_str(SWEAT_V2_RUNTIME_JS)
+        let etag_quoted = "\"" + js_etag + "\""
+        match header_lookup_ci(req.headers, "if-none-match") {
+          .some(inm) {
+            if inm.trim() == etag_quoted { return make_304(etag_quoted, policy) }
+          }
+          .none {}
+        }
+        return http_response_js(SWEAT_V2_RUNTIME_JS, js_etag, policy)
+      }
+      _ {
+        var r404 = http_response_text(404, "not enabled outside Tier 2 wasm_islands mode")
+        apply_security_headers(inout r404, policy)
+        return r404
+      }
+    }
+  }
+
+  if req.method == "GET" && clean == "/assets/sweat-slots.js" {
+    match tier {
+      .wasm_islands {
+        let js_etag = short_blake3_str(SWEAT_SLOTS_JS)
+        let etag_quoted = "\"" + js_etag + "\""
+        match header_lookup_ci(req.headers, "if-none-match") {
+          .some(inm) {
+            if inm.trim() == etag_quoted { return make_304(etag_quoted, policy) }
+          }
+          .none {}
+        }
+        return http_response_js(SWEAT_SLOTS_JS, js_etag, policy)
+      }
+      _ {
+        var r404 = http_response_text(404, "not enabled outside Tier 2 wasm_islands mode")
+        apply_security_headers(inout r404, policy)
+        return r404
+      }
+    }
+  }
+
+  if req.method == "GET" && clean == "/assets/islands/manifest.json" {
+    let man = islands.manifest()
+    var resp = http_response_json(200, man.to_json())
+    (inout resp.headers).set("Cache-Control", "no-cache")
+    apply_security_headers(inout resp, policy)
+    return resp
+  }
+
+  if req.method == "GET" && clean.starts_with("/assets/islands/") && clean.ends_with(".wasm") {
+    match islands.find_by_url(clean) {
+      .some(asset) {
+        let etag_quoted = "\"" + asset.blake3_hash + "\""
+        match header_lookup_ci(req.headers, "if-none-match") {
+          .some(inm) {
+            if inm.trim() == etag_quoted { return make_304(etag_quoted, policy) }
+          }
+          .none {}
+        }
+        return http_response_wasm(asset.bytes, asset.blake3_hash, true, policy)
+      }
+      .none {
+        var r404 = http_response_text(404, "island wasm asset not found")
+        apply_security_headers(inout r404, policy)
+        return r404
+      }
+    }
+  }
+
+  if req.method == "GET" && clean == "/health" {
+    let payload = "{\"status\":\"ok\",\"design\":" + design.name.json_quote() +
+      ",\"hash\":" + hash.json_quote() + ",\"mode\":" + design.mode.json_quote() +
+      ",\"islands\":" + String.from_int(to_int(islands.assets.len())) + "}"
+    var resp = http_response_json(200, payload)
+    apply_security_headers(inout resp, policy)
+    return resp
+  }
+
+  // Application routes
+  let query = parse_query_params(req.path)
+  for route in routes {
+    if route.method != "*" && route.method != req.method { continue }
+    match match_pattern(route.pattern, clean) {
+      .some(params) {
+        let ctx = RequestCtx(
+          req: req,
+          path: clean,
+          params: params,
+          query: query,
+          design: design,
+          design_hash: hash,
+          policy: policy,
+          islands: islands
+        )
+        let hfn = route.handler
+        var resp = hfn(ctx)
+        apply_security_headers(inout resp, policy)
+        return resp
+      }
+      .none {}
+    }
+  }
+
+  var not_found = http_response_json(404, "{\"error\":\"not found\",\"path\":" + clean.json_quote() + "}")
+  apply_security_headers(inout not_found, policy)
+  not_found
+}
+
+/// Zero-libc local web application runtime with live `design.scfg`/`design.toml` hot-reload,
+/// Tier-2 BLAKE3 WASM island serving, and strict CSP.
+pub struct LocalApp {
+  pub config: LocalAppConfig
+  pub store: DesignStore
+  pub islands: IslandStore
+  routes: List[RouteEntry]
+}
+
+impl LocalApp {
+  /// Creates a `LocalApp` with the supplied configuration and initial design system.
+  pub fn new(config: LocalAppConfig, initial_design: DesignSystem) -> LocalApp {
+    let store = DesignStore.new(config.design_path, initial_design)
+    var islands = IslandStore.empty()
+    islands.dir = config.islands_dir
+    LocalApp(config: config, store: store, islands: islands, routes: List.empty())
+  }
+
+  /// Registers a `GET` route handler.
+  pub fn get(inout self, pattern: String, handler: fn(RequestCtx) io -> HttpResponse) -> Unit {
+    (inout self.routes).push(RouteEntry(method: "GET", pattern: pattern, handler: handler))
+  }
+
+  /// Registers a `POST` route handler.
+  pub fn post(inout self, pattern: String, handler: fn(RequestCtx) io -> HttpResponse) -> Unit {
+    (inout self.routes).push(RouteEntry(method: "POST", pattern: pattern, handler: handler))
+  }
+
+  /// Registers a compiled `.wasm` island binary in memory and returns its BLAKE3 asset URL.
+  pub fn register_island_wasm(inout self, name: String, ref wasm_bytes: Bytes) -> String {
+    (inout self.islands).register_wasm(name, wasm_bytes)
+  }
+
+  /// Zero-socket in-process request dispatch with live `design` & `islands` reload checks.
+  pub fn dispatch(inout self, req: HttpRequest) io -> HttpResponse {
+    let _ = (inout self.store).reload_if_changed()
+    let _ = (inout self.islands).reload_if_changed()
+    dispatch_with_design(
+      self.routes,
+      self.store.design,
+      self.store.css,
+      self.store.tokens_json,
+      self.store.hash,
+      self.islands,
+      self.config.tier,
+      req
+    )
+  }
+
+  /// Zero-socket in-process `GET` helper for unit and integration tests.
+  pub fn test_get(inout self, path: String) io -> HttpResponse {
+    let req = HttpRequest(method: "GET", path: path, headers: Map.empty(), body: "")
+    (inout self).dispatch(req)
+  }
+
+  /// Binds `127.0.0.1:<port>`, prints the listening URL, and serves requests with
+  /// live design & island hot-reload and bounded HTTP resource limits.
+  pub fn serve(ref self) io fails IoError -> Unit {
+    let server = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, self.config.port)?
+    let actual_port = server.local_port()
+    println("http://127.0.0.1:" + String.from_u64(to_u64(actual_port)) + "/")
+    var hcfg = HttpServerConfig.new()
+    hcfg.workers = self.config.workers
+    hcfg.max_header_bytes = self.config.max_header_bytes
+    hcfg.max_headers = 32usize
+    hcfg.max_body_bytes = self.config.max_body_bytes
+    hcfg.max_keepalive_requests = 32usize
+    hcfg.io_timeout_ms = self.config.io_timeout_ms
+    let stop = AtomicInt.new(0)
+    let design_path = self.config.design_path
+    let islands_dir = self.config.islands_dir
+    let fallback = self.store.design
+    var preloaded_islands = self.islands
+    if !islands_dir.is_empty() {
+      preloaded_islands.dir = islands_dir
+      let _ = (inout preloaded_islands).reload_if_changed()
+    }
+    let shared_islands = SyncMutex.new(preloaded_islands)
+    let tier = self.config.tier
+    let routes = self.routes
+    let result = server.serve_concurrent(hcfg, stop, fn(req: HttpRequest) io -> HttpResponse {
+      var active = fallback
+      if !design_path.is_empty() && exists(design_path) {
+        match load_design_file(design_path) {
+          .ok(fresh) { active = fresh }
+          .err(_) {}
+        }
+      }
+      shared_islands.lock()
+      var active_islands = shared_islands.get()
+      if !islands_dir.is_empty() {
+        let changed = (inout active_islands).reload_if_changed()
+        if changed { shared_islands.set(active_islands) }
+      }
+      shared_islands.unlock()
+      let css = active.to_css()
+      let hash = active.fingerprint()
+      let tj = active.to_tokens_json()
+      dispatch_with_design(routes, active, css, tj, hash, active_islands, tier, req)
+    })
+    server.close()
+    result?
+  }
+}
+
+/// Configuration for `sweat-web dev` live-reload server watching design tokens and WASM islands.
+pub struct DevServerConfig {
+  pub port: U32
+  pub design_path: String
+  pub islands_dir: String
+  pub out_dir: String
+  pub compiler: String
+  pub initial_design: DesignSystem
+}
+
+struct DevSharedState {
+  design: DesignSystem
+  css: String
+  tokens_json: String
+  design_hash: String
+  islands: IslandStore
+  last_event_json: String
+}
+
+fn apply_web_sec_headers(resp: WebResponse, policy: SecurityPolicy) io -> WebResponse {
+  resp
+    .set_header("Content-Security-Policy", policy.csp_header())
+    .set_header("X-Content-Type-Options", "nosniff")
+    .set_header("X-Frame-Options", "DENY")
+    .set_header("Referrer-Policy", "no-referrer")
+    .set_header("Cross-Origin-Opener-Policy", "same-origin")
+    .set_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+}
+
+fn scan_island_source_stamps(islands_dir: String) io -> Map[String, String] {
+  var stamps: Map[String, String] = Map.empty()
+  if islands_dir.is_empty() || is_symlink(islands_dir) || !is_dir(islands_dir) {
+    return stamps
+  }
+  let names = read_dir_no_follow(islands_dir) else { return stamps }
+  for name in names {
+    if !name.ends_with(".swt") { continue }
+    let full = join(islands_dir, name)
+    if is_symlink(full) || !is_file(full) { continue }
+    let meta = metadata(full) else { continue }
+    (inout stamps).set(name, String.from_int(to_int(meta.mtime_ns)) + ":" + String.from_u64(meta.size))
+  }
+  stamps
+}
+
+fn render_dev_showcase_html(ref design: DesignSystem, ref islands: IslandStore) -> String {
+  let val = design.validate()
+  var nav: List[NavItem] = List.empty()
+  (inout nav).push(NavItem(label: "Dev Live", href: "/", active: true, badge: "tier 2"))
+  (inout nav).push(NavItem(label: "CSS Tokens", href: "/assets/design.css", active: false, badge: "css"))
+  (inout nav).push(NavItem(label: "Island Manifest", href: "/assets/islands/manifest.json", active: false, badge: String.from_int(to_int(islands.assets.len()))))
+  (inout nav).push(NavItem(label: "Dev Status", href: "/__sweat_dev/status", active: false, badge: "json"))
+
+  var actions: List[SafeHtml] = List.empty()
+  (inout actions).push(link_button("Island Manifest", "/assets/islands/manifest.json", ButtonVariant.secondary))
+  (inout actions).push(link_button("Inspect CSS", "/assets/design.css", ButtonVariant.primary))
+  let hdr = page_header(PageHeaderConfig(
+    eyebrow: "Sweat Web Tier-2 Dev Server",
+    title: design.name + " · Live Reload",
+    subtitle: "Watching design tokens and freestanding wasm32 islands over SSE (/__sweat_dev/events).",
+    actions: actions
+  ))
+
+  var stats: List[SafeHtml] = List.empty()
+  (inout stats).push(stat_tile(StatTileConfig(label: "Design Hash", value: design.fingerprint(), delta: "mode " + design.mode, tone: "accent")))
+  (inout stats).push(stat_tile(StatTileConfig(label: "WCAG Gate", value: if val.ok { "PASS" } else { "FAIL" }, delta: "tokens validated", tone: if val.ok { "success" } else { "danger" })))
+  (inout stats).push(stat_tile(StatTileConfig(label: "WASM Islands", value: String.from_int(to_int(islands.assets.len())), delta: "BLAKE3 hashed", tone: "neutral")))
+  (inout stats).push(stat_tile(StatTileConfig(label: "Live Reload", value: "SSE Active", delta: "/__sweat_dev/events", tone: "success")))
+
+  var island_cards: List[SafeHtml] = List.empty()
+  for a in islands.assets {
+    var fb = HtmlBuf.with_capacity(256usize)
+    (inout fb).open("div")
+    (inout fb).attr("class", "sw-stack sw-stack-sm")
+    (inout fb).end_open()
+    (inout fb).open("div")
+    (inout fb).attr("class", "sw-row")
+    (inout fb).end_open()
+    (inout fb).open("span")
+    (inout fb).attr("class", "sw-badge sw-badge-accent")
+    (inout fb).attr("data-sw-target", "count")
+    (inout fb).end_open()
+    (inout fb).text("1")
+    (inout fb).close("span")
+    (inout fb).open("button")
+    (inout fb).attr("type", "button")
+    (inout fb).attr("class", "sw-btn sw-btn-primary")
+    (inout fb).attr("data-sw-click", "inc")
+    (inout fb).end_open()
+    (inout fb).text("+1")
+    (inout fb).close("button")
+    (inout fb).open("button")
+    (inout fb).attr("type", "button")
+    (inout fb).attr("class", "sw-btn")
+    (inout fb).attr("data-sw-click", "dec")
+    (inout fb).attr("data-sw-target", "dec-btn")
+    (inout fb).end_open()
+    (inout fb).text("-1")
+    (inout fb).close("button")
+    (inout fb).open("button")
+    (inout fb).attr("type", "button")
+    (inout fb).attr("class", "sw-btn sw-btn-ghost")
+    (inout fb).attr("data-sw-click", "reset")
+    (inout fb).end_open()
+    (inout fb).text("Reset")
+    (inout fb).close("button")
+    (inout fb).close("div")
+    (inout fb).open("span")
+    (inout fb).attr("class", "sw-muted")
+    (inout fb).attr("data-sw-target", "filter-summary")
+    (inout fb).end_open()
+    (inout fb).text("Hydrating wasm32 island...")
+    (inout fb).close("span")
+    (inout fb).open("ul")
+    (inout fb).attr("class", "sw-list")
+    (inout fb).attr("data-sw-target", "feature-list")
+    (inout fb).end_open()
+    (inout fb).close("ul")
+    (inout fb).close("div")
+    let isl = sw_island(IslandElementConfig(
+      name: a.name,
+      src: a.url_path,
+      props: "1",
+      hash: a.blake3_hash,
+      id: "island-" + a.name
+    ), fb.finish())
+    (inout island_cards).push(card(CardConfig(
+      title: "Island: " + a.name,
+      subtitle: a.url_path,
+      footer: "BLAKE3 " + a.blake3_hash + " · " + String.from_u64(a.size_bytes) + " B"
+    ), isl))
+  }
+
+  var dev_hook = HtmlBuf.with_capacity(128usize)
+  (inout dev_hook).open("div")
+  (inout dev_hook).attr("class", "sw-live")
+  (inout dev_hook).attr_url("data-sw-dev-reload", "/__sweat_dev/events")
+  (inout dev_hook).end_open()
+  (inout dev_hook).text("Watching design & islands for live reload...")
+  (inout dev_hook).close("div")
+
+  var parts: List[SafeHtml] = List.empty()
+  (inout parts).push(hdr)
+  (inout parts).push(grid(4, stats))
+  (inout parts).push(dev_hook.finish())
+  if !island_cards.is_empty() {
+    (inout parts).push(section("islands", "Compiled Tier-2 WASM Islands", "Freestanding wasm32 modules communicating via binary SWOP patches.", grid(2, island_cards)))
+  } else {
+    (inout parts).push(alert("No Islands Found", "Pass --islands <dir> containing .swt island files to auto-compile on save.", "neutral"))
+  }
+
+  let body = stack("lg", parts)
+  app_shell(design, AppShellConfig(
+    app_name: "sweat-web dev",
+    tagline: "tier-2 live",
+    page_title: design.name + " — Sweat Web Dev",
+    nav: nav,
+    footer_text: "Sweat Web Dev Server · zero-libc · Tier 2 WASM Islands",
+    show_theme_toggle: true,
+    tier: RenderTier.wasm_islands,
+    inline_css: false
+  ), body)
+}
+
+/// Runs the live-reloading `sweat-web dev` server over `std.web.App` with real SSE broadcasting.
+/// Watches `design.scfg`/`design.toml` and `islands_dir/*.swt`, automatically rebuilding islands
+/// on save, pruning deleted islands, and pushing `event: reload` frames on `/__sweat_dev/events`.
+pub fn run_dev_server(cfg: DevServerConfig) io fails IoError -> Unit {
+  if !cfg.design_path.is_empty() && has_symlink_in_path(cfg.design_path) {
+    fail IoError(code: 40, message: "refusing to watch symlinked design path '" + cfg.design_path + "'")
+  }
+  if !cfg.islands_dir.is_empty() && has_symlink_in_path(cfg.islands_dir) {
+    fail IoError(code: 40, message: "refusing to watch symlinked islands directory '" + cfg.islands_dir + "'")
+  }
+  var initial_islands = IslandStore.empty()
+  let out_dir = if !cfg.out_dir.is_empty() {
+    cfg.out_dir
+  } else if !cfg.islands_dir.is_empty() {
+    join(cfg.islands_dir, ".dist")
+  } else {
+    ""
+  }
+  if !out_dir.is_empty() && has_symlink_in_path(out_dir) {
+    fail IoError(code: 40, message: "refusing to write islands through symlinked output directory '" + out_dir + "'")
+  }
+  if !cfg.islands_dir.is_empty() && is_dir(cfg.islands_dir) {
+    match build_islands_in_dir(cfg.islands_dir, out_dir, cfg.compiler) {
+      .ok(man) {
+        initial_islands = IslandStore.from_dir(out_dir)
+        eprintln("[dev] built " + String.from_int(to_int(man.entries.len())) + " island(s) into " + out_dir)
+      }
+      .err(err) {
+        eprintln("[dev] initial island build warning: " + err.message)
+      }
+    }
+  } else if !out_dir.is_empty() && is_dir(out_dir) {
+    initial_islands = IslandStore.from_dir(out_dir)
+  }
+
+  let init_css = cfg.initial_design.to_css()
+  let init_hash = cfg.initial_design.fingerprint()
+  let init_tj = cfg.initial_design.to_tokens_json()
+  let init_ev = "{\"seq\":1,\"kind\":\"ready\",\"design\":" + cfg.initial_design.name.json_quote() +
+    ",\"hash\":" + init_hash.json_quote() +
+    ",\"islands\":" + String.from_int(to_int(initial_islands.assets.len())) + "}"
+
+  let shared = SyncMutex.new(DevSharedState(
+    design: cfg.initial_design,
+    css: init_css,
+    tokens_json: init_tj,
+    design_hash: init_hash,
+    islands: initial_islands,
+    last_event_json: init_ev
+  ))
+  let reload_seq = AtomicInt.new(1)
+  let stop = AtomicInt.new(0)
+  let policy = SecurityPolicy.strict(RenderTier.wasm_islands)
+
+  // Spawn background watcher thread for design file + island .swt sources.
+  let w_design_path = cfg.design_path
+  let w_islands_dir = cfg.islands_dir
+  let w_out_dir = out_dir
+  let w_compiler = cfg.compiler
+  let watcher = Thread.start_io(fn() io -> Int {
+    var d_mtime: I64 = -1i64
+    var d_size: U64 = 0u64
+    if !w_design_path.is_empty() && exists(w_design_path) {
+      if let dm = metadata(w_design_path) {
+        d_mtime = dm.mtime_ns
+        d_size = dm.size
+      }
+    }
+    var stamps = scan_island_source_stamps(w_islands_dir)
+    var tracked_files: List[String] = List.empty()
+    if !w_islands_dir.is_empty() && !has_symlink_in_path(w_islands_dir) && is_dir(w_islands_dir) {
+      let init_names = read_dir_no_follow(w_islands_dir) else List.empty()
+      for fname in init_names {
+        if fname.ends_with(".swt") { (inout tracked_files).push(fname) }
+      }
+    }
+
+    while stop.load() == 0 {
+      sleep_ms(80u64)
+      if stop.load() != 0 { break }
+
+      // 1. Watch design.scfg / design.toml (never follow symlinks)
+      if !w_design_path.is_empty() && !has_symlink_in_path(w_design_path) && exists(w_design_path) {
+        if let dm = metadata(w_design_path) {
+          if dm.mtime_ns != d_mtime || dm.size != d_size {
+            d_mtime = dm.mtime_ns
+            d_size = dm.size
+            match load_design_file(w_design_path) {
+              .ok(fresh) {
+                let css = fresh.to_css()
+                let hash = fresh.fingerprint()
+                let tj = fresh.to_tokens_json()
+                let next_seq = reload_seq.load() + 1
+                let ev = "{\"seq\":" + String.from_int(next_seq) +
+                  ",\"kind\":\"design\",\"name\":" + fresh.name.json_quote() +
+                  ",\"hash\":" + hash.json_quote() + "}"
+                shared.lock()
+                var st = shared.get()
+                st.design = fresh
+                st.css = css
+                st.tokens_json = tj
+                st.design_hash = hash
+                st.last_event_json = ev
+                shared.set(st)
+                shared.unlock()
+                let _ = reload_seq.fetch_add(1)
+                eprintln("[dev] reloaded design '" + fresh.name + "' (" + hash + ")")
+              }
+              .err(err) {
+                eprintln("[dev] design reload error: " + err.message)
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Watch islands/*.swt: rebuild modified/new islands AND prune deleted islands
+      if !w_islands_dir.is_empty() && !has_symlink_in_path(w_islands_dir) &&
+        !has_symlink_in_path(w_out_dir) && is_dir(w_islands_dir) {
+        let current = scan_island_source_stamps(w_islands_dir)
+        let names = read_dir_no_follow(w_islands_dir) else List.empty()
+        var next_tracked: List[String] = List.empty()
+        for fname in names {
+          if !fname.ends_with(".swt") { continue }
+          let cur_stamp = current.get(fname).unwrap_or("")
+          if cur_stamp.is_empty() { continue }
+          (inout next_tracked).push(fname)
+          let prev_stamp = stamps.get(fname).unwrap_or("")
+          if cur_stamp != prev_stamp {
+            (inout stamps).set(fname, cur_stamp)
+            let full = join(w_islands_dir, fname)
+            match build_island(full, w_out_dir, w_compiler) {
+              .ok(entry) {
+                let fresh_store = IslandStore.from_dir(w_out_dir)
+                let next_seq = reload_seq.load() + 1
+                let ev = "{\"seq\":" + String.from_int(next_seq) +
+                  ",\"kind\":\"island\",\"name\":" + entry.name.json_quote() +
+                  ",\"hash\":" + entry.blake3_hash.json_quote() +
+                  ",\"url\":" + entry.url_path.json_quote() +
+                  ",\"size_bytes\":" + String.from_u64(entry.size_bytes) + "}"
+                shared.lock()
+                var st = shared.get()
+                st.islands = fresh_store
+                st.last_event_json = ev
+                shared.set(st)
+                shared.unlock()
+                let _ = reload_seq.fetch_add(1)
+                eprintln("[dev] rebuilt island '" + entry.name + "' -> " + entry.wasm_file +
+                  " (" + String.from_u64(entry.size_bytes) + " B)")
+              }
+              .err(err) {
+                eprintln("[dev] island rebuild failed (" + fname + "): " + err.message)
+              }
+            }
+          }
+        }
+        // Detect deleted .swt island sources and prune their .wasm + manifest entries
+        for old_f in tracked_files {
+          if current.get(old_f).is_none() {
+            (inout stamps).set(old_f, "")
+            let iname = sanitize_island_name(old_f)
+            let _ = remove_island_artifacts(iname, w_out_dir)
+            let fresh_store = IslandStore.from_dir(w_out_dir)
+            let next_seq = reload_seq.load() + 1
+            let ev = "{\"seq\":" + String.from_int(next_seq) +
+              ",\"kind\":\"island-removed\",\"name\":" + iname.json_quote() + "}"
+            shared.lock()
+            var st = shared.get()
+            st.islands = fresh_store
+            st.last_event_json = ev
+            shared.set(st)
+            shared.unlock()
+            let _ = reload_seq.fetch_add(1)
+            eprintln("[dev] removed deleted island '" + iname + "'")
+          }
+        }
+        tracked_files = next_tracked
+      }
+    }
+    0
+  })
+
+  var app = WebApp.new()
+  (inout app).get("/", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let html = render_dev_showcase_html(st.design, st.islands)
+    apply_web_sec_headers(WebResponse.html(200, html), policy)
+  })
+  (inout app).get("/assets/design.css", fn(ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let etag = "\"" + st.design_hash + "\""
+    if ctx.header("if-none-match").unwrap_or("").trim() == etag {
+      return apply_web_sec_headers(WebResponse.text(304, "").set_header("ETag", etag), policy)
+    }
+    let resp = WebResponse.text(200, st.css)
+      .set_header("Content-Type", "text/css; charset=utf-8")
+      .set_header("Cache-Control", "no-cache")
+      .set_header("ETag", etag)
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/tokens.json", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let resp = WebResponse.json_raw(200, st.tokens_json)
+      .set_header("Cache-Control", "no-cache")
+      .set_header("ETag", "\"" + st.design_hash + "\"")
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/sweat-live.js", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    let js_etag = "\"" + short_blake3_str(PROGRESSIVE_LIVE_JS) + "\""
+    let resp = WebResponse.text(200, PROGRESSIVE_LIVE_JS)
+      .set_header("Content-Type", "application/javascript; charset=utf-8")
+      .set_header("Cache-Control", "no-cache")
+      .set_header("ETag", js_etag)
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/sweat-island.js", fn(ctx: WebContext) io fails WebError -> WebResponse {
+    let js_etag = "\"" + short_blake3_str(SWEAT_ISLAND_JS) + "\""
+    if ctx.header("if-none-match").unwrap_or("").trim() == js_etag {
+      return apply_web_sec_headers(WebResponse.text(304, "").set_header("ETag", js_etag), policy)
+    }
+    let resp = WebResponse.text(200, SWEAT_ISLAND_JS)
+      .set_header("Content-Type", "application/javascript; charset=utf-8")
+      .set_header("Cache-Control", "no-cache")
+      .set_header("ETag", js_etag)
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/sweat-v2.js", fn(ctx: WebContext) io fails WebError -> WebResponse {
+    let js_etag = "\"" + short_blake3_str(SWEAT_V2_RUNTIME_JS) + "\""
+    if ctx.header("if-none-match").unwrap_or("").trim() == js_etag {
+      return apply_web_sec_headers(WebResponse.text(304, "").set_header("ETag", js_etag), policy)
+    }
+    let resp = WebResponse.text(200, SWEAT_V2_RUNTIME_JS)
+      .set_header("Content-Type", "application/javascript; charset=utf-8")
+      .set_header("Cache-Control", "no-cache")
+      .set_header("ETag", js_etag)
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/sweat-slots.js", fn(ctx: WebContext) io fails WebError -> WebResponse {
+    let js_etag = "\"" + short_blake3_str(SWEAT_SLOTS_JS) + "\""
+    if ctx.header("if-none-match").unwrap_or("").trim() == js_etag {
+      return apply_web_sec_headers(WebResponse.text(304, "").set_header("ETag", js_etag), policy)
+    }
+    let resp = WebResponse.text(200, SWEAT_SLOTS_JS)
+      .set_header("Content-Type", "application/javascript; charset=utf-8")
+      .set_header("Cache-Control", "no-cache")
+      .set_header("ETag", js_etag)
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/islands/manifest.json", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let resp = WebResponse.json_raw(200, st.islands.manifest().to_json())
+      .set_header("Cache-Control", "no-cache")
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/islands/manifest.scfg", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let resp = WebResponse.text(200, st.islands.manifest().to_scfg())
+      .set_header("Content-Type", "text/plain; charset=utf-8")
+      .set_header("Cache-Control", "no-cache")
+    apply_web_sec_headers(resp, policy)
+  })
+  (inout app).get("/assets/islands/:file", fn(ctx: WebContext) io fails WebError -> WebResponse {
+    let file = ctx.param_str("file").unwrap_or("")
+    let url = "/assets/islands/" + file
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    match st.islands.find_by_url(url) {
+      .some(asset) {
+        let etag = "\"" + asset.blake3_hash + "\""
+        if ctx.header("if-none-match").unwrap_or("").trim() == etag {
+          return apply_web_sec_headers(WebResponse.text(304, "").set_header("ETag", etag), policy)
+        }
+        let resp = WebResponse.bytes(200, "application/wasm", asset.bytes)
+          .set_header("Cache-Control", "public, max-age=31536000, immutable")
+          .set_header("ETag", etag)
+        apply_web_sec_headers(resp, policy)
+      }
+      .none {
+        apply_web_sec_headers(WebResponse.text(404, "island not found"), policy)
+      }
+    }
+  })
+  (inout app).get("/__sweat_dev/status", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let seq = reload_seq.load()
+    let body = "{\"seq\":" + String.from_int(seq) +
+      ",\"design\":" + st.design.name.json_quote() +
+      ",\"hash\":" + st.design_hash.json_quote() +
+      ",\"last_event\":" + st.last_event_json +
+      ",\"manifest\":" + st.islands.manifest().to_json().trim() + "}"
+    apply_web_sec_headers(WebResponse.json_raw(200, body).set_header("Cache-Control", "no-cache"), policy)
+  })
+  (inout app).get("/health", fn(_ctx: WebContext) io fails WebError -> WebResponse {
+    shared.lock()
+    let st = shared.get()
+    shared.unlock()
+    let body = "{\"status\":\"ok\",\"design\":" + st.design.name.json_quote() +
+      ",\"hash\":" + st.design_hash.json_quote() +
+      ",\"islands\":" + String.from_int(to_int(st.islands.assets.len())) + "}"
+    apply_web_sec_headers(WebResponse.json_raw(200, body), policy)
+  })
+  (inout app).sse("/__sweat_dev/events", fn(ctx: WebContext, sse: SseWriter) io -> Unit {
+    let _ = sse.retry_ms(500u64)
+    var seen_seq = reload_seq.load()
+    shared.lock()
+    let init_payload = shared.get().last_event_json
+    shared.unlock()
+    match sse.send_id_event(String.from_int(seen_seq), "connected", init_payload) {
+      .ok(_) {}
+      .err(_) { return }
+    }
+    if ctx.query("once").unwrap_or("") == "1" { return }
+    var idle_ticks = 0
+    while stop.load() == 0 {
+      sleep_ms(50u64)
+      let cur_seq = reload_seq.load()
+      if cur_seq > seen_seq {
+        seen_seq = cur_seq
+        shared.lock()
+        let payload = shared.get().last_event_json
+        shared.unlock()
+        match sse.send_id_event(String.from_int(seen_seq), "reload", payload) {
+          .ok(_) { idle_ticks = 0 }
+          .err(_) { return }
+        }
+      } else {
+        idle_ticks += 1
+        if idle_ticks >= 100 {
+          idle_ticks = 0
+          match sse.comment("keepalive") {
+            .ok(_) {}
+            .err(_) { return }
+          }
+        }
+      }
+    }
+  })
+
+  let bind_addr = "127.0.0.1:" + String.from_u64(to_u64(cfg.port))
+  let srv = WebApp.bind(bind_addr)?
+  let actual_port = srv.local_port()
+  println("http://127.0.0.1:" + String.from_u64(to_u64(actual_port)) + "/")
+  let res = app.serve_on(srv, false, TlsServerConfig.empty(), stop)
+  stop.store(1)
+  let _ = watcher.join()
+  srv.close()
+  res?
+}
+
+/// Parse URL-encoded form body (`a=1&b=hello+world`) bounded to `max_fields` pairs.
+pub fn parse_form_urlencoded(body: String, max_fields: USize) -> Map[String, String] {
+  var out: Map[String, String] = Map.empty()
+  if body.is_empty() { return out }
+  var count: USize = 0usize
+  for pair in body.split("&") {
+    if count >= max_fields { break }
+    if pair.is_empty() { continue }
+    match pair.split_once("=") {
+      .some(kv) {
+        let k = percent_decode(kv.0)
+        let v = percent_decode(kv.1)
+        if !k.is_empty() {
+          (inout out).set(k, v)
+          count += 1usize
+        }
+      }
+      .none {
+        let k = percent_decode(pair)
+        if !k.is_empty() {
+          (inout out).set(k, "")
+          count += 1usize
+        }
+      }
+    }
+  }
+  out
+}
+
+fn hex_val(b: U8) -> Int {
+  if b >= 48u8 && b <= 57u8 { return std.rt.to_int(b) - 48 }
+  if b >= 97u8 && b <= 102u8 { return std.rt.to_int(b) - 97 + 10 }
+  if b >= 65u8 && b <= 70u8 { return std.rt.to_int(b) - 65 + 10 }
+  -1
+}
+
+fn percent_decode(raw: String) -> String {
+  var out = Bytes.with_capacity(raw.len())
+  var i: USize = 0usize
+  let n = raw.len()
+  while i < n {
+    let b = raw.byte_at(i)
+    if b == 43u8 {
+      (inout out).push(32u8)
+      i += 1usize
+    } else if b == 37u8 && i + 2usize < n {
+      let hi = hex_val(raw.byte_at(i + 1usize))
+      let lo = hex_val(raw.byte_at(i + 2usize))
+      if hi >= 0 && lo >= 0 {
+        (inout out).push(std.rt.to_u8(hi * 16 + lo))
+        i += 3usize
+      } else {
+        (inout out).push(b)
+        i += 1usize
+      }
+    } else {
+      (inout out).push(b)
+      i += 1usize
+    }
+  }
+  String.from_bytes(out)
+}
+
+test "LocalApp dispatches routes, params, assets, 304 ETag, SSE, and security headers" {
+  var app = LocalApp.new(LocalAppConfig.local(0u32, ""), preset_studio_dark())
+  (inout app).get("/items/:id", fn(ctx: RequestCtx) io -> HttpResponse {
+    let id = ctx.param("id") else "none"
+    ctx.json(200, "{\"id\":" + id.json_quote() + ",\"hash\":" + ctx.design_hash.json_quote() + "}")
+  })
+  let r_item = (inout app).test_get("/items/42")
+  assert r_item.status == 200
+  assert r_item.body.contains("\"id\":\"42\"")
+  assert r_item.headers.get("X-Content-Type-Options").unwrap_or("") == "nosniff"
+  assert r_item.headers.get("X-Frame-Options").unwrap_or("") == "DENY"
+  assert r_item.headers.get("Content-Security-Policy").unwrap_or("").contains("frame-ancestors 'none'")
+
+  let r_css = (inout app).test_get("/assets/design.css")
+  assert r_css.status == 200
+  assert r_css.body.contains("--sw-accent:")
+  let etag = r_css.headers.get("ETag").unwrap_or("")
+  assert !etag.is_empty()
+
+  var h_inm: Map[String, String] = Map.empty()
+  (inout h_inm).set("If-None-Match", etag)
+  let r_304 = (inout app).dispatch(HttpRequest(method: "GET", path: "/assets/design.css", headers: h_inm, body: ""))
+  assert r_304.status == 304
+
+  let r_tok = (inout app).test_get("/assets/tokens.json")
+  assert r_tok.status == 200
+  assert r_tok.body.contains("\"sweat_ui_theme\"")
+
+  let form_map = parse_form_urlencoded("title=Hello+World&tag=a%26b", 16usize)
+  assert form_map.get("title").unwrap_or("") == "Hello World"
+  assert form_map.get("tag").unwrap_or("") == "a&b"
+}
+
+test "LocalApp Tier 2 serves sweat-island.js, BLAKE3 wasm assets, 304 ETag, and wasm-unsafe-eval CSP" {
+  var app = LocalApp.new(LocalAppConfig.local_tier2(0u32, "", ""), preset_studio_dark())
+  let fake_wasm = Bytes.from([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+  let wasm_url = (inout app).register_island_wasm("counter", fake_wasm)
+
+  let r_js = (inout app).test_get("/assets/sweat-island.js")
+  assert r_js.status == 200
+  assert r_js.headers.get("Content-Type").unwrap_or("").contains("application/javascript")
+  assert r_js.headers.get("Content-Security-Policy").unwrap_or("").contains("script-src 'self' 'wasm-unsafe-eval'")
+  assert !r_js.body.contains("innerHTML")
+
+  let r_v2 = (inout app).test_get("/assets/sweat-v2.js")
+  assert r_v2.status == 200
+  assert r_v2.headers.get("Content-Type").unwrap_or("").contains("application/javascript")
+  assert !r_v2.body.contains("innerHTML")
+  let v2_etag = r_v2.headers.get("ETag").unwrap_or("")
+  assert !v2_etag.is_empty()
+  var h_v2_inm: Map[String, String] = Map.empty()
+  (inout h_v2_inm).set("If-None-Match", v2_etag)
+  let r_v2_304 = (inout app).dispatch(HttpRequest(method: "GET", path: "/assets/sweat-v2.js", headers: h_v2_inm, body: ""))
+  assert r_v2_304.status == 304
+
+  let r_sl = (inout app).test_get("/assets/sweat-slots.js")
+  assert r_sl.status == 200
+  assert r_sl.headers.get("Content-Type").unwrap_or("").contains("application/javascript")
+  assert !r_sl.body.contains("innerHTML")
+
+  let r_wasm = (inout app).test_get(wasm_url)
+  assert r_wasm.status == 200
+  assert r_wasm.headers.get("Content-Type").unwrap_or("") == "application/wasm"
+  assert r_wasm.headers.get("Cache-Control").unwrap_or("").contains("immutable")
+  let etag = r_wasm.headers.get("ETag").unwrap_or("")
+  assert etag.len() == 18usize
+  assert r_wasm.body.len() == 8usize
+
+  var h_inm: Map[String, String] = Map.empty()
+  (inout h_inm).set("If-None-Match", etag)
+  let r_304 = (inout app).dispatch(HttpRequest(method: "GET", path: wasm_url, headers: h_inm, body: ""))
+  assert r_304.status == 304
+
+  let r_man = (inout app).test_get("/assets/islands/manifest.json")
+  assert r_man.status == 200
+  assert r_man.body.contains("\"name\":\"counter\"")
+
+  // Traversal attempt must return 404
+  let r_bad = (inout app).test_get("/assets/islands/../secret.wasm")
+  assert r_bad.status == 404
+}

@@ -1,0 +1,729 @@
+module tensor.core
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.rt (checked_add, checked_mul, to_f32, to_int)
+use tensor.dtype (
+  DType, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_BLOCK_SIZE,
+  checked_dtype_bytes, dtype_is_quantized, f16_to_f32, f32_to_f16,
+  push_u16_le, read_f32_le, read_u16_le, u8_to_i8_int
+)
+
+/// Maximum supported tensor rank (dimensions).
+pub const MAX_TENSOR_RANK: USize = 8usize
+
+/// Maximum element count permitted for a single tensor (256M elements = 1 GiB F32).
+pub const MAX_TENSOR_NUMEL: USize = 268435456usize
+
+/// Compute total element count of `shape` using checked multiplication.
+/// Every individual dimension and the total product must not exceed `MAX_TENSOR_NUMEL`.
+pub fn checked_numel(ref shape: List[USize]) fails String -> USize {
+  if shape.len() > MAX_TENSOR_RANK {
+    fail "tensor rank {shape.len()} exceeds maximum {MAX_TENSOR_RANK}"
+  }
+  var total = 1usize
+  var i = 0usize
+  while i < shape.len() {
+    let d = shape[i]
+    if d > MAX_TENSOR_NUMEL {
+      fail "tensor dimension {i} ({d}) exceeds maximum ({MAX_TENSOR_NUMEL})"
+    }
+    total = checked_mul(total, d) else { fail "tensor shape element count overflow" }
+    if total > MAX_TENSOR_NUMEL {
+      fail "tensor element count ({total}) exceeds maximum ({MAX_TENSOR_NUMEL})"
+    }
+    i += 1usize
+  }
+  total
+}
+
+/// Validate block-quantized shape invariants: `Q8_0`/`Q4_0` require rank >= 1 and innermost dim % 32 == 0.
+pub fn validate_quantized_shape(dt: DType, ref shape: List[USize]) fails String -> Unit {
+  if !dtype_is_quantized(dt) { return }
+  if shape.len() == 0usize {
+    fail "quantized tensor requires rank >= 1"
+  }
+  let inner = shape[shape.len() - 1usize]
+  if (inner % QK_BLOCK_SIZE) != 0usize {
+    fail "quantized tensor innermost dimension ({inner}) must be a multiple of {QK_BLOCK_SIZE}"
+  }
+}
+
+/// Compute row-major contiguous element strides for `shape` with overflow checking.
+pub fn contiguous_strides(ref shape: List[USize]) fails String -> List[USize] {
+  let rank = shape.len()
+  if rank > MAX_TENSOR_RANK {
+    fail "tensor rank {rank} exceeds maximum {MAX_TENSOR_RANK}"
+  }
+  let _ = checked_numel(shape)?
+  var strides: List[USize] = List.filled(rank, 1usize)
+  if rank <= 1usize { return strides }
+  var i = rank - 1usize
+  while i > 0usize {
+    i -= 1usize
+    let prod = checked_mul(strides[i + 1usize], shape[i + 1usize]) else {
+      fail "tensor stride overflow"
+    }
+    strides[i] = prod
+  }
+  strides
+}
+
+/// Validate that `(shape, strides, offset)` fits inside `backing_elems` without integer overflow.
+pub fn validate_strided_layout(
+  ref shape: List[USize],
+  ref strides: List[USize],
+  offset: USize,
+  backing_elems: USize
+) fails String -> USize {
+  if shape.len() != strides.len() {
+    fail "shape rank ({shape.len()}) does not match strides rank ({strides.len()})"
+  }
+  let numel = checked_numel(shape)?
+  if numel == 0usize {
+    if offset > backing_elems {
+      fail "empty tensor offset ({offset}) exceeds backing size ({backing_elems})"
+    }
+    return 0usize
+  }
+  var max_idx = offset
+  var i = 0usize
+  while i < shape.len() {
+    let dim = shape[i]
+    if dim > 1usize {
+      let span = checked_mul(dim - 1usize, strides[i]) else { fail "tensor stride span overflow" }
+      max_idx = checked_add(max_idx, span) else { fail "tensor layout max index overflow" }
+    }
+    i += 1usize
+  }
+  let needed = checked_add(max_idx, 1usize) else { fail "tensor layout required size overflow" }
+  if needed > backing_elems {
+    fail "tensor strided layout requires {needed} elements, backing storage has {backing_elems}"
+  }
+  numel
+}
+
+/// Strided N-dimensional tensor supporting F32, F16, I8, U8, Q8_0, and Q4_0 storage.
+/// View, reshape, transpose, and slice operations share backing CoW storage in O(1) without copying.
+pub struct Tensor {
+  pub dtype: DType
+  pub shape: List[USize]
+  pub strides: List[USize]
+  pub offset: USize
+  pub numel: USize
+  pub f32_data: List[F32]
+  pub raw_data: Bytes
+  pub raw_byte_offset: USize
+}
+
+fn check_contiguous_strides(ref shape: List[USize], ref strides: List[USize]) -> Bool {
+  let rank = shape.len()
+  if rank == 0usize { return true }
+  var expected = 1usize
+  var i = rank
+  while i > 0usize {
+    i -= 1usize
+    let d = shape[i]
+    if d == 0usize { return true }
+    if d > 1usize {
+      if strides[i] != expected { return false }
+      expected *= d
+    }
+  }
+  true
+}
+
+impl Tensor {
+  /// Allocate a zero-filled contiguous F32 tensor of the given `shape`.
+  pub fn zeros(shape: List[USize]) fails String -> Tensor {
+    let numel = checked_numel(shape)?
+    let strides = contiguous_strides(shape)?
+    Tensor(
+      dtype: DType.f32,
+      shape: shape,
+      strides: strides,
+      offset: 0usize,
+      numel: numel,
+      f32_data: List.filled(numel, 0.0f32),
+      raw_data: Bytes.empty(),
+      raw_byte_offset: 0usize
+    )
+  }
+
+  /// Allocate a contiguous F32 tensor filled with `value`.
+  pub fn filled(shape: List[USize], value: F32) fails String -> Tensor {
+    let numel = checked_numel(shape)?
+    let strides = contiguous_strides(shape)?
+    Tensor(
+      dtype: DType.f32,
+      shape: shape,
+      strides: strides,
+      offset: 0usize,
+      numel: numel,
+      f32_data: List.filled(numel, value),
+      raw_data: Bytes.empty(),
+      raw_byte_offset: 0usize
+    )
+  }
+
+  /// Construct a contiguous F32 tensor from `shape` and flat `data`.
+  pub fn from_f32(shape: List[USize], data: List[F32]) fails String -> Tensor {
+    let numel = checked_numel(shape)?
+    if data.len() != numel {
+      fail "Tensor.from_f32 data length ({data.len()}) != shape numel ({numel})"
+    }
+    let strides = contiguous_strides(shape)?
+    Tensor(
+      dtype: DType.f32,
+      shape: shape,
+      strides: strides,
+      offset: 0usize,
+      numel: numel,
+      f32_data: data,
+      raw_data: Bytes.empty(),
+      raw_byte_offset: 0usize
+    )
+  }
+
+  /// Construct a strided F32 tensor view with strict overflow & bounds validation.
+  pub fn from_f32_strided(
+    shape: List[USize],
+    strides: List[USize],
+    offset: USize,
+    data: List[F32]
+  ) fails String -> Tensor {
+    let numel = validate_strided_layout(shape, strides, offset, data.len())?
+    Tensor(
+      dtype: DType.f32,
+      shape: shape,
+      strides: strides,
+      offset: offset,
+      numel: numel,
+      f32_data: data,
+      raw_data: Bytes.empty(),
+      raw_byte_offset: 0usize
+    )
+  }
+
+  /// Construct a zero-copy tensor referencing a byte span `[byte_offset, byte_offset + needed)` inside `raw`.
+  pub fn from_raw_slice(
+    dtype: DType,
+    shape: List[USize],
+    raw: Bytes,
+    byte_offset: USize
+  ) fails String -> Tensor {
+    let numel = checked_numel(shape)?
+    validate_quantized_shape(dtype, shape)?
+    let need_bytes = checked_dtype_bytes(dtype, numel)?
+    let end = checked_add(byte_offset, need_bytes) else { fail "raw tensor byte offset overflow" }
+    if end > raw.len() {
+      fail "raw tensor slice [{byte_offset}, {end}) exceeds buffer length {raw.len()}"
+    }
+    let strides = contiguous_strides(shape)?
+    if dtype == DType.f32 {
+      // Decode into fast F32 storage for direct SIMD kernels
+      var fdata: List[F32] = List.with_capacity(numel)
+      var i = 0usize
+      while i < numel {
+        fdata.push(read_f32_le(raw, byte_offset + i * 4usize)?)
+        i += 1usize
+      }
+      return Tensor(
+        dtype: DType.f32,
+        shape: shape,
+        strides: strides,
+        offset: 0usize,
+        numel: numel,
+        f32_data: fdata,
+        raw_data: Bytes.empty(),
+        raw_byte_offset: 0usize
+      )
+    }
+    Tensor(
+      dtype: dtype,
+      shape: shape,
+      strides: strides,
+      offset: 0usize,
+      numel: numel,
+      f32_data: List.empty(),
+      raw_data: raw,
+      raw_byte_offset: byte_offset
+    )
+  }
+
+  /// Construct a tensor from exact-length raw bytes (`F32`, `F16`, `I8`, `U8`, `Q8_0`, `Q4_0`).
+  pub fn from_raw_bytes(dtype: DType, shape: List[USize], raw: Bytes) fails String -> Tensor {
+    let numel = checked_numel(shape)?
+    let need_bytes = checked_dtype_bytes(dtype, numel)?
+    if raw.len() != need_bytes {
+      fail "raw byte length ({raw.len()}) != expected ({need_bytes}) for shape numel {numel}"
+    }
+    Tensor.from_raw_slice(dtype, shape, raw, 0usize)?
+  }
+
+  /// Return tensor rank (number of dimensions).
+  pub fn rank(ref self) -> USize { self.shape.len() }
+
+  /// Return size of dimension `dim` with bounds check.
+  pub fn dim(ref self, dim: USize) fails String -> USize {
+    if dim >= self.shape.len() { fail "dim {dim} out of bounds for rank {self.shape.len()}" }
+    self.shape[dim]
+  }
+
+  /// Return whether this tensor has row-major contiguous strides.
+  pub fn is_contiguous(ref self) -> Bool {
+    check_contiguous_strides(self.shape, self.strides)
+  }
+
+  /// Compute linear element index for multi-dimensional coordinates `indices`.
+  pub fn linear_index(ref self, ref indices: List[USize]) fails String -> USize {
+    if indices.len() != self.shape.len() {
+      fail "index rank ({indices.len()}) != tensor rank ({self.shape.len()})"
+    }
+    var idx = self.offset
+    var i = 0usize
+    while i < indices.len() {
+      if indices[i] >= self.shape[i] {
+        fail "index {indices[i]} out of bounds for dim {i} of size {self.shape[i]}"
+      }
+      let step = checked_mul(indices[i], self.strides[i]) else { fail "index stride overflow" }
+      idx = checked_add(idx, step) else { fail "linear index overflow" }
+      i += 1usize
+    }
+    idx
+  }
+
+  /// Read element at flat backing element index `elem_idx` as `F32` (supports F32, F16, I8, U8).
+  pub fn read_elem_f32(ref self, elem_idx: USize) fails String -> F32 {
+    match self.dtype {
+      .f32 {
+        if elem_idx >= self.f32_data.len() { fail "F32 element index {elem_idx} out of bounds" }
+        self.f32_data[elem_idx]
+      }
+      .f16 {
+        let boff = checked_add(self.raw_byte_offset, checked_mul(elem_idx, 2usize) else { fail "F16 offset overflow" }) else { fail "F16 offset overflow" }
+        f16_to_f32(read_u16_le(self.raw_data, boff)?)
+      }
+      .i8 {
+        let boff = checked_add(self.raw_byte_offset, elem_idx) else { fail "I8 offset overflow" }
+        if boff >= self.raw_data.len() { fail "I8 element index {elem_idx} out of bounds" }
+        to_f32(u8_to_i8_int(self.raw_data[boff]))
+      }
+      .u8 {
+        let boff = checked_add(self.raw_byte_offset, elem_idx) else { fail "U8 offset overflow" }
+        if boff >= self.raw_data.len() { fail "U8 element index {elem_idx} out of bounds" }
+        to_f32(to_int(self.raw_data[boff]))
+      }
+      .q8_0 {
+        let blk = elem_idx / QK_BLOCK_SIZE
+        let inner = elem_idx % QK_BLOCK_SIZE
+        let blk_off = checked_mul(blk, Q8_0_BLOCK_BYTES) else { fail "Q8_0 block offset overflow" }
+        let b_off = checked_add(self.raw_byte_offset, blk_off) else { fail "Q8_0 byte offset overflow" }
+        let end_off = checked_add(b_off, Q8_0_BLOCK_BYTES) else { fail "Q8_0 end offset overflow" }
+        if end_off > self.raw_data.len() { fail "Q8_0 element index {elem_idx} out of bounds" }
+        let scale = f16_to_f32(read_u16_le(self.raw_data, b_off)?)
+        let q = u8_to_i8_int(self.raw_data[b_off + 2usize + inner])
+        scale * to_f32(q)
+      }
+      .q4_0 {
+        let blk = elem_idx / QK_BLOCK_SIZE
+        let inner = elem_idx % QK_BLOCK_SIZE
+        let blk_off = checked_mul(blk, Q4_0_BLOCK_BYTES) else { fail "Q4_0 block offset overflow" }
+        let b_off = checked_add(self.raw_byte_offset, blk_off) else { fail "Q4_0 byte offset overflow" }
+        let end_off = checked_add(b_off, Q4_0_BLOCK_BYTES) else { fail "Q4_0 end offset overflow" }
+        if end_off > self.raw_data.len() { fail "Q4_0 element index {elem_idx} out of bounds" }
+        let scale = f16_to_f32(read_u16_le(self.raw_data, b_off)?)
+        let q_val = if inner < 16usize {
+          to_int(self.raw_data[b_off + 2usize + inner] & 0x0fu8) - 8
+        } else {
+          to_int(self.raw_data[b_off + 2usize + (inner - 16usize)] >> 4u8) - 8
+        }
+        scale * to_f32(q_val)
+      }
+    }
+  }
+
+  /// Read element at N-D `indices` as `F32`.
+  pub fn get_f32(ref self, ref indices: List[USize]) fails String -> F32 {
+    let idx = self.linear_index(indices)?
+    self.read_elem_f32(idx)?
+  }
+
+  /// Read element from a 1D tensor as `F32`.
+  pub fn get_1d(ref self, i: USize) fails String -> F32 {
+    if self.shape.len() != 1usize { fail "get_1d requires rank-1 tensor, got rank {self.shape.len()}" }
+    if i >= self.shape[0usize] { fail "1D index {i} out of bounds ({self.shape[0usize]})" }
+    self.read_elem_f32(self.offset + i * self.strides[0usize])?
+  }
+
+  /// Read element from a 2D tensor as `F32`.
+  pub fn get_2d(ref self, r: USize, c: USize) fails String -> F32 {
+    if self.shape.len() != 2usize { fail "get_2d requires rank-2 tensor, got rank {self.shape.len()}" }
+    if r >= self.shape[0usize] || c >= self.shape[1usize] {
+      fail "2D index ({r}, {c}) out of bounds ({self.shape[0usize]}, {self.shape[1usize]})"
+    }
+    self.read_elem_f32(self.offset + r * self.strides[0usize] + c * self.strides[1usize])?
+  }
+
+  /// Write an `F32` element at N-D `indices` (for `F32` tensors).
+  pub fn set_f32(inout self, ref indices: List[USize], val: F32) fails String -> Unit {
+    if self.dtype != DType.f32 { fail "set_f32 only supported on F32 tensors" }
+    let idx = self.linear_index(indices)?
+    self.f32_data[idx] = val
+  }
+
+  /// Zero-copy `view` with a new `shape` having identical `numel` (requires contiguous layout).
+  pub fn view(ref self, new_shape: List[USize]) fails String -> Tensor {
+    if !self.is_contiguous() {
+      fail "Tensor.view requires a contiguous tensor; call .contiguous() or .reshape() instead"
+    }
+    let new_numel = checked_numel(new_shape)?
+    validate_quantized_shape(self.dtype, new_shape)?
+    if new_numel != self.numel {
+      fail "Tensor.view element count mismatch: {new_numel} != {self.numel}"
+    }
+    let new_strides = contiguous_strides(new_shape)?
+    Tensor(
+      dtype: self.dtype,
+      shape: new_shape,
+      strides: new_strides,
+      offset: self.offset,
+      numel: self.numel,
+      f32_data: self.f32_data,
+      raw_data: self.raw_data,
+      raw_byte_offset: self.raw_byte_offset
+    )
+  }
+
+  /// Zero-copy `reshape` when contiguous; materializes a contiguous copy if strided.
+  pub fn reshape(ref self, new_shape: List[USize]) fails String -> Tensor {
+    if self.is_contiguous() {
+      return self.view(new_shape)?
+    }
+    let c = self.contiguous()?
+    c.view(new_shape)?
+  }
+
+  /// Zero-copy `transpose` swapping dimensions `dim0` and `dim1`.
+  pub fn transpose(ref self, dim0: USize, dim1: USize) fails String -> Tensor {
+    if dtype_is_quantized(self.dtype) {
+      fail "transpose on block-quantized tensors requires dequantization first"
+    }
+    let r = self.shape.len()
+    if dim0 >= r || dim1 >= r {
+      fail "transpose dims ({dim0}, {dim1}) out of bounds for rank {r}"
+    }
+    var nshape = self.shape
+    var nstrides = self.strides
+    let ts = nshape[dim0]
+    nshape[dim0] = nshape[dim1]
+    nshape[dim1] = ts
+    let tst = nstrides[dim0]
+    nstrides[dim0] = nstrides[dim1]
+    nstrides[dim1] = tst
+    Tensor(
+      dtype: self.dtype,
+      shape: nshape,
+      strides: nstrides,
+      offset: self.offset,
+      numel: self.numel,
+      f32_data: self.f32_data,
+      raw_data: self.raw_data,
+      raw_byte_offset: self.raw_byte_offset
+    )
+  }
+
+  /// Zero-copy 2D matrix transpose (`transpose(0, 1)`).
+  pub fn transpose_2d(ref self) fails String -> Tensor {
+    if self.shape.len() != 2usize { fail "transpose_2d requires rank-2 tensor" }
+    self.transpose(0usize, 1usize)?
+  }
+
+  /// Zero-copy slice along `dim` covering `[start, end)`.
+  pub fn slice_dim(ref self, dim: USize, start: USize, end: USize) fails String -> Tensor {
+    if dtype_is_quantized(self.dtype) {
+      fail "slice_dim on block-quantized tensors requires dequantization first"
+    }
+    if dim >= self.shape.len() { fail "slice_dim dim {dim} out of bounds for rank {self.shape.len()}" }
+    let dlen = self.shape[dim]
+    if start > end || end > dlen {
+      fail "slice_dim range [{start}, {end}) out of bounds for dim {dim} size {dlen}"
+    }
+    let new_off = if start == end {
+      self.offset
+    } else {
+      let delta = checked_mul(start, self.strides[dim]) else { fail "slice offset overflow" }
+      checked_add(self.offset, delta) else { fail "slice offset overflow" }
+    }
+    var nshape = self.shape
+    nshape[dim] = end - start
+    let new_numel = checked_numel(nshape)?
+    Tensor(
+      dtype: self.dtype,
+      shape: nshape,
+      strides: self.strides,
+      offset: new_off,
+      numel: new_numel,
+      f32_data: self.f32_data,
+      raw_data: self.raw_data,
+      raw_byte_offset: self.raw_byte_offset
+    )
+  }
+
+  /// Zero-copy `narrow(dim, start, len)` equivalent to `slice_dim(dim, start, start + len)`.
+  pub fn narrow(ref self, dim: USize, start: USize, len: USize) fails String -> Tensor {
+    let end = checked_add(start, len) else { fail "narrow end overflow" }
+    self.slice_dim(dim, start, end)?
+  }
+
+  /// Zero-copy `unsqueeze` inserting a dimension of size 1 at `dim`.
+  pub fn unsqueeze(ref self, dim: USize) fails String -> Tensor {
+    let r = self.shape.len()
+    if dim > r || r >= MAX_TENSOR_RANK {
+      fail "unsqueeze dim {dim} invalid for rank {r}"
+    }
+    var nshape: List[USize] = List.with_capacity(r + 1usize)
+    var nstrides: List[USize] = List.with_capacity(r + 1usize)
+    let ins_stride = if dim < r {
+      checked_mul(self.strides[dim], self.shape[dim]) else { fail "unsqueeze stride overflow" }
+    } else {
+      1usize
+    }
+    var i = 0usize
+    while i < dim {
+      nshape.push(self.shape[i])
+      nstrides.push(self.strides[i])
+      i += 1usize
+    }
+    nshape.push(1usize)
+    nstrides.push(ins_stride)
+    while i < r {
+      nshape.push(self.shape[i])
+      nstrides.push(self.strides[i])
+      i += 1usize
+    }
+    Tensor(
+      dtype: self.dtype,
+      shape: nshape,
+      strides: nstrides,
+      offset: self.offset,
+      numel: self.numel,
+      f32_data: self.f32_data,
+      raw_data: self.raw_data,
+      raw_byte_offset: self.raw_byte_offset
+    )
+  }
+
+  /// Zero-copy `squeeze` removing dimension `dim` when its size is 1.
+  pub fn squeeze(ref self, dim: USize) fails String -> Tensor {
+    let r = self.shape.len()
+    if dim >= r { fail "squeeze dim {dim} out of bounds for rank {r}" }
+    if self.shape[dim] != 1usize { fail "squeeze requires dim {dim} == 1, got {self.shape[dim]}" }
+    var nshape: List[USize] = List.with_capacity(r - 1usize)
+    var nstrides: List[USize] = List.with_capacity(r - 1usize)
+    var i = 0usize
+    while i < r {
+      if i != dim {
+        nshape.push(self.shape[i])
+        nstrides.push(self.strides[i])
+      }
+      i += 1usize
+    }
+    Tensor(
+      dtype: self.dtype,
+      shape: nshape,
+      strides: nstrides,
+      offset: self.offset,
+      numel: self.numel,
+      f32_data: self.f32_data,
+      raw_data: self.raw_data,
+      raw_byte_offset: self.raw_byte_offset
+    )
+  }
+
+  /// Convert any tensor (including strided F32, F16, I8, U8, Q8_0, Q4_0) into a contiguous F32 tensor.
+  pub fn to_f32(ref self) fails String -> Tensor {
+    if self.dtype == DType.f32 && self.is_contiguous() && self.offset == 0usize && self.f32_data.len() == self.numel {
+      return Tensor(
+        dtype: DType.f32,
+        shape: self.shape,
+        strides: self.strides,
+        offset: 0usize,
+        numel: self.numel,
+        f32_data: self.f32_data,
+        raw_data: Bytes.empty(),
+        raw_byte_offset: 0usize
+      )
+    }
+    let n = self.numel
+    let out_strides = contiguous_strides(self.shape)?
+    var out: List[F32] = List.with_capacity(n)
+    if self.is_contiguous() {
+      // Fast linear path (handles F32 slices, F16, I8, U8, Q8_0, Q4_0!)
+      if self.dtype == DType.q8_0 {
+        let nblocks = n / QK_BLOCK_SIZE
+        var b = 0usize
+        while b < nblocks {
+          let boff = self.raw_byte_offset + b * Q8_0_BLOCK_BYTES
+          let d = f16_to_f32(read_u16_le(self.raw_data, boff)?)
+          var k = 0usize
+          while k < QK_BLOCK_SIZE {
+            out.push(d * to_f32(u8_to_i8_int(self.raw_data[boff + 2usize + k])))
+            k += 1usize
+          }
+          b += 1usize
+        }
+      } else if self.dtype == DType.q4_0 {
+        let nblocks = n / QK_BLOCK_SIZE
+        var b = 0usize
+        while b < nblocks {
+          let boff = self.raw_byte_offset + b * Q4_0_BLOCK_BYTES
+          let d = f16_to_f32(read_u16_le(self.raw_data, boff)?)
+          var k = 0usize
+          while k < 16usize {
+            let q = to_int(self.raw_data[boff + 2usize + k] & 0x0fu8) - 8
+            out.push(d * to_f32(q))
+            k += 1usize
+          }
+          k = 0usize
+          while k < 16usize {
+            let q = to_int(self.raw_data[boff + 2usize + k] >> 4u8) - 8
+            out.push(d * to_f32(q))
+            k += 1usize
+          }
+          b += 1usize
+        }
+      } else if self.dtype == DType.f16 {
+        var i = 0usize
+        while i < n {
+          let boff = self.raw_byte_offset + (self.offset + i) * 2usize
+          out.push(f16_to_f32(read_u16_le(self.raw_data, boff)?))
+          i += 1usize
+        }
+      } else if self.dtype == DType.f32 {
+        var i = 0usize
+        while i < n {
+          out.push(self.f32_data[self.offset + i])
+          i += 1usize
+        }
+      } else {
+        var i = 0usize
+        while i < n {
+          out.push(self.read_elem_f32(self.offset + i)?)
+          i += 1usize
+        }
+      }
+    } else {
+      // General strided N-D iteration
+      let rank = self.shape.len()
+      var coords: List[USize] = List.filled(rank, 0usize)
+      var flat = 0usize
+      while flat < n {
+        var src_idx = self.offset
+        var d = 0usize
+        while d < rank {
+          src_idx += coords[d] * self.strides[d]
+          d += 1usize
+        }
+        out.push(self.read_elem_f32(src_idx)?)
+        // Increment multi-index odometer
+        var dim_i = rank
+        while dim_i > 0usize {
+          dim_i -= 1usize
+          coords[dim_i] += 1usize
+          if coords[dim_i] < self.shape[dim_i] { break }
+          coords[dim_i] = 0usize
+        }
+        flat += 1usize
+      }
+    }
+    Tensor(
+      dtype: DType.f32,
+      shape: self.shape,
+      strides: out_strides,
+      offset: 0usize,
+      numel: n,
+      f32_data: out,
+      raw_data: Bytes.empty(),
+      raw_byte_offset: 0usize
+    )
+  }
+
+  /// Return a contiguous tensor with offset 0 (zero-copy when already contiguous with offset 0).
+  pub fn contiguous(ref self) fails String -> Tensor {
+    if self.is_contiguous() && self.offset == 0usize {
+      return Tensor(
+        dtype: self.dtype,
+        shape: self.shape,
+        strides: self.strides,
+        offset: 0usize,
+        numel: self.numel,
+        f32_data: self.f32_data,
+        raw_data: self.raw_data,
+        raw_byte_offset: self.raw_byte_offset
+      )
+    }
+    if self.dtype == DType.f32 {
+      return self.to_f32()?
+    }
+    // Pack strided F16/I8/U8 into contiguous raw bytes
+    let n = self.numel
+    let rank = self.shape.len()
+    let out_strides = contiguous_strides(self.shape)?
+    let eb = if self.dtype == DType.f16 { 2usize } else { 1usize }
+    var out = Bytes.with_capacity(n * eb)
+    var coords: List[USize] = List.filled(rank, 0usize)
+    var flat = 0usize
+    while flat < n {
+      var src_idx = self.offset
+      var d = 0usize
+      while d < rank {
+        src_idx += coords[d] * self.strides[d]
+        d += 1usize
+      }
+      let boff = self.raw_byte_offset + src_idx * eb
+      var b = 0usize
+      while b < eb {
+        out.push(self.raw_data[boff + b])
+        b += 1usize
+      }
+      var dim_i = rank
+      while dim_i > 0usize {
+        dim_i -= 1usize
+        coords[dim_i] += 1usize
+        if coords[dim_i] < self.shape[dim_i] { break }
+        coords[dim_i] = 0usize
+      }
+      flat += 1usize
+    }
+    Tensor(
+      dtype: self.dtype,
+      shape: self.shape,
+      strides: out_strides,
+      offset: 0usize,
+      numel: n,
+      f32_data: List.empty(),
+      raw_data: out,
+      raw_byte_offset: 0usize
+    )
+  }
+
+  /// Convert any tensor to a contiguous IEEE-754 F16 tensor.
+  pub fn to_f16(ref self) fails String -> Tensor {
+    let f = self.to_f32()?
+    var raw = Bytes.with_capacity(f.numel * 2usize)
+    var i = 0usize
+    while i < f.numel {
+      push_u16_le(inout raw, f32_to_f16(f.f32_data[i]))
+      i += 1usize
+    }
+    Tensor.from_raw_bytes(DType.f16, self.shape, raw)?
+  }
+
+  /// Return contiguous `List[F32]` copy/view of all elements.
+  pub fn flat_f32(ref self) fails String -> List[F32] {
+    let f = self.to_f32()?
+    f.f32_data
+  }
+}

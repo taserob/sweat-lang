@@ -1,0 +1,332 @@
+module mcp.client
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use mcp.jsonrpc (
+  IdCorrelator, RpcError, RpcFrame, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+  json_is_array, json_is_object, json_quote, parse_json_safe, parse_rpc_frame,
+  parse_rpc_responses
+)
+use mcp.protocol (
+  ClientCapabilities, ImplementationInfo, InitializeParams, InitializeResult,
+  MCP_PROTOCOL_VERSION, ProgressNotification, PromptDef, PromptGetResult,
+  ResourceContent, ResourceDef, ServerCapabilities, TaskStatus, ToolCallResult,
+  ToolDef, encode_single_str_obj, encode_string_map
+)
+
+/// Outcome of delivering one raw JSON-RPC payload across a client transport.
+///
+/// Carries the optional response JSON payload (empty for notifications) plus
+/// any out-of-band server notifications delivered during the exchange (e.g.
+/// SSE progress events on Streamable HTTP or loopback).
+pub struct ExchangeReply {
+  pub response_json: Option[String]
+  pub notifications: List[RpcNotification]
+}
+
+impl ExchangeReply {
+  /// Construct an `ExchangeReply` with a response and no extra notifications.
+  pub fn response_only(json: String) -> ExchangeReply {
+    ExchangeReply(response_json: Option.some(json), notifications: List.empty())
+  }
+
+  /// Construct an empty `ExchangeReply` (used for notifications returning `202 Accepted` or no body).
+  pub fn empty() -> ExchangeReply {
+    ExchangeReply(response_json: Option.none, notifications: List.empty())
+  }
+
+  /// Construct an `ExchangeReply` carrying both a response payload and server notifications.
+  pub fn with_notifications(response_json: Option[String], notifications: List[RpcNotification]) -> ExchangeReply {
+    ExchangeReply(response_json: response_json, notifications: notifications)
+  }
+}
+
+/// Typed Model Context Protocol (MCP) client with strict JSON-RPC 2.0 ID correlation,
+/// lifecycle negotiation, batching, and notification capture.
+pub struct McpClient {
+  correlator: IdCorrelator
+  exchange: fn(String) fails RpcError -> ExchangeReply
+  pub initialized: Bool
+  pub negotiated_version: String
+  pub server_info: Option[ImplementationInfo]
+  pub server_capabilities: ServerCapabilities
+  notifications: List[RpcNotification]
+  progress_events: List[ProgressNotification]
+}
+
+impl McpClient {
+  /// Construct an `McpClient` backed by a transport exchange function.
+  pub fn new(exchange: fn(String) fails RpcError -> ExchangeReply) -> McpClient {
+    McpClient(
+      correlator: IdCorrelator.new(),
+      exchange: exchange,
+      initialized: false,
+      negotiated_version: MCP_PROTOCOL_VERSION,
+      server_info: Option.none,
+      server_capabilities: ServerCapabilities.empty(),
+      notifications: List.empty(),
+      progress_events: List.empty()
+    )
+  }
+
+  /// All server notifications captured by this client during exchanges.
+  pub fn notifications(ref self) -> List[RpcNotification] { self.notifications }
+
+  /// All decoded `notifications/progress` events received from the server.
+  pub fn progress_events(ref self) -> List[ProgressNotification] { self.progress_events }
+
+  /// Number of pending uncorrelated requests (always `0` after clean synchronous calls).
+  pub fn pending_requests(ref self) -> USize { self.correlator.pending_len() }
+
+  fn record_notifications(inout self, ref list: List[RpcNotification]) -> Unit {
+    for i in 0usize..list.len() {
+      let n = list[i]
+      self.notifications.push(n)
+      if n.method == "notifications/progress" {
+        match n.params_json {
+          .some(pj) {
+            match ProgressNotification.from_json(pj) {
+              .ok(p) { self.progress_events.push(p) }
+              .err(_) {}
+            }
+          }
+          .none {}
+        }
+      }
+    }
+  }
+
+  /// Send a single JSON-RPC 2.0 request, correlate the response ID, and return its raw JSON result.
+  pub fn call_raw(inout self, method: String, params_json: Option[String]) fails RpcError -> String {
+    let id = self.correlator.allocate(method)
+    let req = RpcRequest.new(id, method, params_json)
+    let wire = req.to_json()
+    let ex = self.exchange
+    let reply = ex(wire)?
+    self.record_notifications(reply.notifications)
+    let raw_resp = reply.response_json else {
+      fail RpcError.internal("missing response for request {method}")
+    }
+    let frame = parse_rpc_frame(raw_resp)?
+    let resp = match frame {
+      .single(msg) {
+        match msg {
+          .response(r) { r }
+          _ { fail RpcError.invalid_request("expected single JSON-RPC response") }
+        }
+      }
+      .batch(_) { fail RpcError.invalid_request("received batch response for single request") }
+    }
+    let _ = self.correlator.complete(resp.id)?
+    match resp.error {
+      .some(e) { fail e }
+      .none { resp.result_json.unwrap_or("null") }
+    }
+  }
+
+  /// Send a JSON-RPC 2.0 notification (expects no response body).
+  pub fn notify(inout self, method: String, params_json: Option[String]) fails RpcError -> Unit {
+    let notif = RpcNotification.new(method, params_json)
+    let ex = self.exchange
+    let reply = ex(notif.to_json())?
+    self.record_notifications(reply.notifications)
+  }
+
+  /// Send a JSON-RPC 2.0 batch of requests/notifications and correlate every response ID.
+  pub fn send_batch(inout self, ref messages: List[RpcMessage]) fails RpcError -> List[RpcResponse] {
+    if messages.len() == 0usize {
+      fail RpcError.invalid_request("cannot send empty batch")
+    }
+    var expected_replies: USize = 0usize
+    for i in 0usize..messages.len() {
+      match messages[i] {
+        .request(req) {
+          self.correlator.register(req.id, req.method)?
+          expected_replies += 1usize
+        }
+        .notification(_) {}
+        .response(_) { fail RpcError.invalid_request("cannot send response inside client batch") }
+      }
+    }
+    let wire = RpcFrame.batch(messages).to_json()
+    let ex = self.exchange
+    let reply = ex(wire)?
+    self.record_notifications(reply.notifications)
+    if expected_replies == 0usize {
+      return List.empty()
+    }
+    let raw_resp = reply.response_json else {
+      fail RpcError.internal("missing batch response")
+    }
+    let resps = parse_rpc_responses(raw_resp)?
+    if resps.len() != expected_replies {
+      fail RpcError.invalid_request("batch response count ({resps.len()}) != expected ({expected_replies})")
+    }
+    for i in 0usize..resps.len() {
+      let _ = self.correlator.complete(resps[i].id)?
+    }
+    resps
+  }
+
+  /// Perform the full MCP initialization handshake (`initialize` + `notifications/initialized`).
+  pub fn initialize(inout self, client_name: String, client_version: String) fails RpcError -> InitializeResult {
+    self.initialize_with(
+      MCP_PROTOCOL_VERSION,
+      ClientCapabilities.empty(),
+      ImplementationInfo.new(client_name, client_version)
+    )?
+  }
+
+  /// Perform `initialize` with custom protocol version, capabilities, and client metadata.
+  pub fn initialize_with(
+    inout self,
+    protocol_version: String,
+    capabilities: ClientCapabilities,
+    client_info: ImplementationInfo
+  ) fails RpcError -> InitializeResult {
+    let params = InitializeParams(
+      protocol_version: protocol_version,
+      capabilities: capabilities,
+      client_info: client_info
+    )
+    let raw = self.call_raw("initialize", Option.some(params.to_json()))?
+    let res = InitializeResult.from_json(raw)?
+    self.initialized = true
+    self.negotiated_version = res.protocol_version
+    self.server_info = Option.some(res.server_info)
+    self.server_capabilities = res.capabilities
+    self.notify("notifications/initialized", Option.none)?
+    res
+  }
+
+  /// Send an MCP `ping` liveness check.
+  pub fn ping(inout self) fails RpcError -> Unit {
+    let _ = self.call_raw("ping", Option.none)?
+  }
+
+  /// List all tools registered on the MCP server (`tools/list`).
+  pub fn list_tools(inout self) fails RpcError -> List[ToolDef] {
+    let raw = self.call_raw("tools/list", Option.none)?
+    let doc = parse_json_safe(raw)?
+    let arr = doc.obj_get(doc.root, "tools") else {
+      fail RpcError.invalid_params("tools/list result missing tools array")
+    }
+    if !json_is_array(doc, arr) { fail RpcError.invalid_params("tools must be an array") }
+    let n = doc.arr_len(arr)
+    var out: List[ToolDef] = List.with_capacity(n)
+    for i in 0usize..n {
+      let elem = doc.arr_get(arr, i) else { fail RpcError.invalid_params("malformed tool entry") }
+      out.push(ToolDef.from_doc_node(doc, elem)?)
+    }
+    out
+  }
+
+  /// Invoke a named MCP tool with raw JSON object `arguments_json` (`tools/call`).
+  pub fn call_tool(inout self, name: String, arguments_json: String) fails RpcError -> ToolCallResult {
+    // Validate caller-supplied JSON object before framing
+    let arg_doc = parse_json_safe(arguments_json)?
+    if !json_is_object(arg_doc, arg_doc.root) {
+      fail RpcError.invalid_params("tool arguments must be a JSON object")
+    }
+    let params = "{\"name\":" + json_quote(name) + ",\"arguments\":" + arguments_json + "}"
+    let raw = self.call_raw("tools/call", Option.some(params))?
+    ToolCallResult.from_json(raw)?
+  }
+
+  /// List all resources exposed by the MCP server (`resources/list`).
+  pub fn list_resources(inout self) fails RpcError -> List[ResourceDef] {
+    let raw = self.call_raw("resources/list", Option.none)?
+    let doc = parse_json_safe(raw)?
+    let arr = doc.obj_get(doc.root, "resources") else {
+      fail RpcError.invalid_params("resources/list result missing resources array")
+    }
+    if !json_is_array(doc, arr) { fail RpcError.invalid_params("resources must be an array") }
+    let n = doc.arr_len(arr)
+    var out: List[ResourceDef] = List.with_capacity(n)
+    for i in 0usize..n {
+      let elem = doc.arr_get(arr, i) else { fail RpcError.invalid_params("malformed resource entry") }
+      out.push(ResourceDef.from_doc_node(doc, elem)?)
+    }
+    out
+  }
+
+  /// Read one resource URI from the MCP server (`resources/read`).
+  pub fn read_resource(inout self, uri: String) fails RpcError -> List[ResourceContent] {
+    let params = encode_single_str_obj("uri", uri)
+    let raw = self.call_raw("resources/read", Option.some(params))?
+    let doc = parse_json_safe(raw)?
+    let arr = doc.obj_get(doc.root, "contents") else {
+      fail RpcError.invalid_params("resources/read result missing contents array")
+    }
+    if !json_is_array(doc, arr) { fail RpcError.invalid_params("contents must be an array") }
+    let n = doc.arr_len(arr)
+    var out: List[ResourceContent] = List.with_capacity(n)
+    for i in 0usize..n {
+      let elem = doc.arr_get(arr, i) else { fail RpcError.invalid_params("malformed resource content") }
+      out.push(ResourceContent.from_doc_node(doc, elem)?)
+    }
+    out
+  }
+
+  /// List all prompts exposed by the MCP server (`prompts/list`).
+  pub fn list_prompts(inout self) fails RpcError -> List[PromptDef] {
+    let raw = self.call_raw("prompts/list", Option.none)?
+    let doc = parse_json_safe(raw)?
+    let arr = doc.obj_get(doc.root, "prompts") else {
+      fail RpcError.invalid_params("prompts/list result missing prompts array")
+    }
+    if !json_is_array(doc, arr) { fail RpcError.invalid_params("prompts must be an array") }
+    let n = doc.arr_len(arr)
+    var out: List[PromptDef] = List.with_capacity(n)
+    for i in 0usize..n {
+      let elem = doc.arr_get(arr, i) else { fail RpcError.invalid_params("malformed prompt entry") }
+      out.push(PromptDef.from_doc_node(doc, elem)?)
+    }
+    out
+  }
+
+  /// Render a named prompt with string arguments (`prompts/get`).
+  pub fn get_prompt(inout self, name: String, ref arg_keys: List[String], ref arg_vals: Map[String, String]) fails RpcError -> PromptGetResult {
+    let args_json = encode_string_map(arg_keys, arg_vals)
+    let params = "{\"name\":" + json_quote(name) + ",\"arguments\":" + args_json + "}"
+    let raw = self.call_raw("prompts/get", Option.some(params))?
+    PromptGetResult.from_json(raw)?
+  }
+
+  /// List all server-tracked tasks (`tasks/list`).
+  pub fn list_tasks(inout self) fails RpcError -> List[TaskStatus] {
+    let raw = self.call_raw("tasks/list", Option.none)?
+    let doc = parse_json_safe(raw)?
+    let arr = doc.obj_get(doc.root, "tasks") else {
+      fail RpcError.invalid_params("tasks/list result missing tasks array")
+    }
+    if !json_is_array(doc, arr) { fail RpcError.invalid_params("tasks must be an array") }
+    let n = doc.arr_len(arr)
+    var out: List[TaskStatus] = List.with_capacity(n)
+    for i in 0usize..n {
+      let elem = doc.arr_get(arr, i) else { fail RpcError.invalid_params("malformed task entry") }
+      out.push(TaskStatus.from_doc_node(doc, elem)?)
+    }
+    out
+  }
+
+  /// Fetch structured status for a specific task (`tasks/get`).
+  pub fn get_task(inout self, task_id: String) fails RpcError -> TaskStatus {
+    let params = encode_single_str_obj("taskId", task_id)
+    let raw = self.call_raw("tasks/get", Option.some(params))?
+    TaskStatus.from_json(raw)?
+  }
+
+  /// Cancel a tracked task (`tasks/cancel`).
+  pub fn cancel_task(inout self, task_id: String) fails RpcError -> TaskStatus {
+    let params = encode_single_str_obj("taskId", task_id)
+    let raw = self.call_raw("tasks/cancel", Option.some(params))?
+    TaskStatus.from_json(raw)?
+  }
+
+  /// Send a structured `notifications/progress` envelope to the server.
+  pub fn send_progress(inout self, ref progress: ProgressNotification) fails RpcError -> Unit {
+    self.notify("notifications/progress", Option.some(progress.to_json()))?
+  }
+}

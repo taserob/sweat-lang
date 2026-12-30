@@ -1,0 +1,358 @@
+module sql.sqlite
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use sql.db (Db)
+use sql.query (SqlQuery)
+use sql.value (ExecResult, SqlColumn, SqlError, SqlResult, SqlRow, SqlValue)
+use std.rt (to_int, to_usize)
+use std.sqlite (
+  Db as RawSqliteDb, DbError, Row as RawSqliteRow, Value as RawSqliteValue,
+  SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_CONSTRAINT, SQLITE_CORRUPT,
+  SQLITE_MISMATCH, SQLITE_MISUSE, SQLITE_RANGE
+)
+
+fn map_sqlite_error(e: DbError) -> SqlError {
+  let code = "SQLITE_{e.code}"
+  if e.code == SQLITE_CONSTRAINT {
+    return SqlError.constraint(code, e.message)
+  }
+  if e.code == SQLITE_MISMATCH {
+    return SqlError.type_mismatch(e.message)
+  }
+  if e.code == SQLITE_RANGE {
+    return SqlError.column_not_found(e.message)
+  }
+  if e.code == SQLITE_BUSY || e.code == SQLITE_CANTOPEN || e.code == SQLITE_MISUSE {
+    return SqlError.connection(code, e.message)
+  }
+  if e.code == SQLITE_CORRUPT {
+    return SqlError.protocol("corrupt SQLite database: {e.message}")
+  }
+  SqlError.backend(code, e.message)
+}
+
+fn from_sqlite_value(v: RawSqliteValue) -> SqlValue {
+  match v {
+    .null { SqlValue.Null }
+    .int(n) { SqlValue.Int(n) }
+    .real(f) { SqlValue.Float(f) }
+    .text(s) { SqlValue.Text(s) }
+    .blob(b) { SqlValue.Blob(b) }
+  }
+}
+
+fn convert_sqlite_rows(ref raw_rows: List[RawSqliteRow]) -> (List[SqlColumn], List[SqlRow]) {
+  var columns: List[SqlColumn] = List.empty()
+  var rows: List[SqlRow] = List.with_capacity(raw_rows.len())
+  if raw_rows.len() > 0usize {
+    let first = raw_rows[0usize]
+    let width = first.len()
+    var ci: Int = 0
+    while ci < width {
+      columns.push(SqlColumn.named(first.name(ci)))
+      ci += 1
+    }
+    for ri in 0usize..raw_rows.len() {
+      let r = raw_rows[ri]
+      let rlen = r.len()
+      var vals: List[SqlValue] = List.with_capacity(to_usize(rlen))
+      var j: Int = 0
+      while j < rlen {
+        vals.push(from_sqlite_value(r.get(j)))
+        j += 1
+      }
+      rows.push(SqlRow.new(columns, vals))
+    }
+  }
+  (columns, rows)
+}
+
+struct SqliteTxState {
+  depth: Int
+  closed: Bool
+}
+
+/// Live SQLite database backend backed by `std.sqlite` (zero-libc, `@forbid(unsafe)`).
+///
+/// Supports in-memory and on-disk SQLite Format v3 databases, parameterized
+/// queries via `std.safe.SafeSql`, nested savepoint transactions, RAII drop-guard
+/// transactions (`SqliteTxGuard`), and `pub effect Db` handling via `with_sqlite`.
+pub struct SqliteDb {
+  raw: RawSqliteDb
+  tx: Box[SqliteTxState]
+}
+
+impl SqliteDb {
+  /// Open a fresh in-memory SQLite database.
+  pub fn open_memory() io fails SqlError -> SqliteDb {
+    let raw = match RawSqliteDb.open_memory() {
+      .ok(d) { d }
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    SqliteDb(raw: raw, tx: Box.new(SqliteTxState(depth: 0, closed: false)))
+  }
+
+  /// Open (or create) an on-disk SQLite database at `path`.
+  pub fn open(path: String) io fails SqlError -> SqliteDb {
+    let raw = match RawSqliteDb.open(path) {
+      .ok(d) { d }
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    SqliteDb(raw: raw, tx: Box.new(SqliteTxState(depth: 0, closed: false)))
+  }
+
+  /// Open an existing on-disk SQLite database in read-only mode.
+  pub fn open_read_only(path: String) io fails SqlError -> SqliteDb {
+    let raw = match RawSqliteDb.open_read_only(path) {
+      .ok(d) { d }
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    SqliteDb(raw: raw, tx: Box.new(SqliteTxState(depth: 0, closed: false)))
+  }
+
+  /// Set the SQLite busy timeout in milliseconds.
+  pub fn set_busy_timeout(ref self, ms: Int) -> Unit {
+    self.raw.set_busy_timeout(ms)
+  }
+
+  /// Execute a DDL or static SQL statement with no bound parameters.
+  pub fn exec_ddl(ref self, sql: String) io fails SqlError -> Unit {
+    if self.tx.get().closed {
+      fail SqlError.connection("SQLITE_CLOSED", "SQLite connection is closed")
+    }
+    match self.raw.exec(sql) {
+      .ok(_) {}
+      .err(e) { fail map_sqlite_error(e) }
+    }
+  }
+
+  /// Execute a parameterized `SqlQuery` returning rows via `std.safe.SafeSql`.
+  pub fn query(ref self, ref q: SqlQuery) io fails SqlError -> SqlResult {
+    if self.tx.get().closed {
+      fail SqlError.connection("SQLITE_CLOSED", "SQLite connection is closed")
+    }
+    let safe = q.to_safe_sql()?
+    let raw_rows = match self.raw.query_safe(safe) {
+      .ok(rs) { rs }
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    let (columns, rows) = convert_sqlite_rows(raw_rows)
+    SqlResult.new(columns, rows, "SELECT {to_int(rows.len())}")
+  }
+
+  /// Execute a parameterized `SqlQuery` and return at most one row.
+  pub fn query_one(ref self, ref q: SqlQuery) io fails SqlError -> Option[SqlRow] {
+    let res = self.query(q)?
+    res.first()
+  }
+
+  /// Execute a parameterized DML/DDL `SqlQuery` and return affected-row metadata.
+  pub fn execute(ref self, ref q: SqlQuery) io fails SqlError -> ExecResult {
+    if self.tx.get().closed {
+      fail SqlError.connection("SQLITE_CLOSED", "SQLite connection is closed")
+    }
+    let safe = q.to_safe_sql()?
+    let affected = match self.raw.execute_safe(safe) {
+      .ok(n) { n }
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    let rowid = self.raw.last_insert_rowid()
+    let opt_rowid = if rowid > 0 { Option.some(rowid) } else { Option.none }
+    ExecResult.new(affected, opt_rowid, "OK {affected}")
+  }
+
+  /// Begin a transaction (or a nested `SAVEPOINT` if already inside a transaction).
+  pub fn begin(ref self) io fails SqlError -> Unit {
+    var st = self.tx.get()
+    if st.closed {
+      fail SqlError.connection("SQLITE_CLOSED", "SQLite connection is closed")
+    }
+    if st.depth == 0 {
+      match self.raw.begin() {
+        .ok(_) {}
+        .err(e) { fail map_sqlite_error(e) }
+      }
+      st.depth = 1
+      self.tx.set(st)
+      return
+    }
+    let sp = "sweat_sp_{st.depth}"
+    match self.raw.exec("SAVEPOINT {sp}") {
+      .ok(_) {}
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    st.depth += 1
+    self.tx.set(st)
+  }
+
+  /// Commit the current transaction (or release the innermost `SAVEPOINT`).
+  pub fn commit(ref self) io fails SqlError -> Unit {
+    var st = self.tx.get()
+    if st.closed {
+      fail SqlError.connection("SQLITE_CLOSED", "SQLite connection is closed")
+    }
+    if st.depth <= 0 {
+      fail SqlError.transaction("cannot commit: no active transaction")
+    }
+    if st.depth == 1 {
+      match self.raw.commit() {
+        .ok(_) {}
+        .err(e) { fail map_sqlite_error(e) }
+      }
+      st.depth = 0
+      self.tx.set(st)
+      return
+    }
+    let target = st.depth - 1
+    let sp = "sweat_sp_{target}"
+    match self.raw.exec("RELEASE SAVEPOINT {sp}") {
+      .ok(_) {}
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    st.depth = target
+    self.tx.set(st)
+  }
+
+  /// Roll back the current transaction (or roll back to & release the innermost `SAVEPOINT`).
+  pub fn rollback(ref self) io fails SqlError -> Unit {
+    var st = self.tx.get()
+    if st.closed {
+      fail SqlError.connection("SQLITE_CLOSED", "SQLite connection is closed")
+    }
+    if st.depth <= 0 {
+      fail SqlError.transaction("cannot rollback: no active transaction")
+    }
+    if st.depth == 1 {
+      match self.raw.rollback() {
+        .ok(_) {}
+        .err(e) { fail map_sqlite_error(e) }
+      }
+      st.depth = 0
+      self.tx.set(st)
+      return
+    }
+    let target = st.depth - 1
+    let sp = "sweat_sp_{target}"
+    match self.raw.exec("ROLLBACK TO SAVEPOINT {sp}") {
+      .ok(_) {}
+      .err(e) { fail map_sqlite_error(e) }
+    }
+    let _ = self.raw.exec("RELEASE SAVEPOINT {sp}")
+    st.depth = target
+    self.tx.set(st)
+  }
+
+  /// Begin an RAII transaction guard that automatically rolls back on drop
+  /// unless `.commit()` is called explicitly.
+  pub fn begin_guard(ref self) io fails SqlError -> SqliteTxGuard {
+    self.begin()?
+    SqliteTxGuard(db: SqliteDb(raw: self.raw, tx: self.tx), active: true)
+  }
+
+  /// Returns `true` when one or more transactions/savepoints are active.
+  pub fn in_transaction(ref self) -> Bool {
+    self.tx.get().depth > 0 || self.raw.in_transaction()
+  }
+
+  /// Current nesting depth (`0` outside a transaction, `1` top-level, `>1` savepoint).
+  pub fn tx_depth(ref self) -> Int { self.tx.get().depth }
+
+  /// Last inserted SQLite rowid.
+  pub fn last_insert_rowid(ref self) -> Int { self.raw.last_insert_rowid() }
+
+  /// Number of rows modified by the most recent statement.
+  pub fn changes(ref self) -> Int { self.raw.changes() }
+
+  /// Close the underlying SQLite database connection.
+  pub fn close(ref self) io -> Unit {
+    var st = self.tx.get()
+    if !st.closed {
+      if st.depth > 0 {
+        let _ = self.raw.rollback()
+        st.depth = 0
+      }
+      st.closed = true
+      self.tx.set(st)
+      self.raw.close()
+    }
+  }
+}
+
+/// Move-only RAII SQLite transaction guard.
+///
+/// Automatically rolls back the transaction (or nested savepoint) when dropped
+/// unless `commit(inout self)` or `rollback(inout self)` was called first.
+pub resource struct SqliteTxGuard {
+  db: SqliteDb
+  active: Bool
+}
+
+impl Drop for SqliteTxGuard {
+  fn drop(inout self) io -> Unit {
+    if self.active {
+      self.active = false
+      let _ = self.db.rollback()
+    }
+  }
+}
+
+impl SqliteTxGuard {
+  /// Execute a query inside this transaction guard.
+  pub fn query(ref self, ref q: SqlQuery) io fails SqlError -> SqlResult {
+    if !self.active { fail SqlError.transaction("transaction guard is no longer active") }
+    self.db.query(q)?
+  }
+
+  /// Execute a DML statement inside this transaction guard.
+  pub fn execute(ref self, ref q: SqlQuery) io fails SqlError -> ExecResult {
+    if !self.active { fail SqlError.transaction("transaction guard is no longer active") }
+    self.db.execute(q)?
+  }
+
+  /// Commit this transaction and disarm automatic drop-time rollback.
+  pub fn commit(inout self) io fails SqlError -> Unit {
+    if !self.active { fail SqlError.transaction("transaction guard already finalized") }
+    self.active = false
+    self.db.commit()?
+  }
+
+  /// Explicitly roll back this transaction and disarm automatic drop-time rollback.
+  pub fn rollback(inout self) io fails SqlError -> Unit {
+    if !self.active { fail SqlError.transaction("transaction guard already finalized") }
+    self.active = false
+    self.db.rollback()?
+  }
+
+  /// Returns `true` while the transaction guard has neither committed nor rolled back.
+  pub fn is_active(ref self) -> Bool { self.active }
+}
+
+/// Run `body` with the `Db` effect handled by a live `SqliteDb` backend,
+/// preserving any additional effects `E`.
+pub fn with_sqlite[T, effect E](ref db: SqliteDb, body: fn() Db, E -> T) io E -> T {
+  handle {
+    body()
+  } with Db {
+    fn query(q, resume) { resume(db.query(q)) }
+    fn execute(q, resume) { resume(db.execute(q)) }
+    fn begin(resume) { resume(db.begin()) }
+    fn commit(resume) { resume(db.commit()) }
+    fn rollback(resume) { resume(db.rollback()) }
+  }
+}
+
+/// Fallible variant of `with_sqlite` for `fails SqlError` closures using `?`.
+pub fn with_sqlite_try[T, effect E](ref db: SqliteDb, body: fn() Db, E fails SqlError -> T) io E fails SqlError -> T {
+  let out = handle {
+    body()
+  } with Db {
+    fn query(q, resume) { resume(db.query(q)) }
+    fn execute(q, resume) { resume(db.execute(q)) }
+    fn begin(resume) { resume(db.begin()) }
+    fn commit(resume) { resume(db.commit()) }
+    fn rollback(resume) { resume(db.rollback()) }
+  }
+  out?
+}

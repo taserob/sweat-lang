@@ -5,22 +5,22 @@ target such as `make sjq`, `make sgit` or `make seval`. These binaries in
 `build/` run without libc. API inspection uses a Sweat compiler supplied
 by the caller. See [sgrep](sgrep/README.md) for the line search interface.
 
-Build the other three applications with `make spack sgpu smotion`. The
+Build the other four applications with `make spack sgpu smotion sreq`. The
 Vulkan builds of `sgpu` and `smotion` use the system C linker. The
-[full SDK](../tools/README.md#sdk-command-index) includes all 60 applications,
+[full SDK](../tools/README.md#sdk-command-index) includes all 61 applications,
 the compiler and nine developer tools.
 
 The [32-command index](ROADMAP.md) covers field projection, sorting,
 streaming, filesystem inspection, comparison, process management, archives,
 HTTP downloads, hashes and structured data. It includes per-command
 examples and local benchmark results. This page covers the remaining core tools,
-and the 17 additional standalone tools live in their own directories:
+and the 18 additional standalone tools live in their own directories:
 [sbat](sbat/README.md), [sfzf](sfzf/README.md), [sloc](sloc/README.md),
 [ssd](ssd/README.md), [smd](smd/README.md), [sproto](sproto/README.md),
 [stoml](stoml/README.md), [ssqlite](ssqlite/README.md), [sterm](sterm/README.md),
 [sweat-tools](sweat-tools/README.md), [senv](senv/README.md), [shex](shex/README.md),
 [sbase](sbase/README.md), [sjwt](sjwt/README.md), [sgit](sgit/README.md),
-[sgpu](sgpu/README.md) and [seval](seval/README.md).
+[sgpu](sgpu/README.md), [seval](seval/README.md) and [sreq](sreq/README.md).
 
 ```sh
 make test-pipeline-tools

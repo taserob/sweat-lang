@@ -578,7 +578,8 @@ fn cb() -> Int {
     ask()
   } with Next {
     fn get(resume) {
-      resume(3)
+      let x = resume(3)
+      x + 1
     }
   }
 }

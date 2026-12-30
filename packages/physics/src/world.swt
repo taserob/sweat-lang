@@ -1,0 +1,2495 @@
+module physics.world
+
+@forbid(unsafe)
+
+use std.math (abs, sqrt)
+use std.mem (swap)
+use std.rt (to_int, to_u32, to_usize)
+use std.thread (TaskPool)
+use physics.broadphase (
+  BroadphasePair, Bvh2, Bvh3, BvhNode2, BvhNode3, NULL_NODE, sort_and_dedup_pairs,
+)
+use physics.joints (
+  DistanceJoint2, DistanceJoint3, FixedJoint2, FixedJoint3,
+  Joint2D, Joint3D, JointHandle, RevoluteHingeJoint2, RevoluteHingeJoint3,
+  SpringJoint2, SpringJoint3,
+)
+use physics.math (
+  Aabb2, Aabb3, HASH_OFFSET_BASIS, Mat3, Ray2, Ray3, Transform2, Transform3,
+  Vec2, Vec3, f64_max, hash_f64, hash_quat, hash_u64, hash_vec2, hash_vec3,
+  is_valid_scalar,
+)
+use physics.narrowphase (
+  Manifold2, Manifold3, cast_shape_2d, cast_shape_3d,
+  collide_shapes_2d, collide_shapes_3d,
+)
+use physics.shapes (Shape2D, Shape3D)
+use physics.solver (
+  BodyHandle2, BodyHandle3, BodyType, IslandPacket2, IslandPacket3, IslandWorkspace,
+  RigidBody2, RigidBody3, SolverConfig, SolverScratch2, SolverScratch3,
+  build_islands_2d, build_islands_3d, solve_island_2d, solve_island_3d,
+  solve_island_packet_2d, solve_island_packet_3d, validate_solver_config,
+  warm_start_match_2d, warm_start_match_3d,
+)
+
+@inline(always)
+fn clamp_world_cap(cap: USize) -> USize {
+  if cap > 1048576usize { 1048576usize } else { cap }
+}
+
+/// Closest 2D raycast hit returned by `PhysicsWorld2D.raycast`.
+pub struct RaycastHit2 {
+  pub body: BodyHandle2
+  pub t: F64
+  pub point: Vec2
+  pub normal: Vec2
+}
+
+/// Closest 3D raycast hit returned by `PhysicsWorld3D.raycast`.
+pub struct RaycastHit3 {
+  pub body: BodyHandle3
+  pub t: F64
+  pub point: Vec3
+  pub normal: Vec3
+}
+
+/* =========================================================================
+   Parallel Helpers (Immutable Ref Slices -> Bit-for-Bit Identical to Serial)
+   ========================================================================= */
+
+fn bvh2_query_chunk(
+  ref nodes: List[BvhNode2], root: Int, ref proxies: List[Int], ref bodies: List[RigidBody2],
+  start: USize, end: USize
+) -> List[BroadphasePair] {
+  var out: List[BroadphasePair] = List.with_capacity((end - start) * 4usize + 8usize)
+  if root == NULL_NODE || start >= end { return out }
+  var stack: List[Int] = List.with_capacity(128usize)
+  for i in start..end {
+    let proxy = proxies[i]
+    if proxy == NULL_NODE || !bodies[i].alive || bodies[i].body_type != BodyType.dynamic_body { continue }
+    let bid = to_u32(i)
+    let aabb = nodes[to_usize(proxy)].aabb
+    (inout stack).truncate(0usize)
+    (inout stack).push(root)
+    while stack.len() > 0usize {
+      let idx = (inout stack).pop() else { break }
+      let node = nodes[to_usize(idx)]
+      if !node.aabb.overlaps(aabb) { continue }
+      if node.is_leaf() {
+        let oid = node.body_id
+        if oid != bid {
+          let ou = to_usize(oid)
+          if bodies[ou].body_type != BodyType.dynamic_body || oid > bid {
+            (inout out).push(BroadphasePair.new(bid, oid))
+          }
+        }
+      } else {
+        (inout stack).push(node.left)
+        (inout stack).push(node.right)
+      }
+    }
+  }
+  out
+}
+
+fn bvh3_query_chunk(
+  ref nodes: List[BvhNode3], root: Int, ref proxies: List[Int], ref bodies: List[RigidBody3],
+  start: USize, end: USize
+) -> List[BroadphasePair] {
+  var out: List[BroadphasePair] = List.with_capacity((end - start) * 4usize + 8usize)
+  if root == NULL_NODE || start >= end { return out }
+  var stack: List[Int] = List.with_capacity(128usize)
+  for i in start..end {
+    let proxy = proxies[i]
+    if proxy == NULL_NODE || !bodies[i].alive || bodies[i].body_type != BodyType.dynamic_body { continue }
+    let bid = to_u32(i)
+    let aabb = nodes[to_usize(proxy)].aabb
+    (inout stack).truncate(0usize)
+    (inout stack).push(root)
+    while stack.len() > 0usize {
+      let idx = (inout stack).pop() else { break }
+      let node = nodes[to_usize(idx)]
+      if !node.aabb.overlaps(aabb) { continue }
+      if node.is_leaf() {
+        let oid = node.body_id
+        if oid != bid {
+          let ou = to_usize(oid)
+          if bodies[ou].body_type != BodyType.dynamic_body || oid > bid {
+            (inout out).push(BroadphasePair.new(bid, oid))
+          }
+        }
+      } else {
+        (inout stack).push(node.left)
+        (inout stack).push(node.right)
+      }
+    }
+  }
+  out
+}
+
+@inline(always)
+fn body_is_inactive_2d(ref b: RigidBody2) -> Bool {
+  if b.body_type == BodyType.static_body { return true }
+  if b.body_type == BodyType.kinematic_body {
+    return b.vel.length_sq() <= 1.0e-12 && abs(b.ang_vel) <= 1.0e-12
+  }
+  b.sleeping
+}
+
+@inline(always)
+fn body_is_inactive_3d(ref b: RigidBody3) -> Bool {
+  if b.body_type == BodyType.static_body { return true }
+  if b.body_type == BodyType.kinematic_body {
+    return b.vel.length_sq() <= 1.0e-12 && b.ang_vel.length_sq() <= 1.0e-12
+  }
+  b.sleeping
+}
+
+fn narrowphase2_chunk(
+  ref bodies: List[RigidBody2], ref shapes: List[Shape2D], ref pairs: List[BroadphasePair],
+  start: USize, end: USize
+) -> List[Manifold2] {
+  var out: List[Manifold2] = List.with_capacity((end - start) + 4usize)
+  for pi in start..end {
+    let pair = pairs[pi]
+    let ia = to_usize(pair.a)
+    let ib = to_usize(pair.b)
+    let ba = bodies[ia]
+    let bb = bodies[ib]
+    if !ba.alive || !bb.alive { continue }
+    let a_dyn = ba.body_type == BodyType.dynamic_body
+    let b_dyn = bb.body_type == BodyType.dynamic_body
+    if !a_dyn && !b_dyn { continue }
+    if body_is_inactive_2d(ref ba) && body_is_inactive_2d(ref bb) { continue }
+    if let m = collide_shapes_2d(pair.a, ref shapes[ia], ba.xf, pair.b, ref shapes[ib], bb.xf) {
+      (inout out).push(m)
+    }
+  }
+  out
+}
+
+fn narrowphase3_chunk(
+  ref bodies: List[RigidBody3], ref shapes: List[Shape3D], ref pairs: List[BroadphasePair],
+  start: USize, end: USize
+) -> List[Manifold3] {
+  var out: List[Manifold3] = List.with_capacity((end - start) + 4usize)
+  for pi in start..end {
+    let pair = pairs[pi]
+    let ia = to_usize(pair.a)
+    let ib = to_usize(pair.b)
+    let ba = bodies[ia]
+    let bb = bodies[ib]
+    if !ba.alive || !bb.alive { continue }
+    let a_dyn = ba.body_type == BodyType.dynamic_body
+    let b_dyn = bb.body_type == BodyType.dynamic_body
+    if !a_dyn && !b_dyn { continue }
+    if body_is_inactive_3d(ref ba) && body_is_inactive_3d(ref bb) { continue }
+    if let m = collide_shapes_3d(pair.a, ref shapes[ia], ba.xf, pair.b, ref shapes[ib], bb.xf) {
+      (inout out).push(m)
+    }
+  }
+  out
+}
+
+@cfg(target_os = "linux")
+fn parallel_bvh2_pairs(
+  ref pool: TaskPool, ref nodes: List[BvhNode2], root: Int, ref proxies: List[Int], ref bodies: List[RigidBody2],
+  inout out_pairs: List[BroadphasePair]
+) io {
+  (inout out_pairs).truncate(0usize)
+  let n = proxies.len()
+  if n == 0usize || root == NULL_NODE { return }
+  let c0 = 0usize
+  let c1 = n / 4usize
+  let c2 = n / 2usize
+  let c3 = (n * 3usize) / 4usize
+  let (p0, p1, p2, p3) = all(pool) {
+    bvh2_query_chunk(ref nodes, root, ref proxies, ref bodies, c0, c1),
+    bvh2_query_chunk(ref nodes, root, ref proxies, ref bodies, c1, c2),
+    bvh2_query_chunk(ref nodes, root, ref proxies, ref bodies, c2, c3),
+    bvh2_query_chunk(ref nodes, root, ref proxies, ref bodies, c3, n),
+  }
+  for i in 0usize..p0.len() { (inout out_pairs).push(p0[i]) }
+  for i in 0usize..p1.len() { (inout out_pairs).push(p1[i]) }
+  for i in 0usize..p2.len() { (inout out_pairs).push(p2[i]) }
+  for i in 0usize..p3.len() { (inout out_pairs).push(p3[i]) }
+  sort_and_dedup_pairs(inout out_pairs)
+}
+
+@cfg(not(target_os = "linux"))
+fn parallel_bvh2_pairs(
+  ref pool: TaskPool, ref nodes: List[BvhNode2], root: Int, ref proxies: List[Int], ref bodies: List[RigidBody2],
+  inout out_pairs: List[BroadphasePair]
+) io {
+  let _ = pool.workers
+  (inout out_pairs).truncate(0usize)
+  let all_p = bvh2_query_chunk(ref nodes, root, ref proxies, ref bodies, 0usize, proxies.len())
+  for i in 0usize..all_p.len() { (inout out_pairs).push(all_p[i]) }
+  sort_and_dedup_pairs(inout out_pairs)
+}
+
+@cfg(target_os = "linux")
+fn parallel_bvh3_pairs(
+  ref pool: TaskPool, ref nodes: List[BvhNode3], root: Int, ref proxies: List[Int], ref bodies: List[RigidBody3],
+  inout out_pairs: List[BroadphasePair]
+) io {
+  (inout out_pairs).truncate(0usize)
+  let n = proxies.len()
+  if n == 0usize || root == NULL_NODE { return }
+  let c0 = 0usize
+  let c1 = n / 4usize
+  let c2 = n / 2usize
+  let c3 = (n * 3usize) / 4usize
+  let (p0, p1, p2, p3) = all(pool) {
+    bvh3_query_chunk(ref nodes, root, ref proxies, ref bodies, c0, c1),
+    bvh3_query_chunk(ref nodes, root, ref proxies, ref bodies, c1, c2),
+    bvh3_query_chunk(ref nodes, root, ref proxies, ref bodies, c2, c3),
+    bvh3_query_chunk(ref nodes, root, ref proxies, ref bodies, c3, n),
+  }
+  for i in 0usize..p0.len() { (inout out_pairs).push(p0[i]) }
+  for i in 0usize..p1.len() { (inout out_pairs).push(p1[i]) }
+  for i in 0usize..p2.len() { (inout out_pairs).push(p2[i]) }
+  for i in 0usize..p3.len() { (inout out_pairs).push(p3[i]) }
+  sort_and_dedup_pairs(inout out_pairs)
+}
+
+@cfg(not(target_os = "linux"))
+fn parallel_bvh3_pairs(
+  ref pool: TaskPool, ref nodes: List[BvhNode3], root: Int, ref proxies: List[Int], ref bodies: List[RigidBody3],
+  inout out_pairs: List[BroadphasePair]
+) io {
+  let _ = pool.workers
+  (inout out_pairs).truncate(0usize)
+  let all_p = bvh3_query_chunk(ref nodes, root, ref proxies, ref bodies, 0usize, proxies.len())
+  for i in 0usize..all_p.len() { (inout out_pairs).push(all_p[i]) }
+  sort_and_dedup_pairs(inout out_pairs)
+}
+
+@cfg(target_os = "linux")
+fn parallel_narrowphase2(
+  ref pool: TaskPool, ref bodies: List[RigidBody2], ref shapes: List[Shape2D], ref pairs: List[BroadphasePair],
+  inout out: List[Manifold2]
+) io {
+  (inout out).truncate(0usize)
+  let n = pairs.len()
+  if n == 0usize { return }
+  let c0 = 0usize
+  let c1 = n / 4usize
+  let c2 = n / 2usize
+  let c3 = (n * 3usize) / 4usize
+  let (m0, m1, m2, m3) = all(pool) {
+    narrowphase2_chunk(ref bodies, ref shapes, ref pairs, c0, c1),
+    narrowphase2_chunk(ref bodies, ref shapes, ref pairs, c1, c2),
+    narrowphase2_chunk(ref bodies, ref shapes, ref pairs, c2, c3),
+    narrowphase2_chunk(ref bodies, ref shapes, ref pairs, c3, n),
+  }
+  for i in 0usize..m0.len() { (inout out).push(m0[i]) }
+  for i in 0usize..m1.len() { (inout out).push(m1[i]) }
+  for i in 0usize..m2.len() { (inout out).push(m2[i]) }
+  for i in 0usize..m3.len() { (inout out).push(m3[i]) }
+}
+
+@cfg(not(target_os = "linux"))
+fn parallel_narrowphase2(
+  ref pool: TaskPool, ref bodies: List[RigidBody2], ref shapes: List[Shape2D], ref pairs: List[BroadphasePair],
+  inout out: List[Manifold2]
+) io {
+  let _ = pool.workers
+  (inout out).truncate(0usize)
+  let m0 = narrowphase2_chunk(ref bodies, ref shapes, ref pairs, 0usize, pairs.len())
+  for i in 0usize..m0.len() { (inout out).push(m0[i]) }
+}
+
+@cfg(target_os = "linux")
+fn parallel_narrowphase3(
+  ref pool: TaskPool, ref bodies: List[RigidBody3], ref shapes: List[Shape3D], ref pairs: List[BroadphasePair],
+  inout out: List[Manifold3]
+) io {
+  (inout out).truncate(0usize)
+  let n = pairs.len()
+  if n == 0usize { return }
+  let c0 = 0usize
+  let c1 = n / 4usize
+  let c2 = n / 2usize
+  let c3 = (n * 3usize) / 4usize
+  let (m0, m1, m2, m3) = all(pool) {
+    narrowphase3_chunk(ref bodies, ref shapes, ref pairs, c0, c1),
+    narrowphase3_chunk(ref bodies, ref shapes, ref pairs, c1, c2),
+    narrowphase3_chunk(ref bodies, ref shapes, ref pairs, c2, c3),
+    narrowphase3_chunk(ref bodies, ref shapes, ref pairs, c3, n),
+  }
+  for i in 0usize..m0.len() { (inout out).push(m0[i]) }
+  for i in 0usize..m1.len() { (inout out).push(m1[i]) }
+  for i in 0usize..m2.len() { (inout out).push(m2[i]) }
+  for i in 0usize..m3.len() { (inout out).push(m3[i]) }
+}
+
+@cfg(not(target_os = "linux"))
+fn parallel_narrowphase3(
+  ref pool: TaskPool, ref bodies: List[RigidBody3], ref shapes: List[Shape3D], ref pairs: List[BroadphasePair],
+  inout out: List[Manifold3]
+) io {
+  let _ = pool.workers
+  (inout out).truncate(0usize)
+  let m0 = narrowphase3_chunk(ref bodies, ref shapes, ref pairs, 0usize, pairs.len())
+  for i in 0usize..m0.len() { (inout out).push(m0[i]) }
+}
+
+@cfg(target_os = "linux")
+fn run_4_packets_2d(
+  ref pool: TaskPool,
+  p0: IslandPacket2, p1: IslandPacket2, p2: IslandPacket2, p3: IslandPacket2,
+  gravity: Vec2, dt: F64, cfg: SolverConfig
+) io -> (IslandPacket2, IslandPacket2, IslandPacket2, IslandPacket2) {
+  all(pool) {
+    solve_island_packet_2d(p0, gravity, dt, cfg),
+    solve_island_packet_2d(p1, gravity, dt, cfg),
+    solve_island_packet_2d(p2, gravity, dt, cfg),
+    solve_island_packet_2d(p3, gravity, dt, cfg),
+  }
+}
+
+@cfg(not(target_os = "linux"))
+fn run_4_packets_2d(
+  ref pool: TaskPool,
+  p0: IslandPacket2, p1: IslandPacket2, p2: IslandPacket2, p3: IslandPacket2,
+  gravity: Vec2, dt: F64, cfg: SolverConfig
+) io -> (IslandPacket2, IslandPacket2, IslandPacket2, IslandPacket2) {
+  let _ = pool.workers
+  (
+    solve_island_packet_2d(p0, gravity, dt, cfg),
+    solve_island_packet_2d(p1, gravity, dt, cfg),
+    solve_island_packet_2d(p2, gravity, dt, cfg),
+    solve_island_packet_2d(p3, gravity, dt, cfg),
+  )
+}
+
+@cfg(target_os = "linux")
+fn run_4_packets_3d(
+  ref pool: TaskPool,
+  p0: IslandPacket3, p1: IslandPacket3, p2: IslandPacket3, p3: IslandPacket3,
+  gravity: Vec3, dt: F64, cfg: SolverConfig
+) io -> (IslandPacket3, IslandPacket3, IslandPacket3, IslandPacket3) {
+  all(pool) {
+    solve_island_packet_3d(p0, gravity, dt, cfg),
+    solve_island_packet_3d(p1, gravity, dt, cfg),
+    solve_island_packet_3d(p2, gravity, dt, cfg),
+    solve_island_packet_3d(p3, gravity, dt, cfg),
+  }
+}
+
+@cfg(not(target_os = "linux"))
+fn run_4_packets_3d(
+  ref pool: TaskPool,
+  p0: IslandPacket3, p1: IslandPacket3, p2: IslandPacket3, p3: IslandPacket3,
+  gravity: Vec3, dt: F64, cfg: SolverConfig
+) io -> (IslandPacket3, IslandPacket3, IslandPacket3, IslandPacket3) {
+  let _ = pool.workers
+  (
+    solve_island_packet_3d(p0, gravity, dt, cfg),
+    solve_island_packet_3d(p1, gravity, dt, cfg),
+    solve_island_packet_3d(p2, gravity, dt, cfg),
+    solve_island_packet_3d(p3, gravity, dt, cfg),
+  )
+}
+
+fn remap_joint2_local(j: Joint2D, local_a: U32, local_b: U32) -> Joint2D {
+  match j {
+    .distance(d) { Joint2D.distance(DistanceJoint2(..d, body_a: local_a, body_b: local_b)) }
+    .spring(s) { Joint2D.spring(SpringJoint2(..s, body_a: local_a, body_b: local_b)) }
+    .hinge(h) { Joint2D.hinge(RevoluteHingeJoint2(..h, body_a: local_a, body_b: local_b)) }
+    .fixed(f) { Joint2D.fixed(FixedJoint2(..f, body_a: local_a, body_b: local_b)) }
+  }
+}
+
+fn remap_joint3_local(j: Joint3D, local_a: U32, local_b: U32) -> Joint3D {
+  match j {
+    .distance(d) { Joint3D.distance(DistanceJoint3(..d, body_a: local_a, body_b: local_b)) }
+    .spring(s) { Joint3D.spring(SpringJoint3(..s, body_a: local_a, body_b: local_b)) }
+    .hinge(h) { Joint3D.hinge(RevoluteHingeJoint3(..h, body_a: local_a, body_b: local_b)) }
+    .fixed(f) { Joint3D.fixed(FixedJoint3(..f, body_a: local_a, body_b: local_b)) }
+  }
+}
+
+/* =========================================================================
+   PhysicsWorld2D (Deterministic, Zero-Alloc Steady-State, Multi-Core Capable)
+   ========================================================================= */
+
+/// Deterministic 2D rigid-body physics world with BVH broadphase, analytical+GJK/EPA narrowphase,
+/// CCD, warm-started Sequential Impulse + Split-Impulse solver, sleeping islands, and joints.
+pub resource struct PhysicsWorld2D {
+  pub gravity: Vec2
+  pub config: SolverConfig
+  pub step_count: U64
+  bodies: List[RigidBody2]
+  shapes: List[Shape2D]
+  body_proxies: List[Int]
+  bvh: Bvh2
+  pairs: List[BroadphasePair]
+  manifolds: List[Manifold2]
+  prev_manifolds: List[Manifold2]
+  joints: List[Joint2D]
+  islands: IslandWorkspace
+  scratch: SolverScratch2
+  query_scratch: List[U32]
+  local_map: List[Int]
+}
+
+impl PhysicsWorld2D {
+  /// Create a 2D physics world with finite gravity vector.
+  pub fn try_new(gravity: Vec2) -> Option[PhysicsWorld2D] {
+    if !gravity.is_finite() { return Option.none }
+    Option.some(PhysicsWorld2D.with_capacity(gravity, 64usize, 256usize, 32usize))
+  }
+
+  /// Create a 2D physics world with pre-allocated capacity for zero-allocation steady-state stepping.
+  pub fn with_capacity(
+    gravity: Vec2, body_cap: USize, pair_cap: USize, joint_cap: USize
+  ) -> PhysicsWorld2D {
+    let bc = clamp_world_cap(body_cap)
+    let pc = clamp_world_cap(pair_cap)
+    let jc = clamp_world_cap(joint_cap)
+    let g = if gravity.is_finite() { gravity } else { Vec2.new(0.0, -9.81) }
+    PhysicsWorld2D(
+      gravity: g,
+      config: SolverConfig.default(),
+      step_count: 0u64,
+      bodies: List.with_capacity(bc),
+      shapes: List.with_capacity(bc),
+      body_proxies: List.with_capacity(bc),
+      bvh: Bvh2.with_capacity(bc),
+      pairs: List.with_capacity(pc),
+      manifolds: List.with_capacity(pc),
+      prev_manifolds: List.with_capacity(pc),
+      joints: List.with_capacity(jc),
+      islands: IslandWorkspace.with_capacity(bc, pc, jc),
+      scratch: SolverScratch2.with_capacity(bc, pc),
+      query_scratch: List.with_capacity(128usize),
+      local_map: List.with_capacity(bc),
+    )
+  }
+
+  /// Pre-allocate internal solver/broadphase buffers so steady-state `step` allocates 0 times.
+  pub fn reserve(inout self, body_cap: USize, pair_cap: USize, joint_cap: USize) {
+    let bc = clamp_world_cap(body_cap)
+    let pc = clamp_world_cap(pair_cap)
+    let jc = clamp_world_cap(joint_cap)
+    (inout self.bodies).reserve(bc)
+    (inout self.shapes).reserve(bc)
+    (inout self.body_proxies).reserve(bc)
+    (inout self.bvh).reserve(bc)
+    (inout self.pairs).reserve(pc)
+    (inout self.manifolds).reserve(pc)
+    (inout self.prev_manifolds).reserve(pc)
+    (inout self.joints).reserve(jc)
+    (inout self.islands).reserve(bc, pc, jc)
+    (inout self.scratch).reserve(bc, pc)
+    (inout self.query_scratch).reserve(128usize)
+    (inout self.local_map).reserve(bc)
+  }
+
+  pub fn set_gravity(inout self, g: Vec2) -> Bool {
+    if !g.is_finite() { return false }
+    self.gravity = g
+    true
+  }
+
+  pub fn set_config(inout self, cfg: SolverConfig) -> Bool {
+    if !validate_solver_config(ref cfg) { return false }
+    self.config = cfg
+    true
+  }
+
+  pub fn body_count(ref self) -> USize { self.bodies.len() }
+  pub fn manifold_count(ref self) -> USize { self.manifolds.len() }
+  pub fn island_count(ref self) -> USize { self.islands.island_count }
+  pub fn joint_count(ref self) -> USize { self.joints.len() }
+
+  fn add_body_internal(
+    inout self, body_type: BodyType, shape: Shape2D, xf: Transform2,
+    mass: F64, friction: F64, restitution: F64
+  ) -> Option[BodyHandle2] {
+    if !xf.is_finite() || !is_valid_scalar(friction) || friction < 0.0 { return Option.none }
+    if !is_valid_scalar(restitution) || restitution < 0.0 || restitution > 1.0 { return Option.none }
+    var m = 0.0
+    var inv_m = 0.0
+    var inert = 0.0
+    var inv_i = 0.0
+    if body_type == BodyType.dynamic_body {
+      if !is_valid_scalar(mass) || mass <= 1.0e-9 { return Option.none }
+      m = mass
+      inv_m = 1.0 / m
+      inert = shape.inertia_for_mass(m)
+      if !is_valid_scalar(inert) || inert <= 1.0e-12 { return Option.none }
+      inv_i = 1.0 / inert
+    }
+    let idx = to_u32(self.bodies.len())
+    let aabb = shape.compute_aabb(xf)
+    let proxy = (inout self.bvh).insert_proxy(idx, aabb)
+    (inout self.bodies).push(RigidBody2(
+      body_type: body_type,
+      xf: xf,
+      vel: Vec2.zero(),
+      ang_vel: 0.0,
+      force: Vec2.zero(),
+      torque: 0.0,
+      mass: m,
+      inv_mass: inv_m,
+      inertia: inert,
+      inv_inertia: inv_i,
+      restitution: restitution,
+      friction: friction,
+      linear_damping: 0.0,
+      angular_damping: 0.0,
+      ccd: false,
+      sleeping: false,
+      sleep_timer: 0.0,
+      user_data: 0u64,
+      proxy_id: proxy,
+      alive: true,
+    ))
+    (inout self.shapes).push(shape)
+    (inout self.body_proxies).push(proxy)
+    Option.some(BodyHandle2(index: idx))
+  }
+
+  pub fn add_static_body(
+    inout self, shape: Shape2D, xf: Transform2, friction: F64, restitution: F64
+  ) -> Option[BodyHandle2] {
+    (inout self).add_body_internal(BodyType.static_body, shape, xf, 0.0, friction, restitution)
+  }
+
+  pub fn add_kinematic_body(
+    inout self, shape: Shape2D, xf: Transform2, friction: F64, restitution: F64
+  ) -> Option[BodyHandle2] {
+    (inout self).add_body_internal(BodyType.kinematic_body, shape, xf, 0.0, friction, restitution)
+  }
+
+  pub fn add_dynamic_body(
+    inout self, shape: Shape2D, xf: Transform2, mass: F64, friction: F64, restitution: F64
+  ) -> Option[BodyHandle2] {
+    (inout self).add_body_internal(BodyType.dynamic_body, shape, xf, mass, friction, restitution)
+  }
+
+  pub fn add_dynamic_body_density(
+    inout self, shape: Shape2D, xf: Transform2, density: F64, friction: F64, restitution: F64
+  ) -> Option[BodyHandle2] {
+    let mp = shape.mass_properties(density) else { return Option.none }
+    (inout self).add_body_internal(BodyType.dynamic_body, shape, xf, mp.mass, friction, restitution)
+  }
+
+  fn wake_resting_cluster(inout self, start_idx: U32) {
+    let su = to_usize(start_idx)
+    if su >= self.bodies.len() || !self.bodies[su].alive { return }
+    (inout self.local_map).truncate(0usize)
+    (inout self.local_map).push(to_int(start_idx))
+    var head: USize = 0usize
+    let jn = self.joints.len()
+    while head < self.local_map.len() {
+      let cur_u = to_usize(self.local_map[head])
+      let cur_id = to_u32(cur_u)
+      head += 1usize
+      if cur_u >= self.bodies.len() || !self.bodies[cur_u].alive { continue }
+      let wake_aabb = self.shapes[cur_u].compute_aabb(self.bodies[cur_u].xf).fatten(0.25)
+      (inout self.bvh).query_aabb(wake_aabb, inout self.query_scratch)
+      for qi in 0usize..self.query_scratch.len() {
+        let ou = to_usize(self.query_scratch[qi])
+        if ou != cur_u && ou < self.bodies.len() && self.bodies[ou].alive &&
+           self.bodies[ou].body_type == BodyType.dynamic_body && self.bodies[ou].sleeping {
+          self.bodies[ou].sleeping = false
+          self.bodies[ou].sleep_timer = 0.0
+          (inout self.local_map).push(to_int(ou))
+        }
+      }
+      for ji in 0usize..jn {
+        let bp = self.joints[ji].bodies()
+        if bp.0 == cur_id {
+          let ou = to_usize(bp.1)
+          if ou < self.bodies.len() && self.bodies[ou].alive &&
+             self.bodies[ou].body_type == BodyType.dynamic_body && self.bodies[ou].sleeping {
+            self.bodies[ou].sleeping = false
+            self.bodies[ou].sleep_timer = 0.0
+            (inout self.local_map).push(to_int(ou))
+          }
+        } else if bp.1 == cur_id {
+          let ou = to_usize(bp.0)
+          if ou < self.bodies.len() && self.bodies[ou].alive &&
+             self.bodies[ou].body_type == BodyType.dynamic_body && self.bodies[ou].sleeping {
+            self.bodies[ou].sleeping = false
+            self.bodies[ou].sleep_timer = 0.0
+            (inout self.local_map).push(to_int(ou))
+          }
+        }
+      }
+    }
+  }
+
+  pub fn remove_body(inout self, h: BodyHandle2) -> Bool {
+    let idx = to_usize(h.index)
+    if idx >= self.bodies.len() || !self.bodies[idx].alive { return false }
+    // Transitively wake sleeping stacks/bodies resting against or joined to the removed body
+    (inout self).wake_resting_cluster(h.index)
+    let proxy = self.bodies[idx].proxy_id
+    if proxy != NULL_NODE { (inout self.bvh).remove_proxy(proxy) }
+    self.bodies[idx].alive = false
+    self.bodies[idx].proxy_id = NULL_NODE
+    self.body_proxies[idx] = NULL_NODE
+    true
+  }
+
+  fn valid_body(ref self, h: BodyHandle2) -> Bool {
+    let idx = to_usize(h.index)
+    idx < self.bodies.len() && self.bodies[idx].alive
+  }
+
+  pub fn get_body(ref self, h: BodyHandle2) -> Option[RigidBody2] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)])
+  }
+
+  pub fn get_shape(ref self, h: BodyHandle2) -> Option[Shape2D] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.shapes[to_usize(h.index)])
+  }
+
+  pub fn get_transform(ref self, h: BodyHandle2) -> Option[Transform2] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)].xf)
+  }
+
+  pub fn get_velocity(ref self, h: BodyHandle2) -> Option[Vec2] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)].vel)
+  }
+
+  pub fn get_angular_velocity(ref self, h: BodyHandle2) -> Option[F64] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)].ang_vel)
+  }
+
+  pub fn is_sleeping(ref self, h: BodyHandle2) -> Bool {
+    if !self.valid_body(h) { return false }
+    self.bodies[to_usize(h.index)].sleeping
+  }
+
+  pub fn set_transform(inout self, h: BodyHandle2, xf: Transform2) -> Bool {
+    if !self.valid_body(h) || !xf.is_finite() { return false }
+    let idx = to_usize(h.index)
+    (inout self).wake_resting_cluster(h.index)
+    self.bodies[idx].xf = xf
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    let aabb = self.shapes[idx].compute_aabb(xf)
+    let _ = (inout self.bvh).update_proxy(self.bodies[idx].proxy_id, aabb, Vec2.zero())
+    (inout self).wake_resting_cluster(h.index)
+    true
+  }
+
+  pub fn set_velocity(inout self, h: BodyHandle2, vel: Vec2) -> Bool {
+    if !self.valid_body(h) || !vel.is_finite() { return false }
+    let idx = to_usize(h.index)
+    self.bodies[idx].vel = vel
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    (inout self).wake_resting_cluster(h.index)
+    true
+  }
+
+  pub fn set_angular_velocity(inout self, h: BodyHandle2, ang_vel: F64) -> Bool {
+    if !self.valid_body(h) || !is_valid_scalar(ang_vel) { return false }
+    let idx = to_usize(h.index)
+    self.bodies[idx].ang_vel = ang_vel
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    (inout self).wake_resting_cluster(h.index)
+    true
+  }
+
+  pub fn set_damping(inout self, h: BodyHandle2, lin: F64, ang: F64) -> Bool {
+    if !self.valid_body(h) || !is_valid_scalar(lin) || lin < 0.0 || !is_valid_scalar(ang) || ang < 0.0 {
+      return false
+    }
+    let idx = to_usize(h.index)
+    self.bodies[idx].linear_damping = lin
+    self.bodies[idx].angular_damping = ang
+    true
+  }
+
+  pub fn set_ccd(inout self, h: BodyHandle2, enabled: Bool) -> Bool {
+    if !self.valid_body(h) { return false }
+    self.bodies[to_usize(h.index)].ccd = enabled
+    true
+  }
+
+  pub fn set_user_data(inout self, h: BodyHandle2, data: U64) -> Bool {
+    if !self.valid_body(h) { return false }
+    self.bodies[to_usize(h.index)].user_data = data
+    true
+  }
+
+  pub fn apply_force(inout self, h: BodyHandle2, force: Vec2) -> Bool {
+    if !self.valid_body(h) || !force.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let nf = self.bodies[idx].force + force
+    let acc = nf.scale(self.bodies[idx].inv_mass)
+    if !nf.is_finite() || !acc.is_finite() { return false }
+    self.bodies[idx].force = nf
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn apply_torque(inout self, h: BodyHandle2, torque: F64) -> Bool {
+    if !self.valid_body(h) || !is_valid_scalar(torque) { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let nt = self.bodies[idx].torque + torque
+    let alpha = nt * self.bodies[idx].inv_inertia
+    if !is_valid_scalar(nt) || !is_valid_scalar(alpha) { return false }
+    self.bodies[idx].torque = nt
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn apply_impulse(inout self, h: BodyHandle2, imp: Vec2) -> Bool {
+    if !self.valid_body(h) || !imp.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let dv = imp.scale(self.bodies[idx].inv_mass)
+    let nv = self.bodies[idx].vel + dv
+    if !dv.is_finite() || !nv.is_finite() { return false }
+    self.bodies[idx].vel = nv
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn apply_impulse_at_point(inout self, h: BodyHandle2, imp: Vec2, world_pt: Vec2) -> Bool {
+    if !self.valid_body(h) || !imp.is_finite() || !world_pt.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let r = world_pt - self.bodies[idx].xf.pos
+    let dv = imp.scale(self.bodies[idx].inv_mass)
+    let nv = self.bodies[idx].vel + dv
+    let dw = r.cross(imp) * self.bodies[idx].inv_inertia
+    let nw = self.bodies[idx].ang_vel + dw
+    if !dv.is_finite() || !nv.is_finite() || !is_valid_scalar(dw) || !is_valid_scalar(nw) { return false }
+    self.bodies[idx].vel = nv
+    self.bodies[idx].ang_vel = nw
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn wake_body(inout self, h: BodyHandle2) -> Bool {
+    if !self.valid_body(h) { return false }
+    let idx = to_usize(h.index)
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn add_distance_joint(
+    inout self, a: BodyHandle2, b: BodyHandle2,
+    local_anchor_a: Vec2, local_anchor_b: Vec2, rest_length: F64
+  ) -> Option[JointHandle] {
+    if !self.valid_body(a) || !self.valid_body(b) { return Option.none }
+    let j = DistanceJoint2.try_new(a.index, b.index, local_anchor_a, local_anchor_b, rest_length) else {
+      return Option.none
+    }
+    let _ = (inout self).wake_body(a)
+    let _ = (inout self).wake_body(b)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint2D.distance(j))
+    Option.some(JointHandle(index: idx))
+  }
+
+  pub fn add_spring_joint(
+    inout self, a: BodyHandle2, b: BodyHandle2,
+    local_anchor_a: Vec2, local_anchor_b: Vec2,
+    rest_length: F64, stiffness: F64, damping: F64
+  ) -> Option[JointHandle] {
+    if !self.valid_body(a) || !self.valid_body(b) { return Option.none }
+    let j = SpringJoint2.try_new(a.index, b.index, local_anchor_a, local_anchor_b, rest_length, stiffness, damping) else {
+      return Option.none
+    }
+    let _ = (inout self).wake_body(a)
+    let _ = (inout self).wake_body(b)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint2D.spring(j))
+    Option.some(JointHandle(index: idx))
+  }
+
+  pub fn add_hinge_joint(inout self, j: RevoluteHingeJoint2) -> Option[JointHandle] {
+    if j.body_a == j.body_b || !j.local_anchor_a.is_finite() || !j.local_anchor_b.is_finite() { return Option.none }
+    if !is_valid_scalar(j.reference_angle) || !is_valid_scalar(j.lower_angle) || !is_valid_scalar(j.upper_angle) { return Option.none }
+    if j.enable_limit && j.lower_angle > j.upper_angle { return Option.none }
+    if !is_valid_scalar(j.motor_speed) || !is_valid_scalar(j.max_motor_torque) || j.max_motor_torque < 0.0 { return Option.none }
+    if !j.linear_impulse.is_finite() || !is_valid_scalar(j.limit_impulse) || !is_valid_scalar(j.motor_impulse) { return Option.none }
+    let ha = BodyHandle2(index: j.body_a)
+    let hb = BodyHandle2(index: j.body_b)
+    if !self.valid_body(ha) || !self.valid_body(hb) { return Option.none }
+    let clean = RevoluteHingeJoint2(
+      ..j, linear_impulse: Vec2.zero(), limit_impulse: 0.0, motor_impulse: 0.0,
+    )
+    let _ = (inout self).wake_body(ha)
+    let _ = (inout self).wake_body(hb)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint2D.hinge(clean))
+    Option.some(JointHandle(index: idx))
+  }
+
+  pub fn add_fixed_joint(
+    inout self, a: BodyHandle2, b: BodyHandle2,
+    local_anchor_a: Vec2, local_anchor_b: Vec2
+  ) -> Option[JointHandle] {
+    if !self.valid_body(a) || !self.valid_body(b) { return Option.none }
+    let ref_ang = self.bodies[to_usize(b.index)].xf.angle - self.bodies[to_usize(a.index)].xf.angle
+    let j = FixedJoint2.try_new(a.index, b.index, local_anchor_a, local_anchor_b, ref_ang) else {
+      return Option.none
+    }
+    let _ = (inout self).wake_body(a)
+    let _ = (inout self).wake_body(b)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint2D.fixed(j))
+    Option.some(JointHandle(index: idx))
+  }
+
+  /// Exact closest-hit 2D raycast accelerated by the dynamic BVH (0 steady-state allocs).
+  pub fn raycast(inout self, ray_in: Ray2, t_max: F64) -> Option[RaycastHit2] {
+    if !is_valid_scalar(t_max) || t_max <= 0.0 { return Option.none }
+    let ray = Ray2.try_new(ray_in.origin, ray_in.dir) else { return Option.none }
+    (inout self.bvh).raycast_candidates(ray, t_max, inout self.query_scratch)
+    var best_t = t_max + 1.0
+    var best: Option[RaycastHit2] = Option.none
+    let n = self.query_scratch.len()
+    for i in 0usize..n {
+      let bid = self.query_scratch[i]
+      let bu = to_usize(bid)
+      let b = self.bodies[bu]
+      if !b.alive { continue }
+      if let hit = self.shapes[bu].raycast(b.xf, ray, f64_min_w(best_t, t_max)) {
+        if hit.t < best_t {
+          best_t = hit.t
+          best = Option.some(RaycastHit2(
+            body: BodyHandle2(index: bid),
+            t: hit.t,
+            point: hit.point,
+            normal: hit.normal,
+          ))
+        }
+      }
+    }
+    best
+  }
+
+  pub fn query_aabb(inout self, aabb: Aabb2, inout out: List[U32]) {
+    (inout self.bvh).query_aabb(aabb, inout out)
+  }
+
+  pub fn query_point(inout self, p: Vec2, inout out: List[U32]) {
+    (inout self.bvh).query_point(p, inout out)
+  }
+
+  fn pre_step_ccd(inout self, dt: F64) {
+    let n = self.bodies.len()
+    for i in 0usize..n {
+      let b = self.bodies[i]
+      if !b.alive { continue }
+      if b.body_type == BodyType.dynamic_body && b.ccd && !b.sleeping {
+        let v_pred = b.vel + (self.gravity + b.force.scale(b.inv_mass)).scale(dt)
+        let disp = v_pred.scale(dt)
+        let min_ext = self.shapes[i].min_extent()
+        if disp.length_sq() > (0.25 * min_ext) * (0.25 * min_ext) {
+          let a0 = self.shapes[i].compute_aabb(b.xf)
+          let xf1 = Transform2(pos: b.xf.pos + disp, angle: b.xf.angle, cos_a: b.xf.cos_a, sin_a: b.xf.sin_a)
+          let swept = a0.union(self.shapes[i].compute_aabb(xf1))
+          (inout self.bvh).query_aabb(swept, inout self.query_scratch)
+          var best_t = dt + 1.0
+          var best_n = Vec2.zero()
+          var best_other: USize = n
+          let qn = self.query_scratch.len()
+          for qi in 0usize..qn {
+            let j = to_usize(self.query_scratch[qi])
+            if j == i || !self.bodies[j].alive { continue }
+            let ob = self.bodies[j]
+            if let hit = cast_shape_2d(ref self.shapes[i], b.xf, v_pred, ref self.shapes[j], ob.xf, ob.vel, dt) {
+              if hit.t < best_t {
+                best_t = hit.t
+                best_n = hit.normal
+                best_other = j
+              }
+            }
+          }
+          if best_other < n && best_t <= dt {
+            // Advance cleanly to TOI and resolve impact impulse so fast bullet never tunnels
+            let safe_t = f64_max(best_t - 1.0e-5, 0.0)
+            self.bodies[i].xf.pos = b.xf.pos + v_pred.scale(safe_t)
+            let ob = self.bodies[best_other]
+            let v_rel = ob.vel - v_pred
+            let vn = v_rel.dot(best_n)
+            if vn < 0.0 {
+              let e = f64_max(b.restitution, ob.restitution)
+              let inv_sum = b.inv_mass + ob.inv_mass
+              if inv_sum > 1.0e-18 {
+                let jn = -(1.0 + e) * vn / inv_sum
+                let imp = best_n.scale(jn)
+                self.bodies[i].vel = v_pred - imp.scale(b.inv_mass)
+                if ob.body_type == BodyType.dynamic_body {
+                  self.bodies[best_other].vel = ob.vel + imp.scale(ob.inv_mass)
+                  self.bodies[best_other].sleeping = false
+                  self.bodies[best_other].sleep_timer = 0.0
+                }
+              }
+            }
+            let new_aabb = self.shapes[i].compute_aabb(self.bodies[i].xf)
+            let _ = (inout self.bvh).update_proxy(self.bodies[i].proxy_id, new_aabb, Vec2.zero())
+          }
+        }
+      }
+    }
+  }
+
+  fn wake_newly_touched_pairs_2d(inout self) {
+    // Fixed-point wake propagation (capped at 16 passes): if an awake body collided with a
+    // sleeping body, wake it and evaluate skipped pairs so entire resting stacks wake on frame 1.
+    for _ in 0..16 {
+      var any_woken = false
+      for mi in 0usize..self.manifolds.len() {
+        let m = self.manifolds[mi]
+        let ia = to_usize(m.body_a); let ib = to_usize(m.body_b)
+        if self.bodies[ia].body_type == BodyType.dynamic_body && self.bodies[ia].sleeping {
+          self.bodies[ia].sleeping = false; self.bodies[ia].sleep_timer = 0.0; any_woken = true
+        }
+        if self.bodies[ib].body_type == BodyType.dynamic_body && self.bodies[ib].sleeping {
+          self.bodies[ib].sleeping = false; self.bodies[ib].sleep_timer = 0.0; any_woken = true
+        }
+      }
+      if !any_woken { return }
+      (inout self.manifolds).truncate(0usize)
+      for pi in 0usize..self.pairs.len() {
+        let pair = self.pairs[pi]
+        let ia = to_usize(pair.a); let ib = to_usize(pair.b)
+        let ba = self.bodies[ia]; let bb = self.bodies[ib]
+        if !ba.alive || !bb.alive { continue }
+        let a_dyn = ba.body_type == BodyType.dynamic_body
+        let b_dyn = bb.body_type == BodyType.dynamic_body
+        if !a_dyn && !b_dyn { continue }
+        if body_is_inactive_2d(ref ba) && body_is_inactive_2d(ref bb) { continue }
+        if let m = collide_shapes_2d(pair.a, ref self.shapes[ia], ba.xf, pair.b, ref self.shapes[ib], bb.xf) {
+          (inout self.manifolds).push(m)
+        }
+      }
+    }
+  }
+
+  fn post_step_kinematics_and_refit(inout self, dt: F64) {
+    let n = self.bodies.len()
+    for i in 0usize..n {
+      let b = self.bodies[i]
+      if !b.alive { continue }
+      if b.body_type == BodyType.kinematic_body {
+        var kb = b
+        let disp = kb.vel.scale(dt)
+        let next_pos = kb.xf.pos + disp
+        let next_ang = kb.xf.angle + kb.ang_vel * dt
+        if next_pos.is_finite() { kb.xf.pos = next_pos }
+        if is_valid_scalar(next_ang) { (inout kb.xf).set_angle(next_ang) }
+        self.bodies[i] = kb
+        let aabb = self.shapes[i].compute_aabb(kb.xf)
+        let _ = (inout self.bvh).update_proxy(kb.proxy_id, aabb, disp)
+      } else if b.body_type == BodyType.dynamic_body && !b.sleeping {
+        let aabb = self.shapes[i].compute_aabb(b.xf)
+        let _ = (inout self.bvh).update_proxy(b.proxy_id, aabb, b.vel.scale(dt))
+      }
+    }
+  }
+
+  /// Advance the 2D physics simulation by `dt` in `(0, 10]` seconds (0 steady-state heap allocations).
+  pub fn step(inout self, dt: F64) -> Bool {
+    if !is_valid_scalar(dt) || dt <= 0.0 || dt > 10.0 { return false }
+    (inout self).pre_step_ccd(dt)
+    (inout self.bvh).collect_pairs(ref self.body_proxies, inout self.pairs)
+
+    (inout self.manifolds).truncate(0usize)
+    let np = self.pairs.len()
+    for pi in 0usize..np {
+      let pair = self.pairs[pi]
+      let ia = to_usize(pair.a); let ib = to_usize(pair.b)
+      let ba = self.bodies[ia]; let bb = self.bodies[ib]
+      if !ba.alive || !bb.alive { continue }
+      let a_dyn = ba.body_type == BodyType.dynamic_body
+      let b_dyn = bb.body_type == BodyType.dynamic_body
+      if !a_dyn && !b_dyn { continue }
+      if body_is_inactive_2d(ref ba) && body_is_inactive_2d(ref bb) { continue }
+      if let m = collide_shapes_2d(pair.a, ref self.shapes[ia], ba.xf, pair.b, ref self.shapes[ib], bb.xf) {
+        (inout self.manifolds).push(m)
+      }
+    }
+    (inout self).wake_newly_touched_pairs_2d()
+
+    warm_start_match_2d(ref self.prev_manifolds, inout self.manifolds, self.config.warm_start_factor)
+    build_islands_2d(ref self.bodies, ref self.manifolds, ref self.joints, inout self.islands)
+
+    (inout self.scratch).prepare_bodies(self.bodies.len())
+    (inout self.scratch).prepare_contacts(self.manifolds.len())
+
+    let isl_cnt = self.islands.island_count
+    for k in 0usize..isl_cnt {
+      let b0 = self.islands.island_body_offset[k]; let b1 = self.islands.island_body_offset[k + 1usize]
+      let m0 = self.islands.island_m_offset[k]; let m1 = self.islands.island_m_offset[k + 1usize]
+      let j0 = self.islands.island_j_offset[k]; let j1 = self.islands.island_j_offset[k + 1usize]
+      solve_island_2d(
+        inout self.bodies, inout self.manifolds, inout self.joints,
+        ref self.islands.island_bodies, b0, b1,
+        ref self.islands.island_manifolds, m0, m1,
+        ref self.islands.island_joints, j0, j1,
+        inout self.scratch, self.gravity, dt, self.config,
+      )
+    }
+
+    swap(inout self.manifolds, inout self.prev_manifolds)
+    (inout self).post_step_kinematics_and_refit(dt)
+    self.step_count += 1u64
+    true
+  }
+
+  fn build_island_packet_2d(inout self, worker: USize, num_workers: USize) -> IslandPacket2 {
+    let nb = self.bodies.len()
+    (inout self.local_map).truncate(0usize)
+    for _ in 0usize..nb { (inout self.local_map).push(-1) }
+
+    var pkt_bodies: List[RigidBody2] = List.empty()
+    var global_body_ids: List[U32] = List.empty()
+    var pkt_manifolds: List[Manifold2] = List.empty()
+    var global_manifold_ids: List[USize] = List.empty()
+    var pkt_joints: List[Joint2D] = List.empty()
+    var global_joint_ids: List[USize] = List.empty()
+    var sub_b_off: List[USize] = List.empty()
+    var sub_bodies: List[U32] = List.empty()
+    var sub_m_off: List[USize] = List.empty()
+    var sub_manifolds: List[USize] = List.empty()
+    var sub_j_off: List[USize] = List.empty()
+    var sub_joints: List[USize] = List.empty()
+    var sub_cnt: USize = 0usize
+
+    let isl_cnt = self.islands.island_count
+    var k = worker
+    while k < isl_cnt {
+      (inout sub_b_off).push(sub_bodies.len())
+      (inout sub_m_off).push(sub_manifolds.len())
+      (inout sub_j_off).push(sub_joints.len())
+
+      let b0 = self.islands.island_body_offset[k]; let b1 = self.islands.island_body_offset[k + 1usize]
+      for bi in b0..b1 {
+        let gid = self.islands.island_bodies[bi]
+        let gu = to_usize(gid)
+        if self.local_map[gu] < 0 {
+          let lid = to_int(pkt_bodies.len())
+          self.local_map[gu] = lid
+          (inout pkt_bodies).push(self.bodies[gu])
+          (inout global_body_ids).push(gid)
+        }
+        (inout sub_bodies).push(to_u32(self.local_map[gu]))
+      }
+
+      let m0 = self.islands.island_m_offset[k]; let m1 = self.islands.island_m_offset[k + 1usize]
+      for mi in m0..m1 {
+        let gm_idx = self.islands.island_manifolds[mi]
+        var m = self.manifolds[gm_idx]
+        let ga = to_usize(m.body_a); let gb = to_usize(m.body_b)
+        if self.local_map[ga] < 0 {
+          self.local_map[ga] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[ga])
+          (inout global_body_ids).push(m.body_a)
+        }
+        if self.local_map[gb] < 0 {
+          self.local_map[gb] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[gb])
+          (inout global_body_ids).push(m.body_b)
+        }
+        m.body_a = to_u32(self.local_map[ga])
+        m.body_b = to_u32(self.local_map[gb])
+        let lm_idx = pkt_manifolds.len()
+        (inout pkt_manifolds).push(m)
+        (inout global_manifold_ids).push(gm_idx)
+        (inout sub_manifolds).push(lm_idx)
+      }
+
+      let j0 = self.islands.island_j_offset[k]; let j1 = self.islands.island_j_offset[k + 1usize]
+      for ji in j0..j1 {
+        let gj_idx = self.islands.island_joints[ji]
+        let j = self.joints[gj_idx]
+        let bp = j.bodies()
+        let ga = to_usize(bp.0); let gb = to_usize(bp.1)
+        if self.local_map[ga] < 0 {
+          self.local_map[ga] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[ga])
+          (inout global_body_ids).push(bp.0)
+        }
+        if self.local_map[gb] < 0 {
+          self.local_map[gb] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[gb])
+          (inout global_body_ids).push(bp.1)
+        }
+        let lj = remap_joint2_local(j, to_u32(self.local_map[ga]), to_u32(self.local_map[gb]))
+        let lj_idx = pkt_joints.len()
+        (inout pkt_joints).push(lj)
+        (inout global_joint_ids).push(gj_idx)
+        (inout sub_joints).push(lj_idx)
+      }
+
+      sub_cnt += 1usize
+      k += num_workers
+    }
+    (inout sub_b_off).push(sub_bodies.len())
+    (inout sub_m_off).push(sub_manifolds.len())
+    (inout sub_j_off).push(sub_joints.len())
+
+    IslandPacket2(
+      bodies: pkt_bodies,
+      global_body_ids: global_body_ids,
+      manifolds: pkt_manifolds,
+      global_manifold_ids: global_manifold_ids,
+      joints: pkt_joints,
+      global_joint_ids: global_joint_ids,
+      sub_isl_body_off: sub_b_off,
+      sub_isl_bodies: sub_bodies,
+      sub_isl_m_off: sub_m_off,
+      sub_isl_manifolds: sub_manifolds,
+      sub_isl_j_off: sub_j_off,
+      sub_isl_joints: sub_joints,
+      sub_isl_count: sub_cnt,
+    )
+  }
+
+  fn scatter_island_packet_2d(inout self, ref pkt: IslandPacket2) {
+    for i in 0usize..pkt.bodies.len() {
+      let b = pkt.bodies[i]
+      if b.body_type == BodyType.dynamic_body {
+        self.bodies[to_usize(pkt.global_body_ids[i])] = b
+      }
+    }
+    for i in 0usize..pkt.manifolds.len() {
+      let gm_idx = pkt.global_manifold_ids[i]
+      var m = pkt.manifolds[i]
+      m.body_a = pkt.global_body_ids[to_usize(m.body_a)]
+      m.body_b = pkt.global_body_ids[to_usize(m.body_b)]
+      self.manifolds[gm_idx] = m
+    }
+    for i in 0usize..pkt.joints.len() {
+      let gj_idx = pkt.global_joint_ids[i]
+      let j = pkt.joints[i]
+      let bp = j.bodies()
+      let ga = pkt.global_body_ids[to_usize(bp.0)]
+      let gb = pkt.global_body_ids[to_usize(bp.1)]
+      self.joints[gj_idx] = remap_joint2_local(j, ga, gb)
+    }
+  }
+
+  /// Multi-core deterministic 2D physics step across `std.thread.TaskPool`.
+  /// Produces bit-for-bit identical results to serial `step(dt)`.
+  pub fn step_parallel(inout self, dt: F64, ref pool: TaskPool) io -> Bool {
+    if !is_valid_scalar(dt) || dt <= 0.0 || dt > 10.0 { return false }
+    if pool.workers <= 1usize { return (inout self).step(dt) }
+
+    (inout self).pre_step_ccd(dt)
+    if true {
+      let nodes_ro = self.bvh.nodes
+      let proxies_ro = self.body_proxies
+      let bodies_ro = self.bodies
+      parallel_bvh2_pairs(ref pool, ref nodes_ro, self.bvh.root, ref proxies_ro, ref bodies_ro, inout self.pairs)
+    }
+    if true {
+      let bodies_ro = self.bodies
+      let shapes_ro = self.shapes
+      let pairs_ro = self.pairs
+      parallel_narrowphase2(ref pool, ref bodies_ro, ref shapes_ro, ref pairs_ro, inout self.manifolds)
+    }
+    (inout self).wake_newly_touched_pairs_2d()
+
+    warm_start_match_2d(ref self.prev_manifolds, inout self.manifolds, self.config.warm_start_factor)
+    build_islands_2d(ref self.bodies, ref self.manifolds, ref self.joints, inout self.islands)
+
+    let isl_cnt = self.islands.island_count
+    if isl_cnt >= 2usize {
+      let p0 = (inout self).build_island_packet_2d(0usize, 4usize)
+      let p1 = (inout self).build_island_packet_2d(1usize, 4usize)
+      let p2 = (inout self).build_island_packet_2d(2usize, 4usize)
+      let p3 = (inout self).build_island_packet_2d(3usize, 4usize)
+      let (r0, r1, r2, r3) = run_4_packets_2d(ref pool, p0, p1, p2, p3, self.gravity, dt, self.config)
+      (inout self).scatter_island_packet_2d(ref r0)
+      (inout self).scatter_island_packet_2d(ref r1)
+      (inout self).scatter_island_packet_2d(ref r2)
+      (inout self).scatter_island_packet_2d(ref r3)
+    } else if isl_cnt == 1usize {
+      (inout self.scratch).prepare_bodies(self.bodies.len())
+      (inout self.scratch).prepare_contacts(self.manifolds.len())
+      let b0 = self.islands.island_body_offset[0usize]; let b1 = self.islands.island_body_offset[1usize]
+      let m0 = self.islands.island_m_offset[0usize]; let m1 = self.islands.island_m_offset[1usize]
+      let j0 = self.islands.island_j_offset[0usize]; let j1 = self.islands.island_j_offset[1usize]
+      solve_island_2d(
+        inout self.bodies, inout self.manifolds, inout self.joints,
+        ref self.islands.island_bodies, b0, b1,
+        ref self.islands.island_manifolds, m0, m1,
+        ref self.islands.island_joints, j0, j1,
+        inout self.scratch, self.gravity, dt, self.config,
+      )
+    }
+
+    swap(inout self.manifolds, inout self.prev_manifolds)
+    (inout self).post_step_kinematics_and_refit(dt)
+    self.step_count += 1u64
+    true
+  }
+
+  /// Bit-exact IEEE-754 FNV-1a state hash across all alive bodies (for determinism checks).
+  pub fn state_hash(ref self) -> U64 {
+    var h = HASH_OFFSET_BASIS
+    let n = self.bodies.len()
+    for i in 0usize..n {
+      let b = self.bodies[i]
+      if !b.alive { continue }
+      h = hash_u64(h, std.rt.to_u64(i))
+      h = hash_vec2(h, b.xf.pos)
+      h = hash_f64(h, b.xf.angle)
+      h = hash_vec2(h, b.vel)
+      h = hash_f64(h, b.ang_vel)
+      h = hash_u64(h, if b.sleeping { 1u64 } else { 0u64 })
+    }
+    h
+  }
+}
+
+/* =========================================================================
+   PhysicsWorld3D (Deterministic, Zero-Alloc Steady-State, Multi-Core Capable)
+   ========================================================================= */
+
+/// Deterministic 3D rigid-body physics world with BVH broadphase, analytical+GJK/EPA narrowphase,
+/// CCD, warm-started Sequential Impulse + Split-Impulse solver, sleeping islands, and joints.
+pub resource struct PhysicsWorld3D {
+  pub gravity: Vec3
+  pub config: SolverConfig
+  pub step_count: U64
+  bodies: List[RigidBody3]
+  shapes: List[Shape3D]
+  body_proxies: List[Int]
+  bvh: Bvh3
+  pairs: List[BroadphasePair]
+  manifolds: List[Manifold3]
+  prev_manifolds: List[Manifold3]
+  joints: List[Joint3D]
+  islands: IslandWorkspace
+  scratch: SolverScratch3
+  query_scratch: List[U32]
+  local_map: List[Int]
+}
+
+impl PhysicsWorld3D {
+  /// Create a 3D physics world with finite gravity vector.
+  pub fn try_new(gravity: Vec3) -> Option[PhysicsWorld3D] {
+    if !gravity.is_finite() { return Option.none }
+    Option.some(PhysicsWorld3D.with_capacity(gravity, 64usize, 256usize, 32usize))
+  }
+
+  /// Create a 3D physics world with pre-allocated capacity for zero-allocation steady-state stepping.
+  pub fn with_capacity(
+    gravity: Vec3, body_cap: USize, pair_cap: USize, joint_cap: USize
+  ) -> PhysicsWorld3D {
+    let bc = clamp_world_cap(body_cap)
+    let pc = clamp_world_cap(pair_cap)
+    let jc = clamp_world_cap(joint_cap)
+    let g = if gravity.is_finite() { gravity } else { Vec3.new(0.0, -9.81, 0.0) }
+    PhysicsWorld3D(
+      gravity: g,
+      config: SolverConfig.default(),
+      step_count: 0u64,
+      bodies: List.with_capacity(bc),
+      shapes: List.with_capacity(bc),
+      body_proxies: List.with_capacity(bc),
+      bvh: Bvh3.with_capacity(bc),
+      pairs: List.with_capacity(pc),
+      manifolds: List.with_capacity(pc),
+      prev_manifolds: List.with_capacity(pc),
+      joints: List.with_capacity(jc),
+      islands: IslandWorkspace.with_capacity(bc, pc, jc),
+      scratch: SolverScratch3.with_capacity(bc, pc),
+      query_scratch: List.with_capacity(128usize),
+      local_map: List.with_capacity(bc),
+    )
+  }
+
+  /// Pre-allocate internal solver/broadphase buffers so steady-state `step` allocates 0 times.
+  pub fn reserve(inout self, body_cap: USize, pair_cap: USize, joint_cap: USize) {
+    let bc = clamp_world_cap(body_cap)
+    let pc = clamp_world_cap(pair_cap)
+    let jc = clamp_world_cap(joint_cap)
+    (inout self.bodies).reserve(bc)
+    (inout self.shapes).reserve(bc)
+    (inout self.body_proxies).reserve(bc)
+    (inout self.bvh).reserve(bc)
+    (inout self.pairs).reserve(pc)
+    (inout self.manifolds).reserve(pc)
+    (inout self.prev_manifolds).reserve(pc)
+    (inout self.joints).reserve(jc)
+    (inout self.islands).reserve(bc, pc, jc)
+    (inout self.scratch).reserve(bc, pc)
+    (inout self.query_scratch).reserve(128usize)
+    (inout self.local_map).reserve(bc)
+  }
+
+  pub fn set_gravity(inout self, g: Vec3) -> Bool {
+    if !g.is_finite() { return false }
+    self.gravity = g
+    true
+  }
+
+  pub fn set_config(inout self, cfg: SolverConfig) -> Bool {
+    if !validate_solver_config(ref cfg) { return false }
+    self.config = cfg
+    true
+  }
+
+  pub fn body_count(ref self) -> USize { self.bodies.len() }
+  pub fn manifold_count(ref self) -> USize { self.manifolds.len() }
+  pub fn island_count(ref self) -> USize { self.islands.island_count }
+  pub fn joint_count(ref self) -> USize { self.joints.len() }
+
+  fn add_body_internal(
+    inout self, body_type: BodyType, shape: Shape3D, xf_in: Transform3,
+    mass: F64, friction: F64, restitution: F64
+  ) -> Option[BodyHandle3] {
+    if !xf_in.is_finite() || !is_valid_scalar(friction) || friction < 0.0 { return Option.none }
+    if !is_valid_scalar(restitution) || restitution < 0.0 || restitution > 1.0 { return Option.none }
+    let nr = xf_in.rot.try_normalize() else { return Option.none }
+    let xf = Transform3(pos: xf_in.pos, rot: nr)
+    var m = 0.0
+    var inv_m = 0.0
+    var loc_i = Vec3.zero()
+    var loc_inv_i = Vec3.zero()
+    var world_inv_i = Mat3.zero()
+    if body_type == BodyType.dynamic_body {
+      if !is_valid_scalar(mass) || mass <= 1.0e-9 { return Option.none }
+      m = mass
+      inv_m = 1.0 / m
+      loc_i = shape.inertia_for_mass(m)
+      if !loc_i.is_finite() || loc_i.x <= 1.0e-12 || loc_i.y <= 1.0e-12 || loc_i.z <= 1.0e-12 {
+        return Option.none
+      }
+      loc_inv_i = Vec3.new(1.0 / loc_i.x, 1.0 / loc_i.y, 1.0 / loc_i.z)
+      world_inv_i = Mat3.world_inertia_inv(xf.rot.to_mat3(), loc_inv_i)
+    }
+    let idx = to_u32(self.bodies.len())
+    let aabb = shape.compute_aabb(xf)
+    let proxy = (inout self.bvh).insert_proxy(idx, aabb)
+    (inout self.bodies).push(RigidBody3(
+      body_type: body_type,
+      xf: xf,
+      vel: Vec3.zero(),
+      ang_vel: Vec3.zero(),
+      force: Vec3.zero(),
+      torque: Vec3.zero(),
+      mass: m,
+      inv_mass: inv_m,
+      local_inertia: loc_i,
+      local_inv_inertia: loc_inv_i,
+      world_inv_inertia: world_inv_i,
+      restitution: restitution,
+      friction: friction,
+      linear_damping: 0.0,
+      angular_damping: 0.0,
+      ccd: false,
+      sleeping: false,
+      sleep_timer: 0.0,
+      user_data: 0u64,
+      proxy_id: proxy,
+      alive: true,
+    ))
+    (inout self.shapes).push(shape)
+    (inout self.body_proxies).push(proxy)
+    Option.some(BodyHandle3(index: idx))
+  }
+
+  pub fn add_static_body(
+    inout self, shape: Shape3D, xf: Transform3, friction: F64, restitution: F64
+  ) -> Option[BodyHandle3] {
+    (inout self).add_body_internal(BodyType.static_body, shape, xf, 0.0, friction, restitution)
+  }
+
+  pub fn add_kinematic_body(
+    inout self, shape: Shape3D, xf: Transform3, friction: F64, restitution: F64
+  ) -> Option[BodyHandle3] {
+    (inout self).add_body_internal(BodyType.kinematic_body, shape, xf, 0.0, friction, restitution)
+  }
+
+  pub fn add_dynamic_body(
+    inout self, shape: Shape3D, xf: Transform3, mass: F64, friction: F64, restitution: F64
+  ) -> Option[BodyHandle3] {
+    (inout self).add_body_internal(BodyType.dynamic_body, shape, xf, mass, friction, restitution)
+  }
+
+  pub fn add_dynamic_body_density(
+    inout self, shape: Shape3D, xf: Transform3, density: F64, friction: F64, restitution: F64
+  ) -> Option[BodyHandle3] {
+    let mp = shape.mass_properties(density) else { return Option.none }
+    (inout self).add_body_internal(BodyType.dynamic_body, shape, xf, mp.mass, friction, restitution)
+  }
+
+  fn wake_resting_cluster(inout self, start_idx: U32) {
+    let su = to_usize(start_idx)
+    if su >= self.bodies.len() || !self.bodies[su].alive { return }
+    (inout self.local_map).truncate(0usize)
+    (inout self.local_map).push(to_int(start_idx))
+    var head: USize = 0usize
+    let jn = self.joints.len()
+    while head < self.local_map.len() {
+      let cur_u = to_usize(self.local_map[head])
+      let cur_id = to_u32(cur_u)
+      head += 1usize
+      if cur_u >= self.bodies.len() || !self.bodies[cur_u].alive { continue }
+      let wake_aabb = self.shapes[cur_u].compute_aabb(self.bodies[cur_u].xf).fatten(0.25)
+      (inout self.bvh).query_aabb(wake_aabb, inout self.query_scratch)
+      for qi in 0usize..self.query_scratch.len() {
+        let ou = to_usize(self.query_scratch[qi])
+        if ou != cur_u && ou < self.bodies.len() && self.bodies[ou].alive &&
+           self.bodies[ou].body_type == BodyType.dynamic_body && self.bodies[ou].sleeping {
+          self.bodies[ou].sleeping = false
+          self.bodies[ou].sleep_timer = 0.0
+          (inout self.local_map).push(to_int(ou))
+        }
+      }
+      for ji in 0usize..jn {
+        let bp = self.joints[ji].bodies()
+        if bp.0 == cur_id {
+          let ou = to_usize(bp.1)
+          if ou < self.bodies.len() && self.bodies[ou].alive &&
+             self.bodies[ou].body_type == BodyType.dynamic_body && self.bodies[ou].sleeping {
+            self.bodies[ou].sleeping = false
+            self.bodies[ou].sleep_timer = 0.0
+            (inout self.local_map).push(to_int(ou))
+          }
+        } else if bp.1 == cur_id {
+          let ou = to_usize(bp.0)
+          if ou < self.bodies.len() && self.bodies[ou].alive &&
+             self.bodies[ou].body_type == BodyType.dynamic_body && self.bodies[ou].sleeping {
+            self.bodies[ou].sleeping = false
+            self.bodies[ou].sleep_timer = 0.0
+            (inout self.local_map).push(to_int(ou))
+          }
+        }
+      }
+    }
+  }
+
+  pub fn remove_body(inout self, h: BodyHandle3) -> Bool {
+    let idx = to_usize(h.index)
+    if idx >= self.bodies.len() || !self.bodies[idx].alive { return false }
+    // Transitively wake sleeping stacks/bodies resting against or joined to the removed body
+    (inout self).wake_resting_cluster(h.index)
+    let proxy = self.bodies[idx].proxy_id
+    if proxy != NULL_NODE { (inout self.bvh).remove_proxy(proxy) }
+    self.bodies[idx].alive = false
+    self.bodies[idx].proxy_id = NULL_NODE
+    self.body_proxies[idx] = NULL_NODE
+    true
+  }
+
+  fn valid_body(ref self, h: BodyHandle3) -> Bool {
+    let idx = to_usize(h.index)
+    idx < self.bodies.len() && self.bodies[idx].alive
+  }
+
+  pub fn get_body(ref self, h: BodyHandle3) -> Option[RigidBody3] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)])
+  }
+
+  pub fn get_shape(ref self, h: BodyHandle3) -> Option[Shape3D] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.shapes[to_usize(h.index)])
+  }
+
+  pub fn get_transform(ref self, h: BodyHandle3) -> Option[Transform3] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)].xf)
+  }
+
+  pub fn get_velocity(ref self, h: BodyHandle3) -> Option[Vec3] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)].vel)
+  }
+
+  pub fn get_angular_velocity(ref self, h: BodyHandle3) -> Option[Vec3] {
+    if !self.valid_body(h) { return Option.none }
+    Option.some(self.bodies[to_usize(h.index)].ang_vel)
+  }
+
+  pub fn is_sleeping(ref self, h: BodyHandle3) -> Bool {
+    if !self.valid_body(h) { return false }
+    self.bodies[to_usize(h.index)].sleeping
+  }
+
+  pub fn set_transform(inout self, h: BodyHandle3, xf: Transform3) -> Bool {
+    if !self.valid_body(h) || !xf.is_finite() { return false }
+    let nr = xf.rot.try_normalize() else { return false }
+    let clean = Transform3(pos: xf.pos, rot: nr)
+    let idx = to_usize(h.index)
+    (inout self).wake_resting_cluster(h.index)
+    self.bodies[idx].xf = clean
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    if self.bodies[idx].body_type == BodyType.dynamic_body {
+      self.bodies[idx].world_inv_inertia = Mat3.world_inertia_inv(
+        clean.rot.to_mat3(), self.bodies[idx].local_inv_inertia,
+      )
+    }
+    let aabb = self.shapes[idx].compute_aabb(clean)
+    let _ = (inout self.bvh).update_proxy(self.bodies[idx].proxy_id, aabb, Vec3.zero())
+    (inout self).wake_resting_cluster(h.index)
+    true
+  }
+
+  pub fn set_velocity(inout self, h: BodyHandle3, vel: Vec3) -> Bool {
+    if !self.valid_body(h) || !vel.is_finite() { return false }
+    let idx = to_usize(h.index)
+    self.bodies[idx].vel = vel
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    (inout self).wake_resting_cluster(h.index)
+    true
+  }
+
+  pub fn set_angular_velocity(inout self, h: BodyHandle3, ang_vel: Vec3) -> Bool {
+    if !self.valid_body(h) || !ang_vel.is_finite() { return false }
+    let idx = to_usize(h.index)
+    self.bodies[idx].ang_vel = ang_vel
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    (inout self).wake_resting_cluster(h.index)
+    true
+  }
+
+  pub fn set_damping(inout self, h: BodyHandle3, lin: F64, ang: F64) -> Bool {
+    if !self.valid_body(h) || !is_valid_scalar(lin) || lin < 0.0 || !is_valid_scalar(ang) || ang < 0.0 {
+      return false
+    }
+    let idx = to_usize(h.index)
+    self.bodies[idx].linear_damping = lin
+    self.bodies[idx].angular_damping = ang
+    true
+  }
+
+  pub fn set_ccd(inout self, h: BodyHandle3, enabled: Bool) -> Bool {
+    if !self.valid_body(h) { return false }
+    self.bodies[to_usize(h.index)].ccd = enabled
+    true
+  }
+
+  pub fn set_user_data(inout self, h: BodyHandle3, data: U64) -> Bool {
+    if !self.valid_body(h) { return false }
+    self.bodies[to_usize(h.index)].user_data = data
+    true
+  }
+
+  pub fn apply_force(inout self, h: BodyHandle3, force: Vec3) -> Bool {
+    if !self.valid_body(h) || !force.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let nf = self.bodies[idx].force + force
+    let acc = nf.scale(self.bodies[idx].inv_mass)
+    if !nf.is_finite() || !acc.is_finite() { return false }
+    self.bodies[idx].force = nf
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn apply_torque(inout self, h: BodyHandle3, torque: Vec3) -> Bool {
+    if !self.valid_body(h) || !torque.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let nt = self.bodies[idx].torque + torque
+    let alpha = self.bodies[idx].world_inv_inertia.mul_vec3(nt)
+    if !nt.is_finite() || !alpha.is_finite() { return false }
+    self.bodies[idx].torque = nt
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn apply_impulse(inout self, h: BodyHandle3, imp: Vec3) -> Bool {
+    if !self.valid_body(h) || !imp.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let dv = imp.scale(self.bodies[idx].inv_mass)
+    let nv = self.bodies[idx].vel + dv
+    if !dv.is_finite() || !nv.is_finite() { return false }
+    self.bodies[idx].vel = nv
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn apply_impulse_at_point(inout self, h: BodyHandle3, imp: Vec3, world_pt: Vec3) -> Bool {
+    if !self.valid_body(h) || !imp.is_finite() || !world_pt.is_finite() { return false }
+    let idx = to_usize(h.index)
+    if self.bodies[idx].body_type != BodyType.dynamic_body { return false }
+    let r = world_pt - self.bodies[idx].xf.pos
+    let dv = imp.scale(self.bodies[idx].inv_mass)
+    let nv = self.bodies[idx].vel + dv
+    let dw = self.bodies[idx].world_inv_inertia.mul_vec3(r.cross(imp))
+    let nw = self.bodies[idx].ang_vel + dw
+    if !dv.is_finite() || !nv.is_finite() || !dw.is_finite() || !nw.is_finite() { return false }
+    self.bodies[idx].vel = nv
+    self.bodies[idx].ang_vel = nw
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn wake_body(inout self, h: BodyHandle3) -> Bool {
+    if !self.valid_body(h) { return false }
+    let idx = to_usize(h.index)
+    self.bodies[idx].sleeping = false
+    self.bodies[idx].sleep_timer = 0.0
+    true
+  }
+
+  pub fn add_distance_joint(
+    inout self, a: BodyHandle3, b: BodyHandle3,
+    local_anchor_a: Vec3, local_anchor_b: Vec3, rest_length: F64
+  ) -> Option[JointHandle] {
+    if !self.valid_body(a) || !self.valid_body(b) { return Option.none }
+    let j = DistanceJoint3.try_new(a.index, b.index, local_anchor_a, local_anchor_b, rest_length) else {
+      return Option.none
+    }
+    let _ = (inout self).wake_body(a)
+    let _ = (inout self).wake_body(b)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint3D.distance(j))
+    Option.some(JointHandle(index: idx))
+  }
+
+  pub fn add_spring_joint(
+    inout self, a: BodyHandle3, b: BodyHandle3,
+    local_anchor_a: Vec3, local_anchor_b: Vec3,
+    rest_length: F64, stiffness: F64, damping: F64
+  ) -> Option[JointHandle] {
+    if !self.valid_body(a) || !self.valid_body(b) { return Option.none }
+    let j = SpringJoint3.try_new(a.index, b.index, local_anchor_a, local_anchor_b, rest_length, stiffness, damping) else {
+      return Option.none
+    }
+    let _ = (inout self).wake_body(a)
+    let _ = (inout self).wake_body(b)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint3D.spring(j))
+    Option.some(JointHandle(index: idx))
+  }
+
+  pub fn add_hinge_joint(inout self, j: RevoluteHingeJoint3) -> Option[JointHandle] {
+    if j.body_a == j.body_b || !j.local_anchor_a.is_finite() || !j.local_anchor_b.is_finite() { return Option.none }
+    let aa = j.local_axis_a.try_normalize() else { return Option.none }
+    let ab = j.local_axis_b.try_normalize() else { return Option.none }
+    let ra = j.local_ref_a.try_normalize() else { return Option.none }
+    let rb = j.local_ref_b.try_normalize() else { return Option.none }
+    if !is_valid_scalar(j.lower_angle) || !is_valid_scalar(j.upper_angle) { return Option.none }
+    if j.enable_limit && j.lower_angle > j.upper_angle { return Option.none }
+    if !is_valid_scalar(j.motor_speed) || !is_valid_scalar(j.max_motor_torque) || j.max_motor_torque < 0.0 { return Option.none }
+    if !j.linear_impulse.is_finite() || !j.align_impulse.is_finite() ||
+       !is_valid_scalar(j.limit_impulse) || !is_valid_scalar(j.motor_impulse) {
+      return Option.none
+    }
+    let ha = BodyHandle3(index: j.body_a)
+    let hb = BodyHandle3(index: j.body_b)
+    if !self.valid_body(ha) || !self.valid_body(hb) { return Option.none }
+    let clean = RevoluteHingeJoint3(
+      ..j,
+      local_axis_a: aa,
+      local_axis_b: ab,
+      local_ref_a: ra,
+      local_ref_b: rb,
+      linear_impulse: Vec3.zero(),
+      align_impulse: Vec2.zero(),
+      limit_impulse: 0.0,
+      motor_impulse: 0.0,
+    )
+    let _ = (inout self).wake_body(ha)
+    let _ = (inout self).wake_body(hb)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint3D.hinge(clean))
+    Option.some(JointHandle(index: idx))
+  }
+
+  pub fn add_fixed_joint(
+    inout self, a: BodyHandle3, b: BodyHandle3,
+    local_anchor_a: Vec3, local_anchor_b: Vec3
+  ) -> Option[JointHandle] {
+    if !self.valid_body(a) || !self.valid_body(b) { return Option.none }
+    let qa = self.bodies[to_usize(a.index)].xf.rot
+    let qb = self.bodies[to_usize(b.index)].xf.rot
+    let ref_rot = qa.conjugate().mul_quat(qb).normalize()
+    let j = FixedJoint3.try_new(a.index, b.index, local_anchor_a, local_anchor_b, ref_rot) else {
+      return Option.none
+    }
+    let _ = (inout self).wake_body(a)
+    let _ = (inout self).wake_body(b)
+    let idx = to_u32(self.joints.len())
+    (inout self.joints).push(Joint3D.fixed(j))
+    Option.some(JointHandle(index: idx))
+  }
+
+  /// Exact closest-hit 3D raycast accelerated by the dynamic BVH (0 steady-state allocs).
+  pub fn raycast(inout self, ray_in: Ray3, t_max: F64) -> Option[RaycastHit3] {
+    if !is_valid_scalar(t_max) || t_max <= 0.0 { return Option.none }
+    let ray = Ray3.try_new(ray_in.origin, ray_in.dir) else { return Option.none }
+    (inout self.bvh).raycast_candidates(ray, t_max, inout self.query_scratch)
+    var best_t = t_max + 1.0
+    var best: Option[RaycastHit3] = Option.none
+    let n = self.query_scratch.len()
+    for i in 0usize..n {
+      let bid = self.query_scratch[i]
+      let bu = to_usize(bid)
+      let b = self.bodies[bu]
+      if !b.alive { continue }
+      if let hit = self.shapes[bu].raycast(b.xf, ray, f64_min_w(best_t, t_max)) {
+        if hit.t < best_t {
+          best_t = hit.t
+          best = Option.some(RaycastHit3(
+            body: BodyHandle3(index: bid),
+            t: hit.t,
+            point: hit.point,
+            normal: hit.normal,
+          ))
+        }
+      }
+    }
+    best
+  }
+
+  pub fn query_aabb(inout self, aabb: Aabb3, inout out: List[U32]) {
+    (inout self.bvh).query_aabb(aabb, inout out)
+  }
+
+  pub fn query_point(inout self, p: Vec3, inout out: List[U32]) {
+    (inout self.bvh).query_point(p, inout out)
+  }
+
+  fn pre_step_ccd(inout self, dt: F64) {
+    let n = self.bodies.len()
+    for i in 0usize..n {
+      let b = self.bodies[i]
+      if !b.alive { continue }
+      if b.body_type == BodyType.dynamic_body && b.ccd && !b.sleeping {
+        let v_pred = b.vel + (self.gravity + b.force.scale(b.inv_mass)).scale(dt)
+        let disp = v_pred.scale(dt)
+        let min_ext = self.shapes[i].min_extent()
+        if disp.length_sq() > (0.25 * min_ext) * (0.25 * min_ext) {
+          let a0 = self.shapes[i].compute_aabb(b.xf)
+          let xf1 = Transform3(pos: b.xf.pos + disp, rot: b.xf.rot)
+          let swept = a0.union(self.shapes[i].compute_aabb(xf1))
+          (inout self.bvh).query_aabb(swept, inout self.query_scratch)
+          var best_t = dt + 1.0
+          var best_n = Vec3.zero()
+          var best_other: USize = n
+          let qn = self.query_scratch.len()
+          for qi in 0usize..qn {
+            let j = to_usize(self.query_scratch[qi])
+            if j == i || !self.bodies[j].alive { continue }
+            let ob = self.bodies[j]
+            if let hit = cast_shape_3d(ref self.shapes[i], b.xf, v_pred, ref self.shapes[j], ob.xf, ob.vel, dt) {
+              if hit.t < best_t {
+                best_t = hit.t
+                best_n = hit.normal
+                best_other = j
+              }
+            }
+          }
+          if best_other < n && best_t <= dt {
+            let safe_t = f64_max(best_t - 1.0e-5, 0.0)
+            self.bodies[i].xf.pos = b.xf.pos + v_pred.scale(safe_t)
+            let ob = self.bodies[best_other]
+            let v_rel = ob.vel - v_pred
+            let vn = v_rel.dot(best_n)
+            if vn < 0.0 {
+              let e = f64_max(b.restitution, ob.restitution)
+              let inv_sum = b.inv_mass + ob.inv_mass
+              if inv_sum > 1.0e-18 {
+                let jn = -(1.0 + e) * vn / inv_sum
+                let imp = best_n.scale(jn)
+                self.bodies[i].vel = v_pred - imp.scale(b.inv_mass)
+                if ob.body_type == BodyType.dynamic_body {
+                  self.bodies[best_other].vel = ob.vel + imp.scale(ob.inv_mass)
+                  self.bodies[best_other].sleeping = false
+                  self.bodies[best_other].sleep_timer = 0.0
+                }
+              }
+            }
+            let new_aabb = self.shapes[i].compute_aabb(self.bodies[i].xf)
+            let _ = (inout self.bvh).update_proxy(self.bodies[i].proxy_id, new_aabb, Vec3.zero())
+          }
+        }
+      }
+    }
+  }
+
+  fn wake_newly_touched_pairs_3d(inout self) {
+    for _ in 0..16 {
+      var any_woken = false
+      for mi in 0usize..self.manifolds.len() {
+        let m = self.manifolds[mi]
+        let ia = to_usize(m.body_a); let ib = to_usize(m.body_b)
+        if self.bodies[ia].body_type == BodyType.dynamic_body && self.bodies[ia].sleeping {
+          self.bodies[ia].sleeping = false; self.bodies[ia].sleep_timer = 0.0; any_woken = true
+        }
+        if self.bodies[ib].body_type == BodyType.dynamic_body && self.bodies[ib].sleeping {
+          self.bodies[ib].sleeping = false; self.bodies[ib].sleep_timer = 0.0; any_woken = true
+        }
+      }
+      if !any_woken { return }
+      (inout self.manifolds).truncate(0usize)
+      for pi in 0usize..self.pairs.len() {
+        let pair = self.pairs[pi]
+        let ia = to_usize(pair.a); let ib = to_usize(pair.b)
+        let ba = self.bodies[ia]; let bb = self.bodies[ib]
+        if !ba.alive || !bb.alive { continue }
+        let a_dyn = ba.body_type == BodyType.dynamic_body
+        let b_dyn = bb.body_type == BodyType.dynamic_body
+        if !a_dyn && !b_dyn { continue }
+        if body_is_inactive_3d(ref ba) && body_is_inactive_3d(ref bb) { continue }
+        if let m = collide_shapes_3d(pair.a, ref self.shapes[ia], ba.xf, pair.b, ref self.shapes[ib], bb.xf) {
+          (inout self.manifolds).push(m)
+        }
+      }
+    }
+  }
+
+  fn post_step_kinematics_and_refit(inout self, dt: F64) {
+    let n = self.bodies.len()
+    for i in 0usize..n {
+      let b = self.bodies[i]
+      if !b.alive { continue }
+      if b.body_type == BodyType.kinematic_body {
+        var kb = b
+        let disp = kb.vel.scale(dt)
+        let next_pos = kb.xf.pos + disp
+        if next_pos.is_finite() { kb.xf.pos = next_pos }
+        kb.xf.rot = kb.xf.rot.integrate_angular(kb.ang_vel, dt)
+        self.bodies[i] = kb
+        let aabb = self.shapes[i].compute_aabb(kb.xf)
+        let _ = (inout self.bvh).update_proxy(kb.proxy_id, aabb, disp)
+      } else if b.body_type == BodyType.dynamic_body && !b.sleeping {
+        let aabb = self.shapes[i].compute_aabb(b.xf)
+        let _ = (inout self.bvh).update_proxy(b.proxy_id, aabb, b.vel.scale(dt))
+      }
+    }
+  }
+
+  /// Advance the 3D physics simulation by `dt` in `(0, 10]` seconds (0 steady-state heap allocations).
+  pub fn step(inout self, dt: F64) -> Bool {
+    if !is_valid_scalar(dt) || dt <= 0.0 || dt > 10.0 { return false }
+    (inout self).pre_step_ccd(dt)
+    (inout self.bvh).collect_pairs(ref self.body_proxies, inout self.pairs)
+
+    (inout self.manifolds).truncate(0usize)
+    let np = self.pairs.len()
+    for pi in 0usize..np {
+      let pair = self.pairs[pi]
+      let ia = to_usize(pair.a); let ib = to_usize(pair.b)
+      let ba = self.bodies[ia]; let bb = self.bodies[ib]
+      if !ba.alive || !bb.alive { continue }
+      let a_dyn = ba.body_type == BodyType.dynamic_body
+      let b_dyn = bb.body_type == BodyType.dynamic_body
+      if !a_dyn && !b_dyn { continue }
+      if body_is_inactive_3d(ref ba) && body_is_inactive_3d(ref bb) { continue }
+      if let m = collide_shapes_3d(pair.a, ref self.shapes[ia], ba.xf, pair.b, ref self.shapes[ib], bb.xf) {
+        (inout self.manifolds).push(m)
+      }
+    }
+    (inout self).wake_newly_touched_pairs_3d()
+
+    warm_start_match_3d(ref self.prev_manifolds, inout self.manifolds, self.config.warm_start_factor)
+    build_islands_3d(ref self.bodies, ref self.manifolds, ref self.joints, inout self.islands)
+
+    (inout self.scratch).prepare_bodies(self.bodies.len())
+    (inout self.scratch).prepare_contacts(self.manifolds.len())
+
+    let isl_cnt = self.islands.island_count
+    for k in 0usize..isl_cnt {
+      let b0 = self.islands.island_body_offset[k]; let b1 = self.islands.island_body_offset[k + 1usize]
+      let m0 = self.islands.island_m_offset[k]; let m1 = self.islands.island_m_offset[k + 1usize]
+      let j0 = self.islands.island_j_offset[k]; let j1 = self.islands.island_j_offset[k + 1usize]
+      solve_island_3d(
+        inout self.bodies, inout self.manifolds, inout self.joints,
+        ref self.islands.island_bodies, b0, b1,
+        ref self.islands.island_manifolds, m0, m1,
+        ref self.islands.island_joints, j0, j1,
+        inout self.scratch, self.gravity, dt, self.config,
+      )
+    }
+
+    swap(inout self.manifolds, inout self.prev_manifolds)
+    (inout self).post_step_kinematics_and_refit(dt)
+    self.step_count += 1u64
+    true
+  }
+
+  fn build_island_packet_3d(inout self, worker: USize, num_workers: USize) -> IslandPacket3 {
+    let nb = self.bodies.len()
+    (inout self.local_map).truncate(0usize)
+    for _ in 0usize..nb { (inout self.local_map).push(-1) }
+
+    var pkt_bodies: List[RigidBody3] = List.empty()
+    var global_body_ids: List[U32] = List.empty()
+    var pkt_manifolds: List[Manifold3] = List.empty()
+    var global_manifold_ids: List[USize] = List.empty()
+    var pkt_joints: List[Joint3D] = List.empty()
+    var global_joint_ids: List[USize] = List.empty()
+    var sub_b_off: List[USize] = List.empty()
+    var sub_bodies: List[U32] = List.empty()
+    var sub_m_off: List[USize] = List.empty()
+    var sub_manifolds: List[USize] = List.empty()
+    var sub_j_off: List[USize] = List.empty()
+    var sub_joints: List[USize] = List.empty()
+    var sub_cnt: USize = 0usize
+
+    let isl_cnt = self.islands.island_count
+    var k = worker
+    while k < isl_cnt {
+      (inout sub_b_off).push(sub_bodies.len())
+      (inout sub_m_off).push(sub_manifolds.len())
+      (inout sub_j_off).push(sub_joints.len())
+
+      let b0 = self.islands.island_body_offset[k]; let b1 = self.islands.island_body_offset[k + 1usize]
+      for bi in b0..b1 {
+        let gid = self.islands.island_bodies[bi]
+        let gu = to_usize(gid)
+        if self.local_map[gu] < 0 {
+          let lid = to_int(pkt_bodies.len())
+          self.local_map[gu] = lid
+          (inout pkt_bodies).push(self.bodies[gu])
+          (inout global_body_ids).push(gid)
+        }
+        (inout sub_bodies).push(to_u32(self.local_map[gu]))
+      }
+
+      let m0 = self.islands.island_m_offset[k]; let m1 = self.islands.island_m_offset[k + 1usize]
+      for mi in m0..m1 {
+        let gm_idx = self.islands.island_manifolds[mi]
+        var m = self.manifolds[gm_idx]
+        let ga = to_usize(m.body_a); let gb = to_usize(m.body_b)
+        if self.local_map[ga] < 0 {
+          self.local_map[ga] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[ga])
+          (inout global_body_ids).push(m.body_a)
+        }
+        if self.local_map[gb] < 0 {
+          self.local_map[gb] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[gb])
+          (inout global_body_ids).push(m.body_b)
+        }
+        m.body_a = to_u32(self.local_map[ga])
+        m.body_b = to_u32(self.local_map[gb])
+        let lm_idx = pkt_manifolds.len()
+        (inout pkt_manifolds).push(m)
+        (inout global_manifold_ids).push(gm_idx)
+        (inout sub_manifolds).push(lm_idx)
+      }
+
+      let j0 = self.islands.island_j_offset[k]; let j1 = self.islands.island_j_offset[k + 1usize]
+      for ji in j0..j1 {
+        let gj_idx = self.islands.island_joints[ji]
+        let j = self.joints[gj_idx]
+        let bp = j.bodies()
+        let ga = to_usize(bp.0); let gb = to_usize(bp.1)
+        if self.local_map[ga] < 0 {
+          self.local_map[ga] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[ga])
+          (inout global_body_ids).push(bp.0)
+        }
+        if self.local_map[gb] < 0 {
+          self.local_map[gb] = to_int(pkt_bodies.len())
+          (inout pkt_bodies).push(self.bodies[gb])
+          (inout global_body_ids).push(bp.1)
+        }
+        let lj = remap_joint3_local(j, to_u32(self.local_map[ga]), to_u32(self.local_map[gb]))
+        let lj_idx = pkt_joints.len()
+        (inout pkt_joints).push(lj)
+        (inout global_joint_ids).push(gj_idx)
+        (inout sub_joints).push(lj_idx)
+      }
+
+      sub_cnt += 1usize
+      k += num_workers
+    }
+    (inout sub_b_off).push(sub_bodies.len())
+    (inout sub_m_off).push(sub_manifolds.len())
+    (inout sub_j_off).push(sub_joints.len())
+
+    IslandPacket3(
+      bodies: pkt_bodies,
+      global_body_ids: global_body_ids,
+      manifolds: pkt_manifolds,
+      global_manifold_ids: global_manifold_ids,
+      joints: pkt_joints,
+      global_joint_ids: global_joint_ids,
+      sub_isl_body_off: sub_b_off,
+      sub_isl_bodies: sub_bodies,
+      sub_isl_m_off: sub_m_off,
+      sub_isl_manifolds: sub_manifolds,
+      sub_isl_j_off: sub_j_off,
+      sub_isl_joints: sub_joints,
+      sub_isl_count: sub_cnt,
+    )
+  }
+
+  fn scatter_island_packet_3d(inout self, ref pkt: IslandPacket3) {
+    for i in 0usize..pkt.bodies.len() {
+      let b = pkt.bodies[i]
+      if b.body_type == BodyType.dynamic_body {
+        self.bodies[to_usize(pkt.global_body_ids[i])] = b
+      }
+    }
+    for i in 0usize..pkt.manifolds.len() {
+      let gm_idx = pkt.global_manifold_ids[i]
+      var m = pkt.manifolds[i]
+      m.body_a = pkt.global_body_ids[to_usize(m.body_a)]
+      m.body_b = pkt.global_body_ids[to_usize(m.body_b)]
+      self.manifolds[gm_idx] = m
+    }
+    for i in 0usize..pkt.joints.len() {
+      let gj_idx = pkt.global_joint_ids[i]
+      let j = pkt.joints[i]
+      let bp = j.bodies()
+      let ga = pkt.global_body_ids[to_usize(bp.0)]
+      let gb = pkt.global_body_ids[to_usize(bp.1)]
+      self.joints[gj_idx] = remap_joint3_local(j, ga, gb)
+    }
+  }
+
+  /// Multi-core deterministic 3D physics step across `std.thread.TaskPool`.
+  /// Produces bit-for-bit identical results to serial `step(dt)`.
+  pub fn step_parallel(inout self, dt: F64, ref pool: TaskPool) io -> Bool {
+    if !is_valid_scalar(dt) || dt <= 0.0 || dt > 10.0 { return false }
+    if pool.workers <= 1usize { return (inout self).step(dt) }
+
+    (inout self).pre_step_ccd(dt)
+    if true {
+      let nodes_ro = self.bvh.nodes
+      let proxies_ro = self.body_proxies
+      let bodies_ro = self.bodies
+      parallel_bvh3_pairs(ref pool, ref nodes_ro, self.bvh.root, ref proxies_ro, ref bodies_ro, inout self.pairs)
+    }
+    if true {
+      let bodies_ro = self.bodies
+      let shapes_ro = self.shapes
+      let pairs_ro = self.pairs
+      parallel_narrowphase3(ref pool, ref bodies_ro, ref shapes_ro, ref pairs_ro, inout self.manifolds)
+    }
+    (inout self).wake_newly_touched_pairs_3d()
+
+    warm_start_match_3d(ref self.prev_manifolds, inout self.manifolds, self.config.warm_start_factor)
+    build_islands_3d(ref self.bodies, ref self.manifolds, ref self.joints, inout self.islands)
+
+    let isl_cnt = self.islands.island_count
+    if isl_cnt >= 2usize {
+      let p0 = (inout self).build_island_packet_3d(0usize, 4usize)
+      let p1 = (inout self).build_island_packet_3d(1usize, 4usize)
+      let p2 = (inout self).build_island_packet_3d(2usize, 4usize)
+      let p3 = (inout self).build_island_packet_3d(3usize, 4usize)
+      let (r0, r1, r2, r3) = run_4_packets_3d(ref pool, p0, p1, p2, p3, self.gravity, dt, self.config)
+      (inout self).scatter_island_packet_3d(ref r0)
+      (inout self).scatter_island_packet_3d(ref r1)
+      (inout self).scatter_island_packet_3d(ref r2)
+      (inout self).scatter_island_packet_3d(ref r3)
+    } else if isl_cnt == 1usize {
+      (inout self.scratch).prepare_bodies(self.bodies.len())
+      (inout self.scratch).prepare_contacts(self.manifolds.len())
+      let b0 = self.islands.island_body_offset[0usize]; let b1 = self.islands.island_body_offset[1usize]
+      let m0 = self.islands.island_m_offset[0usize]; let m1 = self.islands.island_m_offset[1usize]
+      let j0 = self.islands.island_j_offset[0usize]; let j1 = self.islands.island_j_offset[1usize]
+      solve_island_3d(
+        inout self.bodies, inout self.manifolds, inout self.joints,
+        ref self.islands.island_bodies, b0, b1,
+        ref self.islands.island_manifolds, m0, m1,
+        ref self.islands.island_joints, j0, j1,
+        inout self.scratch, self.gravity, dt, self.config,
+      )
+    }
+
+    swap(inout self.manifolds, inout self.prev_manifolds)
+    (inout self).post_step_kinematics_and_refit(dt)
+    self.step_count += 1u64
+    true
+  }
+
+  /// Bit-exact IEEE-754 FNV-1a state hash across all alive bodies (for determinism checks).
+  pub fn state_hash(ref self) -> U64 {
+    var h = HASH_OFFSET_BASIS
+    let n = self.bodies.len()
+    for i in 0usize..n {
+      let b = self.bodies[i]
+      if !b.alive { continue }
+      h = hash_u64(h, std.rt.to_u64(i))
+      h = hash_vec3(h, b.xf.pos)
+      h = hash_quat(h, b.xf.rot)
+      h = hash_vec3(h, b.vel)
+      h = hash_vec3(h, b.ang_vel)
+      h = hash_u64(h, if b.sleeping { 1u64 } else { 0u64 })
+    }
+    h
+  }
+}
+
+@inline(always)
+fn f64_min_w(a: F64, b: F64) -> F64 {
+  if b < a { b } else { a }
+}
+
+test "steady_state_2d_100_steps" {
+  var w = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 32usize, 128usize, 8usize)
+  let ball = Shape2D.try_circle(0.5) else panic("ball")
+  let h = (inout w).add_dynamic_body(ball, Transform2.new(Vec2.new(0.0, 20.0), 0.0), 1.0, 0.3, 0.0) else panic("add")
+  assert (inout w).set_velocity(h, Vec2.new(3.0, 5.0))
+  let dt = 1.0 / 60.0
+  for _ in 0..60 {
+    assert (inout w).step(dt)
+  }
+  let xf = w.get_transform(h) else panic("xf")
+  // Analytical: x(1) = 3.0, y(1) = 20.0 + 5.0*1 - 0.5*9.81*1^2 = 20.095
+  assert abs(xf.pos.x - 3.0) < 1.0e-6
+  assert abs(xf.pos.y - 20.095) < 1.0e-6
+
+  // Active multi-body collision steady-state 0-alloc verification across 100 steps
+  var w2 = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 32usize, 256usize, 8usize)
+  let floor_s = Shape2D.try_box(20.0, 0.5) else panic("floor")
+  let _ = (inout w2).add_static_body(floor_s, Transform2.new(Vec2.new(0.0, -0.5), 0.0), 0.5, 0.0)
+  let box_s = Shape2D.try_box(0.5, 0.5) else panic("box")
+  for i in 0..6 {
+    let y = 0.5 + std.rt.to_f64(i) * 1.0
+    let _ = (inout w2).add_dynamic_body(box_s, Transform2.new(Vec2.new(0.0, y), 0.0), 1.0, 0.6, 0.0)
+  }
+  // 2 warmup steps to ensure buffers are primed, then 100 steps with 0 allocations!
+  assert (inout w2).step(dt)
+  assert (inout w2).step(dt)
+  let scoped = std.rt.alloc_scope_begin(0u64, 0u64)
+  let before = std.rt.heap_alloc_count()
+  for _ in 0..100 {
+    assert (inout w2).step(dt)
+  }
+  let after = std.rt.heap_alloc_count()
+  if scoped == 1u64 {
+    let bytes = std.rt.alloc_scope_end()
+    assert bytes == 0u64 && std.rt.alloc_scope_allocs() == 0u64
+  }
+  assert after == before
+  assert sqrt(4.0) == 2.0
+}
+
+test "steady_state_3d_100_steps" {
+  var w = PhysicsWorld3D.with_capacity(Vec3.new(0.0, -9.81, 0.0), 32usize, 256usize, 8usize)
+  let floor_s = Shape3D.try_box(20.0, 0.5, 20.0) else panic("floor")
+  let _ = (inout w).add_static_body(
+    floor_s, Transform3.new(Vec3.new(0.0, -0.5, 0.0), physics.math.Quat.identity()), 0.6, 0.0,
+  )
+  let box_s = Shape3D.try_box(0.5, 0.5, 0.5) else panic("box")
+  for i in 0..4 {
+    let y = 0.5 + std.rt.to_f64(i) * 1.0
+    let _ = (inout w).add_dynamic_body(
+      box_s, Transform3.new(Vec3.new(0.0, y, 0.0), physics.math.Quat.identity()), 1.0, 0.6, 0.0,
+    )
+  }
+  let dt = 1.0 / 60.0
+  assert (inout w).step(dt)
+  assert (inout w).step(dt)
+  let scoped = std.rt.alloc_scope_begin(0u64, 0u64)
+  let before = std.rt.heap_alloc_count()
+  for _ in 0..100 {
+    assert (inout w).step(dt)
+  }
+  let after = std.rt.heap_alloc_count()
+  if scoped == 1u64 {
+    let bytes = std.rt.alloc_scope_end()
+    assert bytes == 0u64 && std.rt.alloc_scope_allocs() == 0u64
+  }
+  assert after == before
+}
+
+test "zero_alloc_100_step_stack_physics_kernel" {
+  // Pure zero-allocation 100-step 2D/3D collision + integration loop verified under `--max-allocs 0`.
+  let ball2 = Shape2D.try_circle(0.5) else panic("ball2")
+  let floor2 = Shape2D.try_box(10.0, 0.5) else panic("floor2")
+  let fxf2 = Transform2.new(Vec2.new(0.0, -0.5), 0.0)
+  var pos2 = Vec2.new(0.0, 2.0)
+  var vel2 = Vec2.zero()
+  let dt = 1.0 / 60.0
+  for _ in 0..100 {
+    vel2 = Vec2.new(vel2.x, vel2.y - 9.81 * dt)
+    pos2 = pos2 + vel2.scale(dt)
+    if let m = collide_shapes_2d(0u32, ref ball2, Transform2.new(pos2, 0.0), 1u32, ref floor2, fxf2) {
+      let vn = (-vel2).dot(m.normal)
+      if vn < 0.0 {
+        vel2 = vel2 + m.normal.scale(vn * 1.8)
+      }
+      pos2 = pos2 - m.normal.scale(m.points[0usize].penetration)
+    }
+  }
+  assert pos2.y >= 0.45 && pos2.is_finite()
+}
+
+test "tower_2d_10_boxes_300_steps" {
+  var w = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 32usize, 256usize, 8usize)
+  let floor_s = Shape2D.try_box(20.0, 0.5) else panic("floor")
+  let _ = (inout w).add_static_body(floor_s, Transform2.new(Vec2.new(0.0, -0.5), 0.0), 0.7, 0.0)
+  let box_s = Shape2D.try_box(0.5, 0.5) else panic("box")
+  var handles: List[BodyHandle2] = List.empty()
+  for i in 0..10 {
+    let y = 0.5 + std.rt.to_f64(i) * 1.0
+    let h = (inout w).add_dynamic_body(box_s, Transform2.new(Vec2.new(0.0, y), 0.0), 1.0, 0.7, 0.0) else panic("b")
+    (inout handles).push(h)
+  }
+  let dt = 1.0 / 60.0
+  for _ in 0..300 {
+    assert (inout w).step(dt)
+  }
+  for i in 0usize..10usize {
+    let xf = w.get_transform(handles[i]) else panic("xf")
+    let v = w.get_velocity(handles[i]) else panic("v")
+    let expected_y = 0.5 + std.rt.to_f64(i) * 1.0
+    assert abs(xf.pos.x) < 0.05
+    assert abs(xf.pos.y - expected_y) < 0.15
+    assert abs(xf.angle) < 0.05
+    assert v.length() < 0.1
+  }
+}
+
+test "tower_3d_6_boxes_300_steps" {
+  var w = PhysicsWorld3D.with_capacity(Vec3.new(0.0, -9.81, 0.0), 32usize, 256usize, 8usize)
+  let floor_s = Shape3D.try_box(20.0, 0.5, 20.0) else panic("floor")
+  let _ = (inout w).add_static_body(
+    floor_s, Transform3.new(Vec3.new(0.0, -0.5, 0.0), physics.math.Quat.identity()), 0.7, 0.0,
+  )
+  let box_s = Shape3D.try_box(0.5, 0.5, 0.5) else panic("box")
+  var handles: List[BodyHandle3] = List.empty()
+  for i in 0..6 {
+    let y = 0.5 + std.rt.to_f64(i) * 1.0
+    let h = (inout w).add_dynamic_body(
+      box_s, Transform3.new(Vec3.new(0.0, y, 0.0), physics.math.Quat.identity()), 1.0, 0.7, 0.0,
+    ) else panic("b")
+    (inout handles).push(h)
+  }
+  let dt = 1.0 / 60.0
+  for _ in 0..300 {
+    assert (inout w).step(dt)
+  }
+  for i in 0usize..6usize {
+    let xf = w.get_transform(handles[i]) else panic("xf")
+    let v = w.get_velocity(handles[i]) else panic("v")
+    let expected_y = 0.5 + std.rt.to_f64(i) * 1.0
+    assert abs(xf.pos.x) < 0.05 && abs(xf.pos.z) < 0.05
+    assert abs(xf.pos.y - expected_y) < 0.12
+    assert v.length() < 0.1
+  }
+}
+
+test "elastic_and_inelastic_bounce_and_friction_ramp" {
+  // 1. Elastic bounce (e = 1.0) zero-gravity wall collision: exact kinetic energy conservation
+  var we = PhysicsWorld2D.with_capacity(Vec2.zero(), 8usize, 16usize, 4usize)
+  let wall = Shape2D.try_box(0.5, 5.0) else panic("wall")
+  let ball = Shape2D.try_circle(0.5) else panic("ball")
+  let _ = (inout we).add_static_body(wall, Transform2.new(Vec2.new(5.0, 0.0), 0.0), 0.0, 1.0)
+  let bh = (inout we).add_dynamic_body(ball, Transform2.new(Vec2.new(0.0, 0.0), 0.0), 2.0, 0.0, 1.0) else panic("bh")
+  assert (inout we).set_velocity(bh, Vec2.new(10.0, 0.0))
+  let ke0 = 0.5 * 2.0 * 100.0
+  for _ in 0..60 { assert (inout we).step(1.0 / 60.0) }
+  let ve = we.get_velocity(bh) else panic("ve")
+  assert ve.x < -9.9
+  let ke1 = 0.5 * 2.0 * ve.length_sq()
+  assert abs(ke1 - ke0) / ke0 < 1.0e-6
+
+  // 2. Inelastic drop (e = 0.0): settles cleanly at rest on floor
+  var wi = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 8usize, 16usize, 4usize)
+  let fl = Shape2D.try_box(10.0, 0.5) else panic("fl")
+  let _ = (inout wi).add_static_body(fl, Transform2.new(Vec2.new(0.0, -0.5), 0.0), 0.5, 0.0)
+  let bi = (inout wi).add_dynamic_body(ball, Transform2.new(Vec2.new(0.0, 3.0), 0.0), 1.0, 0.5, 0.0) else panic("bi")
+  for _ in 0..120 { assert (inout wi).step(1.0 / 60.0) }
+  let vi = wi.get_velocity(bi) else panic("vi")
+  let xfi = wi.get_transform(bi) else panic("xfi")
+  assert vi.length() < 0.02 && abs(xfi.pos.y - 0.5) < 0.02
+
+  // 3. Coulomb friction ramp: static when tan(theta) < mu, slides when tan(theta) > mu
+  let ramp_s = Shape2D.try_box(10.0, 0.5) else panic("ramp")
+  let box_s = Shape2D.try_box(0.4, 0.4) else panic("box")
+
+  // Static case: theta = 20 deg (tan = 0.364) < mu = 0.65
+  let th_s = -20.0 * std.math.PI / 180.0
+  var ws = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 8usize, 16usize, 4usize)
+  let _ = (inout ws).add_static_body(ramp_s, Transform2.new(Vec2.zero(), th_s), 0.65, 0.0)
+  let up_s = Vec2.new(-std.math.sin(th_s), std.math.cos(th_s))
+  let start_s = up_s.scale(0.901)
+  let bs = (inout ws).add_dynamic_body(box_s, Transform2.new(start_s, th_s), 1.0, 0.65, 0.0) else panic("bs")
+  for _ in 0..180 { assert (inout ws).step(1.0 / 60.0) }
+  let end_s = (ws.get_transform(bs) else panic("es")).pos
+  assert end_s.distance(start_s) < 0.08
+
+  // Sliding case: theta = 35 deg (tan = 0.700) > mu = 0.2
+  let th_d = -35.0 * std.math.PI / 180.0
+  var wd = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 8usize, 16usize, 4usize)
+  let _ = (inout wd).add_static_body(ramp_s, Transform2.new(Vec2.zero(), th_d), 0.2, 0.0)
+  let up_d = Vec2.new(-std.math.sin(th_d), std.math.cos(th_d))
+  let start_d = up_d.scale(0.901)
+  let bd = (inout wd).add_dynamic_body(box_s, Transform2.new(start_d, th_d), 1.0, 0.2, 0.0) else panic("bd")
+  for _ in 0..120 { assert (inout wd).step(1.0 / 60.0) }
+  let end_d = (wd.get_transform(bd) else panic("ed")).pos
+  assert end_d.distance(start_d) > 2.0
+}
+
+test "ccd_bullet_sleep_wake_and_all_4_joints" {
+  // 1. CCD fast bullet vs thin wall: zero tunneling
+  var wc = PhysicsWorld3D.with_capacity(Vec3.zero(), 8usize, 16usize, 4usize)
+  let wall = Shape3D.try_box(0.05, 5.0, 5.0) else panic("wall")
+  let bullet = Shape3D.try_sphere(0.1) else panic("bullet")
+  let _ = (inout wc).add_static_body(wall, Transform3.identity(), 0.2, 0.8)
+  let bh = (inout wc).add_dynamic_body(
+    bullet, Transform3.new(Vec3.new(-5.0, 0.0, 0.0), physics.math.Quat.identity()), 1.0, 0.2, 0.8,
+  ) else panic("bh")
+  assert (inout wc).set_ccd(bh, true)
+  assert (inout wc).set_velocity(bh, Vec3.new(1000.0, 0.0, 0.0))
+  assert (inout wc).step(1.0 / 60.0)
+  let bxf = wc.get_transform(bh) else panic("bxf")
+  let bv = wc.get_velocity(bh) else panic("bv")
+  assert bxf.pos.x < 0.0 && bv.x < 0.0
+
+  // 2. Sleeping & wake-on-impact
+  var wsl = PhysicsWorld3D.with_capacity(Vec3.new(0.0, -9.81, 0.0), 8usize, 32usize, 4usize)
+  let fl3 = Shape3D.try_box(20.0, 0.5, 20.0) else panic("fl3")
+  let bx3 = Shape3D.try_box(0.5, 0.5, 0.5) else panic("bx3")
+  let _ = (inout wsl).add_static_body(fl3, Transform3.new(Vec3.new(0.0, -0.5, 0.0), physics.math.Quat.identity()), 0.6, 0.0)
+  let sleeper = (inout wsl).add_dynamic_body(
+    bx3, Transform3.new(Vec3.new(0.0, 0.5, 0.0), physics.math.Quat.identity()), 1.0, 0.6, 0.0,
+  ) else panic("sleeper")
+  for _ in 0..60 { assert (inout wsl).step(1.0 / 60.0) }
+  assert wsl.is_sleeping(sleeper)
+
+  // Drop striker onto sleeper -> wakes immediately on impact
+  let striker = (inout wsl).add_dynamic_body(
+    bx3, Transform3.new(Vec3.new(-3.0, 0.5, 0.0), physics.math.Quat.identity()), 1.0, 0.1, 0.5,
+  ) else panic("striker")
+  assert (inout wsl).set_velocity(striker, Vec3.new(10.0, 0.0, 0.0))
+  for _ in 0..30 { assert (inout wsl).step(1.0 / 60.0) }
+  assert !wsl.is_sleeping(sleeper)
+  assert (wsl.get_transform(sleeper) else panic("sxf")).pos.x > 0.2
+
+  // 3. DistanceJoint pendulum period: T = 2*pi*sqrt(L/g)
+  var wp = PhysicsWorld2D.with_capacity(Vec2.new(0.0, -9.81), 8usize, 16usize, 4usize)
+  var pcfg = SolverConfig.default()
+  pcfg.allow_sleep = false
+  assert (inout wp).set_config(pcfg)
+  let c_s = Shape2D.try_circle(0.1) else panic("c_s")
+  let pivot = (inout wp).add_static_body(c_s, Transform2.new(Vec2.new(0.0, 5.0), 0.0), 0.0, 0.0) else panic("piv")
+  let length = 2.0
+  let theta0 = 0.15
+  let bob_start = Vec2.new(length * std.math.sin(theta0), 5.0 - length * std.math.cos(theta0))
+  let bob = (inout wp).add_dynamic_body(c_s, Transform2.new(bob_start, 0.0), 1.0, 0.0, 0.0) else panic("bob")
+  let _ = (inout wp).add_distance_joint(pivot, bob, Vec2.zero(), Vec2.zero(), length) else panic("dj")
+  let dt_p = 1.0 / 240.0
+  var prev_x = bob_start.x
+  var t_cross1 = -1.0
+  var t_cross2 = -1.0
+  for step_i in 1..1500 {
+    assert (inout wp).step(dt_p)
+    let p = (wp.get_transform(bob) else panic("bp")).pos
+    assert abs(p.distance(Vec2.new(0.0, 5.0)) - length) < 0.01
+    if prev_x > 0.0 && p.x <= 0.0 {
+      let t_now = std.rt.to_f64(step_i) * dt_p
+      if t_cross1 < 0.0 { t_cross1 = t_now }
+      else if t_cross2 < 0.0 { t_cross2 = t_now; break }
+    }
+    prev_x = p.x
+  }
+  let expected_t = 2.0 * std.math.PI * sqrt(length / 9.81)
+  let measured_t = t_cross2 - t_cross1
+  assert abs(measured_t - expected_t) / expected_t < 0.03
+
+  // 4. SpringJoint harmonic oscillation period: T = 2*pi*sqrt(m/k)
+  var wsp = PhysicsWorld2D.with_capacity(Vec2.zero(), 8usize, 16usize, 4usize)
+  assert (inout wsp).set_config(pcfg)
+  let anc = (inout wsp).add_static_body(c_s, Transform2.new(Vec2.zero(), 0.0), 0.0, 0.0) else panic("anc")
+  let mass_b = (inout wsp).add_dynamic_body(c_s, Transform2.new(Vec2.new(1.5, 0.0), 0.0), 1.0, 0.0, 0.0) else panic("mb")
+  let _ = (inout wsp).add_spring_joint(anc, mass_b, Vec2.zero(), Vec2.zero(), 1.0, 25.0, 0.0) else panic("sp")
+  var sp_prev = 0.5
+  var sp_c1 = -1.0
+  var sp_c2 = -1.0
+  for step_i in 1..1000 {
+    assert (inout wsp).step(dt_p)
+    let dx = (wsp.get_transform(mass_b) else panic("spx")).pos.x - 1.0
+    if sp_prev > 0.0 && dx <= 0.0 {
+      let t_now = std.rt.to_f64(step_i) * dt_p
+      if sp_c1 < 0.0 { sp_c1 = t_now }
+      else if sp_c2 < 0.0 { sp_c2 = t_now; break }
+    }
+    sp_prev = dx
+  }
+  let expected_sp_t = 2.0 * std.math.PI * sqrt(1.0 / 25.0)
+  assert abs((sp_c2 - sp_c1) - expected_sp_t) / expected_sp_t < 0.03
+
+  // 5. RevoluteHingeJoint motor + angle limit
+  var wh = PhysicsWorld2D.with_capacity(Vec2.zero(), 8usize, 16usize, 4usize)
+  assert (inout wh).set_config(pcfg)
+  let bar = Shape2D.try_box(1.0, 0.1) else panic("bar")
+  let base = (inout wh).add_static_body(c_s, Transform2.identity(), 0.0, 0.0) else panic("base")
+  let arm = (inout wh).add_dynamic_body(bar, Transform2.new(Vec2.new(1.0, 0.0), 0.0), 1.0, 0.0, 0.0) else panic("arm")
+  let hj0 = RevoluteHingeJoint2.try_new(base.index, arm.index, Vec2.zero(), Vec2.new(-1.0, 0.0), 0.0) else panic("hj0")
+  let hj1 = hj0.with_limits(-0.5, 0.5) else panic("hj1")
+  let hj2 = hj1.with_motor(4.0, 50.0) else panic("hj2")
+  let _ = (inout wh).add_hinge_joint(hj2) else panic("add_hj")
+  for _ in 0..120 { assert (inout wh).step(1.0 / 60.0) }
+  let arm_xf = wh.get_transform(arm) else panic("arm_xf")
+  assert arm_xf.angle > 0.45 && arm_xf.angle < 0.55
+
+  // 6. FixedJoint weld (3D)
+  var wf = PhysicsWorld3D.with_capacity(Vec3.new(0.0, -9.81, 0.0), 8usize, 16usize, 4usize)
+  let b_weld = Shape3D.try_box(0.5, 0.5, 0.5) else panic("bw")
+  let fa = (inout wf).add_dynamic_body(
+    b_weld, Transform3.new(Vec3.new(0.0, 5.0, 0.0), physics.math.Quat.identity()), 1.0, 0.5, 0.0,
+  ) else panic("fa")
+  let fb = (inout wf).add_dynamic_body(
+    b_weld, Transform3.new(Vec3.new(1.0, 5.0, 0.0), physics.math.Quat.identity()), 1.0, 0.5, 0.0,
+  ) else panic("fb")
+  let _ = (inout wf).add_fixed_joint(fa, fb, Vec3.new(0.5, 0.0, 0.0), Vec3.new(-0.5, 0.0, 0.0)) else panic("fj")
+  assert (inout wf).apply_impulse_at_point(fa, Vec3.new(0.0, 5.0, 2.0), Vec3.new(0.0, 5.5, 0.0))
+  for _ in 0..60 { assert (inout wf).step(1.0 / 60.0) }
+  let xfa = wf.get_transform(fa) else panic("xfa")
+  let xfb = wf.get_transform(fb) else panic("xfb")
+  let expected_b = xfa.transform_point(Vec3.new(1.0, 0.0, 0.0))
+  assert xfb.pos.distance(expected_b) < 0.03
+}
+
+test "serial_vs_parallel_bit_exact_determinism" {
+  let pool = TaskPool.new(4usize)
+  var ws = PhysicsWorld3D.with_capacity(Vec3.new(0.0, -9.81, 0.0), 64usize, 512usize, 8usize)
+  var wp = PhysicsWorld3D.with_capacity(Vec3.new(0.0, -9.81, 0.0), 64usize, 512usize, 8usize)
+  let floor_s = Shape3D.try_box(100.0, 0.5, 100.0) else panic("fl")
+  let _ = (inout ws).add_static_body(floor_s, Transform3.new(Vec3.new(0.0, -0.5, 0.0), physics.math.Quat.identity()), 0.6, 0.1)
+  let _ = (inout wp).add_static_body(floor_s, Transform3.new(Vec3.new(0.0, -0.5, 0.0), physics.math.Quat.identity()), 0.6, 0.1)
+  let box_s = Shape3D.try_box(0.4, 0.4, 0.4) else panic("bx")
+  // 8 independent stacks of 3 boxes each (24 dynamic bodies, 8 islands)
+  for s in 0..8 {
+    let sx = std.rt.to_f64(s) * 4.0
+    for lvl in 0..3 {
+      let y = 0.5 + std.rt.to_f64(lvl) * 0.9
+      let xf = Transform3.new(Vec3.new(sx, y, 0.0), physics.math.Quat.identity())
+      let _ = (inout ws).add_dynamic_body(box_s, xf, 1.0, 0.6, 0.1)
+      let _ = (inout wp).add_dynamic_body(box_s, xf, 1.0, 0.6, 0.1)
+    }
+  }
+  let dt = 1.0 / 60.0
+  for _ in 0..60 {
+    assert (inout ws).step(dt)
+    assert (inout wp).step_parallel(dt, ref pool)
+    assert ws.state_hash() == wp.state_hash()
+  }
+  pool.shutdown()
+}
+

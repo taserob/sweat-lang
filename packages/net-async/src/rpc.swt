@@ -1,0 +1,1410 @@
+module net_async.rpc
+
+@forbid(unsafe)
+
+// Typed Binary Multiplexed RPC Framing (`RpcClient` & `RpcServer`) over `fibers`.
+//
+// Features:
+// - Compact 16-byte big-endian length-prefixed multiplexed framing over TCP (`FiberStream`),
+//   non-blocking TLS 1.3 (`FiberTlsStream`), or HTTP/2 streams (`H2Client` / `H2Server`).
+// - Directly compatible with `sproto`-generated Protobuf v3 codecs (`encode(ref self) -> Bytes`,
+//   `decode(ref data: Bytes) fails String -> T`) via typed generic call helpers.
+// - Per-call deadlines (`DeadlineScope` + explicit `timeout_ms`), wire cancellation propagation
+//   (`CANCEL` frame cancelling in-flight server handler fibers immediately), strict `max_frame_size`
+//   rejection BEFORE allocation, and canonical gRPC/RPC status codes.
+
+use fibers (
+  AsyncSender, Fiber, FiberListener, FiberStream, JoinHandle, Notify,
+  async_channel, select2
+)
+use net_async.h2 (H2Client, H2Header, H2Request, H2Response)
+use net_async.tls (AsyncStream, FiberTlsListener)
+use std.rt (to_u8, to_u16, to_u32, to_u64, to_usize)
+use std.thread (AtomicInt, SyncChannel, SyncMutex)
+use std.time (monotonic_ns)
+use std.tls (TlsConfig, TlsServerConfig)
+use std.uring (CancelSource, CancelToken, current_deadline_ns)
+
+// ============================================================================
+// Structured RPC Status Codes, Errors, Config & Wire Constants
+// ============================================================================
+
+/// Canonical RPC status codes matching gRPC semantics.
+@derive(Debug, Eq)
+pub enum RpcStatus {
+  ok
+  cancelled
+  invalid_argument
+  deadline_exceeded
+  not_found
+  resource_exhausted
+  internal
+  unavailable
+}
+
+/// Convert `RpcStatus` to its canonical numeric wire code.
+pub fn rpc_status_to_u8(st: RpcStatus) -> U8 {
+  match st {
+    .ok { 0u8 }
+    .cancelled { 1u8 }
+    .invalid_argument { 3u8 }
+    .deadline_exceeded { 4u8 }
+    .not_found { 5u8 }
+    .resource_exhausted { 8u8 }
+    .internal { 13u8 }
+    .unavailable { 14u8 }
+  }
+}
+
+/// Decode a numeric wire status code into `RpcStatus`.
+pub fn rpc_status_from_u8(code: U8) -> RpcStatus {
+  match code {
+    0u8 { RpcStatus.ok }
+    1u8 { RpcStatus.cancelled }
+    3u8 { RpcStatus.invalid_argument }
+    4u8 { RpcStatus.deadline_exceeded }
+    5u8 { RpcStatus.not_found }
+    8u8 { RpcStatus.resource_exhausted }
+    13u8 { RpcStatus.internal }
+    14u8 { RpcStatus.unavailable }
+    _ { RpcStatus.internal }
+  }
+}
+
+/// Structured RPC failure carrying a canonical `RpcStatus` and diagnostic message.
+pub struct RpcError {
+  pub status: RpcStatus
+  pub message: String
+}
+
+impl RpcError {
+  pub fn new(status: RpcStatus, message: String) -> RpcError {
+    RpcError(status: status, message: message)
+  }
+
+  pub fn invalid_argument(msg: String) -> RpcError {
+    RpcError(status: RpcStatus.invalid_argument, message: msg)
+  }
+
+  pub fn deadline_exceeded(msg: String) -> RpcError {
+    RpcError(status: RpcStatus.deadline_exceeded, message: msg)
+  }
+
+  pub fn cancelled(msg: String) -> RpcError {
+    RpcError(status: RpcStatus.cancelled, message: msg)
+  }
+
+  pub fn unavailable(msg: String) -> RpcError {
+    RpcError(status: RpcStatus.unavailable, message: msg)
+  }
+
+  pub fn internal(msg: String) -> RpcError {
+    RpcError(status: RpcStatus.internal, message: msg)
+  }
+
+  pub fn resource_exhausted(msg: String) -> RpcError {
+    RpcError(status: RpcStatus.resource_exhausted, message: msg)
+  }
+
+  pub fn from_io(e: IoError) -> RpcError {
+    if e.code == 110 { return RpcError.deadline_exceeded(e.message) }
+    if e.code == 125 { return RpcError.cancelled(e.message) }
+    if e.code == 22 { return RpcError.invalid_argument(e.message) }
+    if e.code == 27 { return RpcError.resource_exhausted(e.message) }
+    RpcError.unavailable(e.message)
+  }
+}
+
+/// Per-call metadata supplied to `RpcServer` handlers.
+pub struct RpcContext {
+  pub call_id: U32
+  pub method: String
+  pub deadline_ms: U64
+}
+
+/// Framing limits and concurrency settings for `RpcClient` and `RpcServer`.
+pub struct RpcConfig {
+  pub max_frame_size: USize
+  pub max_concurrent_calls: USize
+}
+
+impl RpcConfig {
+  pub fn default() -> RpcConfig {
+    RpcConfig(max_frame_size: 4194304usize, max_concurrent_calls: 256usize)
+  }
+
+  pub fn with_max_frame_size(max_bytes: USize) -> RpcConfig {
+    RpcConfig(max_frame_size: max_bytes, max_concurrent_calls: 256usize)
+  }
+}
+
+/// RPC message type: REQUEST.
+pub const RPC_MSG_REQUEST: U8 = 1u8
+/// RPC message type: RESPONSE.
+pub const RPC_MSG_RESPONSE: U8 = 2u8
+/// RPC message type: CANCEL.
+pub const RPC_MSG_CANCEL: U8 = 3u8
+/// RPC message type: PING.
+pub const RPC_MSG_PING: U8 = 4u8
+/// RPC message type: PONG.
+pub const RPC_MSG_PONG: U8 = 5u8
+/// RPC message type: GOAWAY.
+pub const RPC_MSG_GOAWAY: U8 = 6u8
+
+const RPC_HDR_LEN: USize = 16usize
+const RPC_MAX_PING_BYTES: USize = 1024usize
+
+// ============================================================================
+// Wire Frame Codec (16-Byte Header + Length-Prefixed Payload)
+// ============================================================================
+
+fn rpc_push_u16(inout out: Bytes, v: U16) -> Unit {
+  (inout out).push(to_u8((v >> 8u16) & 255u16))
+  (inout out).push(to_u8(v & 255u16))
+}
+
+fn rpc_push_u32(inout out: Bytes, v: U32) -> Unit {
+  (inout out).push(to_u8((v >> 24u32) & 255u32))
+  (inout out).push(to_u8((v >> 16u32) & 255u32))
+  (inout out).push(to_u8((v >> 8u32) & 255u32))
+  (inout out).push(to_u8(v & 255u32))
+}
+
+fn rpc_read_u16(ref b: Bytes, off: USize) -> U16 {
+  (to_u16(b[off]) << 8u16) | to_u16(b[off + 1usize])
+}
+
+fn rpc_read_u32(ref b: Bytes, off: USize) -> U32 {
+  (to_u32(b[off]) << 24u32)
+    | (to_u32(b[off + 1usize]) << 16u32)
+    | (to_u32(b[off + 2usize]) << 8u32)
+    | to_u32(b[off + 3usize])
+}
+
+/// Decoded binary RPC wire frame.
+pub struct RpcFrame {
+  pub msg_type: U8
+  pub status: RpcStatus
+  pub flags: U16
+  pub call_id: U32
+  pub deadline_ms: U32
+  pub payload: Bytes
+}
+
+/// Encode a binary RPC frame (16-byte big-endian header + payload).
+pub fn rpc_encode_frame(
+  msg_type: U8,
+  status: RpcStatus,
+  flags: U16,
+  call_id: U32,
+  deadline_ms: U32,
+  ref payload: Bytes
+) -> Bytes {
+  var out = Bytes.with_capacity(RPC_HDR_LEN + payload.len())
+  rpc_push_u32(inout out, to_u32(payload.len()))
+  (inout out).push(msg_type)
+  (inout out).push(rpc_status_to_u8(status))
+  rpc_push_u16(inout out, flags)
+  rpc_push_u32(inout out, call_id)
+  rpc_push_u32(inout out, deadline_ms)
+  (inout out).extend(payload)
+  out
+}
+
+/// Encode an RPC `REQUEST` payload (`u16_be(method_len) || method || body`).
+pub fn rpc_encode_request_payload(ref method: String, ref body: Bytes) fails RpcError -> Bytes {
+  let mb = method.as_bytes()
+  if mb.len() == 0usize || mb.len() > 65535usize {
+    fail RpcError.invalid_argument("rpc method name must be 1..65535 bytes")
+  }
+  var pl = Bytes.with_capacity(2usize + mb.len() + body.len())
+  rpc_push_u16(inout pl, to_u16(mb.len()))
+  (inout pl).extend(mb)
+  (inout pl).extend(body)
+  pl
+}
+
+/// Decode an RPC `REQUEST` payload into `(method, body)`.
+pub fn rpc_decode_request_payload(ref payload: Bytes) fails RpcError -> (String, Bytes) {
+  if payload.len() < 2usize {
+    fail RpcError.invalid_argument("rpc truncated request payload")
+  }
+  let mlen = to_usize(rpc_read_u16(ref payload, 0usize))
+  if mlen == 0usize || 2usize + mlen > payload.len() {
+    fail RpcError.invalid_argument("rpc invalid method length")
+  }
+  let method = String.from_bytes(payload.copy_range(2usize, mlen))
+  let body = payload.copy_range(2usize + mlen, payload.len() - (2usize + mlen))
+  (method, body)
+}
+
+/// Encode an RPC `RESPONSE` payload (`u16_be(msg_len) || msg || body`).
+pub fn rpc_encode_response_payload(ref msg: String, ref body: Bytes) -> Bytes {
+  let mb = msg.as_bytes()
+  let mlen = if mb.len() > 65535usize { 65535usize } else { mb.len() }
+  var pl = Bytes.with_capacity(2usize + mlen + body.len())
+  rpc_push_u16(inout pl, to_u16(mlen))
+  if mlen > 0usize {
+    (inout pl).extend(mb.copy_range(0usize, mlen))
+  }
+  (inout pl).extend(body)
+  pl
+}
+
+/// Decode an RPC `RESPONSE` payload into `(message, body)`.
+pub fn rpc_decode_response_payload(ref payload: Bytes) fails RpcError -> (String, Bytes) {
+  if payload.len() < 2usize {
+    fail RpcError.internal("rpc truncated response payload")
+  }
+  let mlen = to_usize(rpc_read_u16(ref payload, 0usize))
+  if 2usize + mlen > payload.len() {
+    fail RpcError.internal("rpc invalid response message length")
+  }
+  let msg = if mlen > 0usize { String.from_bytes(payload.copy_range(2usize, mlen)) } else { "" }
+  let body = payload.copy_range(2usize + mlen, payload.len() - (2usize + mlen))
+  (msg, body)
+}
+
+/// Try to decode one complete RPC frame from `buf[pos ..]` enforcing `max_frame_size`
+/// IMMEDIATELY on the 16-byte header BEFORE copying or allocating payload bytes.
+pub fn rpc_try_decode_frame(ref buf: Bytes, inout pos: USize, max_frame_size: USize) fails RpcError -> Option[RpcFrame] {
+  if pos > buf.len() {
+    fail RpcError.internal("rpc decode offset out of bounds")
+  }
+  let avail = buf.len() - pos
+  if avail < RPC_HDR_LEN { return Option.none }
+  let plen = to_usize(rpc_read_u32(ref buf, pos))
+  if plen > max_frame_size {
+    fail RpcError.resource_exhausted("rpc frame length {plen} exceeds max_frame_size {max_frame_size}")
+  }
+  if avail < RPC_HDR_LEN + plen { return Option.none }
+  let mtype = buf[pos + 4usize]
+  let st = rpc_status_from_u8(buf[pos + 5usize])
+  let flags = rpc_read_u16(ref buf, pos + 6usize)
+  let cid = rpc_read_u32(ref buf, pos + 8usize)
+  let dl = rpc_read_u32(ref buf, pos + 12usize)
+  let payload = if plen > 0usize { buf.copy_range(pos + RPC_HDR_LEN, plen) } else { Bytes.empty() }
+  pos += RPC_HDR_LEN + plen
+  Option.some(RpcFrame(msg_type: mtype, status: st, flags: flags, call_id: cid, deadline_ms: dl, payload: payload))
+}
+
+fn rpc_compact_buf(inout buf: Bytes, inout pos: USize) -> Unit {
+  if pos == 0usize { return }
+  let rem = buf.len() - pos
+  if rem == 0usize {
+    buf = Bytes.empty()
+    pos = 0usize
+  } else if pos >= 8192usize && pos * 2usize >= buf.len() {
+    let _ = (inout buf).try_copy_within(pos, rem, 0usize)
+    (inout buf).truncate(rem)
+    pos = 0usize
+  }
+}
+
+// ============================================================================
+// Multiplexed RpcClient (Single TCP/TLS Connection, Concurrent Out-of-Order Calls)
+// ============================================================================
+
+enum RpcCallOutcome {
+  ok(Bytes)
+  err(RpcError)
+}
+
+enum RpcClientCmd {
+  call(call_id: U32, wire_frame: Bytes, reply_tx: AsyncSender[RpcCallOutcome])
+  cancel(call_id: U32)
+  shutdown
+}
+
+struct RpcPendingCall {
+  call_id: U32
+  reply_tx: AsyncSender[RpcCallOutcome]
+  done: Bool
+}
+
+struct RpcClientQueue {
+  closed: Bool
+  next_cid: Int
+  cmds: List[RpcClientCmd]
+}
+
+struct RpcClientShared {
+  cfg: RpcConfig
+  cmd_q: SyncMutex[RpcClientQueue]
+  cmd_notify: Notify
+  alive: AtomicInt
+  driver_handle: SyncMutex[Option[JoinHandle[Unit]]]
+}
+
+impl RpcClientShared {
+  fn push_cmd(ref self, cmd: RpcClientCmd) io -> Unit {
+    self.cmd_q.lock()
+    var q = self.cmd_q.get()
+    self.cmd_q.set(RpcClientQueue(closed: q.closed, next_cid: q.next_cid, cmds: List.empty()))
+    if !q.closed {
+      (inout q.cmds).push(cmd)
+    }
+    self.cmd_q.set(q)
+    self.cmd_q.unlock()
+    self.cmd_notify.notify_one()
+  }
+
+  fn enqueue_call(
+    ref self,
+    ref payload: Bytes,
+    dl_wire: U32,
+    reply_tx: AsyncSender[RpcCallOutcome]
+  ) io fails RpcError -> U32 {
+    self.cmd_q.lock()
+    var q = self.cmd_q.get()
+    if q.closed {
+      self.cmd_q.unlock()
+      fail RpcError.unavailable("rpc client connection is closed")
+    }
+    var cid_i = q.next_cid
+    if cid_i <= 0 || cid_i >= 2147483647 { cid_i = 1 }
+    let cid = to_u32(cid_i)
+    q.next_cid = cid_i + 1
+    let wf = rpc_encode_frame(RPC_MSG_REQUEST, RpcStatus.ok, 0u16, cid, dl_wire, ref payload)
+    self.cmd_q.set(RpcClientQueue(closed: false, next_cid: q.next_cid, cmds: List.empty()))
+    (inout q.cmds).push(RpcClientCmd.call(call_id: cid, wire_frame: wf, reply_tx: reply_tx))
+    self.cmd_q.set(q)
+    self.cmd_q.unlock()
+    self.cmd_notify.notify_one()
+    cid
+  }
+
+  fn drain_cmds(ref self) -> List[RpcClientCmd] {
+    self.cmd_q.lock()
+    let q = self.cmd_q.get()
+    self.cmd_q.set(RpcClientQueue(closed: q.closed, next_cid: q.next_cid, cmds: List.empty()))
+    self.cmd_q.unlock()
+    q.cmds
+  }
+
+  fn close_and_drain(ref self) -> List[RpcClientCmd] {
+    self.alive.store(0)
+    self.cmd_q.lock()
+    let q = self.cmd_q.get()
+    self.cmd_q.set(RpcClientQueue(closed: true, next_cid: q.next_cid, cmds: List.empty()))
+    self.cmd_q.unlock()
+    q.cmds
+  }
+
+  fn has_cmds(ref self) -> Bool {
+    self.cmd_q.lock()
+    let empty = self.cmd_q.get().cmds.len() == 0usize
+    self.cmd_q.unlock()
+    !empty
+  }
+}
+
+fn rpc_client_driver(
+  fib: Fiber,
+  stream_ch: SyncChannel[AsyncStream],
+  shared: RpcClientShared
+) async io -> Unit {
+  var conn = match stream_ch.try_recv() {
+    .some(s) { s }
+    .none {
+      let rem = shared.close_and_drain()
+      let err = RpcError.unavailable("rpc connection stream missing")
+      var i: USize = 0usize
+      while i < rem.len() {
+        match rem[i] {
+          .call(call_id: _, wire_frame: _, reply_tx: tx) { let _ = tx.try_send(RpcCallOutcome.err(err)) }
+          _ {}
+        }
+        i += 1usize
+      }
+      return
+    }
+  }
+  let fd = conn.as_raw_fd()
+  let max_frame = shared.cfg.max_frame_size
+  var pending: List[RpcPendingCall] = List.empty()
+  var rx_buf = Bytes.empty()
+  var rx_pos: USize = 0usize
+  var out_buf = Bytes.empty()
+  var fatal_err = RpcError.unavailable("rpc connection closed")
+  var running = true
+
+  while running {
+    let cmds = shared.drain_cmds()
+    var ci: USize = 0usize
+    while ci < cmds.len() {
+      match cmds[ci] {
+        .shutdown {
+          let empty = Bytes.empty()
+          let ga = rpc_encode_frame(RPC_MSG_GOAWAY, RpcStatus.ok, 0u16, 0u32, 0u32, ref empty)
+          let _ = (inout conn).write_all(ref fib, ref ga, 0usize, ga.len())
+          running = false
+        }
+        .call(call_id: cid, wire_frame: wf, reply_tx: tx) {
+          (inout out_buf).extend(wf)
+          (inout pending).push(RpcPendingCall(call_id: cid, reply_tx: tx, done: false))
+        }
+        .cancel(call_id: cid) {
+          let empty = Bytes.empty()
+          (inout out_buf).extend(rpc_encode_frame(RPC_MSG_CANCEL, RpcStatus.cancelled, 0u16, cid, 0u32, ref empty))
+          var pi: USize = 0usize
+          while pi < pending.len() {
+            if pending[pi].call_id == cid { pending[pi].done = true }
+            pi += 1usize
+          }
+        }
+      }
+      ci += 1usize
+    }
+    if !running { break }
+
+    if out_buf.len() > 0usize {
+      match (inout conn).write_all(ref fib, ref out_buf, 0usize, out_buf.len()) {
+        .ok(_) { out_buf = Bytes.empty() }
+        .err(e) { fatal_err = RpcError.from_io(e); break }
+      }
+    }
+
+    // Parse all buffered incoming frames
+    var frame_err: Option[RpcError] = Option.none
+    loop {
+      let f_opt = match rpc_try_decode_frame(ref rx_buf, inout rx_pos, max_frame) {
+        .ok(o) { o }
+        .err(re) { frame_err = Option.some(re); break }
+      }
+      let f = match f_opt {
+        .some(fr) { fr }
+        .none { break }
+      }
+      if f.msg_type == RPC_MSG_RESPONSE {
+        var pi: USize = 0usize
+        while pi < pending.len() {
+          if pending[pi].call_id == f.call_id && !pending[pi].done {
+            pending[pi].done = true
+            match rpc_decode_response_payload(ref f.payload) {
+              .ok(pair) {
+                let (msg, body) = pair
+                if f.status == RpcStatus.ok {
+                  let _ = pending[pi].reply_tx.try_send(RpcCallOutcome.ok(body))
+                } else {
+                  let _ = pending[pi].reply_tx.try_send(RpcCallOutcome.err(RpcError.new(f.status, msg)))
+                }
+              }
+              .err(re) {
+                let _ = pending[pi].reply_tx.try_send(RpcCallOutcome.err(re))
+              }
+            }
+            break
+          }
+          pi += 1usize
+        }
+      } else if f.msg_type == RPC_MSG_PING {
+        if f.payload.len() > RPC_MAX_PING_BYTES {
+          frame_err = Option.some(RpcError.invalid_argument("rpc PING payload exceeds 1024 bytes"))
+          break
+        }
+        (inout out_buf).extend(rpc_encode_frame(RPC_MSG_PONG, RpcStatus.ok, 0u16, f.call_id, 0u32, ref f.payload))
+      } else if f.msg_type == RPC_MSG_PONG {
+        if f.payload.len() > RPC_MAX_PING_BYTES {
+          frame_err = Option.some(RpcError.invalid_argument("rpc PONG payload exceeds 1024 bytes"))
+          break
+        }
+      } else if f.msg_type == RPC_MSG_GOAWAY {
+        let gmsg = match rpc_decode_response_payload(ref f.payload) {
+          .ok(p) { p.0 }
+          .err(_) { "rpc server sent GOAWAY" }
+        }
+        fatal_err = RpcError.new(if f.status == RpcStatus.ok { RpcStatus.unavailable } else { f.status }, gmsg)
+        running = false
+        break
+      } else {
+        frame_err = Option.some(RpcError.invalid_argument("rpc unexpected or unknown frame type from server"))
+        break
+      }
+    }
+    rpc_compact_buf(inout rx_buf, inout rx_pos)
+
+    // Prune completed pending calls
+    var any_done = false
+    var pi: USize = 0usize
+    while pi < pending.len() {
+      if pending[pi].done { any_done = true; break }
+      pi += 1usize
+    }
+    if any_done {
+      var kept: List[RpcPendingCall] = List.with_capacity(pending.len())
+      pi = 0usize
+      while pi < pending.len() {
+        if !pending[pi].done { (inout kept).push(pending[pi]) }
+        pi += 1usize
+      }
+      pending = kept
+    }
+
+    if let fe = frame_err {
+      fatal_err = fe
+      break
+    }
+    if !running { break }
+    if out_buf.len() > 0usize || shared.has_cmds() { continue }
+
+    if conn.has_buffered_data() {
+      match (inout conn).pump_once(ref fib, inout rx_buf) {
+        .ok(open) { if !open { break } }
+        .err(e) { fatal_err = RpcError.from_io(e); break }
+      }
+      continue
+    }
+
+    let notify_ref = shared.cmd_notify
+    let sel = select2(
+      ref fib,
+      fn(f1: Fiber) async io fails IoError -> U32 { f1.readable(fd)? },
+      fn(f2: Fiber) async io fails IoError -> Unit { notify_ref.notified(ref f2)? }
+    )
+    match sel {
+      .ok(ev) {
+        match ev {
+          .left(_) {
+            match (inout conn).pump_once(ref fib, inout rx_buf) {
+              .ok(open) { if !open { break } }
+              .err(e) { fatal_err = RpcError.from_io(e); break }
+            }
+          }
+          .right(_) {}
+        }
+      }
+      .err(e) { fatal_err = RpcError.from_io(e); break }
+    }
+  }
+
+  let rem = shared.close_and_drain()
+  var rci: USize = 0usize
+  while rci < rem.len() {
+    match rem[rci] {
+      .call(call_id: _, wire_frame: _, reply_tx: tx) { let _ = tx.try_send(RpcCallOutcome.err(fatal_err)) }
+      _ {}
+    }
+    rci += 1usize
+  }
+  var fi: USize = 0usize
+  while fi < pending.len() {
+    if !pending[fi].done {
+      let _ = pending[fi].reply_tx.try_send(RpcCallOutcome.err(fatal_err))
+    }
+    fi += 1usize
+  }
+  (inout conn).close(ref fib)
+}
+
+/// Cloneable multiplexed binary RPC client over TCP or `FiberTlsStream`.
+pub struct RpcClient {
+  shared: RpcClientShared
+}
+
+impl RpcClient {
+  /// Wrap an existing `AsyncStream` (TCP or TLS 1.3) in a multiplexed `RpcClient`.
+  pub fn from_stream(ref fiber: Fiber, stream: AsyncStream, cfg: RpcConfig) io fails RpcError -> RpcClient {
+    let init_q = RpcClientQueue(closed: false, next_cid: 1, cmds: List.empty())
+    let no_jh: Option[JoinHandle[Unit]] = Option.none
+    let shared = RpcClientShared(
+      cfg: cfg,
+      cmd_q: SyncMutex.new(init_q),
+      cmd_notify: Notify.new(),
+      alive: AtomicInt.new(1),
+      driver_handle: SyncMutex.new(no_jh)
+    )
+    let stream_ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
+    let _ = stream_ch.try_send(stream)
+    let sh_clone = shared
+    let jh = match fiber.spawn_unit(fn(f: Fiber) async io -> Unit {
+      rpc_client_driver(f, stream_ch, sh_clone)
+    }) {
+      .ok(h) { h }
+      .err(e) { fail RpcError.from_io(e) }
+    }
+    shared.driver_handle.lock()
+    shared.driver_handle.set(Option.some(jh))
+    shared.driver_handle.unlock()
+    RpcClient(shared: shared)
+  }
+
+  /// Connect an `RpcClient` over TCP to IPv4 `(a, b, c, d):port`.
+  pub fn connect_tcp(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32, cfg: RpcConfig) async io fails RpcError -> RpcClient {
+    let s = match AsyncStream.connect_tcp_ipv4(ref fiber, a, b, c, d, port) {
+      .ok(v) { v }
+      .err(e) { fail RpcError.from_io(e) }
+    }
+    RpcClient.from_stream(ref fiber, s, cfg)?
+  }
+
+  /// Connect an `RpcClient` over non-blocking TLS 1.3 to IPv4 `(a, b, c, d):port`.
+  pub fn connect_tls(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32, tls_cfg: TlsConfig, cfg: RpcConfig) async io fails RpcError -> RpcClient {
+    let s = match AsyncStream.connect_tls_ipv4(ref fiber, a, b, c, d, port, tls_cfg) {
+      .ok(v) { v }
+      .err(e) { fail RpcError.from_io(e) }
+    }
+    RpcClient.from_stream(ref fiber, s, cfg)?
+  }
+
+  pub fn is_alive(ref self) -> Bool { self.shared.alive.load() != 0 }
+
+  /// Issue a multiplexed binary RPC call with optional per-call deadline `timeout_ms` (0 = inherit only).
+  /// Propagates `DeadlineScope` and `CancelToken`, sends a wire `CANCEL` frame on abort/timeout,
+  /// and enforces `max_frame_size`.
+  pub fn call(
+    ref self,
+    ref fiber: Fiber,
+    method: String,
+    body: Bytes,
+    timeout_ms: U64
+  ) async io fails RpcError -> Bytes {
+    let payload = rpc_encode_request_payload(ref method, ref body)?
+    if payload.len() > self.shared.cfg.max_frame_size {
+      fail RpcError.resource_exhausted("rpc request exceeds max_frame_size")
+    }
+    var eff_ms = timeout_ms
+    let scope_dl = current_deadline_ns()
+    if scope_dl != 0u64 {
+      let now_ns = monotonic_ns()
+      if now_ns >= scope_dl {
+        fail RpcError.deadline_exceeded("rpc deadline already expired")
+      }
+      let rem = (scope_dl - now_ns + 999999u64) / 1000000u64
+      if eff_ms == 0u64 || rem < eff_ms { eff_ms = rem }
+    }
+    let scoped = if eff_ms > 0u64 { fiber.with_timeout_ms(eff_ms) } else { fiber }
+    let dl_wire: U32 = if eff_ms > 0xffffffffu64 { 0xffffffffu32 } else { to_u32(eff_ms) }
+
+    let (tx, rx) = match async_channel.[RpcCallOutcome](1usize) {
+      .ok(p) { p }
+      .err(e) { fail RpcError.from_io(e) }
+    }
+    let cid = self.shared.enqueue_call(ref payload, dl_wire, tx)?
+    match rx.recv(ref scoped) {
+      .ok(out) {
+        match out {
+          .ok(resp_bytes) { resp_bytes }
+          .err(re) { fail re }
+        }
+      }
+      .err(io_e) {
+        self.shared.push_cmd(RpcClientCmd.cancel(call_id: cid))
+        fail RpcError.from_io(io_e)
+      }
+    }
+  }
+
+  /// Gracefully close the RPC connection and join its background driver fiber (0 leaks).
+  pub fn close(ref self, ref fiber: Fiber) async io -> Unit {
+    self.shared.push_cmd(RpcClientCmd.shutdown)
+    self.shared.driver_handle.lock()
+    let jh_opt = self.shared.driver_handle.get()
+    let no_jh: Option[JoinHandle[Unit]] = Option.none
+    self.shared.driver_handle.set(no_jh)
+    self.shared.driver_handle.unlock()
+    if let jh = jh_opt {
+      let _ = jh.join(ref fiber)
+    }
+  }
+}
+
+// ============================================================================
+// Multiplexed RpcServer (TCP & TLS, Per-Call Deadlines, Cancellation, Frame Caps)
+// ============================================================================
+
+struct RpcServerReply {
+  call_id: U32
+  status: RpcStatus
+  message: String
+  body: Bytes
+}
+
+struct RpcActiveCall {
+  call_id: U32
+  cancel_src: CancelSource
+}
+
+struct RpcServerConnState {
+  reply_q: SyncMutex[List[RpcServerReply]]
+  reply_notify: Notify
+  active_calls: SyncMutex[List[RpcActiveCall]]
+  in_flight: AtomicInt
+  done_notify: Notify
+}
+
+impl RpcServerConnState {
+  fn new() -> RpcServerConnState {
+    let empty_r: List[RpcServerReply] = List.empty()
+    let empty_a: List[RpcActiveCall] = List.empty()
+    RpcServerConnState(
+      reply_q: SyncMutex.new(empty_r),
+      reply_notify: Notify.new(),
+      active_calls: SyncMutex.new(empty_a),
+      in_flight: AtomicInt.new(0),
+      done_notify: Notify.new()
+    )
+  }
+
+  fn push_reply(ref self, r: RpcServerReply) io -> Unit {
+    self.reply_q.lock()
+    var q = self.reply_q.get()
+    self.reply_q.set(List.empty())
+    (inout q).push(r)
+    self.reply_q.set(q)
+    self.reply_q.unlock()
+    self.reply_notify.notify_one()
+  }
+
+  fn drain_replies(ref self) -> List[RpcServerReply] {
+    self.reply_q.lock()
+    let q = self.reply_q.get()
+    self.reply_q.set(List.empty())
+    self.reply_q.unlock()
+    q
+  }
+
+  fn has_replies(ref self) -> Bool {
+    self.reply_q.lock()
+    let empty = self.reply_q.get().len() == 0usize
+    self.reply_q.unlock()
+    !empty
+  }
+
+  fn register_call(ref self, cid: U32, src: CancelSource) -> Bool {
+    if cid == 0u32 { return false }
+    self.active_calls.lock()
+    var xs = self.active_calls.get()
+    self.active_calls.set(List.empty())
+    var i: USize = 0usize
+    while i < xs.len() {
+      if xs[i].call_id == cid {
+        self.active_calls.set(xs)
+        self.active_calls.unlock()
+        return false
+      }
+      i += 1usize
+    }
+    (inout xs).push(RpcActiveCall(call_id: cid, cancel_src: src))
+    self.active_calls.set(xs)
+    self.active_calls.unlock()
+    true
+  }
+
+  fn unregister_call(ref self, cid: U32) -> Unit {
+    self.active_calls.lock()
+    let xs = self.active_calls.get()
+    self.active_calls.set(List.empty())
+    var next: List[RpcActiveCall] = List.with_capacity(xs.len())
+    var i: USize = 0usize
+    while i < xs.len() {
+      if xs[i].call_id != cid { (inout next).push(xs[i]) }
+      i += 1usize
+    }
+    self.active_calls.set(next)
+    self.active_calls.unlock()
+  }
+
+  fn cancel_call(ref self, cid: U32) io -> Unit {
+    self.active_calls.lock()
+    let xs = self.active_calls.get()
+    var target: Option[CancelSource] = Option.none
+    var i: USize = 0usize
+    while i < xs.len() {
+      if xs[i].call_id == cid {
+        target = Option.some(xs[i].cancel_src)
+        break
+      }
+      i += 1usize
+    }
+    self.active_calls.unlock()
+    if let src = target {
+      src.cancel()
+    }
+  }
+
+  fn cancel_all_calls(ref self) io -> Unit {
+    self.active_calls.lock()
+    let xs = self.active_calls.get()
+    self.active_calls.set(List.empty())
+    self.active_calls.unlock()
+    var i: USize = 0usize
+    while i < xs.len() {
+      xs[i].cancel_src.cancel()
+      i += 1usize
+    }
+  }
+}
+
+/// Serve a single accepted binary RPC connection (`AsyncStream` — TCP or TLS 1.3).
+/// Spawns each incoming RPC onto `fibers.Runtime` with per-call deadline and wire
+/// `CANCEL` propagation, rejecting oversized frames before allocating payload buffers.
+pub fn rpc_serve_connection(
+  ref fiber: Fiber,
+  stream: AsyncStream,
+  cfg: RpcConfig,
+  handler: fn(Fiber, RpcContext, Bytes) drops(io) async io fails RpcError -> Bytes
+) async io -> Unit {
+  var conn = stream
+  let fd = conn.as_raw_fd()
+  let st = RpcServerConnState.new()
+  var rx_buf = Bytes.empty()
+  var rx_pos: USize = 0usize
+  var out_buf = Bytes.empty()
+  var running = true
+
+  while running {
+    if fiber.cancelled() { break }
+    let replies = st.drain_replies()
+    var ri: USize = 0usize
+    while ri < replies.len() {
+      let rep = replies[ri]
+      let pl = rpc_encode_response_payload(ref rep.message, ref rep.body)
+      if pl.len() > cfg.max_frame_size {
+        let err_msg = "rpc response exceeds max_frame_size"
+        let empty = Bytes.empty()
+        let err_pl = rpc_encode_response_payload(ref err_msg, ref empty)
+        (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, RpcStatus.resource_exhausted, 0u16, rep.call_id, 0u32, ref err_pl))
+      } else {
+        (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, rep.status, 0u16, rep.call_id, 0u32, ref pl))
+      }
+      ri += 1usize
+    }
+
+    if out_buf.len() > 0usize {
+      match (inout conn).write_all(ref fiber, ref out_buf, 0usize, out_buf.len()) {
+        .ok(_) { out_buf = Bytes.empty() }
+        .err(_) { break }
+      }
+    }
+
+    var frame_err: Option[RpcError] = Option.none
+    loop {
+      let f_opt = match rpc_try_decode_frame(ref rx_buf, inout rx_pos, cfg.max_frame_size) {
+        .ok(o) { o }
+        .err(re) { frame_err = Option.some(re); break }
+      }
+      let f = match f_opt {
+        .some(fr) { fr }
+        .none { break }
+      }
+      if f.msg_type == RPC_MSG_REQUEST {
+        if f.call_id == 0u32 {
+          let msg = "rpc call_id 0 is reserved"
+          let empty = Bytes.empty()
+          let pl = rpc_encode_response_payload(ref msg, ref empty)
+          (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, RpcStatus.invalid_argument, 0u16, 0u32, 0u32, ref pl))
+          continue
+        }
+        if to_usize(st.in_flight.load()) >= cfg.max_concurrent_calls {
+          let msg = "rpc max_concurrent_calls exceeded"
+          let empty = Bytes.empty()
+          let pl = rpc_encode_response_payload(ref msg, ref empty)
+          (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, RpcStatus.resource_exhausted, 0u16, f.call_id, 0u32, ref pl))
+          continue
+        }
+        let (method, body) = match rpc_decode_request_payload(ref f.payload) {
+          .ok(p) { p }
+          .err(re) {
+            let empty = Bytes.empty()
+            let pl = rpc_encode_response_payload(ref re.message, ref empty)
+            (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, re.status, 0u16, f.call_id, 0u32, ref pl))
+            continue
+          }
+        }
+        let dl_ms = to_u64(f.deadline_ms)
+        let csrc = if dl_ms > 0u64 { CancelSource.with_timeout_ms(dl_ms) } else { CancelSource.new() }
+        let ctok = csrc.token()
+        let cid = f.call_id
+        if !st.register_call(cid, csrc) {
+          let msg = "rpc duplicate active call_id"
+          let empty = Bytes.empty()
+          let pl = rpc_encode_response_payload(ref msg, ref empty)
+          (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, RpcStatus.invalid_argument, 0u16, cid, 0u32, ref pl))
+          continue
+        }
+        let ctx = RpcContext(call_id: cid, method: method, deadline_ms: dl_ms)
+        let st_ref = st
+        let _ = st_ref.in_flight.fetch_add(1)
+        let sp = fiber.spawn_detached(fn(hf: Fiber) async io -> Unit {
+          var call_f = hf.with_cancel(ctok)
+          if dl_ms > 0u64 {
+            call_f = call_f.with_timeout_ms(dl_ms)
+          }
+          match handler(call_f, ctx, body) {
+            .ok(resp_b) {
+              st_ref.push_reply(RpcServerReply(call_id: cid, status: RpcStatus.ok, message: "", body: resp_b))
+            }
+            .err(re) {
+              st_ref.push_reply(RpcServerReply(call_id: cid, status: re.status, message: re.message, body: Bytes.empty()))
+            }
+          }
+          st_ref.unregister_call(cid)
+          if st_ref.in_flight.fetch_add(-1) == 1 {
+            st_ref.done_notify.notify_waiters()
+          }
+        })
+        match sp {
+          .ok(_) {}
+          .err(_) {
+            st.unregister_call(cid)
+            let _ = st.in_flight.fetch_add(-1)
+            let msg = "rpc failed to spawn handler"
+            let empty = Bytes.empty()
+            let pl = rpc_encode_response_payload(ref msg, ref empty)
+            (inout out_buf).extend(rpc_encode_frame(RPC_MSG_RESPONSE, RpcStatus.unavailable, 0u16, cid, 0u32, ref pl))
+          }
+        }
+      } else if f.msg_type == RPC_MSG_CANCEL {
+        st.cancel_call(f.call_id)
+      } else if f.msg_type == RPC_MSG_PING {
+        if f.payload.len() > RPC_MAX_PING_BYTES {
+          frame_err = Option.some(RpcError.invalid_argument("rpc PING payload exceeds 1024 bytes"))
+          break
+        }
+        (inout out_buf).extend(rpc_encode_frame(RPC_MSG_PONG, RpcStatus.ok, 0u16, f.call_id, 0u32, ref f.payload))
+      } else if f.msg_type == RPC_MSG_PONG {
+        if f.payload.len() > RPC_MAX_PING_BYTES {
+          frame_err = Option.some(RpcError.invalid_argument("rpc PONG payload exceeds 1024 bytes"))
+          break
+        }
+      } else if f.msg_type == RPC_MSG_GOAWAY {
+        running = false
+        break
+      } else {
+        frame_err = Option.some(RpcError.invalid_argument("rpc unexpected or unknown frame type from client"))
+        break
+      }
+    }
+    rpc_compact_buf(inout rx_buf, inout rx_pos)
+
+    if let fe = frame_err {
+      let empty = Bytes.empty()
+      let gpl = rpc_encode_response_payload(ref fe.message, ref empty)
+      let ga = rpc_encode_frame(RPC_MSG_GOAWAY, fe.status, 0u16, 0u32, 0u32, ref gpl)
+      let _ = (inout conn).write_all(ref fiber, ref ga, 0usize, ga.len())
+      break
+    }
+    if !running { break }
+    if out_buf.len() > 0usize || st.has_replies() { continue }
+
+    if conn.has_buffered_data() {
+      match (inout conn).pump_once(ref fiber, inout rx_buf) {
+        .ok(open) { if !open { break } }
+        .err(_) { break }
+      }
+      continue
+    }
+
+    let notify_ref = st.reply_notify
+    let sel = select2(
+      ref fiber,
+      fn(f1: Fiber) async io fails IoError -> U32 { f1.readable(fd)? },
+      fn(f2: Fiber) async io fails IoError -> Unit { notify_ref.notified(ref f2)? }
+    )
+    match sel {
+      .ok(ev) {
+        match ev {
+          .left(_) {
+            match (inout conn).pump_once(ref fiber, inout rx_buf) {
+              .ok(open) { if !open { break } }
+              .err(_) { break }
+            }
+          }
+          .right(_) {}
+        }
+      }
+      .err(_) { break }
+    }
+  }
+
+  st.cancel_all_calls()
+  while st.in_flight.load() > 0 {
+    if fiber.cancelled() {
+      let _ = fiber.yield_now()
+    } else {
+      let _ = st.done_notify.notified_timeout_ms(ref fiber, 50u64)
+    }
+  }
+  (inout conn).close(ref fiber)
+}
+
+/// Multi-core multiplexed binary RPC server over TCP (`FiberListener`) or TLS (`FiberTlsListener`).
+pub struct RpcServer {
+  cfg: RpcConfig
+}
+
+impl RpcServer {
+  pub fn new(cfg: RpcConfig) -> RpcServer {
+    RpcServer(cfg: cfg)
+  }
+
+  pub fn default() -> RpcServer {
+    RpcServer(cfg: RpcConfig.default())
+  }
+
+  /// Accept and serve binary RPC connections over TCP until `cancel_tok` fires.
+  pub fn serve_tcp(
+    ref self,
+    ref fiber: Fiber,
+    ref listener: FiberListener,
+    cancel_tok: CancelToken,
+    handler: fn(Fiber, RpcContext, Bytes) drops(io) async io fails RpcError -> Bytes
+  ) async io -> Unit {
+    let scoped = fiber.with_cancel(cancel_tok)
+    let active = AtomicInt.new(0)
+    let done_n = Notify.new()
+    let cfg = self.cfg
+    loop {
+      match listener.accept(ref scoped) {
+        .ok(tcp) {
+          let _ = tcp.set_nodelay(true)
+          let ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
+          let _ = ch.try_send(AsyncStream.from_tcp(tcp))
+          let _ = active.fetch_add(1)
+          let sp = fiber.spawn_detached(fn(cf: Fiber) async io -> Unit {
+            if let s = ch.try_recv() {
+              let cf_scoped = cf.with_cancel(cancel_tok)
+              rpc_serve_connection(ref cf_scoped, s, cfg, handler)
+            }
+            if active.fetch_add(-1) == 1 {
+              done_n.notify_waiters()
+            }
+          })
+          match sp {
+            .ok(_) {}
+            .err(_) { let _ = active.fetch_add(-1) }
+          }
+        }
+        .err(_) { break }
+      }
+    }
+    while active.load() > 0 {
+      let _ = done_n.notified_timeout_ms(ref fiber, 50u64)
+    }
+  }
+
+  /// Accept and serve binary RPC connections over TLS 1.3 until `cancel_tok` fires.
+  pub fn serve_tls(
+    ref self,
+    ref fiber: Fiber,
+    ref listener: FiberTlsListener,
+    cancel_tok: CancelToken,
+    handler: fn(Fiber, RpcContext, Bytes) drops(io) async io fails RpcError -> Bytes
+  ) async io -> Unit {
+    let scoped = fiber.with_cancel(cancel_tok)
+    let active = AtomicInt.new(0)
+    let done_n = Notify.new()
+    let cfg = self.cfg
+    let tls_cfg: TlsServerConfig = listener.server_config()
+    loop {
+      match listener.accept_tcp(ref scoped) {
+        .ok(tcp) {
+          let ch: SyncChannel[FiberStream] = SyncChannel.new(1usize)
+          let _ = ch.try_send(tcp)
+          let _ = active.fetch_add(1)
+          let sp = fiber.spawn_detached(fn(cf: Fiber) async io -> Unit {
+            if let raw_tcp = ch.try_recv() {
+              let cf_scoped = cf.with_cancel(cancel_tok)
+              match AsyncStream.accept_tls_stream(raw_tcp, ref cf_scoped, ref tls_cfg) {
+                .ok(tls_s) {
+                  rpc_serve_connection(ref cf_scoped, tls_s, cfg, handler)
+                }
+                .err(_) {}
+              }
+            }
+            if active.fetch_add(-1) == 1 {
+              done_n.notify_waiters()
+            }
+          })
+          match sp {
+            .ok(_) {}
+            .err(_) { let _ = active.fetch_add(-1) }
+          }
+        }
+        .err(_) { break }
+      }
+    }
+    while active.load() > 0 {
+      let _ = done_n.notified_timeout_ms(ref fiber, 50u64)
+    }
+  }
+}
+
+// ============================================================================
+// HTTP/2 RPC Framing & Typed `sproto` Protobuf Codec Wrappers
+// ============================================================================
+
+/// Encode a 5-byte length-prefixed RPC-over-HTTP/2 message (`[0u8 compressed][u32_be len][payload]`).
+pub fn rpc_h2_encode_msg(ref payload: Bytes, max_frame_size: USize) fails RpcError -> Bytes {
+  if payload.len() > max_frame_size {
+    fail RpcError.resource_exhausted("rpc-over-h2 payload exceeds max_frame_size")
+  }
+  var out = Bytes.with_capacity(5usize + payload.len())
+  (inout out).push(0u8)
+  rpc_push_u32(inout out, to_u32(payload.len()))
+  (inout out).extend(payload)
+  out
+}
+
+/// Decode a 5-byte length-prefixed RPC-over-HTTP/2 message enforcing `max_frame_size`.
+pub fn rpc_h2_decode_msg(ref wire: Bytes, max_frame_size: USize) fails RpcError -> Bytes {
+  if wire.len() < 5usize {
+    fail RpcError.invalid_argument("rpc-over-h2 truncated message prefix")
+  }
+  if wire[0] != 0u8 {
+    fail RpcError.invalid_argument("rpc-over-h2 unsupported compression flag")
+  }
+  let plen = to_usize(rpc_read_u32(ref wire, 1usize))
+  if plen > max_frame_size {
+    fail RpcError.resource_exhausted("rpc-over-h2 message exceeds max_frame_size")
+  }
+  if 5usize + plen != wire.len() {
+    fail RpcError.invalid_argument("rpc-over-h2 message length mismatch")
+  }
+  wire.copy_range(5usize, plen)
+}
+
+fn rpc_sanitize_header_value(ref s: String) -> String {
+  var out = Bytes.with_capacity(s.len())
+  var i: USize = 0usize
+  while i < s.len() {
+    let c = s.byte_at(i)
+    if c == 9u8 || (c >= 32u8 && c <= 126u8) {
+      (inout out).push(c)
+    } else {
+      (inout out).push(32u8)
+    }
+    i += 1usize
+  }
+  String.from_bytes(out).trim()
+}
+
+/// Issue a binary RPC call over an HTTP/2 `H2Client` stream (gRPC-compatible length-prefixed framing).
+pub fn rpc_call_h2(
+  ref h2: H2Client,
+  ref fiber: Fiber,
+  authority: String,
+  method: String,
+  body: Bytes,
+  timeout_ms: U64,
+  max_frame_size: USize
+) async io fails RpcError -> Bytes {
+  let wire = rpc_h2_encode_msg(ref body, max_frame_size)?
+  var eff_ms = timeout_ms
+  let scope_dl = current_deadline_ns()
+  if scope_dl != 0u64 {
+    let now_ns = monotonic_ns()
+    if now_ns >= scope_dl {
+      fail RpcError.deadline_exceeded("rpc-over-h2 deadline already expired")
+    }
+    let rem = (scope_dl - now_ns + 999999u64) / 1000000u64
+    if eff_ms == 0u64 || rem < eff_ms { eff_ms = rem }
+  }
+  var hs: List[H2Header] = List.empty()
+  (inout hs).push(H2Header(name: "content-type", value: "application/x-sweat-rpc"))
+  if eff_ms > 0u64 {
+    (inout hs).push(H2Header(name: "rpc-timeout-ms", value: "{eff_ms}"))
+  }
+  let path = if method.starts_with("/") { method } else { "/" + method }
+  let scoped = if eff_ms > 0u64 { fiber.with_timeout_ms(eff_ms) } else { fiber }
+  let req = H2Request(
+    method: "POST",
+    scheme: "https",
+    authority: authority,
+    path: path,
+    headers: hs,
+    body: wire
+  )
+  let resp = match h2.request(ref scoped, req) {
+    .ok(r) { r }
+    .err(e) { fail RpcError.from_io(e) }
+  }
+  var st_code: U8 = 0u8
+  var st_msg = ""
+  var i: USize = 0usize
+  while i < resp.headers.len() {
+    if resp.headers[i].name == "rpc-status" {
+      if let v = resp.headers[i].value.parse_int() {
+        if v >= 0 && v <= 255 { st_code = to_u8(v) }
+      }
+    } else if resp.headers[i].name == "rpc-message" {
+      st_msg = resp.headers[i].value
+    }
+    i += 1usize
+  }
+  let st = rpc_status_from_u8(st_code)
+  if st != RpcStatus.ok {
+    fail RpcError.new(st, st_msg)
+  }
+  if resp.status != 200 {
+    fail RpcError.unavailable("rpc-over-h2 unexpected HTTP status {resp.status}")
+  }
+  rpc_h2_decode_msg(ref resp.body, max_frame_size)?
+}
+
+/// Dispatch an incoming HTTP/2 request as a binary RPC call (for use inside `H2Server` handlers).
+pub fn rpc_dispatch_h2(
+  ref fiber: Fiber,
+  req: H2Request,
+  max_frame_size: USize,
+  handler: fn(Fiber, RpcContext, Bytes) drops(io) async io fails RpcError -> Bytes
+) async io -> H2Response {
+  var dl_ms: U64 = 0u64
+  var i: USize = 0usize
+  while i < req.headers.len() {
+    if req.headers[i].name == "rpc-timeout-ms" {
+      if let v = req.headers[i].value.parse_int() {
+        if v > 0 { dl_ms = to_u64(v) }
+      }
+    }
+    i += 1usize
+  }
+  let payload = match rpc_h2_decode_msg(ref req.body, max_frame_size) {
+    .ok(p) { p }
+    .err(re) {
+      var hs: List[H2Header] = List.empty()
+      (inout hs).push(H2Header(name: "content-type", value: "application/x-sweat-rpc"))
+      (inout hs).push(H2Header(name: "rpc-status", value: "{rpc_status_to_u8(re.status)}"))
+      (inout hs).push(H2Header(name: "rpc-message", value: rpc_sanitize_header_value(ref re.message)))
+      return H2Response(status: 200, headers: hs, body: Bytes.empty())
+    }
+  }
+  let method = if req.path.starts_with("/") && req.path.len() > 1usize {
+    req.path.slice(1usize, req.path.len())
+  } else {
+    req.path
+  }
+  let ctx = RpcContext(call_id: 0u32, method: method, deadline_ms: dl_ms)
+  let call_f = if dl_ms > 0u64 { fiber.with_timeout_ms(dl_ms) } else { fiber }
+  match handler(call_f, ctx, payload) {
+    .ok(out_b) {
+      match rpc_h2_encode_msg(ref out_b, max_frame_size) {
+        .ok(wire) {
+          var hs: List[H2Header] = List.empty()
+          (inout hs).push(H2Header(name: "content-type", value: "application/x-sweat-rpc"))
+          (inout hs).push(H2Header(name: "rpc-status", value: "0"))
+          H2Response(status: 200, headers: hs, body: wire)
+        }
+        .err(re) {
+          var hs: List[H2Header] = List.empty()
+          (inout hs).push(H2Header(name: "content-type", value: "application/x-sweat-rpc"))
+          (inout hs).push(H2Header(name: "rpc-status", value: "{rpc_status_to_u8(re.status)}"))
+          (inout hs).push(H2Header(name: "rpc-message", value: rpc_sanitize_header_value(ref re.message)))
+          H2Response(status: 200, headers: hs, body: Bytes.empty())
+        }
+      }
+    }
+    .err(re) {
+      var hs: List[H2Header] = List.empty()
+      (inout hs).push(H2Header(name: "content-type", value: "application/x-sweat-rpc"))
+      (inout hs).push(H2Header(name: "rpc-status", value: "{rpc_status_to_u8(re.status)}"))
+      (inout hs).push(H2Header(name: "rpc-message", value: rpc_sanitize_header_value(ref re.message)))
+      H2Response(status: 200, headers: hs, body: Bytes.empty())
+    }
+  }
+}
+
+/// Typed RPC call over `RpcClient` compatible directly with `sproto`-generated
+/// Protobuf v3 codecs (`encode(ref self) -> Bytes`, `decode(ref data: Bytes) fails String -> T`).
+pub fn rpc_call_typed[Req, Resp](
+  ref client: RpcClient,
+  ref fiber: Fiber,
+  method: String,
+  req: Req,
+  encode_fn: fn(Req) -> Bytes,
+  decode_fn: fn(Bytes) fails String -> Resp,
+  timeout_ms: U64
+) async io fails RpcError -> Resp {
+  let req_bytes = encode_fn(req)
+  let resp_bytes = client.call(ref fiber, method, req_bytes, timeout_ms)?
+  match decode_fn(resp_bytes) {
+    .ok(v) { v }
+    .err(msg) { fail RpcError.internal("rpc protobuf decode failed: " + msg) }
+  }
+}
+
+/// Typed RPC call over HTTP/2 `H2Client` compatible directly with `sproto`-generated Protobuf codecs.
+pub fn rpc_call_h2_typed[Req, Resp](
+  ref h2: H2Client,
+  ref fiber: Fiber,
+  authority: String,
+  method: String,
+  req: Req,
+  encode_fn: fn(Req) -> Bytes,
+  decode_fn: fn(Bytes) fails String -> Resp,
+  timeout_ms: U64,
+  max_frame_size: USize
+) async io fails RpcError -> Resp {
+  let req_bytes = encode_fn(req)
+  let resp_bytes = rpc_call_h2(ref h2, ref fiber, authority, method, req_bytes, timeout_ms, max_frame_size)?
+  match decode_fn(resp_bytes) {
+    .ok(v) { v }
+    .err(msg) { fail RpcError.internal("rpc-over-h2 protobuf decode failed: " + msg) }
+  }
+}
+
+// ============================================================================
+// Inline Unit Tests
+// ============================================================================
+
+test "rpc wire framing round-trip and oversized header rejection before allocation" {
+  let method = "greeter.v1.Greeter/SayHello"
+  let body = b"\x0a\x05world"
+  let req_pl = rpc_encode_request_payload(ref method, ref body) else { assert false; return }
+  let wire = rpc_encode_frame(RPC_MSG_REQUEST, RpcStatus.ok, 0u16, 42u32, 1500u32, ref req_pl)
+
+  var pos: USize = 0usize
+  let fr = match rpc_try_decode_frame(ref wire, inout pos, 1024usize) {
+    .ok(opt) {
+      match opt {
+        .some(f) { f }
+        .none { assert false; return }
+      }
+    }
+    .err(_) { assert false; return }
+  }
+  assert fr.msg_type == RPC_MSG_REQUEST
+  assert fr.call_id == 42u32
+  assert fr.deadline_ms == 1500u32
+  let (m2, b2) = rpc_decode_request_payload(ref fr.payload) else { assert false; return }
+  assert m2 == method
+  assert b2.len() == body.len()
+
+  // Oversized 16-byte header alone (claiming 500 MiB payload!) MUST fail immediately without waiting/allocating!
+  var evil = Bytes.empty()
+  rpc_push_u32(inout evil, 524288000u32)
+  (inout evil).push(RPC_MSG_REQUEST)
+  (inout evil).push(0u8)
+  rpc_push_u16(inout evil, 0u16)
+  rpc_push_u32(inout evil, 1u32)
+  rpc_push_u32(inout evil, 0u32)
+  var pos2: USize = 0usize
+  match rpc_try_decode_frame(ref evil, inout pos2, 65536usize) {
+    .err(re) { assert re.status == RpcStatus.resource_exhausted }
+    .ok(_) { assert false }
+  }
+}
+
+test "rpc status round-trip and h2 5-byte framing" {
+  assert rpc_status_from_u8(rpc_status_to_u8(RpcStatus.deadline_exceeded)) == RpcStatus.deadline_exceeded
+  assert rpc_status_from_u8(rpc_status_to_u8(RpcStatus.cancelled)) == RpcStatus.cancelled
+  assert rpc_status_from_u8(rpc_status_to_u8(RpcStatus.invalid_argument)) == RpcStatus.invalid_argument
+  assert rpc_status_from_u8(rpc_status_to_u8(RpcStatus.unavailable)) == RpcStatus.unavailable
+
+  let payload = b"proto-payload"
+  let framed = rpc_h2_encode_msg(ref payload, 1024usize) else { assert false; return }
+  assert framed.len() == 5usize + payload.len()
+  let dec = rpc_h2_decode_msg(ref framed, 1024usize) else { assert false; return }
+  assert dec.len() == payload.len()
+  assert rpc_h2_decode_msg(ref framed, 4usize).is_err()
+
+  // Out-of-bounds pos > buf.len() must fail cleanly
+  var oob_pos: USize = framed.len() + 10usize
+  assert rpc_try_decode_frame(ref framed, inout oob_pos, 1024usize).is_err()
+
+  // H2 error message sanitization strips CRLF, NUL, CTLs, and leading/trailing whitespace
+  let dirty = "  err\r\nX-Injected: 1\x00\x07  "
+  let clean = rpc_sanitize_header_value(ref dirty)
+  assert clean == "err  X-Injected: 1"
+}

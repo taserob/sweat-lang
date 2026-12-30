@@ -1,0 +1,843 @@
+module sreq.security
+
+@forbid(unsafe)
+
+use std.base64 (decode_str)
+use std.dns (parse_ipv4, parse_ipv6, resolve_ipv4, resolve_ipv6)
+use std.fs (Directory, OpenFlags, is_symlink, mkdir_all_nofollow)
+use std.proc (pid)
+use std.rt (to_u64)
+use std.safe (SafeUrl)
+use std.strings (Builder)
+use std.url (parse_url, percent_encode)
+
+/// Maximum allowed config, snapshot, or .env file size (16 MiB).
+pub const MAX_SAFE_FILE_BYTES: USize = 16777216usize
+
+/// Default maximum HTTP response body size (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: USize = 16777216usize
+
+/// Structured error carrying process exit code (1 = runtime/test failure, 2 = usage/parse/security).
+pub struct SreqError {
+  pub exit_code: Int
+  pub kind: String
+  pub message: String
+}
+
+impl SreqError {
+  pub fn usage(msg: String) -> SreqError {
+    SreqError(exit_code: 2, kind: "usage", message: msg)
+  }
+
+  pub fn parse(msg: String) -> SreqError {
+    SreqError(exit_code: 2, kind: "parse", message: msg)
+  }
+
+  pub fn security(msg: String) -> SreqError {
+    SreqError(exit_code: 2, kind: "security", message: msg)
+  }
+
+  pub fn io_err(msg: String) -> SreqError {
+    SreqError(exit_code: 2, kind: "io", message: msg)
+  }
+
+  pub fn http_err(msg: String) -> SreqError {
+    SreqError(exit_code: 1, kind: "http", message: msg)
+  }
+
+  pub fn runtime_err(msg: String) -> SreqError {
+    SreqError(exit_code: 1, kind: "runtime", message: msg)
+  }
+}
+
+/// Network security policy applied to every outbound HTTP request and redirect hop.
+pub struct NetPolicy {
+  pub block_private: Bool
+  pub allow_hosts: List[String]
+  pub max_bytes: USize
+  pub max_redirects: USize
+}
+
+impl NetPolicy {
+  pub fn defaults() -> NetPolicy {
+    NetPolicy(
+      block_private: false,
+      allow_hosts: List.empty(),
+      max_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+      max_redirects: 5usize
+    )
+  }
+}
+
+/// Validated outbound URL with parsed components.
+pub struct ValidatedUrl {
+  pub raw: String
+  pub scheme: String
+  pub host: String
+  pub port: U32
+  pub path_and_query: String
+}
+
+fn is_tchar(c: U8) -> Bool {
+  if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+    return true
+  }
+  c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8 ||
+    c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 94u8 || c == 95u8 ||
+    c == 96u8 || c == 124u8 || c == 126u8
+}
+
+/// Validates an HTTP method token (ASCII alnum, `-`, `_`; 1..32 bytes).
+pub fn validate_method(method: String) fails SreqError -> String {
+  let m = method.trim().to_upper()
+  if m.is_empty() || m.len() > 32usize {
+    fail SreqError.security("invalid HTTP method: " + method)
+  }
+  for i in 0usize..m.len() {
+    let c = m.byte_at(i)
+    let ok = (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+    if !ok {
+      fail SreqError.security("invalid character in HTTP method: " + method)
+    }
+  }
+  m
+}
+
+/// Rejects invalid header names and CR/LF/NUL/CTL header injection values.
+pub fn validate_header_pair(name: String, value: String) fails SreqError -> Unit {
+  if name.is_empty() || name.len() > 256usize {
+    fail SreqError.security("invalid HTTP header name length")
+  }
+  for i in 0usize..name.len() {
+    if !is_tchar(name.byte_at(i)) {
+      fail SreqError.security("header name contains illegal character (possible header injection)")
+    }
+  }
+  if value.len() > 16384usize {
+    fail SreqError.security("HTTP header value exceeds 16 KiB limit: " + name)
+  }
+  for i in 0usize..value.len() {
+    let c = value.byte_at(i)
+    if c == 0u8 || c == 10u8 || c == 13u8 || (c < 32u8 && c != 9u8) || c == 127u8 {
+      fail SreqError.security("CR/LF/NUL or control character rejected in header '" + name + "'")
+    }
+  }
+}
+
+fn check_allow_hosts(ref host: String, ref allow_hosts: List[String]) fails SreqError -> Unit {
+  if allow_hosts.is_empty() { return }
+  let hl = host.to_lower()
+  for allowed in allow_hosts {
+    if allowed.trim().to_lower() == hl {
+      return
+    }
+  }
+  fail SreqError.security("host '" + host + "' is not in --allow-host allowlist")
+}
+
+fn has_uri_scheme(ref s: String) -> Bool {
+  let sep = s.index_of("://") else { return false }
+  if sep == 0usize { return false }
+  let c0 = s.byte_at(0usize)
+  if !((c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)) { return false }
+  for i in 1usize..sep {
+    let c = s.byte_at(i)
+    let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+      (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+    if !ok { return false }
+  }
+  true
+}
+
+/// Validates URL hygiene (http/https only, no control chars/CR/LF/NUL/backslash/embedded creds),
+/// enforces `--allow-host` allowlist, and when `policy.block_private` is true enforces `std.safe.SafeUrl.parse_public`.
+pub fn validate_url_syntax(raw: String, ref policy: NetPolicy) fails SreqError -> ValidatedUrl {
+  let n = raw.len()
+  if n == 0usize || n > 8192usize {
+    fail SreqError.security("URL must be non-empty and at most 8192 bytes")
+  }
+  for i in 0usize..n {
+    let c = raw.byte_at(i)
+    if c <= 32u8 || c == 127u8 || c == 92u8 {
+      fail SreqError.security("URL contains control character, whitespace, CR/LF, NUL, or backslash")
+    }
+  }
+  let sep = raw.index_of("://") else {
+    fail SreqError.security("URL missing '://' scheme: " + raw)
+  }
+  let scheme = raw.slice(0usize, sep).to_lower()
+  if scheme != "http" && scheme != "https" {
+    fail SreqError.security("unsupported URL scheme '" + scheme + "' (only http and https allowed)")
+  }
+  // Check for embedded credentials before '/', '?', '#'
+  let auth_start = sep + 3usize
+  var auth_end = auth_start
+  while auth_end < n {
+    let c = raw.byte_at(auth_end)
+    if c == 47u8 || c == 63u8 || c == 35u8 { break }
+    if c == 64u8 {
+      fail SreqError.security("embedded credentials ('user:pass@') are forbidden in URL")
+    }
+    auth_end += 1usize
+  }
+  if auth_end == auth_start {
+    fail SreqError.security("URL missing host")
+  }
+  if policy.block_private {
+    let su = match SafeUrl.parse_public(raw) {
+      .ok(v) { v }
+      .err(err) { fail SreqError.security("SSRF blocked (--block-private): " + err) }
+    }
+    check_allow_hosts(su.host(), policy.allow_hosts)?
+    return ValidatedUrl(
+      raw: su.as_str(),
+      scheme: su.scheme(),
+      host: su.host(),
+      port: su.port(),
+      path_and_query: su.path()
+    )
+  }
+  let u = parse_url(raw) else {
+    fail SreqError.security("malformed URL: " + raw)
+  }
+  if u.scheme != "http" && u.scheme != "https" {
+    fail SreqError.security("unsupported URL scheme: " + u.scheme)
+  }
+  if u.host.is_empty() {
+    fail SreqError.security("URL has empty host")
+  }
+  check_allow_hosts(u.host, policy.allow_hosts)?
+  ValidatedUrl(
+    raw: raw,
+    scheme: u.scheme,
+    host: u.host.to_lower(),
+    port: u.port,
+    path_and_query: u.request_target()
+  )
+}
+
+/// Validates the URL and, when `policy.block_private` is enabled, resolves BOTH IPv4 (A) and
+/// IPv6 (AAAA) DNS records independently and verifies every resolved IP via `SafeUrl.verify_ip`
+/// to defeat dual-stack and DNS-rebinding SSRF.
+pub fn validate_url_for_connect(raw: String, ref policy: NetPolicy) io fails SreqError -> ValidatedUrl {
+  let vu = validate_url_syntax(raw, policy)?
+  if policy.block_private {
+    let h = vu.host
+    if parse_ipv4(h).is_some() || parse_ipv6(h).is_some() {
+      if !SafeUrl.verify_ip(h) {
+        fail SreqError.security("SSRF blocked (--block-private): non-public IP '" + h + "'")
+      }
+      return vu
+    }
+    match resolve_ipv4(h) {
+      .ok(ip4) {
+        let ips = ip4.to_string()
+        if !SafeUrl.verify_ip(ips) {
+          fail SreqError.security("SSRF blocked (--block-private): hostname '" + h + "' resolved to non-public IPv4 " + ips)
+        }
+      }
+      .err(_) {}
+    }
+    match resolve_ipv6(h) {
+      .ok(ip6) {
+        let ips6 = ip6.to_string()
+        if !SafeUrl.verify_ip(ips6) {
+          fail SreqError.security("SSRF blocked (--block-private): hostname '" + h + "' resolved to non-public IPv6 " + ips6)
+        }
+      }
+      .err(_) {}
+    }
+  }
+  vu
+}
+
+/// Resolves an HTTP `Location` redirect relative to `base` and re-validates under `policy`.
+pub fn resolve_and_validate_redirect(ref base: ValidatedUrl, location: String, ref policy: NetPolicy) io fails SreqError -> ValidatedUrl {
+  let loc = location.trim()
+  if loc.is_empty() || loc.len() > 8192usize {
+    fail SreqError.security("invalid redirect Location header")
+  }
+  for i in 0usize..loc.len() {
+    let c = loc.byte_at(i)
+    if c <= 32u8 || c == 127u8 || c == 92u8 {
+      fail SreqError.security("redirect Location contains illegal control character or backslash")
+    }
+  }
+  if policy.block_private {
+    let base_su = match SafeUrl.parse_public(base.raw) {
+      .ok(v) { v }
+      .err(err) { fail SreqError.security("SSRF blocked on redirect base: " + err) }
+    }
+    let next_su = match base_su.resolve_redirect(loc) {
+      .ok(v) { v }
+      .err(err) { fail SreqError.security("SSRF blocked on redirect target: " + err) }
+    }
+    return validate_url_for_connect(next_su.as_str(), policy)?
+  }
+  let next_raw = if has_uri_scheme(loc) {
+    loc
+  } else if loc.starts_with("//") {
+    base.scheme + ":" + loc
+  } else {
+    let is_v6 = base.host.index_of(":").is_some()
+    let hpart = if is_v6 { "[" + base.host + "]" } else { base.host }
+    let def_port = if base.scheme == "https" { 443u32 } else { 80u32 }
+    let origin = if base.port == def_port {
+      base.scheme + "://" + hpart
+    } else {
+      base.scheme + "://" + hpart + ":" + String.from_u64(to_u64(base.port))
+    }
+    if loc.starts_with("/") {
+      origin + loc
+    } else {
+      origin + "/" + loc
+    }
+  }
+  validate_url_for_connect(next_raw, policy)?
+}
+
+/// Checks whether two validated URLs share the exact same origin (scheme, host, port).
+pub fn same_origin(ref a: ValidatedUrl, ref b: ValidatedUrl) -> Bool {
+  a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+/// Checks whether a host string is strictly loopback (`127.0.0.1`, `::1`, or `localhost`).
+pub fn is_loopback_host(host: String) -> Bool {
+  let h = host.trim().to_lower()
+  h == "127.0.0.1" || h == "::1" || h == "localhost"
+}
+
+/// Holds sensitive secret values and custom sensitive header names for consistent `[REDACTED]` masking.
+pub struct SecretVault {
+  pub values: List[String]
+  pub sensitive_headers: List[String]
+}
+
+fn html_escape_variant(ref s: String) -> String {
+  if !s.contains("&") && !s.contains("<") && !s.contains(">") && !s.contains("\"") && !s.contains("'") {
+    return s
+  }
+  s.replace("&", "&amp;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+    .replace("\"", "&quot;")
+    .replace("'", "&#39;")
+}
+
+impl SecretVault {
+  pub fn empty() -> SecretVault {
+    SecretVault(values: List.empty(), sensitive_headers: List.empty())
+  }
+
+  fn add_exact(inout self, val: String) -> Unit {
+    if val.is_empty() || val == "[REDACTED]" { return }
+    for existing in self.values {
+      if existing == val { return }
+    }
+    (inout self.values).push(val)
+  }
+
+  /// Registers a secret value along with its URL percent-encoded, form-encoded, JSON-escaped,
+  /// and HTML-escaped forms so encoded variants cannot leak in query strings, bodies, or HTML.
+  pub fn add(inout self, val: String) -> Unit {
+    if val.is_empty() || val == "[REDACTED]" { return }
+    (inout self).add_exact(val)
+    let penc = percent_encode(val)
+    if penc != val {
+      (inout self).add_exact(penc)
+      if penc.contains("%20") {
+        (inout self).add_exact(penc.replace("%20", "+"))
+      }
+    }
+    let jq = val.json_quote()
+    if jq.len() >= 2usize {
+      let jinner = jq.slice(1usize, jq.len() - 1usize)
+      if jinner != val {
+        (inout self).add_exact(jinner)
+      }
+    }
+    let he = html_escape_variant(val)
+    if he != val {
+      (inout self).add_exact(he)
+    }
+  }
+
+  /// Registers a sensitive header value plus bare tokens after auth schemes (`Bearer`, `Basic`, `Token`)
+  /// and decoded Basic credentials or Cookie pair values.
+  pub fn add_sensitive_header_value(inout self, name: String, val: String) -> Unit {
+    let trimmed = val.trim()
+    if trimmed.is_empty() { return }
+    (inout self).add(trimmed)
+    let lo_name = name.trim().to_lower()
+    if lo_name == "authorization" || lo_name == "proxy-authorization" {
+      if let pair = trimmed.split_once(" ") {
+        let scheme = pair.0.trim().to_lower()
+        let cred = pair.1.trim()
+        if !cred.is_empty() {
+          (inout self).add(cred)
+          if scheme == "basic" {
+            if let decoded = decode_str(cred) {
+              (inout self).add(decoded)
+              if let up = decoded.split_once(":") {
+                if !up.1.is_empty() {
+                  (inout self).add(up.1)
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if lo_name == "cookie" || lo_name == "set-cookie" {
+      let parts = trimmed.split(";")
+      for p in parts {
+        let seg = p.trim()
+        if let kv = seg.split_once("=") {
+          let ck = kv.0.trim().to_lower()
+          let cv = kv.1.trim()
+          if ck != "path" && ck != "domain" && ck != "expires" && ck != "max-age" && ck != "samesite" && !cv.is_empty() {
+            (inout self).add(cv)
+          }
+        }
+      }
+    }
+  }
+
+  pub fn add_sensitive_header_name(inout self, name: String) -> Unit {
+    let lo = name.trim().to_lower()
+    if lo.is_empty() { return }
+    for existing in self.sensitive_headers {
+      if existing == lo { return }
+    }
+    (inout self.sensitive_headers).push(lo)
+  }
+
+  pub fn merge_from(inout self, ref other: SecretVault) -> Unit {
+    for v in other.values {
+      (inout self).add_exact(v)
+    }
+    for h in other.sensitive_headers {
+      (inout self).add_sensitive_header_name(h)
+    }
+  }
+
+  pub fn is_sensitive_header(name: String) -> Bool {
+    let lo = name.trim().to_lower()
+    lo == "authorization" || lo == "cookie" || lo == "set-cookie" ||
+      lo == "x-api-key" || lo == "proxy-authorization"
+  }
+
+  pub fn is_header_sensitive(ref self, name: String) -> Bool {
+    if SecretVault.is_sensitive_header(name) { return true }
+    let lo = name.trim().to_lower()
+    for h in self.sensitive_headers {
+      if h == lo { return true }
+    }
+    false
+  }
+
+  pub fn redact_text(ref self, text: String) -> String {
+    if self.values.is_empty() || text.is_empty() { return text }
+    // Apply longest secrets first so longer composite tokens aren't partially masked.
+    var order: List[String] = List.empty()
+    for v in self.values { (inout order).push(v) }
+    var i: USize = 1usize
+    while i < order.len() {
+      let cur = order[i]
+      var j = i
+      while j > 0usize && order[j - 1usize].len() < cur.len() {
+        order[j] = order[j - 1usize]
+        j -= 1usize
+      }
+      order[j] = cur
+      i += 1usize
+    }
+    var out = text
+    for sec in order {
+      if out.contains(sec) {
+        out = out.replace(sec, "[REDACTED]")
+      }
+    }
+    out
+  }
+
+  pub fn redact_error(ref self, err: SreqError) -> SreqError {
+    SreqError(
+      exit_code: err.exit_code,
+      kind: err.kind,
+      message: self.redact_text(err.message)
+    )
+  }
+
+  pub fn redact_header_value(ref self, name: String, val: String) -> String {
+    if self.is_header_sensitive(name) {
+      return "[REDACTED]"
+    }
+    self.redact_text(val)
+  }
+
+  pub fn redact_headers(ref self, ref headers: List[(String, String)]) -> List[(String, String)] {
+    var out: List[(String, String)] = List.empty()
+    for pair in headers {
+      let (k, v) = pair
+      (inout out).push((k, self.redact_header_value(k, v)))
+    }
+    out
+  }
+}
+
+/* =========================================================================
+   Symlink-Safe Filesystem Helpers (Zero-Unsafe, Kernel openat2 Confinement)
+   ========================================================================= */
+
+/// Splits a file path into `(parent_dir, leaf_name)`, rejecting NUL bytes, trailing `/`, `.` and `..` leaves.
+pub fn split_parent_and_leaf(path: String) fails SreqError -> (String, String) {
+  if path.is_empty() || path.find_byte(0u8, 0usize).is_some() {
+    fail SreqError.security("invalid file path (empty or contains NUL)")
+  }
+  if path.ends_with("/") {
+    fail SreqError.security("expected file path, got directory path: " + path)
+  }
+  var last_slash: Option[USize] = Option.none
+  for i in 0usize..path.len() {
+    if path.byte_at(i) == 47u8 {
+      last_slash = Option.some(i)
+    }
+  }
+  let (parent, leaf) = match last_slash {
+    .none { (".", path) }
+    .some(idx) {
+      let p = if idx == 0usize { "/" } else { path.slice(0usize, idx) }
+      (p, path.slice(idx + 1usize, path.len()))
+    }
+  }
+  if leaf.is_empty() || leaf == "." || leaf == ".." {
+    fail SreqError.security("invalid target filename: " + path)
+  }
+  (parent, leaf)
+}
+
+/// Reads a UTF-8 file up to `max_bytes` while rejecting symlinks in EVERY ancestor AND the leaf itself.
+pub fn safe_read_file_bounded(path: String, max_bytes: USize) io fails SreqError -> String {
+  let (parent_dir, leaf) = split_parent_and_leaf(path)?
+  if is_symlink(path) {
+    fail SreqError.security("refusing to read symlinked file: " + path)
+  }
+  let dir = match Directory.open(parent_dir) {
+    .ok(d) { d }
+    .err(e) { fail SreqError.security("cannot safely open parent directory (symlink or missing): " + parent_dir + " (" + e.message + ")") }
+  }
+  let flags = OpenFlags.read_only()
+  var f = match dir.open_at(leaf, flags) {
+    .ok(fh) { fh }
+    .err(e) { fail SreqError.security("cannot safely read file (missing or symlink): " + path + " (" + e.message + ")") }
+  }
+  var out: Bytes = Bytes.empty()
+  var chunk: Bytes = Bytes.filled(4096usize, 0u8)
+  loop {
+    let n = match (inout f).read(inout chunk) {
+      .ok(cnt) { cnt }
+      .err(e) { fail SreqError.io_err("failed reading file " + path + ": " + e.message) }
+    }
+    if n == 0usize { break }
+    if out.len() + n > max_bytes {
+      fail SreqError.security("file exceeds max byte limit (" + String.from_u64(to_u64(max_bytes)) + "): " + path)
+    }
+    for i in 0usize..n {
+      (inout out).push(chunk[i])
+    }
+  }
+  let text = String.from_bytes(out)
+  if !text.is_valid_utf8() {
+    fail SreqError.parse("file is not valid UTF-8: " + path)
+  }
+  text
+}
+
+/// Atomically writes `data` to `path`, rejecting symlinks in any ancestor directory or at the destination leaf.
+pub fn safe_atomic_write(path: String, data: String) io fails SreqError -> Unit {
+  let (parent_dir, leaf) = split_parent_and_leaf(path)?
+  if is_symlink(path) {
+    fail SreqError.security("refusing to write through symlink: " + path)
+  }
+  let dir = match Directory.open(parent_dir) {
+    .ok(d) { d }
+    .err(e) { fail SreqError.security("cannot safely open output directory (symlink or missing): " + parent_dir + " (" + e.message + ")") }
+  }
+  match dir.stat_at_nofollow(leaf) {
+    .ok(st) {
+      let ftype = st.mode & 61440u32
+      if ftype == 40960u32 {
+        fail SreqError.security("refusing to overwrite symlink: " + path)
+      }
+      if ftype == 16384u32 {
+        fail SreqError.security("refusing to overwrite directory: " + path)
+      }
+    }
+    .err(e) {
+      if e.code != 2 {
+        fail SreqError.security("cannot inspect output path safely: " + path + " (" + e.message + ")")
+      }
+    }
+  }
+  let my_pid = pid()
+  let bs = data.as_bytes()
+  var attempt = 0
+  var written = false
+  var tmp_name = ""
+  while attempt < 64 {
+    tmp_name = ".sreq." + leaf + ".tmp." + String.from_int(my_pid) + "." + String.from_int(attempt)
+    match dir.write_file_exclusive(tmp_name, 420u32, bs) {
+      .ok(_) {
+        written = true
+        break
+      }
+      .err(e) {
+        if e.code != 17 {
+          fail SreqError.io_err("failed creating temp output file for " + path + ": " + e.message)
+        }
+      }
+    }
+    attempt += 1
+  }
+  if !written {
+    fail SreqError.io_err("could not allocate unique temp file for " + path)
+  }
+  match dir.replace_child(tmp_name, leaf) {
+    .ok(_) {}
+    .err(e) { fail SreqError.io_err("atomic replace failed for " + path + ": " + e.message) }
+  }
+  let _ = dir.sync_all()
+}
+
+/// Creates `dir_path` without following symlinks and returns a symlink-pinned `Directory`.
+pub fn safe_ensure_dir(dir_path: String) io fails SreqError -> Directory {
+  if dir_path.is_empty() || dir_path.find_byte(0u8, 0usize).is_some() {
+    fail SreqError.security("invalid directory path")
+  }
+  if is_symlink(dir_path) {
+    fail SreqError.security("refusing to operate on symlinked directory: " + dir_path)
+  }
+  match mkdir_all_nofollow(dir_path, 493u32) {
+    .ok(_) {}
+    .err(e) { fail SreqError.security("refusing directory path (symlink or invalid component): " + dir_path + " (" + e.message + ")") }
+  }
+  match Directory.open(dir_path) {
+    .ok(d) { d }
+    .err(e) { fail SreqError.security("cannot safely open directory (symlink detected): " + dir_path + " (" + e.message + ")") }
+  }
+}
+
+/// Creates a brand-new file inside `dir`, refusing to overwrite existing files or follow symlinks.
+pub fn safe_write_exclusive(ref dir: Directory, leaf: String, data: String) io fails SreqError -> Unit {
+  let bs = data.as_bytes()
+  match dir.write_file_exclusive(leaf, 420u32, bs) {
+    .ok(_) {}
+    .err(e) {
+      if e.code == 17 {
+        fail SreqError.security("refusing to clobber existing file: " + leaf)
+      }
+      fail SreqError.security("refusing to create file safely: " + leaf + " (" + e.message + ")")
+    }
+  }
+}
+
+/* =========================================================================
+   Safe Quoting & Escaping Helpers (Shell, XML, HTML-safe JSON)
+   ========================================================================= */
+
+/// POSIX single-quoted shell literal (safe against `$()`, backticks, spaces, quotes, newlines).
+pub fn shell_quote(s: String) -> String {
+  var b = Builder.with_capacity(s.len() + 8usize)
+  (inout b).push_str("'")
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c == 0u8 { continue }
+    if c == 39u8 {
+      (inout b).push_str("'\\''")
+    } else {
+      (inout b).push_str(String.from_byte(c))
+    }
+  }
+  (inout b).push_str("'")
+  b.as_string()
+}
+
+/// Escapes text for XML 1.0 attributes and element content.
+pub fn xml_escape(s: String) -> String {
+  var b = Builder.with_capacity(s.len() + 16usize)
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c == 38u8 { (inout b).push_str("&amp;") }
+    else if c == 60u8 { (inout b).push_str("&lt;") }
+    else if c == 62u8 { (inout b).push_str("&gt;") }
+    else if c == 34u8 { (inout b).push_str("&quot;") }
+    else if c == 39u8 { (inout b).push_str("&apos;") }
+    else if c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { continue }
+    else { (inout b).push_str(String.from_byte(c)) }
+  }
+  b.as_string()
+}
+
+/// Valid RFC 8259 JSON string literal that also escapes `<`, `>`, `&` as `\u003c`, `\u003e`, `\u0026`
+/// so raw HTML/script tags can never appear inside JSON API responses.
+pub fn json_quote_html_safe(s: String) -> String {
+  let q = s.json_quote()
+  if !q.contains("<") && !q.contains(">") && !q.contains("&") {
+    return q
+  }
+  q.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+}
+
+fn sweat_raw_literal(ref s: String) -> String {
+  var max_hashes: USize = 0usize
+  var cur: USize = 0usize
+  for i in 0usize..s.len() {
+    if s.byte_at(i) == 35u8 {
+      cur += 1usize
+      if cur > max_hashes { max_hashes = cur }
+    } else {
+      cur = 0usize
+    }
+  }
+  let need = max_hashes + 1usize
+  var b = Builder.with_capacity(s.len() + need * 2usize + 4usize)
+  (inout b).push_str("r")
+  var k: USize = 0usize
+  while k < need {
+    (inout b).push_str("#")
+    k += 1usize
+  }
+  (inout b).push_str("\"")
+  (inout b).push_str(s)
+  (inout b).push_str("\"")
+  k = 0usize
+  while k < need {
+    (inout b).push_str("#")
+    k += 1usize
+  }
+  b.as_string()
+}
+
+/// Emits a single-token Sweat raw string literal for `test <name>` (sanitizing control chars).
+pub fn sweat_test_name_literal(s: String) -> String {
+  var clean = Builder.with_capacity(s.len())
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c < 32u8 || c == 127u8 {
+      (inout clean).push_str(" ")
+    } else {
+      (inout clean).push_str(String.from_byte(c))
+    }
+  }
+  let cleaned = clean.as_string().trim()
+  sweat_raw_literal(cleaned)
+}
+
+/// Emits an interpolation-proof Sweat string expression using raw string literals (`r#"..."#`)
+/// so `{expr}` / `{#s}` can NEVER be interpreted as Sweat string interpolation.
+pub fn sweat_quote(s: String) -> String {
+  if s.is_empty() { return "\"\"" }
+  var parts: List[String] = List.empty()
+  var chunk = Builder.with_capacity(s.len())
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c == 10u8 || c == 13u8 || c == 9u8 {
+      if !chunk.is_empty() {
+        let seg = chunk.as_string()
+        (inout parts).push(sweat_raw_literal(seg))
+        (inout chunk).clear()
+      }
+      if c == 10u8 { (inout parts).push("\"\\n\"") }
+      else if c == 13u8 { (inout parts).push("\"\\r\"") }
+      else { (inout parts).push("\"\\t\"") }
+    } else if c < 32u8 || c == 127u8 {
+      continue
+    } else {
+      (inout chunk).push_str(String.from_byte(c))
+    }
+  }
+  if !chunk.is_empty() {
+    let seg = chunk.as_string()
+    (inout parts).push(sweat_raw_literal(seg))
+  }
+  if parts.is_empty() { return "\"\"" }
+  var out = Builder.with_capacity(s.len() + 16usize)
+  for pi in 0usize..parts.len() {
+    if pi > 0usize { (inout out).push_str(" + ") }
+    (inout out).push_str(parts[pi])
+  }
+  out.as_string()
+}
+
+/// Strips CR/LF/NUL/control characters so text is safe inside single-line shell comments.
+pub fn sanitize_single_line(s: String) -> String {
+  var b = Builder.with_capacity(s.len())
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c < 32u8 || c == 127u8 {
+      (inout b).push_str(" ")
+    } else {
+      (inout b).push_str(String.from_byte(c))
+    }
+  }
+  b.as_string().trim()
+}
+
+test "URL validation enforces http/https, rejects CRLF/creds, and blocks private IPs under --block-private" {
+  let open_pol = NetPolicy.defaults()
+  assert validate_url_syntax("http://127.0.0.1:8080/api", open_pol).is_ok()
+  assert validate_url_syntax("https://api.example.com/v1", open_pol).is_ok()
+  assert validate_url_syntax("file:///etc/passwd", open_pol).is_err()
+  assert validate_url_syntax("http://user:pass@127.0.0.1/x", open_pol).is_err()
+  assert validate_url_syntax("http://127.0.0.1/a\r\nX-Injected: 1", open_pol).is_err()
+
+  var strict_pol = NetPolicy.defaults()
+  strict_pol.block_private = true
+  assert validate_url_syntax("http://127.0.0.1:8080/api", strict_pol).is_err()
+  assert validate_url_syntax("http://169.254.169.254/latest/meta-data", strict_pol).is_err()
+  assert validate_url_syntax("http://10.0.0.1/internal", strict_pol).is_err()
+  assert validate_url_syntax("http://192.168.1.1/admin", strict_pol).is_err()
+  assert validate_url_syntax("http://localhost:8080/", strict_pol).is_err()
+  assert validate_url_syntax("https://api.example.com/v1", strict_pol).is_ok()
+
+  var allow_pol = NetPolicy.defaults()
+  (inout allow_pol.allow_hosts).push("127.0.0.1")
+  assert validate_url_syntax("http://127.0.0.1:9000/ok", allow_pol).is_ok()
+  assert validate_url_syntax("http://example.com/no", allow_pol).is_err()
+}
+
+test "Header validation rejects CRLF/NUL injection and SecretVault masks sensitive data" {
+  assert validate_header_pair("X-Custom", "hello-world").is_ok()
+  assert validate_header_pair("X-Custom", "ok\r\nX-Evil: 1").is_err()
+  assert validate_header_pair("Bad Header", "val").is_err()
+  assert validate_header_pair("X-Nul", "a" + String.from_byte(0u8) + "b").is_err()
+
+  var v = SecretVault.empty()
+  (inout v).add("tok_super_secret_99")
+  (inout v).add("tok_super")
+  assert v.redact_text("token=tok_super_secret_99") == "token=[REDACTED]"
+  assert v.redact_header_value("Authorization", "Bearer abc") == "[REDACTED]"
+  assert v.redact_header_value("X-Api-Key", "k123") == "[REDACTED]"
+  assert v.redact_header_value("Set-Cookie", "sid=xyz") == "[REDACTED]"
+  assert v.redact_header_value("X-Safe", "val=tok_super_secret_99") == "val=[REDACTED]"
+}
+
+test "shell_quote, xml_escape, sweat_quote, and SecretVault encoded redaction" {
+  assert shell_quote("a'b $(rm -rf /)") == "'a'\\''b $(rm -rf /)'"
+  assert xml_escape("<tag attr=\"x\" & 'y'>") == "&lt;tag attr=&quot;x&quot; &amp; &apos;y&apos;&gt;"
+  let js = json_quote_html_safe("<script>alert(1)</script>")
+  assert !js.contains("<script>")
+  assert js.contains("\\u003cscript\\u003e")
+  assert sanitize_single_line("req1\ntouch /tmp/pwn\r#") == "req1 touch /tmp/pwn #"
+  let sq = sweat_quote(r##"{hdrs.len()} "#"##)
+  assert sq.starts_with("r##\"")
+  assert sq.ends_with("\"##")
+
+  var v = SecretVault.empty()
+  (inout v).add("sk+live/secret=999")
+  assert !v.redact_text("?k=sk%2Blive%2Fsecret%3D999").contains("sk%2B")
+  (inout v).add_sensitive_header_value("Authorization", "Bearer BARE_TOK_77")
+  assert v.redact_text("echo BARE_TOK_77") == "echo [REDACTED]"
+  (inout v).add_sensitive_header_name("X-Custom-Token")
+  assert v.redact_header_value("x-custom-token", "anything") == "[REDACTED]"
+}

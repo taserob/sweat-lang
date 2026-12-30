@@ -1,0 +1,308 @@
+module fibers.raw
+
+// Internal low-level boundary for `packages/fibers`.
+// ALL `unsafe` code in the package is strictly confined to this module;
+// every public API in `fibers`, `fibers.sync`, and `fibers.select` is
+// `@forbid(unsafe)`-clean.
+
+use std.core (ptr_off)
+use std.rt (
+  addr_of, async_park, async_ready, async_task, async_unpark, async_yield,
+  atomic_cas_i64, atomic_load_i64, atomic_store_i64,
+  heap_alloc, load_u32, load_u64, store_u8, store_u32, store_u64, str_from_parts, str_ptr, syscall,
+  to_i32, to_int, to_u8, to_u64
+)
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const EPOLL_DATA_OFFSET: USize = 8usize
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const EPOLL_DATA_OFFSET: USize = 4usize
+
+// Package calls to std.rt.syscall use target-native Linux numbers.
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_READ: Int = 63
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_READ: Int = 0
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_WRITE: Int = 64
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_WRITE: Int = 1
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_CLOSE: Int = 57
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_CLOSE: Int = 3
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_SOCKET: Int = 198
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_SOCKET: Int = 41
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_CONNECT: Int = 203
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_CONNECT: Int = 42
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_SETSOCKOPT: Int = 208
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_SETSOCKOPT: Int = 54
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_GETSOCKOPT: Int = 209
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_GETSOCKOPT: Int = 55
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_EPOLL_CTL: Int = 21
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_EPOLL_CTL: Int = 233
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_ACCEPT4: Int = 242
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_ACCEPT4: Int = 288
+
+@cfg(target_arch = "aarch64")
+pub(pkg) const SYS_TIMERFD_SETTIME: Int = 86
+@cfg(not(target_arch = "aarch64"))
+pub(pkg) const SYS_TIMERFD_SETTIME: Int = 286
+
+pub(pkg) const CHUNK_SHIFT: USize = 10usize
+pub(pkg) const CHUNK_SLOTS: USize = 1024usize
+pub(pkg) const CHUNK_MASK: USize = 1023usize
+pub(pkg) const SLOT_STRIDE: USize = 128usize
+pub(pkg) const CHUNK_BYTES: USize = CHUNK_SLOTS * SLOT_STRIDE
+
+// Per-slot 128-byte field offsets (2 cache lines -> zero false sharing).
+pub(pkg) const OFF_PARKED: USize = 0usize
+pub(pkg) const OFF_WAIT_STATE: USize = 8usize
+pub(pkg) const OFF_EVENTS: USize = 16usize
+pub(pkg) const OFF_STOPPED: USize = 24usize
+pub(pkg) const OFF_RESULT: USize = 32usize
+pub(pkg) const OFF_SLOT_GEN: USize = 40usize
+pub(pkg) const OFF_WAIT_GEN: USize = 48usize
+pub(pkg) const OFF_OWNER_TASK: USize = 56usize
+pub(pkg) const OFF_TIMER_ID: USize = 64usize
+pub(pkg) const OFF_ACTIVE_FD: USize = 72usize
+pub(pkg) const OFF_WAKE_REASON: USize = 80usize
+pub(pkg) const OFF_KIND: USize = 88usize
+
+/// Atomic-RC-managed, pointer-stable 128 KiB slab chunk holding 1024 task slots.
+/// Backed by Sweat's native RC String buffer so chunks never relocate and can
+/// never be freed while any Waker or Fiber holds a SlotCell reference.
+pub(pkg) struct SlotChunk {
+  pub mem: String
+}
+
+impl SlotChunk {
+  pub(pkg) fn alloc() -> SlotChunk {
+    let p = unsafe { heap_alloc(CHUNK_BYTES) }
+    var i: USize = 0usize
+    while i < CHUNK_BYTES {
+      unsafe { store_u64(p, i, 0u64) }
+      i += 8usize
+    }
+    let s = unsafe { str_from_parts(p, CHUNK_BYTES) }
+    SlotChunk(mem: s)
+  }
+
+  pub(pkg) fn cell(ref self, local_idx: USize) -> SlotCell {
+    SlotCell(mem: self.mem, off: local_idx * SLOT_STRIDE)
+  }
+}
+
+/// Stable, memory-safe handle to one 128-byte slot inside a `SlotChunk`.
+pub(pkg) struct SlotCell {
+  pub mem: String
+  pub off: USize
+}
+
+impl SlotCell {
+  pub(pkg) fn empty() -> SlotCell {
+    SlotCell(mem: "", off: 0usize)
+  }
+
+  pub(pkg) fn is_valid(ref self) -> Bool {
+    self.mem.len() >= self.off + SLOT_STRIDE
+  }
+
+  pub(pkg) fn park(ref self) async -> Bool {
+    if !self.is_valid() { return false }
+    unsafe { async_park(ptr_off(str_ptr(self.mem), self.off + OFF_PARKED)) }
+  }
+
+  pub(pkg) fn unpark(ref self) async -> Bool {
+    if !self.is_valid() { return false }
+    unsafe { async_unpark(ptr_off(str_ptr(self.mem), self.off + OFF_PARKED)) }
+  }
+
+  pub(pkg) fn load_atomic(ref self, field_off: USize) -> Int {
+    unsafe { atomic_load_i64(ptr_off(str_ptr(self.mem), self.off + field_off)) }
+  }
+
+  pub(pkg) fn store_atomic(ref self, field_off: USize, val: Int) -> Unit {
+    unsafe { atomic_store_i64(ptr_off(str_ptr(self.mem), self.off + field_off), val) }
+  }
+
+  pub(pkg) fn cas_atomic(ref self, field_off: USize, expected: Int, desired: Int) -> Bool {
+    unsafe { atomic_cas_i64(ptr_off(str_ptr(self.mem), self.off + field_off), expected, desired) }
+  }
+
+  pub(pkg) fn load_u64(ref self, field_off: USize) -> U64 {
+    unsafe { load_u64(str_ptr(self.mem), self.off + field_off) }
+  }
+
+  pub(pkg) fn store_u64(ref self, field_off: USize, val: U64) -> Unit {
+    unsafe { store_u64(str_ptr(self.mem), self.off + field_off, val) }
+  }
+
+  pub(pkg) fn reset_slot(ref self, gen: Int, owner: USize) -> Unit {
+    let next_wgen = self.load_u64(OFF_WAIT_GEN) + 1u64
+    self.store_u64(OFF_PARKED, 0u64)
+    self.store_atomic(OFF_WAIT_STATE, 0)
+    self.store_atomic(OFF_EVENTS, 0)
+    self.store_atomic(OFF_STOPPED, 0)
+    self.store_atomic(OFF_RESULT, 0)
+    self.store_atomic(OFF_SLOT_GEN, gen)
+    self.store_u64(OFF_WAIT_GEN, next_wgen)
+    self.store_u64(OFF_OWNER_TASK, to_u64(owner))
+    self.store_u64(OFF_TIMER_ID, 0u64)
+    self.store_atomic(OFF_ACTIVE_FD, -1)
+    self.store_atomic(OFF_WAKE_REASON, 0)
+    self.store_u64(OFF_KIND, 0u64)
+  }
+}
+
+pub(pkg) fn fiber_task_id() async -> USize {
+  unsafe { async_task() }
+}
+
+pub(pkg) fn fiber_any_ready() async -> Bool {
+  unsafe { async_ready() }
+}
+
+pub(pkg) fn fiber_yield() async -> Unit {
+  async_yield()
+}
+
+pub(pkg) fn raw_eventfd_signal(fd: I32) io -> Unit {
+  if fd < 0i32 { return }
+  let unit = 1u64
+  loop {
+    let n = unsafe { syscall(SYS_WRITE, fd, addr_of(unit), 8usize) }
+    if n == 8 || n == -11 || n < 0 && n != -4 { return }
+  }
+}
+
+pub(pkg) fn raw_eventfd_drain(fd: I32) io -> U64 {
+  if fd < 0i32 { return 0u64 }
+  let val = 0u64
+  loop {
+    let n = unsafe { syscall(SYS_READ, fd, addr_of(val), 8usize) }
+    if n == -4 { continue }
+    if n == 8 { return val }
+    return 0u64
+  }
+}
+
+pub(pkg) fn raw_write_u64(fd: I32, val: U64) io -> Int {
+  loop {
+    let n = unsafe { syscall(SYS_WRITE, fd, addr_of(val), 8usize) }
+    if n == -4 { continue }
+    return n
+  }
+}
+
+pub(pkg) fn raw_read_u64(fd: I32) io -> (Int, U64) {
+  let val = 0u64
+  loop {
+    let n = unsafe { syscall(SYS_READ, fd, addr_of(val), 8usize) }
+    if n == -4 { continue }
+    return (n, val)
+  }
+}
+
+pub(pkg) fn raw_epoll_add(epfd: I32, fd: I32, interest: U32, data: U64) io -> Int {
+  let ev: [U64; 2] = [0u64; 2]
+  let ptr = unsafe { addr_of(ev[0usize]) }
+  unsafe {
+    store_u32(ptr, 0usize, interest)
+    store_u64(ptr, EPOLL_DATA_OFFSET, data)
+  }
+  unsafe { syscall(SYS_EPOLL_CTL, epfd, 1, fd, ptr) }
+}
+
+pub(pkg) fn raw_epoll_del(epfd: I32, fd: I32) io -> Int {
+  let ev: [U64; 2] = [0u64; 2]
+  let ptr = unsafe { addr_of(ev[0usize]) }
+  unsafe { syscall(SYS_EPOLL_CTL, epfd, 2, fd, ptr) }
+}
+
+pub(pkg) fn raw_close(fd: I32) io -> Unit {
+  if fd >= 0i32 {
+    let _ = unsafe { syscall(SYS_CLOSE, fd) }
+  }
+}
+
+pub(pkg) fn raw_timerfd_set_ms(fd: I32, initial_ms: U64) io -> Int {
+  if fd < 0i32 { return -9 }
+  // Clamp single arm duration to 24h so huge deadlines (up to U64.max) never
+  // hit kernel KTIME_SEC_MAX (-EINVAL); the worker re-arms if needed.
+  let capped = if initial_ms > 86400000u64 { 86400000u64 } else { initial_ms }
+  var its: [U64; 4] = [0u64; 4]
+  its[2usize] = capped / 1000u64
+  its[3usize] = (capped % 1000u64) * 1000000u64
+  let ptr = unsafe { addr_of(its[0usize]) }
+  unsafe { syscall(SYS_TIMERFD_SETTIME, fd, 0, ptr, 0) }
+}
+
+/// Start a nonblocking IPv4 TCP connect. Returns `(fd, connected_immediately)`.
+pub(pkg) fn raw_tcp_connect_start(a: U8, b: U8, c: U8, d: U8, port: U32) io fails IoError -> (I32, Bool) {
+  if port == 0u32 || port > 65535u32 {
+    fail IoError(code: 22, message: "invalid TCP port")
+  }
+  // AF_INET=2, SOCK_STREAM=1 | SOCK_CLOEXEC=524288 | SOCK_NONBLOCK=2048
+  let fd = unsafe { syscall(SYS_SOCKET, 2, 1 | 524288 | 2048, 0) }
+  if fd < 0 { fail IoError(code: 0 - fd, message: "tcp socket failed") }
+  let sa: [U64; 2] = [0u64; 2]
+  let sap = unsafe { addr_of(sa[0usize]) }
+  unsafe {
+    store_u8(sap, 0usize, 2u8)
+    store_u8(sap, 1usize, 0u8)
+    store_u8(sap, 2usize, to_u8((port >> 8u32) & 255u32))
+    store_u8(sap, 3usize, to_u8(port & 255u32))
+    store_u8(sap, 4usize, a)
+    store_u8(sap, 5usize, b)
+    store_u8(sap, 6usize, c)
+    store_u8(sap, 7usize, d)
+  }
+  let r = unsafe { syscall(SYS_CONNECT, fd, sap, 16) }
+  if r == 0 {
+    return (to_i32(fd), true)
+  }
+  if r == -115 {
+    return (to_i32(fd), false)
+  }
+  let _ = unsafe { syscall(SYS_CLOSE, fd) }
+  fail IoError(code: 0 - r, message: "tcp connect failed")
+}
+
+pub(pkg) fn raw_tcp_so_error(fd: I32) io -> Int {
+  let buf: [U32; 2] = [0u32, 4u32]
+  let p = unsafe { addr_of(buf[0usize]) }
+  let r = unsafe { syscall(SYS_GETSOCKOPT, fd, 1, 4, p, ptr_off(p, 4usize)) }
+  if r < 0 { return 0 - r }
+  let v = unsafe { load_u32(p, 0usize) }
+  to_int(v)
+}
+
+pub(pkg) fn raw_set_nodelay(fd: I32, enabled: Bool) io fails IoError -> Unit {
+  if fd < 0i32 { fail IoError(code: 9, message: "invalid socket descriptor") }
+  let val: [U32; 1] = [if enabled { 1u32 } else { 0u32 }]
+  let p = unsafe { addr_of(val[0usize]) }
+  // IPPROTO_TCP = 6, TCP_NODELAY = 1
+  let r = unsafe { syscall(SYS_SETSOCKOPT, fd, 6, 1, p, 4) }
+  if r < 0 { fail IoError(code: 0 - r, message: "setsockopt TCP_NODELAY failed") }
+}

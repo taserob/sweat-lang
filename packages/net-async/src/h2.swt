@@ -1,0 +1,3298 @@
+module net_async.h2
+
+@forbid(unsafe)
+
+// RFC 9113 HTTP/2 Framing, RFC 7541 HPACK (Static + Dynamic Table + Full Huffman),
+// Connection & Stream Flow Control, DoS Hardening, and Concurrent Multiplexed
+// `H2Client` & `H2Server` over Sweat's Multi-Core `fibers.Runtime`.
+//
+// 100% `@forbid(unsafe)`, zero-libc, zero head-of-line blocking, zero leaks.
+
+use fibers (
+  AsyncSender, Fiber, FiberListener,
+  FiberStream, JoinHandle, Notify, async_channel, select2
+)
+use net_async.tls (AsyncStream, FiberTlsListener)
+use std.pqc (ct_eq)
+use std.rt (to_int, to_u8, to_u32, to_u64, to_usize)
+use std.thread (AtomicInt, SyncChannel, SyncMutex)
+use std.tls (TlsConfig, TlsServerConfig)
+use std.uring (CancelToken)
+
+// ============================================================================
+// RFC 9113 Constants: Preface, Frame Types, Flags, Settings, Error Codes
+// ============================================================================
+
+/// Exact 24-byte RFC 9113 §3.4 HTTP/2 client connection preface.
+pub const H2_PREFACE_STR: String = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// HTTP/2 DATA frame type (0x00).
+pub const H2_FRAME_DATA: U8 = 0x00u8
+/// HTTP/2 HEADERS frame type (0x01).
+pub const H2_FRAME_HEADERS: U8 = 0x01u8
+/// HTTP/2 PRIORITY frame type (0x02).
+pub const H2_FRAME_PRIORITY: U8 = 0x02u8
+/// HTTP/2 RST_STREAM frame type (0x03).
+pub const H2_FRAME_RST_STREAM: U8 = 0x03u8
+/// HTTP/2 SETTINGS frame type (0x04).
+pub const H2_FRAME_SETTINGS: U8 = 0x04u8
+/// HTTP/2 PUSH_PROMISE frame type (0x05).
+pub const H2_FRAME_PUSH_PROMISE: U8 = 0x05u8
+/// HTTP/2 PING frame type (0x06).
+pub const H2_FRAME_PING: U8 = 0x06u8
+/// HTTP/2 GOAWAY frame type (0x07).
+pub const H2_FRAME_GOAWAY: U8 = 0x07u8
+/// HTTP/2 WINDOW_UPDATE frame type (0x08).
+pub const H2_FRAME_WINDOW_UPDATE: U8 = 0x08u8
+/// HTTP/2 CONTINUATION frame type (0x09).
+pub const H2_FRAME_CONTINUATION: U8 = 0x09u8
+
+/// Frame flag END_STREAM / SETTINGS ACK / PING ACK (0x01).
+pub const H2_FLAG_END_STREAM: U8 = 0x01u8
+/// Frame flag ACK (0x01).
+pub const H2_FLAG_ACK: U8 = 0x01u8
+/// Frame flag END_HEADERS (0x04).
+pub const H2_FLAG_END_HEADERS: U8 = 0x04u8
+/// Frame flag PADDED (0x08).
+pub const H2_FLAG_PADDED: U8 = 0x08u8
+/// Frame flag PRIORITY (0x20).
+pub const H2_FLAG_PRIORITY: U8 = 0x20u8
+
+/// SETTINGS_HEADER_TABLE_SIZE (0x01).
+pub const H2_SET_HEADER_TABLE_SIZE: U32 = 0x01u32
+/// SETTINGS_ENABLE_PUSH (0x02).
+pub const H2_SET_ENABLE_PUSH: U32 = 0x02u32
+/// SETTINGS_MAX_CONCURRENT_STREAMS (0x03).
+pub const H2_SET_MAX_CONCURRENT_STREAMS: U32 = 0x03u32
+/// SETTINGS_INITIAL_WINDOW_SIZE (0x04).
+pub const H2_SET_INITIAL_WINDOW_SIZE: U32 = 0x04u32
+/// SETTINGS_MAX_FRAME_SIZE (0x05).
+pub const H2_SET_MAX_FRAME_SIZE: U32 = 0x05u32
+/// SETTINGS_MAX_HEADER_LIST_SIZE (0x06).
+pub const H2_SET_MAX_HEADER_LIST_SIZE: U32 = 0x06u32
+
+/// RFC 9113 error code NO_ERROR (0x0).
+pub const H2_ERR_NO_ERROR: U32 = 0x0u32
+/// RFC 9113 error code PROTOCOL_ERROR (0x1).
+pub const H2_ERR_PROTOCOL_ERROR: U32 = 0x1u32
+/// RFC 9113 error code INTERNAL_ERROR (0x2).
+pub const H2_ERR_INTERNAL_ERROR: U32 = 0x2u32
+/// RFC 9113 error code FLOW_CONTROL_ERROR (0x3).
+pub const H2_ERR_FLOW_CONTROL_ERROR: U32 = 0x3u32
+/// RFC 9113 error code STREAM_CLOSED (0x5).
+pub const H2_ERR_STREAM_CLOSED: U32 = 0x5u32
+/// RFC 9113 error code FRAME_SIZE_ERROR (0x6).
+pub const H2_ERR_FRAME_SIZE_ERROR: U32 = 0x6u32
+/// RFC 9113 error code REFUSED_STREAM (0x7).
+pub const H2_ERR_REFUSED_STREAM: U32 = 0x7u32
+/// RFC 9113 error code CANCEL (0x8).
+pub const H2_ERR_CANCEL: U32 = 0x8u32
+/// RFC 9113 error code COMPRESSION_ERROR (0x9).
+pub const H2_ERR_COMPRESSION_ERROR: U32 = 0x9u32
+/// RFC 9113 error code ENHANCE_YOUR_CALM (0xb).
+pub const H2_ERR_ENHANCE_YOUR_CALM: U32 = 0xbu32
+
+const H2_DEFAULT_WINDOW: Int = 65535
+const H2_MAX_WINDOW: Int = 2147483647
+const H2_MIN_MAX_FRAME_SIZE: U32 = 16384u32
+const H2_MAX_MAX_FRAME_SIZE: U32 = 16777215u32
+const H2_HARD_CAP_TABLE_SIZE: USize = 65536usize
+
+// ============================================================================
+// Public Data Types: Headers, Frames, Requests, Responses, Config
+// ============================================================================
+
+/// Single HTTP/2 header name-value pair.
+pub struct H2Header {
+  pub name: String
+  pub value: String
+}
+
+/// Decoded HTTP/2 frame with 9-byte header fields and owned payload bytes.
+pub struct H2Frame {
+  pub frame_type: U8
+  pub flags: U8
+  pub stream_id: U32
+  pub payload: Bytes
+}
+
+/// HTTP/2 request message sent by `H2Client` or received by `H2Server`.
+pub struct H2Request {
+  pub method: String
+  pub scheme: String
+  pub authority: String
+  pub path: String
+  pub headers: List[H2Header]
+  pub body: Bytes
+}
+
+impl H2Request {
+  pub fn get(authority: String, path: String) -> H2Request {
+    H2Request(
+      method: "GET",
+      scheme: "https",
+      authority: authority,
+      path: path,
+      headers: List.empty(),
+      body: Bytes.empty()
+    )
+  }
+
+  pub fn post(authority: String, path: String, body: Bytes) -> H2Request {
+    H2Request(
+      method: "POST",
+      scheme: "https",
+      authority: authority,
+      path: path,
+      headers: List.empty(),
+      body: body
+    )
+  }
+}
+
+/// HTTP/2 response message returned by `H2Client` or produced by `H2Server`.
+pub struct H2Response {
+  pub status: Int
+  pub headers: List[H2Header]
+  pub body: Bytes
+}
+
+impl H2Response {
+  pub fn ok_bytes(body: Bytes) -> H2Response {
+    H2Response(status: 200, headers: List.empty(), body: body)
+  }
+
+  pub fn ok_text(body: String) -> H2Response {
+    var hs: List[H2Header] = List.empty()
+    (inout hs).push(H2Header(name: "content-type", value: "text/plain; charset=utf-8"))
+    H2Response(status: 200, headers: hs, body: body.as_bytes())
+  }
+
+  pub fn with_status(status: Int, body: Bytes) -> H2Response {
+    H2Response(status: status, headers: List.empty(), body: body)
+  }
+}
+
+/// Configuration & anti-DoS caps for HTTP/2 client and server connections.
+pub struct H2Config {
+  pub initial_window_size: U32
+  pub max_frame_size: U32
+  pub max_concurrent_streams: U32
+  pub header_table_size: U32
+  pub max_header_list_size: USize
+  pub max_header_count: USize
+  pub max_continuation_frames: USize
+  pub max_rst_streams: USize
+  pub max_body_bytes: USize
+}
+
+impl H2Config {
+  pub fn default() -> H2Config {
+    H2Config(
+      initial_window_size: 65535u32,
+      max_frame_size: 16384u32,
+      max_concurrent_streams: 100u32,
+      header_table_size: 4096u32,
+      max_header_list_size: 65536usize,
+      max_header_count: 128usize,
+      max_continuation_frames: 8usize,
+      max_rst_streams: 100usize,
+      max_body_bytes: 16777216usize
+    )
+  }
+}
+
+// ============================================================================
+// Byte & Integer Helpers
+// ============================================================================
+
+fn h2_push_u16(inout out: Bytes, v: U32) -> Unit {
+  (inout out).push(to_u8((v >> 8u32) & 255u32))
+  (inout out).push(to_u8(v & 255u32))
+}
+
+fn h2_push_u24(inout out: Bytes, v: USize) -> Unit {
+  (inout out).push(to_u8((v >> 16usize) & 255usize))
+  (inout out).push(to_u8((v >> 8usize) & 255usize))
+  (inout out).push(to_u8(v & 255usize))
+}
+
+fn h2_push_u32(inout out: Bytes, v: U32) -> Unit {
+  (inout out).push(to_u8((v >> 24u32) & 255u32))
+  (inout out).push(to_u8((v >> 16u32) & 255u32))
+  (inout out).push(to_u8((v >> 8u32) & 255u32))
+  (inout out).push(to_u8(v & 255u32))
+}
+
+fn h2_read_u16(ref b: Bytes, off: USize) -> U32 {
+  (to_u32(b[off]) << 8u32) | to_u32(b[off + 1usize])
+}
+
+fn h2_read_u24(ref b: Bytes, off: USize) -> USize {
+  (to_usize(b[off]) << 16usize) | (to_usize(b[off + 1usize]) << 8usize) | to_usize(b[off + 2usize])
+}
+
+fn h2_read_u32(ref b: Bytes, off: USize) -> U32 {
+  (to_u32(b[off]) << 24u32)
+    | (to_u32(b[off + 1usize]) << 16u32)
+    | (to_u32(b[off + 2usize]) << 8u32)
+    | to_u32(b[off + 3usize])
+}
+
+// ============================================================================
+// RFC 7541 Appendix B: Complete 256-Symbol Canonical Huffman Encoder & Decoder
+// ============================================================================
+
+fn huff_code_for_byte(b: U8) -> (U32, U8) {
+  match b {
+    0u8 { (0x1ff8u32, 13u8) } 1u8 { (0x7fffd8u32, 23u8) } 2u8 { (0xfffffe2u32, 28u8) } 3u8 { (0xfffffe3u32, 28u8) }
+    4u8 { (0xfffffe4u32, 28u8) } 5u8 { (0xfffffe5u32, 28u8) } 6u8 { (0xfffffe6u32, 28u8) } 7u8 { (0xfffffe7u32, 28u8) }
+    8u8 { (0xfffffe8u32, 28u8) } 9u8 { (0xffffeau32, 24u8) } 10u8 { (0x3ffffffcu32, 30u8) } 11u8 { (0xfffffe9u32, 28u8) }
+    12u8 { (0xfffffeau32, 28u8) } 13u8 { (0x3ffffffdu32, 30u8) } 14u8 { (0xfffffebu32, 28u8) } 15u8 { (0xfffffecu32, 28u8) }
+    16u8 { (0xfffffedu32, 28u8) } 17u8 { (0xfffffeeu32, 28u8) } 18u8 { (0xfffffefu32, 28u8) } 19u8 { (0xffffff0u32, 28u8) }
+    20u8 { (0xffffff1u32, 28u8) } 21u8 { (0xffffff2u32, 28u8) } 22u8 { (0x3ffffffeu32, 30u8) } 23u8 { (0xffffff3u32, 28u8) }
+    24u8 { (0xffffff4u32, 28u8) } 25u8 { (0xffffff5u32, 28u8) } 26u8 { (0xffffff6u32, 28u8) } 27u8 { (0xffffff7u32, 28u8) }
+    28u8 { (0xffffff8u32, 28u8) } 29u8 { (0xffffff9u32, 28u8) } 30u8 { (0xffffffau32, 28u8) } 31u8 { (0xffffffbu32, 28u8) }
+    32u8 { (0x14u32, 6u8) } 33u8 { (0x3f8u32, 10u8) } 34u8 { (0x3f9u32, 10u8) } 35u8 { (0xffau32, 12u8) }
+    36u8 { (0x1ff9u32, 13u8) } 37u8 { (0x15u32, 6u8) } 38u8 { (0xf8u32, 8u8) } 39u8 { (0x7fau32, 11u8) }
+    40u8 { (0x3fau32, 10u8) } 41u8 { (0x3fbu32, 10u8) } 42u8 { (0xf9u32, 8u8) } 43u8 { (0x7fbu32, 11u8) }
+    44u8 { (0xfau32, 8u8) } 45u8 { (0x16u32, 6u8) } 46u8 { (0x17u32, 6u8) } 47u8 { (0x18u32, 6u8) }
+    48u8 { (0x0u32, 5u8) } 49u8 { (0x1u32, 5u8) } 50u8 { (0x2u32, 5u8) } 51u8 { (0x19u32, 6u8) }
+    52u8 { (0x1au32, 6u8) } 53u8 { (0x1bu32, 6u8) } 54u8 { (0x1cu32, 6u8) } 55u8 { (0x1du32, 6u8) }
+    56u8 { (0x1eu32, 6u8) } 57u8 { (0x1fu32, 6u8) } 58u8 { (0x5cu32, 7u8) } 59u8 { (0xfbu32, 8u8) }
+    60u8 { (0x7ffcu32, 15u8) } 61u8 { (0x20u32, 6u8) } 62u8 { (0xffbu32, 12u8) } 63u8 { (0x3fcu32, 10u8) }
+    64u8 { (0x1ffau32, 13u8) } 65u8 { (0x21u32, 6u8) } 66u8 { (0x5du32, 7u8) } 67u8 { (0x5eu32, 7u8) }
+    68u8 { (0x5fu32, 7u8) } 69u8 { (0x60u32, 7u8) } 70u8 { (0x61u32, 7u8) } 71u8 { (0x62u32, 7u8) }
+    72u8 { (0x63u32, 7u8) } 73u8 { (0x64u32, 7u8) } 74u8 { (0x65u32, 7u8) } 75u8 { (0x66u32, 7u8) }
+    76u8 { (0x67u32, 7u8) } 77u8 { (0x68u32, 7u8) } 78u8 { (0x69u32, 7u8) } 79u8 { (0x6au32, 7u8) }
+    80u8 { (0x6bu32, 7u8) } 81u8 { (0x6cu32, 7u8) } 82u8 { (0x6du32, 7u8) } 83u8 { (0x6eu32, 7u8) }
+    84u8 { (0x6fu32, 7u8) } 85u8 { (0x70u32, 7u8) } 86u8 { (0x71u32, 7u8) } 87u8 { (0x72u32, 7u8) }
+    88u8 { (0xfcu32, 8u8) } 89u8 { (0x73u32, 7u8) } 90u8 { (0xfdu32, 8u8) } 91u8 { (0x1ffbu32, 13u8) }
+    92u8 { (0x7fff0u32, 19u8) } 93u8 { (0x1ffcu32, 13u8) } 94u8 { (0x3ffcu32, 14u8) } 95u8 { (0x22u32, 6u8) }
+    96u8 { (0x7ffdu32, 15u8) } 97u8 { (0x3u32, 5u8) } 98u8 { (0x23u32, 6u8) } 99u8 { (0x4u32, 5u8) }
+    100u8 { (0x24u32, 6u8) } 101u8 { (0x5u32, 5u8) } 102u8 { (0x25u32, 6u8) } 103u8 { (0x26u32, 6u8) }
+    104u8 { (0x27u32, 6u8) } 105u8 { (0x6u32, 5u8) } 106u8 { (0x74u32, 7u8) } 107u8 { (0x75u32, 7u8) }
+    108u8 { (0x28u32, 6u8) } 109u8 { (0x29u32, 6u8) } 110u8 { (0x2au32, 6u8) } 111u8 { (0x7u32, 5u8) }
+    112u8 { (0x2bu32, 6u8) } 113u8 { (0x76u32, 7u8) } 114u8 { (0x2cu32, 6u8) } 115u8 { (0x8u32, 5u8) }
+    116u8 { (0x9u32, 5u8) } 117u8 { (0x2du32, 6u8) } 118u8 { (0x77u32, 7u8) } 119u8 { (0x78u32, 7u8) }
+    120u8 { (0x79u32, 7u8) } 121u8 { (0x7au32, 7u8) } 122u8 { (0x7bu32, 7u8) } 123u8 { (0x7ffeu32, 15u8) }
+    124u8 { (0x7fcu32, 11u8) } 125u8 { (0x3ffdu32, 14u8) } 126u8 { (0x1ffdu32, 13u8) } 127u8 { (0xffffffcu32, 28u8) }
+    128u8 { (0xfffe6u32, 20u8) } 129u8 { (0x3fffd2u32, 22u8) } 130u8 { (0xfffe7u32, 20u8) } 131u8 { (0xfffe8u32, 20u8) }
+    132u8 { (0x3fffd3u32, 22u8) } 133u8 { (0x3fffd4u32, 22u8) } 134u8 { (0x3fffd5u32, 22u8) } 135u8 { (0x7fffd9u32, 23u8) }
+    136u8 { (0x3fffd6u32, 22u8) } 137u8 { (0x7fffdau32, 23u8) } 138u8 { (0x7fffdbu32, 23u8) } 139u8 { (0x7fffdcu32, 23u8) }
+    140u8 { (0x7fffddu32, 23u8) } 141u8 { (0x7fffdeu32, 23u8) } 142u8 { (0xffffebu32, 24u8) } 143u8 { (0x7fffdfu32, 23u8) }
+    144u8 { (0xffffecu32, 24u8) } 145u8 { (0xffffedu32, 24u8) } 146u8 { (0x3fffd7u32, 22u8) } 147u8 { (0x7fffe0u32, 23u8) }
+    148u8 { (0xffffeeu32, 24u8) } 149u8 { (0x7fffe1u32, 23u8) } 150u8 { (0x7fffe2u32, 23u8) } 151u8 { (0x7fffe3u32, 23u8) }
+    152u8 { (0x7fffe4u32, 23u8) } 153u8 { (0x1fffdcu32, 21u8) } 154u8 { (0x3fffd8u32, 22u8) } 155u8 { (0x7fffe5u32, 23u8) }
+    156u8 { (0x3fffd9u32, 22u8) } 157u8 { (0x7fffe6u32, 23u8) } 158u8 { (0x7fffe7u32, 23u8) } 159u8 { (0xffffefu32, 24u8) }
+    160u8 { (0x3fffdau32, 22u8) } 161u8 { (0x1fffddu32, 21u8) } 162u8 { (0xfffe9u32, 20u8) } 163u8 { (0x3fffdbu32, 22u8) }
+    164u8 { (0x3fffdcu32, 22u8) } 165u8 { (0x7fffe8u32, 23u8) } 166u8 { (0x7fffe9u32, 23u8) } 167u8 { (0x1fffdeu32, 21u8) }
+    168u8 { (0x7fffeau32, 23u8) } 169u8 { (0x3fffddu32, 22u8) } 170u8 { (0x3fffdeu32, 22u8) } 171u8 { (0xfffff0u32, 24u8) }
+    172u8 { (0x1fffdfu32, 21u8) } 173u8 { (0x3fffdfu32, 22u8) } 174u8 { (0x7fffebu32, 23u8) } 175u8 { (0x7fffecu32, 23u8) }
+    176u8 { (0x1fffe0u32, 21u8) } 177u8 { (0x1fffe1u32, 21u8) } 178u8 { (0x3fffe0u32, 22u8) } 179u8 { (0x1fffe2u32, 21u8) }
+    180u8 { (0x7fffedu32, 23u8) } 181u8 { (0x3fffe1u32, 22u8) } 182u8 { (0x7fffeeu32, 23u8) } 183u8 { (0x7fffefu32, 23u8) }
+    184u8 { (0xfffeau32, 20u8) } 185u8 { (0x3fffe2u32, 22u8) } 186u8 { (0x3fffe3u32, 22u8) } 187u8 { (0x3fffe4u32, 22u8) }
+    188u8 { (0x7ffff0u32, 23u8) } 189u8 { (0x3fffe5u32, 22u8) } 190u8 { (0x3fffe6u32, 22u8) } 191u8 { (0x7ffff1u32, 23u8) }
+    192u8 { (0x3ffffe0u32, 26u8) } 193u8 { (0x3ffffe1u32, 26u8) } 194u8 { (0xfffebu32, 20u8) } 195u8 { (0x7fff1u32, 19u8) }
+    196u8 { (0x3fffe7u32, 22u8) } 197u8 { (0x7ffff2u32, 23u8) } 198u8 { (0x3fffe8u32, 22u8) } 199u8 { (0x1ffffecu32, 25u8) }
+    200u8 { (0x3ffffe2u32, 26u8) } 201u8 { (0x3ffffe3u32, 26u8) } 202u8 { (0x3ffffe4u32, 26u8) } 203u8 { (0x7ffffdeu32, 27u8) }
+    204u8 { (0x7ffffdfu32, 27u8) } 205u8 { (0x3ffffe5u32, 26u8) } 206u8 { (0xfffff1u32, 24u8) } 207u8 { (0x1ffffedu32, 25u8) }
+    208u8 { (0x7fff2u32, 19u8) } 209u8 { (0x1fffe3u32, 21u8) } 210u8 { (0x3ffffe6u32, 26u8) } 211u8 { (0x7ffffe0u32, 27u8) }
+    212u8 { (0x7ffffe1u32, 27u8) } 213u8 { (0x3ffffe7u32, 26u8) } 214u8 { (0x7ffffe2u32, 27u8) } 215u8 { (0xfffff2u32, 24u8) }
+    216u8 { (0x1fffe4u32, 21u8) } 217u8 { (0x1fffe5u32, 21u8) } 218u8 { (0x3ffffe8u32, 26u8) } 219u8 { (0x3ffffe9u32, 26u8) }
+    220u8 { (0xffffffdu32, 28u8) } 221u8 { (0x7ffffe3u32, 27u8) } 222u8 { (0x7ffffe4u32, 27u8) } 223u8 { (0x7ffffe5u32, 27u8) }
+    224u8 { (0xfffecu32, 20u8) } 225u8 { (0xfffff3u32, 24u8) } 226u8 { (0xfffedu32, 20u8) } 227u8 { (0x1fffe6u32, 21u8) }
+    228u8 { (0x3fffe9u32, 22u8) } 229u8 { (0x1fffe7u32, 21u8) } 230u8 { (0x1fffe8u32, 21u8) } 231u8 { (0x7ffff3u32, 23u8) }
+    232u8 { (0x3fffeau32, 22u8) } 233u8 { (0x3fffebu32, 22u8) } 234u8 { (0x1ffffeeu32, 25u8) } 235u8 { (0x1ffffefu32, 25u8) }
+    236u8 { (0xfffff4u32, 24u8) } 237u8 { (0xfffff5u32, 24u8) } 238u8 { (0x3ffffeau32, 26u8) } 239u8 { (0x7ffff4u32, 23u8) }
+    240u8 { (0x3ffffebu32, 26u8) } 241u8 { (0x7ffffe6u32, 27u8) } 242u8 { (0x3ffffecu32, 26u8) } 243u8 { (0x3ffffedu32, 26u8) }
+    244u8 { (0x7ffffe7u32, 27u8) } 245u8 { (0x7ffffe8u32, 27u8) } 246u8 { (0x7ffffe9u32, 27u8) } 247u8 { (0x7ffffeau32, 27u8) }
+    248u8 { (0x7ffffebu32, 27u8) } 249u8 { (0xffffffeu32, 28u8) } 250u8 { (0x7ffffecu32, 27u8) } 251u8 { (0x7ffffedu32, 27u8) }
+    252u8 { (0x7ffffeeu32, 27u8) } 253u8 { (0x7ffffefu32, 27u8) } 254u8 { (0x7fffff0u32, 27u8) } 255u8 { (0x3ffffeeu32, 26u8) }
+    _ { (0u32, 0u8) }
+  }
+}
+
+/// Encode bytes with the RFC 7541 Appendix B static Huffman code.
+pub fn hpack_huffman_encode(ref src: Bytes) -> Bytes {
+  if src.len() == 0usize { return Bytes.empty() }
+  var out = Bytes.with_capacity(src.len())
+  var acc: U64 = 0u64
+  var nbits: U8 = 0u8
+  var i: USize = 0usize
+  while i < src.len() {
+    let (code, bits) = huff_code_for_byte(src[i])
+    acc = (acc << to_u64(bits)) | to_u64(code)
+    nbits += bits
+    while nbits >= 8u8 {
+      nbits -= 8u8
+      (inout out).push(to_u8((acc >> to_u64(nbits)) & 0xffu64))
+      if nbits == 0u8 {
+        acc = 0u64
+      } else {
+        acc = acc & ((1u64 << to_u64(nbits)) - 1u64)
+      }
+    }
+    i += 1usize
+  }
+  if nbits > 0u8 {
+    let pad = 8u8 - nbits
+    let tail = ((acc << to_u64(pad)) | ((1u64 << to_u64(pad)) - 1u64)) & 0xffu64
+    (inout out).push(to_u8(tail))
+  }
+  out
+}
+
+fn huff_decode_sym(bits: U8, acc: U64) -> Int {
+  if bits == 5u8 {
+    if acc <= 9u64 {
+      let t: [U8; 10] = [48u8, 49u8, 50u8, 97u8, 99u8, 101u8, 105u8, 111u8, 115u8, 116u8]
+      return to_int(t[to_usize(acc)])
+    }
+    return -1
+  }
+  if bits == 6u8 {
+    if acc >= 0x14u64 && acc <= 0x2du64 {
+      let t: [U8; 26] = [
+        32u8, 37u8, 45u8, 46u8, 47u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 61u8,
+        65u8, 95u8, 98u8, 100u8, 102u8, 103u8, 104u8, 108u8, 109u8, 110u8, 112u8, 114u8, 117u8
+      ]
+      return to_int(t[to_usize(acc - 0x14u64)])
+    }
+    return -1
+  }
+  if bits == 7u8 {
+    if acc >= 0x5cu64 && acc <= 0x7bu64 {
+      let t: [U8; 32] = [
+        58u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+        81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 89u8, 106u8, 107u8, 113u8, 118u8, 119u8, 120u8, 121u8, 122u8
+      ]
+      return to_int(t[to_usize(acc - 0x5cu64)])
+    }
+    return -1
+  }
+  if bits == 8u8 {
+    if acc >= 0xf8u64 && acc <= 0xfdu64 {
+      let t: [U8; 6] = [38u8, 42u8, 44u8, 59u8, 88u8, 90u8]
+      return to_int(t[to_usize(acc - 0xf8u64)])
+    }
+    return -1
+  }
+  if bits == 10u8 {
+    if acc >= 0x3f8u64 && acc <= 0x3fcu64 {
+      let t: [U8; 5] = [33u8, 34u8, 40u8, 41u8, 63u8]
+      return to_int(t[to_usize(acc - 0x3f8u64)])
+    }
+    return -1
+  }
+  if bits == 11u8 {
+    if acc >= 0x7fau64 && acc <= 0x7fcu64 {
+      let t: [U8; 3] = [39u8, 43u8, 124u8]
+      return to_int(t[to_usize(acc - 0x7fau64)])
+    }
+    return -1
+  }
+  if bits == 12u8 {
+    if acc >= 0xffau64 && acc <= 0xffbu64 {
+      let t: [U8; 2] = [35u8, 62u8]
+      return to_int(t[to_usize(acc - 0xffau64)])
+    }
+    return -1
+  }
+  if bits == 13u8 {
+    if acc >= 0x1ff8u64 && acc <= 0x1ffdu64 {
+      let t: [U8; 6] = [0u8, 36u8, 64u8, 91u8, 93u8, 126u8]
+      return to_int(t[to_usize(acc - 0x1ff8u64)])
+    }
+    return -1
+  }
+  if bits == 14u8 {
+    if acc >= 0x3ffcu64 && acc <= 0x3ffdu64 {
+      let t: [U8; 2] = [94u8, 125u8]
+      return to_int(t[to_usize(acc - 0x3ffcu64)])
+    }
+    return -1
+  }
+  if bits == 15u8 {
+    if acc >= 0x7ffcu64 && acc <= 0x7ffeu64 {
+      let t: [U8; 3] = [60u8, 96u8, 123u8]
+      return to_int(t[to_usize(acc - 0x7ffcu64)])
+    }
+    return -1
+  }
+  if bits == 19u8 {
+    if acc >= 0x7fff0u64 && acc <= 0x7fff2u64 {
+      let t: [U8; 3] = [92u8, 195u8, 208u8]
+      return to_int(t[to_usize(acc - 0x7fff0u64)])
+    }
+    return -1
+  }
+  if bits == 20u8 {
+    if acc >= 0xfffe6u64 && acc <= 0xfffedu64 {
+      let t: [U8; 8] = [128u8, 130u8, 131u8, 162u8, 184u8, 194u8, 224u8, 226u8]
+      return to_int(t[to_usize(acc - 0xfffe6u64)])
+    }
+    return -1
+  }
+  if bits == 21u8 {
+    if acc >= 0x1fffdcu64 && acc <= 0x1fffe8u64 {
+      let t: [U8; 13] = [153u8, 161u8, 167u8, 172u8, 176u8, 177u8, 179u8, 209u8, 216u8, 217u8, 227u8, 229u8, 230u8]
+      return to_int(t[to_usize(acc - 0x1fffdcu64)])
+    }
+    return -1
+  }
+  if bits == 22u8 {
+    if acc >= 0x3fffd2u64 && acc <= 0x3fffebu64 {
+      let t: [U8; 26] = [
+        129u8, 132u8, 133u8, 134u8, 136u8, 146u8, 154u8, 156u8, 160u8, 163u8, 164u8, 169u8, 170u8,
+        173u8, 178u8, 181u8, 185u8, 186u8, 187u8, 189u8, 190u8, 196u8, 198u8, 228u8, 232u8, 233u8
+      ]
+      return to_int(t[to_usize(acc - 0x3fffd2u64)])
+    }
+    return -1
+  }
+  if bits == 23u8 {
+    if acc >= 0x7fffd8u64 && acc <= 0x7ffff4u64 {
+      let t: [U8; 29] = [
+        1u8, 135u8, 137u8, 138u8, 139u8, 140u8, 141u8, 143u8, 147u8, 149u8, 150u8, 151u8, 152u8, 155u8, 157u8,
+        158u8, 165u8, 166u8, 168u8, 174u8, 175u8, 180u8, 182u8, 183u8, 188u8, 191u8, 197u8, 231u8, 239u8
+      ]
+      return to_int(t[to_usize(acc - 0x7fffd8u64)])
+    }
+    return -1
+  }
+  if bits == 24u8 {
+    if acc >= 0xffffeau64 && acc <= 0xfffff5u64 {
+      let t: [U8; 12] = [9u8, 142u8, 144u8, 145u8, 148u8, 159u8, 171u8, 206u8, 215u8, 225u8, 236u8, 237u8]
+      return to_int(t[to_usize(acc - 0xffffeau64)])
+    }
+    return -1
+  }
+  if bits == 25u8 {
+    if acc >= 0x1ffffecu64 && acc <= 0x1ffffefu64 {
+      let t: [U8; 4] = [199u8, 207u8, 234u8, 235u8]
+      return to_int(t[to_usize(acc - 0x1ffffecu64)])
+    }
+    return -1
+  }
+  if bits == 26u8 {
+    if acc >= 0x3ffffe0u64 && acc <= 0x3ffffeeu64 {
+      let t: [U8; 15] = [192u8, 193u8, 200u8, 201u8, 202u8, 205u8, 210u8, 213u8, 218u8, 219u8, 238u8, 240u8, 242u8, 243u8, 255u8]
+      return to_int(t[to_usize(acc - 0x3ffffe0u64)])
+    }
+    return -1
+  }
+  if bits == 27u8 {
+    if acc >= 0x7ffffdeu64 && acc <= 0x7fffff0u64 {
+      let t: [U8; 19] = [
+        203u8, 204u8, 211u8, 212u8, 214u8, 221u8, 222u8, 223u8, 241u8, 244u8,
+        245u8, 246u8, 247u8, 248u8, 250u8, 251u8, 252u8, 253u8, 254u8
+      ]
+      return to_int(t[to_usize(acc - 0x7ffffdeu64)])
+    }
+    return -1
+  }
+  if bits == 28u8 {
+    if acc >= 0xfffffe2u64 && acc <= 0xffffffeu64 {
+      let t: [U8; 29] = [
+        2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 11u8, 12u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8,
+        20u8, 21u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 127u8, 220u8, 249u8
+      ]
+      return to_int(t[to_usize(acc - 0xfffffe2u64)])
+    }
+    return -1
+  }
+  if bits == 30u8 {
+    if acc >= 0x3ffffffcu64 && acc <= 0x3ffffffeu64 {
+      let t: [U8; 3] = [10u8, 13u8, 22u8]
+      return to_int(t[to_usize(acc - 0x3ffffffcu64)])
+    }
+    if acc == 0x3fffffffu64 { return -2 } // Forbidden EOS symbol in stream
+  }
+  -1
+}
+
+/// Decode RFC 7541 Appendix B Huffman-encoded bytes with strict EOS/padding validation
+/// and an explicit `max_out_bytes` bomb cap enforced during decoding.
+pub fn hpack_huffman_decode(ref src: Bytes, max_out_bytes: USize) fails IoError -> Bytes {
+  if src.len() == 0usize { return Bytes.empty() }
+  var out = Bytes.empty()
+  var acc: U64 = 0u64
+  var bits: U8 = 0u8
+  var i: USize = 0usize
+  while i < src.len() {
+    let byte = src[i]
+    var mask: U8 = 128u8
+    while mask != 0u8 {
+      let bit: U64 = if (byte & mask) != 0u8 { 1u64 } else { 0u64 }
+      acc = (acc << 1u64) | bit
+      bits += 1u8
+      if bits >= 5u8 {
+        let sym = huff_decode_sym(bits, acc)
+        if sym >= 0 {
+          if out.len() >= max_out_bytes {
+            fail IoError(code: 71, message: "hpack huffman output exceeds max_header_list_size")
+          }
+          (inout out).push(to_u8(sym))
+          acc = 0u64
+          bits = 0u8
+        } else if sym == -2 || bits > 30u8 {
+          fail IoError(code: 71, message: "hpack invalid huffman EOS or unknown code")
+        }
+      }
+      mask = mask >> 1u8
+    }
+    i += 1usize
+  }
+  // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1s.
+  if bits > 7u8 {
+    fail IoError(code: 71, message: "hpack huffman padding exceeds 7 bits")
+  }
+  if bits > 0u8 {
+    let expected = (1u64 << to_u64(bits)) - 1u64
+    if acc != expected {
+      fail IoError(code: 71, message: "hpack huffman padding is not all-ones prefix of EOS")
+    }
+  }
+  out
+}
+
+// ============================================================================
+// RFC 7541 HPACK Static Table, Dynamic Table, Encoder & Decoder
+// ============================================================================
+
+fn hpack_static_entry(idx: USize) -> Option[H2Header] {
+  match idx {
+    1usize { Option.some(H2Header(name: ":authority", value: "")) }
+    2usize { Option.some(H2Header(name: ":method", value: "GET")) }
+    3usize { Option.some(H2Header(name: ":method", value: "POST")) }
+    4usize { Option.some(H2Header(name: ":path", value: "/")) }
+    5usize { Option.some(H2Header(name: ":path", value: "/index.html")) }
+    6usize { Option.some(H2Header(name: ":scheme", value: "http")) }
+    7usize { Option.some(H2Header(name: ":scheme", value: "https")) }
+    8usize { Option.some(H2Header(name: ":status", value: "200")) }
+    9usize { Option.some(H2Header(name: ":status", value: "204")) }
+    10usize { Option.some(H2Header(name: ":status", value: "206")) }
+    11usize { Option.some(H2Header(name: ":status", value: "304")) }
+    12usize { Option.some(H2Header(name: ":status", value: "400")) }
+    13usize { Option.some(H2Header(name: ":status", value: "404")) }
+    14usize { Option.some(H2Header(name: ":status", value: "500")) }
+    15usize { Option.some(H2Header(name: "accept-charset", value: "")) }
+    16usize { Option.some(H2Header(name: "accept-encoding", value: "gzip, deflate")) }
+    17usize { Option.some(H2Header(name: "accept-language", value: "")) }
+    18usize { Option.some(H2Header(name: "accept-ranges", value: "")) }
+    19usize { Option.some(H2Header(name: "accept", value: "")) }
+    20usize { Option.some(H2Header(name: "access-control-allow-origin", value: "")) }
+    21usize { Option.some(H2Header(name: "age", value: "")) }
+    22usize { Option.some(H2Header(name: "allow", value: "")) }
+    23usize { Option.some(H2Header(name: "authorization", value: "")) }
+    24usize { Option.some(H2Header(name: "cache-control", value: "")) }
+    25usize { Option.some(H2Header(name: "content-disposition", value: "")) }
+    26usize { Option.some(H2Header(name: "content-encoding", value: "")) }
+    27usize { Option.some(H2Header(name: "content-language", value: "")) }
+    28usize { Option.some(H2Header(name: "content-length", value: "")) }
+    29usize { Option.some(H2Header(name: "content-location", value: "")) }
+    30usize { Option.some(H2Header(name: "content-range", value: "")) }
+    31usize { Option.some(H2Header(name: "content-type", value: "")) }
+    32usize { Option.some(H2Header(name: "cookie", value: "")) }
+    33usize { Option.some(H2Header(name: "date", value: "")) }
+    34usize { Option.some(H2Header(name: "etag", value: "")) }
+    35usize { Option.some(H2Header(name: "expect", value: "")) }
+    36usize { Option.some(H2Header(name: "expires", value: "")) }
+    37usize { Option.some(H2Header(name: "from", value: "")) }
+    38usize { Option.some(H2Header(name: "host", value: "")) }
+    39usize { Option.some(H2Header(name: "if-match", value: "")) }
+    40usize { Option.some(H2Header(name: "if-modified-since", value: "")) }
+    41usize { Option.some(H2Header(name: "if-none-match", value: "")) }
+    42usize { Option.some(H2Header(name: "if-range", value: "")) }
+    43usize { Option.some(H2Header(name: "if-unmodified-since", value: "")) }
+    44usize { Option.some(H2Header(name: "last-modified", value: "")) }
+    45usize { Option.some(H2Header(name: "link", value: "")) }
+    46usize { Option.some(H2Header(name: "location", value: "")) }
+    47usize { Option.some(H2Header(name: "max-forwards", value: "")) }
+    48usize { Option.some(H2Header(name: "proxy-authenticate", value: "")) }
+    49usize { Option.some(H2Header(name: "proxy-authorization", value: "")) }
+    50usize { Option.some(H2Header(name: "range", value: "")) }
+    51usize { Option.some(H2Header(name: "referer", value: "")) }
+    52usize { Option.some(H2Header(name: "refresh", value: "")) }
+    53usize { Option.some(H2Header(name: "retry-after", value: "")) }
+    54usize { Option.some(H2Header(name: "server", value: "")) }
+    55usize { Option.some(H2Header(name: "set-cookie", value: "")) }
+    56usize { Option.some(H2Header(name: "strict-transport-security", value: "")) }
+    57usize { Option.some(H2Header(name: "transfer-encoding", value: "")) }
+    58usize { Option.some(H2Header(name: "user-agent", value: "")) }
+    59usize { Option.some(H2Header(name: "vary", value: "")) }
+    60usize { Option.some(H2Header(name: "via", value: "")) }
+    61usize { Option.some(H2Header(name: "www-authenticate", value: "")) }
+    _ { Option.none }
+  }
+}
+
+fn hpack_entry_size(ref name: String, ref value: String) -> USize {
+  name.len() + value.len() + 32usize
+}
+
+fn hpack_is_sensitive(ref name: String) -> Bool {
+  name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie"
+}
+
+fn hpack_encode_int(inout out: Bytes, value: USize, prefix_bits: U8, first_mask: U8) -> Unit {
+  let max_prefix = (1usize << to_usize(prefix_bits)) - 1usize
+  if value < max_prefix {
+    (inout out).push(first_mask | to_u8(value))
+    return
+  }
+  (inout out).push(first_mask | to_u8(max_prefix))
+  var rem = value - max_prefix
+  while rem >= 128usize {
+    (inout out).push(to_u8((rem & 127usize) | 128usize))
+    rem = rem >> 7usize
+  }
+  (inout out).push(to_u8(rem))
+}
+
+fn hpack_decode_int(ref src: Bytes, inout pos: USize, prefix_bits: U8) fails IoError -> USize {
+  if pos >= src.len() {
+    fail IoError(code: 71, message: "hpack truncated integer")
+  }
+  let max_prefix = (1usize << to_usize(prefix_bits)) - 1usize
+  let first = to_usize(src[pos]) & max_prefix
+  pos += 1usize
+  if first < max_prefix {
+    return first
+  }
+  var val = first
+  var shift: USize = 0usize
+  loop {
+    if pos >= src.len() {
+      fail IoError(code: 71, message: "hpack truncated varint continuation")
+    }
+    if shift > 28usize {
+      fail IoError(code: 71, message: "hpack integer overflow")
+    }
+    let b = to_usize(src[pos])
+    pos += 1usize
+    val += (b & 127usize) << shift
+    if val > 2147483647usize {
+      fail IoError(code: 71, message: "hpack integer exceeds 31-bit cap")
+    }
+    if (b & 128usize) == 0usize {
+      return val
+    }
+    shift += 7usize
+  }
+}
+
+fn hpack_encode_str(inout out: Bytes, ref s: String, use_huffman: Bool) -> Unit {
+  let raw = s.as_bytes()
+  if use_huffman && raw.len() > 0usize {
+    let h = hpack_huffman_encode(ref raw)
+    if h.len() < raw.len() {
+      hpack_encode_int(inout out, h.len(), 7u8, 0x80u8)
+      (inout out).extend(h)
+      return
+    }
+  }
+  hpack_encode_int(inout out, raw.len(), 7u8, 0x00u8)
+  (inout out).extend(raw)
+}
+
+fn hpack_decode_str(ref src: Bytes, inout pos: USize, max_bytes: USize) fails IoError -> String {
+  if pos >= src.len() {
+    fail IoError(code: 71, message: "hpack truncated string header")
+  }
+  let is_huff = (src[pos] & 0x80u8) != 0u8
+  let slen = hpack_decode_int(ref src, inout pos, 7u8)?
+  if slen > src.len() - pos {
+    fail IoError(code: 71, message: "hpack string exceeds header block")
+  }
+  if !is_huff {
+    if slen > max_bytes {
+      fail IoError(code: 71, message: "hpack literal string exceeds max_header_list_size")
+    }
+    let s = String.from_bytes(src.copy_range(pos, slen))
+    pos += slen
+    return s
+  }
+  let enc = src.copy_range(pos, slen)
+  pos += slen
+  let dec = hpack_huffman_decode(ref enc, max_bytes)?
+  String.from_bytes(dec)
+}
+
+struct HpackDynTable {
+  // Stored newest-last so push/evict is clean; index 0 in HPACK dynamic table = entries[len-1]
+  entries: List[H2Header]
+  head: USize
+  size_bytes: USize
+  max_size: USize
+}
+
+impl HpackDynTable {
+  fn new(max_size: USize) -> HpackDynTable {
+    HpackDynTable(entries: List.empty(), head: 0usize, size_bytes: 0usize, max_size: max_size)
+  }
+
+  fn len(ref self) -> USize {
+    self.entries.len() - self.head
+  }
+
+  fn get_newest_based(ref self, zero_idx: USize) -> Option[H2Header] {
+    let count = self.len()
+    if zero_idx >= count { return Option.none }
+    let real_idx = self.entries.len() - 1usize - zero_idx
+    Option.some(self.entries[real_idx])
+  }
+
+  fn compact_if_needed(inout self) -> Unit {
+    if self.head == 0usize { return }
+    if self.head >= self.entries.len() {
+      self.entries = List.empty()
+      self.head = 0usize
+      return
+    }
+    if self.head >= 32usize && self.head * 2usize >= self.entries.len() {
+      var next: List[H2Header] = List.with_capacity(self.entries.len() - self.head)
+      var i = self.head
+      while i < self.entries.len() {
+        (inout next).push(self.entries[i])
+        i += 1usize
+      }
+      self.entries = next
+      self.head = 0usize
+    }
+  }
+
+  fn evict_to(inout self, target_size: USize) -> Unit {
+    while self.size_bytes > target_size && self.head < self.entries.len() {
+      let oldest = self.entries[self.head]
+      self.size_bytes -= hpack_entry_size(ref oldest.name, ref oldest.value)
+      self.head += 1usize
+    }
+    (inout self).compact_if_needed()
+  }
+
+  fn set_max_size(inout self, new_max: USize) -> Unit {
+    self.max_size = new_max
+    (inout self).evict_to(new_max)
+  }
+
+  fn insert(inout self, name: String, value: String) -> Unit {
+    let esz = hpack_entry_size(ref name, ref value)
+    if esz > self.max_size {
+      self.entries = List.empty()
+      self.head = 0usize
+      self.size_bytes = 0usize
+      return
+    }
+    (inout self).evict_to(self.max_size - esz)
+    (inout self.entries).push(H2Header(name: name, value: value))
+    self.size_bytes += esz
+  }
+}
+
+/// Stateful RFC 7541 HPACK header encoder with static table, dynamic table, and Huffman compression.
+pub struct HpackEncoder {
+  dyn: HpackDynTable
+  max_allowed_table_size: USize
+  pending_table_update: Bool
+  use_huffman: Bool
+}
+
+impl HpackEncoder {
+  pub fn new(max_table_size: USize) -> HpackEncoder {
+    let eff = if max_table_size > H2_HARD_CAP_TABLE_SIZE { H2_HARD_CAP_TABLE_SIZE } else { max_table_size }
+    HpackEncoder(
+      dyn: HpackDynTable.new(eff),
+      max_allowed_table_size: eff,
+      pending_table_update: false,
+      use_huffman: true
+    )
+  }
+
+  pub fn set_huffman(inout self, enabled: Bool) -> Unit {
+    self.use_huffman = enabled
+  }
+
+  pub fn set_max_table_size(inout self, new_max: USize) -> Unit {
+    let eff = if new_max > H2_HARD_CAP_TABLE_SIZE { H2_HARD_CAP_TABLE_SIZE } else { new_max }
+    self.max_allowed_table_size = eff
+    (inout self.dyn).set_max_size(eff)
+    self.pending_table_update = true
+  }
+
+  pub fn dynamic_table_len(ref self) -> USize { self.dyn.len() }
+  pub fn dynamic_table_bytes(ref self) -> USize { self.dyn.size_bytes }
+
+  fn lookup(ref self, ref name: String, ref value: String) -> (USize, Bool) {
+    // Returns (index, exact_match). Check static table 1..=61 first.
+    var name_match: USize = 0usize
+    var idx: USize = 1usize
+    while idx <= 61usize {
+      if let e = hpack_static_entry(idx) {
+        if e.name == name {
+          if e.value == value { return (idx, true) }
+          if name_match == 0usize { name_match = idx }
+        }
+      }
+      idx += 1usize
+    }
+    // Check dynamic table (indices 62..)
+    var di: USize = 0usize
+    let dlen = self.dyn.len()
+    while di < dlen {
+      if let e = self.dyn.get_newest_based(di) {
+        if e.name == name {
+          if e.value == value { return (62usize + di, true) }
+          if name_match == 0usize { name_match = 62usize + di }
+        }
+      }
+      di += 1usize
+    }
+    (name_match, false)
+  }
+
+  /// Encode a list of headers into an HPACK header block.
+  pub fn encode(inout self, ref headers: List[H2Header]) -> Bytes {
+    var out = Bytes.with_capacity(headers.len() * 24usize)
+    if self.pending_table_update {
+      hpack_encode_int(inout out, self.dyn.max_size, 5u8, 0x20u8)
+      self.pending_table_update = false
+    }
+    var i: USize = 0usize
+    while i < headers.len() {
+      let h = headers[i]
+      let sensitive = hpack_is_sensitive(ref h.name)
+      let (idx, exact) = self.lookup(ref h.name, ref h.value)
+      if exact && !sensitive {
+        // Indexed Header Field (1xxxxxxx)
+        hpack_encode_int(inout out, idx, 7u8, 0x80u8)
+      } else if sensitive {
+        // Literal Never Indexed (0001xxxx)
+        if idx > 0usize {
+          hpack_encode_int(inout out, idx, 4u8, 0x10u8)
+        } else {
+          (inout out).push(0x10u8)
+          hpack_encode_str(inout out, ref h.name, self.use_huffman)
+        }
+        hpack_encode_str(inout out, ref h.value, self.use_huffman)
+      } else if hpack_entry_size(ref h.name, ref h.value) <= self.dyn.max_size {
+        // Literal with Incremental Indexing (01xxxxxx)
+        if idx > 0usize {
+          hpack_encode_int(inout out, idx, 6u8, 0x40u8)
+        } else {
+          (inout out).push(0x40u8)
+          hpack_encode_str(inout out, ref h.name, self.use_huffman)
+        }
+        hpack_encode_str(inout out, ref h.value, self.use_huffman)
+        (inout self.dyn).insert(h.name, h.value)
+      } else {
+        // Literal without Indexing (0000xxxx)
+        if idx > 0usize {
+          hpack_encode_int(inout out, idx, 4u8, 0x00u8)
+        } else {
+          (inout out).push(0x00u8)
+          hpack_encode_str(inout out, ref h.name, self.use_huffman)
+        }
+        hpack_encode_str(inout out, ref h.value, self.use_huffman)
+      }
+      i += 1usize
+    }
+    out
+  }
+}
+
+/// Stateful RFC 7541 HPACK header decoder hardened against HPACK bombs and table overflow attacks.
+pub struct HpackDecoder {
+  dyn: HpackDynTable
+  max_allowed_table_size: USize
+  max_header_list_size: USize
+  max_header_count: USize
+}
+
+impl HpackDecoder {
+  pub fn new(max_table_size: USize, max_header_list_size: USize, max_header_count: USize) -> HpackDecoder {
+    let eff = if max_table_size > H2_HARD_CAP_TABLE_SIZE { H2_HARD_CAP_TABLE_SIZE } else { max_table_size }
+    HpackDecoder(
+      dyn: HpackDynTable.new(eff),
+      max_allowed_table_size: eff,
+      max_header_list_size: max_header_list_size,
+      max_header_count: max_header_count
+    )
+  }
+
+  pub fn set_max_table_size(inout self, new_max: USize) -> Unit {
+    let eff = if new_max > H2_HARD_CAP_TABLE_SIZE { H2_HARD_CAP_TABLE_SIZE } else { new_max }
+    self.max_allowed_table_size = eff
+    (inout self.dyn).set_max_size(eff)
+  }
+
+  pub fn dynamic_table_len(ref self) -> USize { self.dyn.len() }
+  pub fn dynamic_table_bytes(ref self) -> USize { self.dyn.size_bytes }
+
+  fn resolve_index(ref self, idx: USize) fails IoError -> H2Header {
+    if idx == 0usize {
+      fail IoError(code: 71, message: "hpack invalid index 0")
+    }
+    if idx <= 61usize {
+      match hpack_static_entry(idx) {
+        .some(e) { return e }
+        .none { fail IoError(code: 71, message: "hpack static index out of bounds") }
+      }
+    }
+    match self.dyn.get_newest_based(idx - 62usize) {
+      .some(e) { e }
+      .none { fail IoError(code: 71, message: "hpack dynamic index out of bounds") }
+    }
+  }
+
+  /// Decode an HPACK header block with strict anti-bomb `max_header_list_size` & `max_header_count` caps.
+  pub fn decode(inout self, ref block: Bytes) fails IoError -> List[H2Header] {
+    var out: List[H2Header] = List.empty()
+    var pos: USize = 0usize
+    var total_size: USize = 0usize
+    var seen_header = false
+    var size_updates: USize = 0usize
+
+    while pos < block.len() {
+      let b = block[pos]
+      if (b & 0x80u8) != 0u8 {
+        // Indexed Header Field (1xxxxxxx)
+        seen_header = true
+        let idx = hpack_decode_int(ref block, inout pos, 7u8)?
+        let h = self.resolve_index(idx)?
+        let esz = hpack_entry_size(ref h.name, ref h.value)
+        if out.len() >= self.max_header_count || esz > self.max_header_list_size - total_size {
+          fail IoError(code: 71, message: "hpack bomb rejected: header list size or count cap exceeded")
+        }
+        total_size += esz
+        (inout out).push(h)
+      } else if (b & 0xe0u8) == 0x20u8 {
+        // Dynamic Table Size Update (001xxxxx) — MUST precede any header fields (RFC 7541 §4.2)
+        if seen_header {
+          fail IoError(code: 71, message: "hpack table size update after header field")
+        }
+        size_updates += 1usize
+        if size_updates > 2usize {
+          fail IoError(code: 71, message: "hpack too many table size updates")
+        }
+        let new_sz = hpack_decode_int(ref block, inout pos, 5u8)?
+        if new_sz > self.max_allowed_table_size {
+          fail IoError(code: 71, message: "hpack dynamic table size update exceeds SETTINGS limit")
+        }
+        (inout self.dyn).set_max_size(new_sz)
+      } else {
+        // Literal header field (with indexing 01xxxxxx, without 0000xxxx, never 0001xxxx)
+        seen_header = true
+        let with_index = (b & 0xc0u8) == 0x40u8
+        let prefix_bits: U8 = if with_index { 6u8 } else { 4u8 }
+        let name_idx = hpack_decode_int(ref block, inout pos, prefix_bits)?
+        if out.len() >= self.max_header_count {
+          fail IoError(code: 71, message: "hpack header count exceeds cap")
+        }
+        if total_size + 32usize > self.max_header_list_size {
+          fail IoError(code: 71, message: "hpack header list size cap exceeded")
+        }
+        let budget_for_pair = self.max_header_list_size - total_size - 32usize
+        let name = if name_idx > 0usize {
+          let base = self.resolve_index(name_idx)?
+          if base.name.len() > budget_for_pair {
+            fail IoError(code: 71, message: "hpack header name exceeds remaining budget")
+          }
+          base.name
+        } else {
+          hpack_decode_str(ref block, inout pos, budget_for_pair)?
+        }
+        let val_budget = budget_for_pair - name.len()
+        let value = hpack_decode_str(ref block, inout pos, val_budget)?
+        total_size += hpack_entry_size(ref name, ref value)
+        if with_index {
+          (inout self.dyn).insert(name, value)
+        }
+        (inout out).push(H2Header(name: name, value: value))
+      }
+    }
+    out
+  }
+}
+
+// ============================================================================
+// HTTP/2 Frame Wire Codec & Header Validation (RFC 9113 §4, §6, §8)
+// ============================================================================
+
+/// Encode an HTTP/2 frame (9-byte header + payload).
+pub fn h2_encode_frame(frame_type: U8, flags: U8, stream_id: U32, ref payload: Bytes) -> Bytes {
+  var out = Bytes.with_capacity(9usize + payload.len())
+  h2_push_u24(inout out, payload.len())
+  (inout out).push(frame_type)
+  (inout out).push(flags)
+  h2_push_u32(inout out, stream_id & 0x7fffffffu32)
+  (inout out).extend(payload)
+  out
+}
+
+/// Encode an HTTP/2 `SETTINGS` frame from `(id, value)` pairs.
+pub fn h2_encode_settings(ref pairs: List[(U32, U32)]) -> Bytes {
+  var payload = Bytes.with_capacity(pairs.len() * 6usize)
+  var i: USize = 0usize
+  while i < pairs.len() {
+    let (id, val) = pairs[i]
+    h2_push_u16(inout payload, id)
+    h2_push_u32(inout payload, val)
+    i += 1usize
+  }
+  h2_encode_frame(H2_FRAME_SETTINGS, 0u8, 0u32, ref payload)
+}
+
+/// Encode an HTTP/2 `SETTINGS` ACK frame.
+pub fn h2_encode_settings_ack() -> Bytes {
+  let empty = Bytes.empty()
+  h2_encode_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0u32, ref empty)
+}
+
+/// Encode an HTTP/2 `WINDOW_UPDATE` frame.
+pub fn h2_encode_window_update(stream_id: U32, increment: U32) -> Bytes {
+  var payload = Bytes.with_capacity(4usize)
+  h2_push_u32(inout payload, increment & 0x7fffffffu32)
+  h2_encode_frame(H2_FRAME_WINDOW_UPDATE, 0u8, stream_id, ref payload)
+}
+
+/// Encode an HTTP/2 `RST_STREAM` frame.
+pub fn h2_encode_rst_stream(stream_id: U32, error_code: U32) -> Bytes {
+  var payload = Bytes.with_capacity(4usize)
+  h2_push_u32(inout payload, error_code)
+  h2_encode_frame(H2_FRAME_RST_STREAM, 0u8, stream_id, ref payload)
+}
+
+/// Encode an HTTP/2 `PING` or `PING ACK` frame.
+pub fn h2_encode_ping(ack: Bool, ref opaque8: Bytes) -> Bytes {
+  var payload = Bytes.with_capacity(8usize)
+  var i: USize = 0usize
+  while i < 8usize {
+    let b = if i < opaque8.len() { opaque8[i] } else { 0u8 }
+    (inout payload).push(b)
+    i += 1usize
+  }
+  let fl: U8 = if ack { H2_FLAG_ACK } else { 0u8 }
+  h2_encode_frame(H2_FRAME_PING, fl, 0u32, ref payload)
+}
+
+/// Encode an HTTP/2 `GOAWAY` frame.
+pub fn h2_encode_goaway(last_stream_id: U32, error_code: U32, debug_msg: String) -> Bytes {
+  let db = debug_msg.as_bytes()
+  var payload = Bytes.with_capacity(8usize + db.len())
+  h2_push_u32(inout payload, last_stream_id & 0x7fffffffu32)
+  h2_push_u32(inout payload, error_code)
+  (inout payload).extend(db)
+  h2_encode_frame(H2_FRAME_GOAWAY, 0u8, 0u32, ref payload)
+}
+
+/// Try to parse one complete HTTP/2 frame from `buf[pos ..]` subject to `max_frame_size`.
+/// Returns `Ok(Option.none)` if more bytes are needed, `Ok(Option.some(frame))` on complete frame,
+/// or `Err(h2_error_code)` on `FRAME_SIZE_ERROR`.
+pub fn h2_try_decode_frame(ref buf: Bytes, inout pos: USize, max_frame_size: U32) fails U32 -> Option[H2Frame] {
+  if pos > buf.len() { fail H2_ERR_INTERNAL_ERROR }
+  let avail = buf.len() - pos
+  if avail < 9usize { return Option.none }
+  let plen = h2_read_u24(ref buf, pos)
+  if plen > to_usize(max_frame_size) {
+    fail H2_ERR_FRAME_SIZE_ERROR
+  }
+  if avail < 9usize + plen { return Option.none }
+  let ftype = buf[pos + 3usize]
+  let flags = buf[pos + 4usize]
+  let sid = h2_read_u32(ref buf, pos + 5usize) & 0x7fffffffu32
+  let payload = buf.copy_range(pos + 9usize, plen)
+  pos += 9usize + plen
+  Option.some(H2Frame(frame_type: ftype, flags: flags, stream_id: sid, payload: payload))
+}
+
+fn h2_is_tchar_lower(c: U8) -> Bool {
+  (c >= 97u8 && c <= 122u8)
+    || (c >= 48u8 && c <= 57u8)
+    || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8
+    || c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8
+    || c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8
+}
+
+fn h2_header_name_valid(ref name: String) -> Bool {
+  if name.len() == 0usize { return false }
+  var i: USize = 0usize
+  if name.byte_at(0usize) == 58u8 {
+    if name.len() == 1usize { return false }
+    i = 1usize
+  }
+  while i < name.len() {
+    if !h2_is_tchar_lower(name.byte_at(i)) { return false }
+    i += 1usize
+  }
+  if name == "connection" || name == "keep-alive" || name == "proxy-connection"
+      || name == "transfer-encoding" || name == "upgrade" {
+    return false
+  }
+  true
+}
+
+fn h2_header_value_valid(ref val: String) -> Bool {
+  let n = val.len()
+  if n > 0usize {
+    let first = val.byte_at(0usize)
+    let last = val.byte_at(n - 1usize)
+    // RFC 9113 §8.2.1: field values MUST NOT start or end with SP or HTAB
+    if first == 32u8 || first == 9u8 || last == 32u8 || last == 9u8 { return false }
+  }
+  var i: USize = 0usize
+  while i < n {
+    let c = val.byte_at(i)
+    // RFC 9113 §8.2.1: NUL, LF, CR and all non-HTAB control chars (0x00..0x08, 0x0a..0x1f, 0x7f) forbidden
+    if c <= 8u8 || (c >= 10u8 && c <= 31u8) || c == 127u8 { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn h2_parse_content_length(ref val: String) fails U32 -> USize {
+  if val.len() == 0usize || val.len() > 20usize { fail H2_ERR_PROTOCOL_ERROR }
+  var acc: USize = 0usize
+  var i: USize = 0usize
+  while i < val.len() {
+    let c = val.byte_at(i)
+    if c < 48u8 || c > 57u8 { fail H2_ERR_PROTOCOL_ERROR }
+    let d = to_usize(c - 48u8)
+    if acc > (0xffffffffffffffffusize - d) / 10usize { fail H2_ERR_PROTOCOL_ERROR }
+    acc = acc * 10usize + d
+    i += 1usize
+  }
+  acc
+}
+
+fn h2_validate_request_headers(ref hs: List[H2Header]) fails U32 -> (H2Request, Option[USize]) {
+  var method = ""
+  var scheme = ""
+  var authority = ""
+  var path = ""
+  var seen_regular = false
+  var expected_cl: Option[USize] = Option.none
+  var regular: List[H2Header] = List.empty()
+  var i: USize = 0usize
+  while i < hs.len() {
+    let h = hs[i]
+    if !h2_header_name_valid(ref h.name) || !h2_header_value_valid(ref h.value) {
+      fail H2_ERR_PROTOCOL_ERROR
+    }
+    if h.name.byte_at(0usize) == 58u8 {
+      if seen_regular { fail H2_ERR_PROTOCOL_ERROR }
+      if h.name == ":method" {
+        if method.len() > 0usize || h.value.len() == 0usize { fail H2_ERR_PROTOCOL_ERROR }
+        method = h.value
+      } else if h.name == ":scheme" {
+        if scheme.len() > 0usize || h.value.len() == 0usize { fail H2_ERR_PROTOCOL_ERROR }
+        scheme = h.value
+      } else if h.name == ":authority" {
+        if authority.len() > 0usize { fail H2_ERR_PROTOCOL_ERROR }
+        authority = h.value
+      } else if h.name == ":path" {
+        if path.len() > 0usize || h.value.len() == 0usize { fail H2_ERR_PROTOCOL_ERROR }
+        path = h.value
+      } else {
+        fail H2_ERR_PROTOCOL_ERROR
+      }
+    } else {
+      seen_regular = true
+      if h.name == "te" && h.value != "trailers" {
+        fail H2_ERR_PROTOCOL_ERROR
+      }
+      if h.name == "content-length" {
+        let cl = h2_parse_content_length(ref h.value)?
+        if let prev = expected_cl {
+          if prev != cl { fail H2_ERR_PROTOCOL_ERROR }
+        }
+        expected_cl = Option.some(cl)
+      }
+      (inout regular).push(h)
+    }
+    i += 1usize
+  }
+  if method.len() == 0usize || scheme.len() == 0usize || path.len() == 0usize {
+    fail H2_ERR_PROTOCOL_ERROR
+  }
+  (H2Request(method: method, scheme: scheme, authority: authority, path: path, headers: regular, body: Bytes.empty()), expected_cl)
+}
+
+fn h2_validate_response_headers(ref hs: List[H2Header]) fails U32 -> (Int, List[H2Header], Option[USize]) {
+  var status: Int = 0
+  var seen_status = false
+  var seen_regular = false
+  var expected_cl: Option[USize] = Option.none
+  var regular: List[H2Header] = List.empty()
+  var i: USize = 0usize
+  while i < hs.len() {
+    let h = hs[i]
+    if !h2_header_name_valid(ref h.name) || !h2_header_value_valid(ref h.value) {
+      fail H2_ERR_PROTOCOL_ERROR
+    }
+    if h.name.byte_at(0usize) == 58u8 {
+      if seen_regular || h.name != ":status" || seen_status || h.value.len() != 3usize {
+        fail H2_ERR_PROTOCOL_ERROR
+      }
+      match h.value.parse_int() {
+        .some(code) {
+          if code < 100 || code > 599 { fail H2_ERR_PROTOCOL_ERROR }
+          status = code
+          seen_status = true
+        }
+        .none { fail H2_ERR_PROTOCOL_ERROR }
+      }
+    } else {
+      seen_regular = true
+      if h.name == "content-length" {
+        let cl = h2_parse_content_length(ref h.value)?
+        if let prev = expected_cl {
+          if prev != cl { fail H2_ERR_PROTOCOL_ERROR }
+        }
+        expected_cl = Option.some(cl)
+      }
+      (inout regular).push(h)
+    }
+    i += 1usize
+  }
+  if !seen_status { fail H2_ERR_PROTOCOL_ERROR }
+  (status, regular, expected_cl)
+}
+
+fn h2_strip_headers_payload(ref frame: H2Frame) fails U32 -> Bytes {
+  var off: USize = 0usize
+  var pad_len: USize = 0usize
+  if (frame.flags & H2_FLAG_PADDED) != 0u8 {
+    if frame.payload.len() < 1usize { fail H2_ERR_PROTOCOL_ERROR }
+    pad_len = to_usize(frame.payload[0])
+    off += 1usize
+  }
+  if (frame.flags & H2_FLAG_PRIORITY) != 0u8 {
+    if frame.payload.len() - off < 5usize { fail H2_ERR_PROTOCOL_ERROR }
+    let dep = h2_read_u32(ref frame.payload, off) & 0x7fffffffu32
+    if dep == frame.stream_id { fail H2_ERR_PROTOCOL_ERROR }
+    off += 5usize
+  }
+  if off + pad_len > frame.payload.len() {
+    fail H2_ERR_PROTOCOL_ERROR
+  }
+  frame.payload.copy_range(off, frame.payload.len() - off - pad_len)
+}
+
+fn h2_strip_data_payload(ref frame: H2Frame) fails U32 -> Bytes {
+  var off: USize = 0usize
+  var pad_len: USize = 0usize
+  if (frame.flags & H2_FLAG_PADDED) != 0u8 {
+    if frame.payload.len() < 1usize { fail H2_ERR_PROTOCOL_ERROR }
+    pad_len = to_usize(frame.payload[0])
+    off += 1usize
+  }
+  if off + pad_len > frame.payload.len() {
+    fail H2_ERR_PROTOCOL_ERROR
+  }
+  frame.payload.copy_range(off, frame.payload.len() - off - pad_len)
+}
+
+fn h2_build_settings_frame(ref cfg: H2Config) -> Bytes {
+  var pairs: List[(U32, U32)] = List.empty()
+  (inout pairs).push((H2_SET_HEADER_TABLE_SIZE, cfg.header_table_size))
+  (inout pairs).push((H2_SET_ENABLE_PUSH, 0u32))
+  (inout pairs).push((H2_SET_MAX_CONCURRENT_STREAMS, cfg.max_concurrent_streams))
+  (inout pairs).push((H2_SET_INITIAL_WINDOW_SIZE, cfg.initial_window_size))
+  (inout pairs).push((H2_SET_MAX_FRAME_SIZE, cfg.max_frame_size))
+  (inout pairs).push((H2_SET_MAX_HEADER_LIST_SIZE, to_u32(cfg.max_header_list_size)))
+  h2_encode_settings(ref pairs)
+}
+
+fn h2_split_headers_frames(stream_id: U32, ref block: Bytes, end_stream: Bool, max_frame: USize) -> Bytes {
+  var out = Bytes.with_capacity(block.len() + 18usize)
+  var off: USize = 0usize
+  var first = true
+  loop {
+    let rem = block.len() - off
+    let chunk_len = if rem > max_frame { max_frame } else { rem }
+    let is_last = off + chunk_len >= block.len()
+    var fl: U8 = 0u8
+    if first && end_stream { fl = fl | H2_FLAG_END_STREAM }
+    if is_last { fl = fl | H2_FLAG_END_HEADERS }
+    let ftype = if first { H2_FRAME_HEADERS } else { H2_FRAME_CONTINUATION }
+    let seg = block.copy_range(off, chunk_len)
+    (inout out).extend(h2_encode_frame(ftype, fl, stream_id, ref seg))
+    off += chunk_len
+    first = false
+    if is_last { break }
+  }
+  out
+}
+
+fn h2_compact_buf(inout buf: Bytes, inout pos: USize) -> Unit {
+  if pos == 0usize { return }
+  let rem = buf.len() - pos
+  if rem == 0usize {
+    buf = Bytes.empty()
+    pos = 0usize
+  } else if pos >= 8192usize && pos * 2usize >= buf.len() {
+    let _ = (inout buf).try_copy_within(pos, rem, 0usize)
+    (inout buf).truncate(rem)
+    pos = 0usize
+  }
+}
+
+fn h2_sid_in_list(ref sids: List[U32], sid: U32) -> Bool {
+  var i: USize = 0usize
+  while i < sids.len() {
+    if sids[i] == sid { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn h2_record_sid(inout sids: List[U32], sid: U32) -> Unit {
+  if h2_sid_in_list(ref sids, sid) { return }
+  if sids.len() >= 256usize {
+    var trimmed: List[U32] = List.with_capacity(256usize)
+    var i: USize = 1usize
+    while i < sids.len() { (inout trimmed).push(sids[i]); i += 1usize }
+    sids = trimmed
+  }
+  (inout sids).push(sid)
+}
+
+fn h2_window_update_threshold(init_win: Int) -> Int {
+  if init_win <= 1 {
+    1
+  } else if init_win / 2 > 16384 {
+    16384
+  } else {
+    init_win / 2
+  }
+}
+
+fn h2_normalize_ping8(ref raw: Bytes) -> Bytes {
+  var out = Bytes.with_capacity(8usize)
+  var i: USize = 0usize
+  while i < 8usize {
+    (inout out).push(if i < raw.len() { raw[i] } else { 0u8 })
+    i += 1usize
+  }
+  out
+}
+
+// ============================================================================
+// Multiplexed H2Client (Single Connection, Unlimited Concurrent Streams)
+// ============================================================================
+
+enum H2RespOutcome {
+  ok(H2Response)
+  err(IoError)
+}
+
+enum H2PingOutcome {
+  ok(Bytes)
+  err(IoError)
+}
+
+enum H2ClientCmd {
+  request(stream_id: U32, req: H2Request, max_body_bytes: USize, reply_tx: AsyncSender[H2RespOutcome])
+  cancel_stream(stream_id: U32)
+  ping(opaque8: Bytes, reply_tx: AsyncSender[H2PingOutcome])
+  shutdown
+}
+
+struct H2ClientStream {
+  stream_id: U32
+  req_method: String
+  max_body_bytes: USize
+  expected_cl: Option[USize]
+  reply_tx: AsyncSender[H2RespOutcome]
+  send_body: Bytes
+  send_off: USize
+  send_end: Bool
+  send_win: Int
+  recv_win: Int
+  recv_consumed: Int
+  got_headers: Bool
+  status: Int
+  resp_headers: List[H2Header]
+  resp_body: Bytes
+  done: Bool
+}
+
+struct H2PendingPing {
+  opaque8: Bytes
+  reply_tx: AsyncSender[H2PingOutcome]
+}
+
+struct H2ClientQueue {
+  closed: Bool
+  next_sid: Int
+  cmds: List[H2ClientCmd]
+}
+
+struct H2ClientShared {
+  cmd_q: SyncMutex[H2ClientQueue]
+  cmd_notify: Notify
+  alive: AtomicInt
+  last_goaway: AtomicInt
+  driver_handle: SyncMutex[Option[JoinHandle[Unit]]]
+}
+
+impl H2ClientShared {
+  fn push_cmd(ref self, cmd: H2ClientCmd) io -> Unit {
+    self.cmd_q.lock()
+    var q = self.cmd_q.get()
+    self.cmd_q.set(H2ClientQueue(closed: q.closed, next_sid: q.next_sid, cmds: List.empty()))
+    if !q.closed {
+      (inout q.cmds).push(cmd)
+    }
+    self.cmd_q.set(q)
+    self.cmd_q.unlock()
+    self.cmd_notify.notify_one()
+  }
+
+  /// Allocate the next odd client stream ID and enqueue the request atomically under
+  /// `cmd_q.lock()`, checking `closed` under the same lock to eliminate close TOCTOU races
+  /// and guarantee strictly increasing RFC 9113 §5.1.1 stream IDs (1, 3, 5, ...).
+  fn enqueue_request(
+    ref self,
+    req: H2Request,
+    max_body_bytes: USize,
+    reply_tx: AsyncSender[H2RespOutcome]
+  ) io fails IoError -> U32 {
+    self.cmd_q.lock()
+    var q = self.cmd_q.get()
+    if q.closed {
+      self.cmd_q.unlock()
+      fail IoError(code: 32, message: "h2 client connection is closed")
+    }
+    let sid_raw = q.next_sid
+    if sid_raw <= 0 || sid_raw > 2147483647 {
+      self.cmd_q.unlock()
+      fail IoError(code: 28, message: "h2 client stream ID space exhausted")
+    }
+    let sid = to_u32(sid_raw)
+    q.next_sid = sid_raw + 2
+    self.cmd_q.set(H2ClientQueue(closed: false, next_sid: q.next_sid, cmds: List.empty()))
+    (inout q.cmds).push(H2ClientCmd.request(
+      stream_id: sid,
+      req: req,
+      max_body_bytes: max_body_bytes,
+      reply_tx: reply_tx
+    ))
+    self.cmd_q.set(q)
+    self.cmd_q.unlock()
+    self.cmd_notify.notify_one()
+    sid
+  }
+
+  fn enqueue_ping(ref self, opaque8: Bytes, reply_tx: AsyncSender[H2PingOutcome]) io fails IoError -> Unit {
+    self.cmd_q.lock()
+    var q = self.cmd_q.get()
+    if q.closed {
+      self.cmd_q.unlock()
+      fail IoError(code: 32, message: "h2 client connection is closed")
+    }
+    self.cmd_q.set(H2ClientQueue(closed: false, next_sid: q.next_sid, cmds: List.empty()))
+    (inout q.cmds).push(H2ClientCmd.ping(opaque8: opaque8, reply_tx: reply_tx))
+    self.cmd_q.set(q)
+    self.cmd_q.unlock()
+    self.cmd_notify.notify_one()
+  }
+
+  fn drain_cmds(ref self) -> List[H2ClientCmd] {
+    self.cmd_q.lock()
+    let q = self.cmd_q.get()
+    self.cmd_q.set(H2ClientQueue(closed: q.closed, next_sid: q.next_sid, cmds: List.empty()))
+    self.cmd_q.unlock()
+    q.cmds
+  }
+
+  fn close_and_drain(ref self) -> List[H2ClientCmd] {
+    self.alive.store(0)
+    self.cmd_q.lock()
+    let q = self.cmd_q.get()
+    self.cmd_q.set(H2ClientQueue(closed: true, next_sid: q.next_sid, cmds: List.empty()))
+    self.cmd_q.unlock()
+    q.cmds
+  }
+
+  fn has_cmds(ref self) -> Bool {
+    self.cmd_q.lock()
+    let empty = self.cmd_q.get().cmds.len() == 0usize
+    self.cmd_q.unlock()
+    !empty
+  }
+}
+
+fn h2_client_fail_all(
+  inout streams: List[H2ClientStream],
+  inout pings: List[H2PendingPing],
+  err: IoError
+) io -> Unit {
+  var i: USize = 0usize
+  while i < streams.len() {
+    if !streams[i].done {
+      streams[i].done = true
+      let _ = streams[i].reply_tx.try_send(H2RespOutcome.err(err))
+    }
+    i += 1usize
+  }
+  streams = List.empty()
+  i = 0usize
+  while i < pings.len() {
+    let _ = pings[i].reply_tx.try_send(H2PingOutcome.err(err))
+    i += 1usize
+  }
+  pings = List.empty()
+}
+
+fn h2_client_remove_done(inout streams: List[H2ClientStream]) -> Unit {
+  var any_done = false
+  var i: USize = 0usize
+  while i < streams.len() {
+    if streams[i].done { any_done = true; break }
+    i += 1usize
+  }
+  if !any_done { return }
+  var kept: List[H2ClientStream] = List.with_capacity(streams.len())
+  i = 0usize
+  while i < streams.len() {
+    if !streams[i].done { (inout kept).push(streams[i]) }
+    i += 1usize
+  }
+  streams = kept
+}
+
+fn h2_client_find_stream(ref streams: List[H2ClientStream], sid: U32) -> Option[USize] {
+  var i: USize = 0usize
+  while i < streams.len() {
+    if streams[i].stream_id == sid && !streams[i].done { return Option.some(i) }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn h2_client_driver(
+  fib: Fiber,
+  stream_ch: SyncChannel[AsyncStream],
+  shared: H2ClientShared,
+  cfg: H2Config
+) async io -> Unit {
+  var conn = match stream_ch.try_recv() {
+    .some(s) { s }
+    .none {
+      let cmds = shared.close_and_drain()
+      let err = IoError(code: 104, message: "h2 connection stream missing")
+      var i: USize = 0usize
+      while i < cmds.len() {
+        match cmds[i] {
+          .request(stream_id: _, req: _, max_body_bytes: _, reply_tx: tx) { let _ = tx.try_send(H2RespOutcome.err(err)) }
+          .ping(opaque8: _, reply_tx: tx) { let _ = tx.try_send(H2PingOutcome.err(err)) }
+          _ {}
+        }
+        i += 1usize
+      }
+      return
+    }
+  }
+  let fd = conn.as_raw_fd()
+  var enc = HpackEncoder.new(to_usize(cfg.header_table_size))
+  var dec = HpackDecoder.new(to_usize(cfg.header_table_size), cfg.max_header_list_size, cfg.max_header_count)
+
+  // Send 24-byte HTTP/2 client preface + initial SETTINGS
+  var init_wire = H2_PREFACE_STR.as_bytes()
+  (inout init_wire).extend(h2_build_settings_frame(ref cfg))
+  match (inout conn).write_all(ref fib, ref init_wire, 0usize, init_wire.len()) {
+    .ok(_) {}
+    .err(e) {
+      let cmds = shared.close_and_drain()
+      var ci: USize = 0usize
+      while ci < cmds.len() {
+        match cmds[ci] {
+          .request(stream_id: _, req: _, max_body_bytes: _, reply_tx: tx) { let _ = tx.try_send(H2RespOutcome.err(e)) }
+          .ping(opaque8: _, reply_tx: tx) { let _ = tx.try_send(H2PingOutcome.err(e)) }
+          _ {}
+        }
+        ci += 1usize
+      }
+      (inout conn).close(ref fib)
+      return
+    }
+  }
+
+  var streams: List[H2ClientStream] = List.empty()
+  var pings: List[H2PendingPing] = List.empty()
+  var client_reset_sids: List[U32] = List.empty()
+  var rx_buf = Bytes.empty()
+  var rx_pos: USize = 0usize
+  var out_buf = Bytes.empty()
+
+  var peer_initial_win: Int = H2_DEFAULT_WINDOW
+  var peer_max_frame: USize = 16384usize
+  var conn_send_win: Int = H2_DEFAULT_WINDOW
+  var conn_recv_win: Int = H2_DEFAULT_WINDOW
+  var conn_recv_consumed: Int = 0
+  let target_local_init_win = to_int(cfg.initial_window_size)
+  var active_local_init_win: Int = H2_DEFAULT_WINDOW
+  var local_settings_acked = false
+  let stream_wu_thresh = h2_window_update_threshold(target_local_init_win)
+  let conn_wu_thresh = 16384
+  var got_peer_settings = false
+  var last_sent_sid: U32 = 0u32
+
+  var cont_stream_id: U32 = 0u32
+  var cont_end_stream = false
+  var cont_frames: USize = 0usize
+  var cont_buf = Bytes.empty()
+
+  var running = true
+  var fatal_err = IoError(code: 104, message: "h2 connection closed")
+
+  while running {
+    // 1. Drain outbound commands
+    let cmds = shared.drain_cmds()
+    var ci: USize = 0usize
+    while ci < cmds.len() {
+      match cmds[ci] {
+        .shutdown {
+          let ga = h2_encode_goaway(0u32, H2_ERR_NO_ERROR, "client shutdown")
+          let _ = (inout conn).write_all(ref fib, ref ga, 0usize, ga.len())
+          running = false
+        }
+        .ping(opaque8: op, reply_tx: tx) {
+          let op8 = h2_normalize_ping8(ref op)
+          let pf = h2_encode_ping(false, ref op8)
+          (inout out_buf).extend(pf)
+          (inout pings).push(H2PendingPing(opaque8: op8, reply_tx: tx))
+        }
+        .cancel_stream(stream_id: sid) {
+          if let idx = h2_client_find_stream(ref streams, sid) {
+            streams[idx].done = true
+            h2_record_sid(inout client_reset_sids, sid)
+            (inout out_buf).extend(h2_encode_rst_stream(sid, H2_ERR_CANCEL))
+          }
+        }
+        .request(stream_id: sid, req: req, max_body_bytes: req_cap, reply_tx: tx) {
+          let eff_max_body = if req_cap > 0usize { req_cap } else { cfg.max_body_bytes }
+          let req_method_up = req.method.to_upper()
+          var hs: List[H2Header] = List.with_capacity(req.headers.len() + 4usize)
+          (inout hs).push(H2Header(name: ":method", value: req.method))
+          (inout hs).push(H2Header(name: ":scheme", value: req.scheme))
+          (inout hs).push(H2Header(name: ":authority", value: req.authority))
+          (inout hs).push(H2Header(name: ":path", value: req.path))
+          var hi: USize = 0usize
+          while hi < req.headers.len() {
+            (inout hs).push(req.headers[hi])
+            hi += 1usize
+          }
+          let hblock = (inout enc).encode(ref hs)
+          let empty_body = req.body.len() == 0usize
+          (inout out_buf).extend(h2_split_headers_frames(sid, ref hblock, empty_body, peer_max_frame))
+          if sid > last_sent_sid { last_sent_sid = sid }
+          (inout streams).push(H2ClientStream(
+            stream_id: sid,
+            req_method: req_method_up,
+            max_body_bytes: eff_max_body,
+            expected_cl: Option.none,
+            reply_tx: tx,
+            send_body: req.body,
+            send_off: 0usize,
+            send_end: empty_body,
+            send_win: peer_initial_win,
+            recv_win: active_local_init_win,
+            recv_consumed: 0,
+            got_headers: false,
+            status: 0,
+            resp_headers: List.empty(),
+            resp_body: Bytes.empty(),
+            done: false
+          ))
+        }
+      }
+      ci += 1usize
+    }
+    if !running { break }
+
+    // 2. Schedule outbound DATA frames respecting both connection and stream flow-control windows
+    var si: USize = 0usize
+    while si < streams.len() && conn_send_win > 0 {
+      if !streams[si].done && !streams[si].send_end {
+        while streams[si].send_off < streams[si].send_body.len() && conn_send_win > 0 && streams[si].send_win > 0 {
+          let rem = streams[si].send_body.len() - streams[si].send_off
+          var chunk = rem
+          if chunk > peer_max_frame { chunk = peer_max_frame }
+          if to_int(chunk) > conn_send_win { chunk = to_usize(conn_send_win) }
+          if to_int(chunk) > streams[si].send_win { chunk = to_usize(streams[si].send_win) }
+          if chunk == 0usize { break }
+          let last = streams[si].send_off + chunk >= streams[si].send_body.len()
+          let fl: U8 = if last { H2_FLAG_END_STREAM } else { 0u8 }
+          let seg = streams[si].send_body.copy_range(streams[si].send_off, chunk)
+          (inout out_buf).extend(h2_encode_frame(H2_FRAME_DATA, fl, streams[si].stream_id, ref seg))
+          streams[si].send_off += chunk
+          conn_send_win -= to_int(chunk)
+          streams[si].send_win -= to_int(chunk)
+          if last {
+            streams[si].send_end = true
+            streams[si].send_body = Bytes.empty()
+          }
+        }
+      }
+      si += 1usize
+    }
+
+    // 3. Flush outbound wire bytes
+    if out_buf.len() > 0usize {
+      match (inout conn).write_all(ref fib, ref out_buf, 0usize, out_buf.len()) {
+        .ok(_) { out_buf = Bytes.empty() }
+        .err(e) {
+          fatal_err = e
+          running = false
+          break
+        }
+      }
+    }
+
+    // 4. Parse & dispatch all complete incoming HTTP/2 frames
+    var proto_err: U32 = 0u32
+    loop {
+      let frame_opt = match h2_try_decode_frame(ref rx_buf, inout rx_pos, cfg.max_frame_size) {
+        .ok(fo) { fo }
+        .err(ec) { proto_err = ec; break }
+      }
+      let frame = match frame_opt {
+        .some(f) { f }
+        .none { break }
+      }
+      // RFC 9113 §3.4: server connection preface MUST begin with a SETTINGS frame (not ACK).
+      if !got_peer_settings {
+        if frame.frame_type != H2_FRAME_SETTINGS || (frame.flags & H2_FLAG_ACK) != 0u8 || frame.stream_id != 0u32 {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          break
+        }
+        got_peer_settings = true
+      }
+      // Enforce strict RFC 9113 §6.10 CONTINUATION sequencing
+      if cont_stream_id != 0u32 {
+        if frame.frame_type != H2_FRAME_CONTINUATION || frame.stream_id != cont_stream_id {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          break
+        }
+        cont_frames += 1usize
+        if cont_frames > cfg.max_continuation_frames || cont_buf.len() + frame.payload.len() > cfg.max_header_list_size {
+          proto_err = H2_ERR_ENHANCE_YOUR_CALM
+          break
+        }
+        (inout cont_buf).extend(frame.payload)
+        if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
+          let sid = cont_stream_id
+          let end_s = cont_end_stream
+          let hblock = cont_buf
+          cont_stream_id = 0u32
+          cont_end_stream = false
+          cont_frames = 0usize
+          cont_buf = Bytes.empty()
+          let hs = match (inout dec).decode(ref hblock) {
+            .ok(v) { v }
+            .err(_) { proto_err = H2_ERR_COMPRESSION_ERROR; break }
+          }
+          let (st, reg, exp_cl) = match h2_validate_response_headers(ref hs) {
+            .ok(p) { p }
+            .err(ec) { proto_err = ec; break }
+          }
+          if st >= 100 && st < 200 {
+            if end_s { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+          } else if let idx = h2_client_find_stream(ref streams, sid) {
+            if streams[idx].got_headers && !end_s { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+            streams[idx].got_headers = true
+            streams[idx].status = st
+            streams[idx].resp_headers = reg
+            streams[idx].expected_cl = exp_cl
+            if end_s {
+              let ignore_cl = streams[idx].req_method == "HEAD" || st == 204 || st == 304
+              var cl_bad = false
+              if !ignore_cl {
+                if let cl = exp_cl {
+                  if cl != streams[idx].resp_body.len() { cl_bad = true }
+                }
+              }
+              streams[idx].done = true
+              if cl_bad {
+                h2_record_sid(inout client_reset_sids, sid)
+                (inout out_buf).extend(h2_encode_rst_stream(sid, H2_ERR_PROTOCOL_ERROR))
+                let _ = streams[idx].reply_tx.try_send(H2RespOutcome.err(IoError(code: 71, message: "h2 response Content-Length mismatch")))
+              } else {
+                let resp = H2Response(status: st, headers: streams[idx].resp_headers, body: streams[idx].resp_body)
+                let _ = streams[idx].reply_tx.try_send(H2RespOutcome.ok(resp))
+              }
+            }
+          } else {
+            if !h2_sid_in_list(ref client_reset_sids, sid) {
+              proto_err = H2_ERR_STREAM_CLOSED
+              break
+            }
+          }
+        }
+        continue
+      }
+
+      if frame.frame_type == H2_FRAME_CONTINUATION {
+        proto_err = H2_ERR_PROTOCOL_ERROR
+        break
+      } else if frame.frame_type == H2_FRAME_PUSH_PROMISE {
+        // Client sends SETTINGS_ENABLE_PUSH=0; any server PUSH_PROMISE is PROTOCOL_ERROR.
+        proto_err = H2_ERR_PROTOCOL_ERROR
+        break
+      } else if frame.frame_type == H2_FRAME_SETTINGS {
+        if frame.stream_id != 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+        if (frame.flags & H2_FLAG_ACK) != 0u8 {
+          if frame.payload.len() != 0usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+          if !local_settings_acked {
+            local_settings_acked = true
+            let delta = target_local_init_win - active_local_init_win
+            active_local_init_win = target_local_init_win
+            if delta != 0 {
+              var k: USize = 0usize
+              while k < streams.len() {
+                if !streams[k].done {
+                  streams[k].recv_win += delta
+                  if streams[k].recv_consumed > 0 && streams[k].recv_win <= stream_wu_thresh {
+                    (inout out_buf).extend(h2_encode_window_update(streams[k].stream_id, to_u32(streams[k].recv_consumed)))
+                    streams[k].recv_win += streams[k].recv_consumed
+                    streams[k].recv_consumed = 0
+                  }
+                }
+                k += 1usize
+              }
+            }
+          }
+        } else {
+          if frame.payload.len() % 6usize != 0usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+          var sp: USize = 0usize
+          while sp < frame.payload.len() {
+            let sid = h2_read_u16(ref frame.payload, sp)
+            let sval = h2_read_u32(ref frame.payload, sp + 2usize)
+            sp += 6usize
+            if sid == H2_SET_HEADER_TABLE_SIZE {
+              (inout enc).set_max_table_size(to_usize(sval))
+            } else if sid == H2_SET_ENABLE_PUSH {
+              if sval > 1u32 { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+            } else if sid == H2_SET_INITIAL_WINDOW_SIZE {
+              if sval > 0x7fffffffu32 { proto_err = H2_ERR_FLOW_CONTROL_ERROR; break }
+              let new_w = to_int(sval)
+              let delta = new_w - peer_initial_win
+              peer_initial_win = new_w
+              var k: USize = 0usize
+              while k < streams.len() {
+                if !streams[k].done {
+                  let nw = streams[k].send_win + delta
+                  if nw > H2_MAX_WINDOW { proto_err = H2_ERR_FLOW_CONTROL_ERROR; break }
+                  streams[k].send_win = nw
+                }
+                k += 1usize
+              }
+              if proto_err != 0u32 { break }
+            } else if sid == H2_SET_MAX_FRAME_SIZE {
+              if sval < H2_MIN_MAX_FRAME_SIZE || sval > H2_MAX_MAX_FRAME_SIZE {
+                proto_err = H2_ERR_PROTOCOL_ERROR
+                break
+              }
+              peer_max_frame = to_usize(sval)
+            }
+          }
+          if proto_err != 0u32 { break }
+          (inout out_buf).extend(h2_encode_settings_ack())
+        }
+      } else if frame.frame_type == H2_FRAME_PING {
+        if frame.stream_id != 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+        if frame.payload.len() != 8usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+        if (frame.flags & H2_FLAG_ACK) != 0u8 {
+          var matched_idx: Option[USize] = Option.none
+          var pi: USize = 0usize
+          while pi < pings.len() {
+            if ct_eq(pings[pi].opaque8, frame.payload) {
+              matched_idx = Option.some(pi)
+              break
+            }
+            pi += 1usize
+          }
+          if let mi = matched_idx {
+            let target = pings[mi]
+            var np: List[H2PendingPing] = List.with_capacity(pings.len())
+            pi = 0usize
+            while pi < pings.len() {
+              if pi != mi { (inout np).push(pings[pi]) }
+              pi += 1usize
+            }
+            pings = np
+            let _ = target.reply_tx.try_send(H2PingOutcome.ok(frame.payload))
+          }
+        } else {
+          (inout out_buf).extend(h2_encode_ping(true, ref frame.payload))
+        }
+      } else if frame.frame_type == H2_FRAME_WINDOW_UPDATE {
+        if frame.payload.len() != 4usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+        let inc_u = h2_read_u32(ref frame.payload, 0usize) & 0x7fffffffu32
+        if inc_u == 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+        let inc = to_int(inc_u)
+        if frame.stream_id == 0u32 {
+          if conn_send_win > H2_MAX_WINDOW - inc { proto_err = H2_ERR_FLOW_CONTROL_ERROR; break }
+          conn_send_win += inc
+        } else {
+          if (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_sent_sid {
+            proto_err = H2_ERR_PROTOCOL_ERROR
+            break
+          }
+          if let idx = h2_client_find_stream(ref streams, frame.stream_id) {
+            if streams[idx].send_win > H2_MAX_WINDOW - inc {
+              proto_err = H2_ERR_FLOW_CONTROL_ERROR
+              break
+            }
+            streams[idx].send_win += inc
+          }
+        }
+      } else if frame.frame_type == H2_FRAME_HEADERS {
+        if frame.stream_id == 0u32 || (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_sent_sid {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          break
+        }
+        let frag = match h2_strip_headers_payload(ref frame) {
+          .ok(f) { f }
+          .err(ec) { proto_err = ec; break }
+        }
+        let end_s = (frame.flags & H2_FLAG_END_STREAM) != 0u8
+        if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
+          let hs = match (inout dec).decode(ref frag) {
+            .ok(v) { v }
+            .err(_) { proto_err = H2_ERR_COMPRESSION_ERROR; break }
+          }
+          let (st, reg, exp_cl) = match h2_validate_response_headers(ref hs) {
+            .ok(p) { p }
+            .err(ec) { proto_err = ec; break }
+          }
+          if st >= 100 && st < 200 {
+            if end_s { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+          } else if let idx = h2_client_find_stream(ref streams, frame.stream_id) {
+            if streams[idx].got_headers && !end_s { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+            streams[idx].got_headers = true
+            streams[idx].status = st
+            streams[idx].resp_headers = reg
+            streams[idx].expected_cl = exp_cl
+            if end_s {
+              let ignore_cl = streams[idx].req_method == "HEAD" || st == 204 || st == 304
+              var cl_bad = false
+              if !ignore_cl {
+                if let cl = exp_cl {
+                  if cl != streams[idx].resp_body.len() { cl_bad = true }
+                }
+              }
+              streams[idx].done = true
+              if cl_bad {
+                h2_record_sid(inout client_reset_sids, frame.stream_id)
+                (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_PROTOCOL_ERROR))
+                let _ = streams[idx].reply_tx.try_send(H2RespOutcome.err(IoError(code: 71, message: "h2 response Content-Length mismatch")))
+              } else {
+                let resp = H2Response(status: st, headers: streams[idx].resp_headers, body: streams[idx].resp_body)
+                let _ = streams[idx].reply_tx.try_send(H2RespOutcome.ok(resp))
+              }
+            }
+          } else {
+            if !h2_sid_in_list(ref client_reset_sids, frame.stream_id) {
+              proto_err = H2_ERR_STREAM_CLOSED
+              break
+            }
+          }
+        } else {
+          if frag.len() > cfg.max_header_list_size { proto_err = H2_ERR_ENHANCE_YOUR_CALM; break }
+          cont_stream_id = frame.stream_id
+          cont_end_stream = end_s
+          cont_frames = 0usize
+          cont_buf = frag
+        }
+      } else if frame.frame_type == H2_FRAME_DATA {
+        if frame.stream_id == 0u32 || (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_sent_sid {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          break
+        }
+        let flen = to_int(frame.payload.len())
+        if flen > conn_recv_win { proto_err = H2_ERR_FLOW_CONTROL_ERROR; break }
+        conn_recv_win -= flen
+        conn_recv_consumed += flen
+        if conn_recv_consumed >= conn_wu_thresh {
+          (inout out_buf).extend(h2_encode_window_update(0u32, to_u32(conn_recv_consumed)))
+          conn_recv_win += conn_recv_consumed
+          conn_recv_consumed = 0
+        }
+        let data = match h2_strip_data_payload(ref frame) {
+          .ok(d) { d }
+          .err(ec) { proto_err = ec; break }
+        }
+        let end_s = (frame.flags & H2_FLAG_END_STREAM) != 0u8
+        if let idx = h2_client_find_stream(ref streams, frame.stream_id) {
+          if !streams[idx].got_headers {
+            proto_err = H2_ERR_PROTOCOL_ERROR
+            break
+          }
+          if flen > streams[idx].recv_win { proto_err = H2_ERR_FLOW_CONTROL_ERROR; break }
+          streams[idx].recv_win -= flen
+          streams[idx].recv_consumed += flen
+          let new_len = streams[idx].resp_body.len() + data.len()
+          if new_len > streams[idx].max_body_bytes {
+            streams[idx].done = true
+            h2_record_sid(inout client_reset_sids, frame.stream_id)
+            (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_CANCEL))
+            let _ = streams[idx].reply_tx.try_send(H2RespOutcome.err(IoError(code: 27, message: "h2 response body exceeds max_body_bytes")))
+          } else {
+            let ignore_cl = streams[idx].req_method == "HEAD" || streams[idx].status == 204 || streams[idx].status == 304
+            var cl_bad = false
+            if !ignore_cl {
+              if let cl = streams[idx].expected_cl {
+                if new_len > cl || (end_s && new_len != cl) { cl_bad = true }
+              }
+            }
+            if cl_bad {
+              streams[idx].done = true
+              h2_record_sid(inout client_reset_sids, frame.stream_id)
+              (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_PROTOCOL_ERROR))
+              let _ = streams[idx].reply_tx.try_send(H2RespOutcome.err(IoError(code: 71, message: "h2 response Content-Length mismatch")))
+            } else {
+              (inout streams[idx].resp_body).extend(data)
+              if end_s {
+                streams[idx].done = true
+                let resp = H2Response(
+                  status: streams[idx].status,
+                  headers: streams[idx].resp_headers,
+                  body: streams[idx].resp_body
+                )
+                let _ = streams[idx].reply_tx.try_send(H2RespOutcome.ok(resp))
+              } else if streams[idx].recv_consumed >= stream_wu_thresh {
+                (inout out_buf).extend(h2_encode_window_update(frame.stream_id, to_u32(streams[idx].recv_consumed)))
+                streams[idx].recv_win += streams[idx].recv_consumed
+                streams[idx].recv_consumed = 0
+              }
+            }
+          }
+        } else {
+          if !h2_sid_in_list(ref client_reset_sids, frame.stream_id) {
+            proto_err = H2_ERR_STREAM_CLOSED
+            break
+          }
+        }
+      } else if frame.frame_type == H2_FRAME_RST_STREAM {
+        if frame.stream_id == 0u32 || (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_sent_sid {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          break
+        }
+        if frame.payload.len() != 4usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+        let ec = h2_read_u32(ref frame.payload, 0usize)
+        if let idx = h2_client_find_stream(ref streams, frame.stream_id) {
+          streams[idx].done = true
+          let _ = streams[idx].reply_tx.try_send(H2RespOutcome.err(IoError(code: 104, message: "h2 stream reset by peer (code={ec})")))
+        }
+      } else if frame.frame_type == H2_FRAME_GOAWAY {
+        if frame.stream_id != 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+        if frame.payload.len() < 8usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+        let ec = h2_read_u32(ref frame.payload, 4usize)
+        shared.last_goaway.store(to_int(ec))
+        fatal_err = IoError(code: 104, message: "h2 peer sent GOAWAY (code={ec})")
+        running = false
+        break
+      } else if frame.frame_type == H2_FRAME_PRIORITY {
+        if frame.stream_id == 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+        if frame.payload.len() != 5usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; break }
+        let dep = h2_read_u32(ref frame.payload, 0usize) & 0x7fffffffu32
+        if dep == frame.stream_id { proto_err = H2_ERR_PROTOCOL_ERROR; break }
+      }
+    }
+    h2_compact_buf(inout rx_buf, inout rx_pos)
+    h2_client_remove_done(inout streams)
+
+    if proto_err != 0u32 {
+      let ga = h2_encode_goaway(0u32, proto_err, "client protocol error")
+      let _ = (inout conn).write_all(ref fib, ref ga, 0usize, ga.len())
+      fatal_err = IoError(code: 71, message: "h2 protocol error {proto_err}")
+      break
+    }
+    if !running { break }
+
+    // Flush any immediate control replies (SETTINGS ACK, PING ACK, WINDOW_UPDATE) or newly unblocked DATA
+    if out_buf.len() > 0usize || shared.has_cmds() { continue }
+    var has_writable_data = false
+    if conn_send_win > 0 {
+      var wi: USize = 0usize
+      while wi < streams.len() {
+        if !streams[wi].done && !streams[wi].send_end && streams[wi].send_win > 0 {
+          has_writable_data = true
+          break
+        }
+        wi += 1usize
+      }
+    }
+    if has_writable_data { continue }
+
+    if conn.has_buffered_data() {
+      match (inout conn).pump_once(ref fib, inout rx_buf) {
+        .ok(open) {
+          if !open { break }
+        }
+        .err(e) { fatal_err = e; break }
+      }
+      continue
+    }
+
+    // Wait cleanly for either socket readability OR an outbound command (0 bytes/cmds lost!)
+    let notify_ref = shared.cmd_notify
+    let sel = select2(
+      ref fib,
+      fn(f1: Fiber) async io fails IoError -> U32 { f1.readable(fd)? },
+      fn(f2: Fiber) async io fails IoError -> Unit { notify_ref.notified(ref f2)? }
+    )
+    match sel {
+      .ok(ev) {
+        match ev {
+          .left(_) {
+            match (inout conn).pump_once(ref fib, inout rx_buf) {
+              .ok(open) {
+                if !open { break }
+              }
+              .err(e) { fatal_err = e; break }
+            }
+          }
+          .right(_) {}
+        }
+      }
+      .err(e) {
+        fatal_err = e
+        break
+      }
+    }
+  }
+
+  let rem_cmds = shared.close_and_drain()
+  var rci: USize = 0usize
+  while rci < rem_cmds.len() {
+    match rem_cmds[rci] {
+      .request(stream_id: _, req: _, max_body_bytes: _, reply_tx: tx) { let _ = tx.try_send(H2RespOutcome.err(fatal_err)) }
+      .ping(opaque8: _, reply_tx: tx) { let _ = tx.try_send(H2PingOutcome.err(fatal_err)) }
+      _ {}
+    }
+    rci += 1usize
+  }
+  h2_client_fail_all(inout streams, inout pings, fatal_err)
+  (inout conn).close(ref fib)
+}
+
+/// Cloneable multiplexed RFC 9113 HTTP/2 client supporting concurrent requests over one TCP/TLS connection.
+pub struct H2Client {
+  shared: H2ClientShared
+}
+
+impl H2Client {
+  /// Start an HTTP/2 client over an existing `AsyncStream` (TCP or TLS 1.3 with ALPN `"h2"`).
+  pub fn from_stream(ref fiber: Fiber, stream: AsyncStream, cfg: H2Config) io fails IoError -> H2Client {
+    let init_q = H2ClientQueue(closed: false, next_sid: 1, cmds: List.empty())
+    let no_jh: Option[JoinHandle[Unit]] = Option.none
+    let shared = H2ClientShared(
+      cmd_q: SyncMutex.new(init_q),
+      cmd_notify: Notify.new(),
+      alive: AtomicInt.new(1),
+      last_goaway: AtomicInt.new(-1),
+      driver_handle: SyncMutex.new(no_jh)
+    )
+    let stream_ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
+    let _ = stream_ch.try_send(stream)
+    let sh_clone = shared
+    let jh = fiber.spawn_unit(fn(f: Fiber) async io -> Unit {
+      h2_client_driver(f, stream_ch, sh_clone, cfg)
+    })?
+    shared.driver_handle.lock()
+    shared.driver_handle.set(Option.some(jh))
+    shared.driver_handle.unlock()
+    H2Client(shared: shared)
+  }
+
+  /// Connect over cleartext TCP (h2c prior knowledge) to IPv4 `(a, b, c, d):port`.
+  pub fn connect_tcp(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32, cfg: H2Config) async io fails IoError -> H2Client {
+    let s = AsyncStream.connect_tcp_ipv4(ref fiber, a, b, c, d, port)?
+    H2Client.from_stream(ref fiber, s, cfg)?
+  }
+
+  /// Connect over non-blocking TLS 1.3 with ALPN `"h2"` to IPv4 `(a, b, c, d):port`.
+  pub fn connect_tls(ref fiber: Fiber, a: U8, b: U8, c: U8, d: U8, port: U32, tls_cfg: TlsConfig, cfg: H2Config) async io fails IoError -> H2Client {
+    var tc = tls_cfg
+    if tc.alpn_protocols.len() == 0usize {
+      (inout tc.alpn_protocols).push("h2")
+    }
+    let s = AsyncStream.connect_tls_ipv4(ref fiber, a, b, c, d, port, tc)?
+    if s.alpn() != "h2" {
+      var s_drop = s
+      (inout s_drop).close(ref fiber)
+      fail IoError(code: 71, message: "h2 TLS peer did not negotiate ALPN h2")
+    }
+    H2Client.from_stream(ref fiber, s, cfg)?
+  }
+
+  pub fn is_alive(ref self) -> Bool {
+    self.shared.alive.load() != 0
+  }
+
+  pub fn last_goaway_error(ref self) -> Int {
+    self.shared.last_goaway.load()
+  }
+
+  /// Issue a multiplexed HTTP/2 request with an explicit per-request response body size cap
+  /// (`max_body_bytes == 0` uses the connection's `H2Config.max_body_bytes`). Safe to call
+  /// concurrently from many fibers on a shared pooled `H2Client`.
+  pub fn request_with_max_bytes(
+    ref self,
+    ref fiber: Fiber,
+    req: H2Request,
+    max_body_bytes: USize
+  ) async io fails IoError -> H2Response {
+    let (tx, rx) = async_channel.[H2RespOutcome](1usize)?
+    let sid = self.shared.enqueue_request(req, max_body_bytes, tx)?
+    match rx.recv(ref fiber) {
+      .ok(out) {
+        match out {
+          .ok(resp) { resp }
+          .err(e) { fail e }
+        }
+      }
+      .err(e) {
+        self.shared.push_cmd(H2ClientCmd.cancel_stream(stream_id: sid))
+        fail e
+      }
+    }
+  }
+
+  /// Issue a multiplexed HTTP/2 request on this connection. Safe to call concurrently
+  /// from dozens or hundreds of fibers on the same `H2Client`.
+  pub fn request(ref self, ref fiber: Fiber, req: H2Request) async io fails IoError -> H2Response {
+    self.request_with_max_bytes(ref fiber, req, 0usize)?
+  }
+
+  /// Send an 8-byte HTTP/2 `PING` frame and await the echoed `PING ACK`.
+  pub fn ping(ref self, ref fiber: Fiber, opaque8: Bytes) async io fails IoError -> Bytes {
+    let (tx, rx) = async_channel.[H2PingOutcome](1usize)?
+    self.shared.enqueue_ping(opaque8, tx)?
+    match rx.recv(ref fiber)? {
+      .ok(b) { b }
+      .err(e) { fail e }
+    }
+  }
+
+  /// Gracefully send `GOAWAY(NO_ERROR)`, close the connection, and join the driver fiber.
+  pub fn close(ref self, ref fiber: Fiber) async io -> Unit {
+    self.shared.push_cmd(H2ClientCmd.shutdown)
+    self.shared.driver_handle.lock()
+    let jh_opt = self.shared.driver_handle.get()
+    let no_jh: Option[JoinHandle[Unit]] = Option.none
+    self.shared.driver_handle.set(no_jh)
+    self.shared.driver_handle.unlock()
+    if let jh = jh_opt {
+      let _ = jh.join(ref fiber)
+    }
+  }
+}
+
+// ============================================================================
+// Multiplexed H2Server (Anti-DoS Hardened, Concurrent Handler Dispatch)
+// ============================================================================
+
+enum H2ServerCmd {
+  respond(stream_id: U32, resp: H2Response)
+  handler_error(stream_id: U32)
+}
+
+struct H2ServerStream {
+  stream_id: U32
+  req: H2Request
+  expected_cl: Option[USize]
+  refused: Bool
+  got_headers: Bool
+  req_done: Bool
+  recv_win: Int
+  recv_consumed: Int
+  send_win: Int
+  send_body: Bytes
+  send_off: USize
+  send_started: Bool
+  send_done: Bool
+  closed: Bool
+}
+
+struct H2ServerConnState {
+  cmd_q: SyncMutex[List[H2ServerCmd]]
+  cmd_notify: Notify
+  in_flight_handlers: AtomicInt
+  handlers_done_notify: Notify
+}
+
+impl H2ServerConnState {
+  fn new() -> H2ServerConnState {
+    let empty_c: List[H2ServerCmd] = List.empty()
+    H2ServerConnState(
+      cmd_q: SyncMutex.new(empty_c),
+      cmd_notify: Notify.new(),
+      in_flight_handlers: AtomicInt.new(0),
+      handlers_done_notify: Notify.new()
+    )
+  }
+
+  fn push_cmd(ref self, cmd: H2ServerCmd) io -> Unit {
+    self.cmd_q.lock()
+    var q = self.cmd_q.get()
+    self.cmd_q.set(List.empty())
+    (inout q).push(cmd)
+    self.cmd_q.set(q)
+    self.cmd_q.unlock()
+    self.cmd_notify.notify_one()
+  }
+
+  fn drain_cmds(ref self) -> List[H2ServerCmd] {
+    self.cmd_q.lock()
+    let q = self.cmd_q.get()
+    self.cmd_q.set(List.empty())
+    self.cmd_q.unlock()
+    q
+  }
+
+  fn has_cmds(ref self) -> Bool {
+    self.cmd_q.lock()
+    let empty = self.cmd_q.get().len() == 0usize
+    self.cmd_q.unlock()
+    !empty
+  }
+}
+
+fn h2_srv_find_stream(ref streams: List[H2ServerStream], sid: U32) -> Option[USize] {
+  var i: USize = 0usize
+  while i < streams.len() {
+    if streams[i].stream_id == sid && !streams[i].closed { return Option.some(i) }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn h2_srv_active_count(ref streams: List[H2ServerStream]) -> USize {
+  var n: USize = 0usize
+  var i: USize = 0usize
+  while i < streams.len() {
+    if !streams[i].closed && !streams[i].refused { n += 1usize }
+    i += 1usize
+  }
+  n
+}
+
+fn h2_srv_prune_closed(inout streams: List[H2ServerStream]) -> Unit {
+  var any_closed = false
+  var i: USize = 0usize
+  while i < streams.len() {
+    if streams[i].closed { any_closed = true; break }
+    i += 1usize
+  }
+  if !any_closed { return }
+  var kept: List[H2ServerStream] = List.with_capacity(streams.len())
+  i = 0usize
+  while i < streams.len() {
+    if !streams[i].closed { (inout kept).push(streams[i]) }
+    i += 1usize
+  }
+  streams = kept
+}
+
+/// Serve a single accepted HTTP/2 connection (`AsyncStream` — TCP or TLS 1.3).
+/// Spawns each incoming stream request onto the multi-core `fibers.Runtime` for
+/// concurrent, out-of-order response execution, enforcing full flow control and
+/// anti-DoS limits (HPACK bomb, CONTINUATION flood, rapid RST_STREAM, invalid stream IDs).
+/// Returns the final `GOAWAY` error code emitted (0 on clean shutdown).
+pub fn h2_serve_connection(
+  ref fiber: Fiber,
+  stream: AsyncStream,
+  cfg: H2Config,
+  handler: fn(Fiber, H2Request) drops(io) async io -> H2Response
+) async io -> U32 {
+  var conn = stream
+  let fd = conn.as_raw_fd()
+  let expected_preface = H2_PREFACE_STR.as_bytes()
+  var rx_buf = Bytes.empty()
+  var rx_pos: USize = 0usize
+
+  // 1. Read & verify exact 24-byte RFC 9113 connection preface
+  var pref_buf = Bytes.filled(24usize, 0u8)
+  let pn = match (inout conn).read_exact(ref fiber, inout pref_buf, 0usize, 24usize) {
+    .ok(n) { n }
+    .err(_) {
+      (inout conn).close(ref fiber)
+      return H2_ERR_PROTOCOL_ERROR
+    }
+  }
+  if pn != 24usize {
+    (inout conn).close(ref fiber)
+    return H2_ERR_PROTOCOL_ERROR
+  }
+  var pi: USize = 0usize
+  while pi < 24usize {
+    if pref_buf[pi] != expected_preface[pi] {
+      let ga = h2_encode_goaway(0u32, H2_ERR_PROTOCOL_ERROR, "invalid HTTP/2 preface")
+      let _ = (inout conn).write_all(ref fiber, ref ga, 0usize, ga.len())
+      (inout conn).close(ref fiber)
+      return H2_ERR_PROTOCOL_ERROR
+    }
+    pi += 1usize
+  }
+
+  // 2. Send initial server SETTINGS
+  let init_set = h2_build_settings_frame(ref cfg)
+  match (inout conn).write_all(ref fiber, ref init_set, 0usize, init_set.len()) {
+    .ok(_) {}
+    .err(_) {
+      (inout conn).close(ref fiber)
+      return H2_ERR_INTERNAL_ERROR
+    }
+  }
+
+  let st = H2ServerConnState.new()
+  var enc = HpackEncoder.new(to_usize(cfg.header_table_size))
+  var dec = HpackDecoder.new(to_usize(cfg.header_table_size), cfg.max_header_list_size, cfg.max_header_count)
+
+  var streams: List[H2ServerStream] = List.empty()
+  var reset_sids: List[U32] = List.empty()
+  var out_buf = Bytes.empty()
+  var peer_initial_win: Int = H2_DEFAULT_WINDOW
+  var peer_max_frame: USize = 16384usize
+  var conn_send_win: Int = H2_DEFAULT_WINDOW
+  var conn_recv_win: Int = H2_DEFAULT_WINDOW
+  var conn_recv_consumed: Int = 0
+  let target_local_init_win = to_int(cfg.initial_window_size)
+  var active_local_init_win: Int = H2_DEFAULT_WINDOW
+  var local_settings_acked = false
+  let stream_wu_thresh = h2_window_update_threshold(target_local_init_win)
+  let conn_wu_thresh = 16384
+  var got_peer_settings = false
+
+  var last_client_sid: U32 = 0u32
+  var rst_count: USize = 0usize
+
+  var cont_stream_id: U32 = 0u32
+  var cont_end_stream = false
+  var cont_frames: USize = 0usize
+  var cont_buf = Bytes.empty()
+
+  var goaway_code: U32 = H2_ERR_NO_ERROR
+  var running = true
+
+  while running {
+    if fiber.cancelled() { break }
+    // 1. Drain completed responses from spawned handler fibers
+    let cmds = st.drain_cmds()
+    var ci: USize = 0usize
+    while ci < cmds.len() {
+      match cmds[ci] {
+        .respond(stream_id: sid, resp: resp) {
+          if let idx = h2_srv_find_stream(ref streams, sid) {
+            var hs: List[H2Header] = List.with_capacity(resp.headers.len() + 1usize)
+            (inout hs).push(H2Header(name: ":status", value: "{resp.status}"))
+            var hi: USize = 0usize
+            while hi < resp.headers.len() {
+              (inout hs).push(resp.headers[hi])
+              hi += 1usize
+            }
+            let hblock = (inout enc).encode(ref hs)
+            let empty_body = resp.body.len() == 0usize
+            (inout out_buf).extend(h2_split_headers_frames(sid, ref hblock, empty_body, peer_max_frame))
+            streams[idx].send_started = true
+            streams[idx].send_body = resp.body
+            streams[idx].send_off = 0usize
+            if empty_body {
+              streams[idx].send_done = true
+              streams[idx].closed = true
+            }
+          }
+        }
+        .handler_error(stream_id: sid) {
+          if let idx = h2_srv_find_stream(ref streams, sid) {
+            streams[idx].closed = true
+            (inout out_buf).extend(h2_encode_rst_stream(sid, H2_ERR_INTERNAL_ERROR))
+          }
+        }
+      }
+      ci += 1usize
+    }
+
+    // 2. Emit outbound DATA frames respecting flow control
+    var si: USize = 0usize
+    while si < streams.len() && conn_send_win > 0 {
+      if !streams[si].closed && streams[si].send_started && !streams[si].send_done {
+        while streams[si].send_off < streams[si].send_body.len() && conn_send_win > 0 && streams[si].send_win > 0 {
+          let rem = streams[si].send_body.len() - streams[si].send_off
+          var chunk = rem
+          if chunk > peer_max_frame { chunk = peer_max_frame }
+          if to_int(chunk) > conn_send_win { chunk = to_usize(conn_send_win) }
+          if to_int(chunk) > streams[si].send_win { chunk = to_usize(streams[si].send_win) }
+          if chunk == 0usize { break }
+          let last = streams[si].send_off + chunk >= streams[si].send_body.len()
+          let fl: U8 = if last { H2_FLAG_END_STREAM } else { 0u8 }
+          let seg = streams[si].send_body.copy_range(streams[si].send_off, chunk)
+          (inout out_buf).extend(h2_encode_frame(H2_FRAME_DATA, fl, streams[si].stream_id, ref seg))
+          streams[si].send_off += chunk
+          conn_send_win -= to_int(chunk)
+          streams[si].send_win -= to_int(chunk)
+          if last {
+            streams[si].send_done = true
+            streams[si].closed = true
+            streams[si].send_body = Bytes.empty()
+          }
+        }
+      }
+      si += 1usize
+    }
+    h2_srv_prune_closed(inout streams)
+
+    // 3. Flush outbound wire bytes
+    if out_buf.len() > 0usize {
+      match (inout conn).write_all(ref fiber, ref out_buf, 0usize, out_buf.len()) {
+        .ok(_) { out_buf = Bytes.empty() }
+        .err(_) { break }
+      }
+    }
+
+    // 4. Parse & process incoming client frames
+    var proto_err: U32 = 0u32
+    var proto_msg = ""
+    loop {
+      let frame_opt = match h2_try_decode_frame(ref rx_buf, inout rx_pos, cfg.max_frame_size) {
+        .ok(fo) { fo }
+        .err(ec) { proto_err = ec; proto_msg = "frame exceeds max_frame_size"; break }
+      }
+      let frame = match frame_opt {
+        .some(f) { f }
+        .none { break }
+      }
+      // RFC 9113 §3.4: client connection preface MUST be followed immediately by a SETTINGS frame (not ACK).
+      if !got_peer_settings {
+        if frame.frame_type != H2_FRAME_SETTINGS || (frame.flags & H2_FLAG_ACK) != 0u8 || frame.stream_id != 0u32 {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          proto_msg = "expected initial client SETTINGS frame"
+          break
+        }
+        got_peer_settings = true
+      }
+      // Strict CONTINUATION sequencing & flood cap
+      if cont_stream_id != 0u32 {
+        if frame.frame_type != H2_FRAME_CONTINUATION || frame.stream_id != cont_stream_id {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          proto_msg = "interleaved frame during CONTINUATION"
+          break
+        }
+        cont_frames += 1usize
+        if cont_frames > cfg.max_continuation_frames || cont_buf.len() + frame.payload.len() > cfg.max_header_list_size {
+          proto_err = H2_ERR_ENHANCE_YOUR_CALM
+          proto_msg = "CONTINUATION flood limit exceeded"
+          break
+        }
+        (inout cont_buf).extend(frame.payload)
+        if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
+          let sid = cont_stream_id
+          let end_s = cont_end_stream
+          let hblock = cont_buf
+          cont_stream_id = 0u32
+          cont_end_stream = false
+          cont_frames = 0usize
+          cont_buf = Bytes.empty()
+          let hs = match (inout dec).decode(ref hblock) {
+            .ok(v) { v }
+            .err(_) { proto_err = H2_ERR_COMPRESSION_ERROR; proto_msg = "HPACK decode error"; break }
+          }
+          let (req, exp_cl) = match h2_validate_request_headers(ref hs) {
+            .ok(r) { r }
+            .err(ec) { proto_err = ec; proto_msg = "invalid HTTP/2 request headers"; break }
+          }
+          if let idx = h2_srv_find_stream(ref streams, sid) {
+            if streams[idx].refused {
+              streams[idx].closed = true
+              h2_record_sid(inout reset_sids, sid)
+              (inout out_buf).extend(h2_encode_rst_stream(sid, H2_ERR_REFUSED_STREAM))
+            } else {
+              streams[idx].req = req
+              streams[idx].expected_cl = exp_cl
+              streams[idx].got_headers = true
+              if end_s {
+                var cl_bad = false
+                if let cl = exp_cl {
+                  if cl != 0usize { cl_bad = true }
+                }
+                if cl_bad {
+                  streams[idx].closed = true
+                  h2_record_sid(inout reset_sids, sid)
+                  (inout out_buf).extend(h2_encode_rst_stream(sid, H2_ERR_PROTOCOL_ERROR))
+                  proto_err = H2_ERR_PROTOCOL_ERROR
+                  proto_msg = "Content-Length mismatch on END_STREAM"
+                  break
+                }
+                streams[idx].req_done = true
+                let req_copy = streams[idx].req
+                let st_ref = st
+                let tok_opt = fiber.cancel_token()
+                let _ = st_ref.in_flight_handlers.fetch_add(1)
+                let sp = fiber.spawn_detached(fn(hf: Fiber) async io -> Unit {
+                  let h_fib = if let tok = tok_opt { hf.with_cancel(tok) } else { hf }
+                  let resp = handler(h_fib, req_copy)
+                  st_ref.push_cmd(H2ServerCmd.respond(stream_id: sid, resp: resp))
+                  if st_ref.in_flight_handlers.fetch_add(-1) == 1 {
+                    st_ref.handlers_done_notify.notify_waiters()
+                  }
+                })
+                match sp {
+                  .ok(_) {}
+                  .err(_) {
+                    let _ = st_ref.in_flight_handlers.fetch_add(-1)
+                    st_ref.push_cmd(H2ServerCmd.handler_error(stream_id: sid))
+                  }
+                }
+              }
+            }
+          }
+        }
+        continue
+      }
+
+      if frame.frame_type == H2_FRAME_CONTINUATION {
+        proto_err = H2_ERR_PROTOCOL_ERROR
+        proto_msg = "unexpected CONTINUATION frame"
+        break
+      } else if frame.frame_type == H2_FRAME_PUSH_PROMISE {
+        proto_err = H2_ERR_PROTOCOL_ERROR
+        proto_msg = "client PUSH_PROMISE forbidden"
+        break
+      } else if frame.frame_type == H2_FRAME_SETTINGS {
+        if frame.stream_id != 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "SETTINGS non-zero stream"; break }
+        if (frame.flags & H2_FLAG_ACK) != 0u8 {
+          if frame.payload.len() != 0usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "SETTINGS ACK non-empty"; break }
+          if !local_settings_acked {
+            local_settings_acked = true
+            let delta = target_local_init_win - active_local_init_win
+            active_local_init_win = target_local_init_win
+            if delta != 0 {
+              var k: USize = 0usize
+              while k < streams.len() {
+                if !streams[k].closed {
+                  streams[k].recv_win += delta
+                  if streams[k].recv_consumed > 0 && streams[k].recv_win <= stream_wu_thresh {
+                    (inout out_buf).extend(h2_encode_window_update(streams[k].stream_id, to_u32(streams[k].recv_consumed)))
+                    streams[k].recv_win += streams[k].recv_consumed
+                    streams[k].recv_consumed = 0
+                  }
+                }
+                k += 1usize
+              }
+            }
+          }
+        } else {
+          if frame.payload.len() % 6usize != 0usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "SETTINGS bad length"; break }
+          var sp: USize = 0usize
+          while sp < frame.payload.len() {
+            let sid = h2_read_u16(ref frame.payload, sp)
+            let sval = h2_read_u32(ref frame.payload, sp + 2usize)
+            sp += 6usize
+            if sid == H2_SET_HEADER_TABLE_SIZE {
+              (inout enc).set_max_table_size(to_usize(sval))
+            } else if sid == H2_SET_ENABLE_PUSH {
+              if sval > 1u32 { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "invalid ENABLE_PUSH"; break }
+            } else if sid == H2_SET_INITIAL_WINDOW_SIZE {
+              if sval > 0x7fffffffu32 { proto_err = H2_ERR_FLOW_CONTROL_ERROR; proto_msg = "window overflow"; break }
+              let new_w = to_int(sval)
+              let delta = new_w - peer_initial_win
+              peer_initial_win = new_w
+              var k: USize = 0usize
+              while k < streams.len() {
+                if !streams[k].closed {
+                  let nw = streams[k].send_win + delta
+                  if nw > H2_MAX_WINDOW { proto_err = H2_ERR_FLOW_CONTROL_ERROR; proto_msg = "stream window overflow"; break }
+                  streams[k].send_win = nw
+                }
+                k += 1usize
+              }
+              if proto_err != 0u32 { break }
+            } else if sid == H2_SET_MAX_FRAME_SIZE {
+              if sval < H2_MIN_MAX_FRAME_SIZE || sval > H2_MAX_MAX_FRAME_SIZE {
+                proto_err = H2_ERR_PROTOCOL_ERROR
+                proto_msg = "invalid MAX_FRAME_SIZE"
+                break
+              }
+              peer_max_frame = to_usize(sval)
+            }
+          }
+          if proto_err != 0u32 { break }
+          (inout out_buf).extend(h2_encode_settings_ack())
+        }
+      } else if frame.frame_type == H2_FRAME_PING {
+        if frame.stream_id != 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "PING non-zero stream"; break }
+        if frame.payload.len() != 8usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "PING bad length"; break }
+        if (frame.flags & H2_FLAG_ACK) == 0u8 {
+          (inout out_buf).extend(h2_encode_ping(true, ref frame.payload))
+        }
+      } else if frame.frame_type == H2_FRAME_WINDOW_UPDATE {
+        if frame.payload.len() != 4usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "WINDOW_UPDATE bad length"; break }
+        let inc_u = h2_read_u32(ref frame.payload, 0usize) & 0x7fffffffu32
+        if inc_u == 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "WINDOW_UPDATE zero increment"; break }
+        let inc = to_int(inc_u)
+        if frame.stream_id == 0u32 {
+          if conn_send_win > H2_MAX_WINDOW - inc { proto_err = H2_ERR_FLOW_CONTROL_ERROR; proto_msg = "conn window overflow"; break }
+          conn_send_win += inc
+        } else {
+          // RFC 9113 §5.1: WINDOW_UPDATE on an idle stream is PROTOCOL_ERROR.
+          if (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_client_sid {
+            proto_err = H2_ERR_PROTOCOL_ERROR
+            proto_msg = "WINDOW_UPDATE on idle stream"
+            break
+          }
+          if let idx = h2_srv_find_stream(ref streams, frame.stream_id) {
+            if streams[idx].send_win > H2_MAX_WINDOW - inc {
+              proto_err = H2_ERR_FLOW_CONTROL_ERROR
+              proto_msg = "stream window overflow"
+              break
+            }
+            streams[idx].send_win += inc
+          }
+        }
+      } else if frame.frame_type == H2_FRAME_HEADERS {
+        // RFC 9113 §5.1.1: Client-initiated stream IDs MUST be odd and strictly increasing.
+        if frame.stream_id == 0u32 || (frame.stream_id & 1u32) == 0u32 || frame.stream_id <= last_client_sid {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          proto_msg = "invalid client stream ID"
+          break
+        }
+        let frag = match h2_strip_headers_payload(ref frame) {
+          .ok(f) { f }
+          .err(ec) { proto_err = ec; proto_msg = "malformed HEADERS frame"; break }
+        }
+        // Always advance last_client_sid and decode HPACK/CONTINUATION even when refusing
+        // for MAX_CONCURRENT_STREAMS, so the HPACK dynamic table stays synchronized!
+        let over_limit = h2_srv_active_count(ref streams) >= to_usize(cfg.max_concurrent_streams)
+        last_client_sid = frame.stream_id
+        let end_s = (frame.flags & H2_FLAG_END_STREAM) != 0u8
+        let empty_req = H2Request(method: "", scheme: "", authority: "", path: "", headers: List.empty(), body: Bytes.empty())
+        (inout streams).push(H2ServerStream(
+          stream_id: frame.stream_id,
+          req: empty_req,
+          expected_cl: Option.none,
+          refused: over_limit,
+          got_headers: false,
+          req_done: false,
+          recv_win: active_local_init_win,
+          recv_consumed: 0,
+          send_win: peer_initial_win,
+          send_body: Bytes.empty(),
+          send_off: 0usize,
+          send_started: false,
+          send_done: false,
+          closed: false
+        ))
+        let sidx = streams.len() - 1usize
+        if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
+          let hs = match (inout dec).decode(ref frag) {
+            .ok(v) { v }
+            .err(_) { proto_err = H2_ERR_COMPRESSION_ERROR; proto_msg = "HPACK decode error"; break }
+          }
+          let (req, exp_cl) = match h2_validate_request_headers(ref hs) {
+            .ok(r) { r }
+            .err(ec) { proto_err = ec; proto_msg = "invalid request headers"; break }
+          }
+          if streams[sidx].refused {
+            streams[sidx].closed = true
+            h2_record_sid(inout reset_sids, frame.stream_id)
+            (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_REFUSED_STREAM))
+          } else {
+            streams[sidx].req = req
+            streams[sidx].expected_cl = exp_cl
+            streams[sidx].got_headers = true
+            if end_s {
+              var cl_bad = false
+              if let cl = exp_cl {
+                if cl != 0usize { cl_bad = true }
+              }
+              if cl_bad {
+                streams[sidx].closed = true
+                h2_record_sid(inout reset_sids, frame.stream_id)
+                (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_PROTOCOL_ERROR))
+                proto_err = H2_ERR_PROTOCOL_ERROR
+                proto_msg = "Content-Length mismatch on END_STREAM"
+                break
+              }
+              streams[sidx].req_done = true
+              let sid = frame.stream_id
+              let req_copy = streams[sidx].req
+              let st_ref = st
+              let tok_opt = fiber.cancel_token()
+              let _ = st_ref.in_flight_handlers.fetch_add(1)
+              let sp = fiber.spawn_detached(fn(hf: Fiber) async io -> Unit {
+                let h_fib = if let tok = tok_opt { hf.with_cancel(tok) } else { hf }
+                let resp = handler(h_fib, req_copy)
+                st_ref.push_cmd(H2ServerCmd.respond(stream_id: sid, resp: resp))
+                if st_ref.in_flight_handlers.fetch_add(-1) == 1 {
+                  st_ref.handlers_done_notify.notify_waiters()
+                }
+              })
+              match sp {
+                .ok(_) {}
+                .err(_) {
+                  let _ = st_ref.in_flight_handlers.fetch_add(-1)
+                  st_ref.push_cmd(H2ServerCmd.handler_error(stream_id: sid))
+                }
+              }
+            }
+          }
+        } else {
+          if frag.len() > cfg.max_header_list_size {
+            proto_err = H2_ERR_ENHANCE_YOUR_CALM
+            proto_msg = "header block exceeds limit"
+            break
+          }
+          cont_stream_id = frame.stream_id
+          cont_end_stream = end_s
+          cont_frames = 0usize
+          cont_buf = frag
+        }
+      } else if frame.frame_type == H2_FRAME_DATA {
+        if frame.stream_id == 0u32 || (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_client_sid {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          proto_msg = "DATA on stream 0 or idle stream"
+          break
+        }
+        let flen = to_int(frame.payload.len())
+        if flen > conn_recv_win { proto_err = H2_ERR_FLOW_CONTROL_ERROR; proto_msg = "conn recv window exceeded"; break }
+        conn_recv_win -= flen
+        conn_recv_consumed += flen
+        if conn_recv_consumed >= conn_wu_thresh {
+          (inout out_buf).extend(h2_encode_window_update(0u32, to_u32(conn_recv_consumed)))
+          conn_recv_win += conn_recv_consumed
+          conn_recv_consumed = 0
+        }
+        let data = match h2_strip_data_payload(ref frame) {
+          .ok(d) { d }
+          .err(ec) { proto_err = ec; proto_msg = "invalid DATA padding"; break }
+        }
+        let end_s = (frame.flags & H2_FLAG_END_STREAM) != 0u8
+        if let idx = h2_srv_find_stream(ref streams, frame.stream_id) {
+          if !streams[idx].got_headers || streams[idx].req_done {
+            proto_err = H2_ERR_STREAM_CLOSED
+            proto_msg = "DATA on closed or uninitialized stream"
+            break
+          }
+          if flen > streams[idx].recv_win {
+            proto_err = H2_ERR_FLOW_CONTROL_ERROR
+            proto_msg = "stream recv window exceeded"
+            break
+          }
+          streams[idx].recv_win -= flen
+          streams[idx].recv_consumed += flen
+          let new_len = streams[idx].req.body.len() + data.len()
+          if new_len > cfg.max_body_bytes {
+            streams[idx].closed = true
+            h2_record_sid(inout reset_sids, frame.stream_id)
+            (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_CANCEL))
+          } else {
+            var cl_bad = false
+            if let cl = streams[idx].expected_cl {
+              if new_len > cl || (end_s && new_len != cl) { cl_bad = true }
+            }
+            if cl_bad {
+              streams[idx].closed = true
+              h2_record_sid(inout reset_sids, frame.stream_id)
+              (inout out_buf).extend(h2_encode_rst_stream(frame.stream_id, H2_ERR_PROTOCOL_ERROR))
+              proto_err = H2_ERR_PROTOCOL_ERROR
+              proto_msg = "request Content-Length mismatch"
+              break
+            }
+            (inout streams[idx].req.body).extend(data)
+            if end_s {
+              streams[idx].req_done = true
+              let sid = frame.stream_id
+              let req_copy = streams[idx].req
+              let st_ref = st
+              let tok_opt = fiber.cancel_token()
+              let _ = st_ref.in_flight_handlers.fetch_add(1)
+              let sp = fiber.spawn_detached(fn(hf: Fiber) async io -> Unit {
+                let h_fib = if let tok = tok_opt { hf.with_cancel(tok) } else { hf }
+                let resp = handler(h_fib, req_copy)
+                st_ref.push_cmd(H2ServerCmd.respond(stream_id: sid, resp: resp))
+                if st_ref.in_flight_handlers.fetch_add(-1) == 1 {
+                  st_ref.handlers_done_notify.notify_waiters()
+                }
+              })
+              match sp {
+                .ok(_) {}
+                .err(_) {
+                  let _ = st_ref.in_flight_handlers.fetch_add(-1)
+                  st_ref.push_cmd(H2ServerCmd.handler_error(stream_id: sid))
+                }
+              }
+            } else if streams[idx].recv_consumed >= stream_wu_thresh {
+              (inout out_buf).extend(h2_encode_window_update(frame.stream_id, to_u32(streams[idx].recv_consumed)))
+              streams[idx].recv_win += streams[idx].recv_consumed
+              streams[idx].recv_consumed = 0
+            }
+          }
+        } else {
+          if !h2_sid_in_list(ref reset_sids, frame.stream_id) {
+            proto_err = H2_ERR_STREAM_CLOSED
+            proto_msg = "DATA for unknown or closed stream"
+            break
+          }
+        }
+      } else if frame.frame_type == H2_FRAME_RST_STREAM {
+        if frame.stream_id == 0u32 || (frame.stream_id & 1u32) == 0u32 || frame.stream_id > last_client_sid {
+          proto_err = H2_ERR_PROTOCOL_ERROR
+          proto_msg = "RST_STREAM on stream 0 or idle stream"
+          break
+        }
+        if frame.payload.len() != 4usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "RST_STREAM bad length"; break }
+        rst_count += 1usize
+        if rst_count > cfg.max_rst_streams {
+          proto_err = H2_ERR_ENHANCE_YOUR_CALM
+          proto_msg = "rapid RST_STREAM flood cap exceeded"
+          break
+        }
+        if let idx = h2_srv_find_stream(ref streams, frame.stream_id) {
+          streams[idx].closed = true
+        }
+      } else if frame.frame_type == H2_FRAME_PRIORITY {
+        if frame.stream_id == 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "PRIORITY on stream 0"; break }
+        if frame.payload.len() != 5usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "PRIORITY bad length"; break }
+        let dep = h2_read_u32(ref frame.payload, 0usize) & 0x7fffffffu32
+        if dep == frame.stream_id { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "PRIORITY self-dependency"; break }
+      } else if frame.frame_type == H2_FRAME_GOAWAY {
+        if frame.stream_id != 0u32 { proto_err = H2_ERR_PROTOCOL_ERROR; proto_msg = "GOAWAY non-zero stream"; break }
+        if frame.payload.len() < 8usize { proto_err = H2_ERR_FRAME_SIZE_ERROR; proto_msg = "GOAWAY bad length"; break }
+        running = false
+        break
+      }
+    }
+    h2_compact_buf(inout rx_buf, inout rx_pos)
+
+    if proto_err != 0u32 {
+      goaway_code = proto_err
+      (inout out_buf).extend(h2_encode_goaway(last_client_sid, proto_err, proto_msg))
+      let _ = (inout conn).write_all(ref fiber, ref out_buf, 0usize, out_buf.len())
+      break
+    }
+    if !running { break }
+
+    if out_buf.len() > 0usize || st.has_cmds() { continue }
+    var has_writable = false
+    if conn_send_win > 0 {
+      var wi: USize = 0usize
+      while wi < streams.len() {
+        if !streams[wi].closed && streams[wi].send_started && !streams[wi].send_done && streams[wi].send_win > 0 {
+          has_writable = true
+          break
+        }
+        wi += 1usize
+      }
+    }
+    if has_writable { continue }
+
+    if conn.has_buffered_data() {
+      match (inout conn).pump_once(ref fiber, inout rx_buf) {
+        .ok(open) { if !open { break } }
+        .err(_) { break }
+      }
+      continue
+    }
+
+    let notify_ref = st.cmd_notify
+    let sel = select2(
+      ref fiber,
+      fn(f1: Fiber) async io fails IoError -> U32 { f1.readable(fd)? },
+      fn(f2: Fiber) async io fails IoError -> Unit { notify_ref.notified(ref f2)? }
+    )
+    match sel {
+      .ok(ev) {
+        match ev {
+          .left(_) {
+            match (inout conn).pump_once(ref fiber, inout rx_buf) {
+              .ok(open) { if !open { break } }
+              .err(_) { break }
+            }
+          }
+          .right(_) {}
+        }
+      }
+      .err(_) { break }
+    }
+  }
+
+  // Drain any in-flight stream handlers so 0 orphan fibers remain on exit.
+  while st.in_flight_handlers.load() > 0 {
+    if fiber.cancelled() {
+      let _ = fiber.yield_now()
+    } else {
+      let _ = st.handlers_done_notify.notified_timeout_ms(ref fiber, 50u64)
+    }
+  }
+  (inout conn).close(ref fiber)
+  goaway_code
+}
+
+/// Multi-core HTTP/2 server supporting both h2c (TCP) and h2 (TLS 1.3 ALPN `"h2"`).
+pub struct H2Server {
+  cfg: H2Config
+}
+
+impl H2Server {
+  pub fn new(cfg: H2Config) -> H2Server {
+    H2Server(cfg: cfg)
+  }
+
+  pub fn default() -> H2Server {
+    H2Server(cfg: H2Config.default())
+  }
+
+  /// Accept and serve HTTP/2 connections over a cleartext TCP `FiberListener` until `cancel_tok` is triggered.
+  pub fn serve_tcp(
+    ref self,
+    ref fiber: Fiber,
+    ref listener: FiberListener,
+    cancel_tok: CancelToken,
+    handler: fn(Fiber, H2Request) drops(io) async io -> H2Response
+  ) async io -> Unit {
+    let scoped = fiber.with_cancel(cancel_tok)
+    let active = AtomicInt.new(0)
+    let done_n = Notify.new()
+    let cfg = self.cfg
+    loop {
+      match listener.accept(ref scoped) {
+        .ok(tcp) {
+          let _ = tcp.set_nodelay(true)
+          let ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
+          let _ = ch.try_send(AsyncStream.from_tcp(tcp))
+          let _ = active.fetch_add(1)
+          let sp = fiber.spawn_detached(fn(cf: Fiber) async io -> Unit {
+            if let s = ch.try_recv() {
+              let cf_scoped = cf.with_cancel(cancel_tok)
+              let _ = h2_serve_connection(ref cf_scoped, s, cfg, handler)
+            }
+            if active.fetch_add(-1) == 1 {
+              done_n.notify_waiters()
+            }
+          })
+          match sp {
+            .ok(_) {}
+            .err(_) { let _ = active.fetch_add(-1) }
+          }
+        }
+        .err(_) { break }
+      }
+    }
+    while active.load() > 0 {
+      let _ = done_n.notified_timeout_ms(ref fiber, 50u64)
+    }
+  }
+
+  /// Accept and serve HTTP/2 connections over a `FiberTlsListener` (ALPN `"h2"`) until `cancel_tok` is triggered.
+  pub fn serve_tls(
+    ref self,
+    ref fiber: Fiber,
+    ref listener: FiberTlsListener,
+    cancel_tok: CancelToken,
+    handler: fn(Fiber, H2Request) drops(io) async io -> H2Response
+  ) async io -> Unit {
+    let scoped = fiber.with_cancel(cancel_tok)
+    let active = AtomicInt.new(0)
+    let done_n = Notify.new()
+    let cfg = self.cfg
+    let tls_cfg: TlsServerConfig = listener.server_config()
+    loop {
+      match listener.accept_tcp(ref scoped) {
+        .ok(tcp) {
+          let ch: SyncChannel[FiberStream] = SyncChannel.new(1usize)
+          let _ = ch.try_send(tcp)
+          let _ = active.fetch_add(1)
+          let sp = fiber.spawn_detached(fn(cf: Fiber) async io -> Unit {
+            if let raw_tcp = ch.try_recv() {
+              // Run non-blocking TLS handshake inside the per-connection fiber
+              let cf_scoped = cf.with_cancel(cancel_tok)
+              match AsyncStream.accept_tls_stream(raw_tcp, ref cf_scoped, ref tls_cfg) {
+                .ok(tls_s) {
+                  let _ = h2_serve_connection(ref cf_scoped, tls_s, cfg, handler)
+                }
+                .err(_) {}
+              }
+            }
+            if active.fetch_add(-1) == 1 {
+              done_n.notify_waiters()
+            }
+          })
+          match sp {
+            .ok(_) {}
+            .err(_) { let _ = active.fetch_add(-1) }
+          }
+        }
+        .err(_) { break }
+      }
+    }
+    while active.load() > 0 {
+      let _ = done_n.notified_timeout_ms(ref fiber, 50u64)
+    }
+  }
+}
+
+// ============================================================================
+// Inline Unit Tests (RFC 7541 Appendix C Vectors, HPACK Bomb, Frame Codec)
+// ============================================================================
+
+test "hpack huffman RFC 7541 Appendix C vectors and strict padding rejection" {
+  let s1 = b"www.example.com"
+  let e1 = hpack_huffman_encode(ref s1)
+  let exp1 = b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
+  assert ct_eq(e1, exp1)
+  let d1 = hpack_huffman_decode(ref e1, 256usize) else { assert false; return }
+  assert ct_eq(d1, s1)
+
+  let s2 = b"https://www.example.com"
+  let e2 = hpack_huffman_encode(ref s2)
+  let d2 = hpack_huffman_decode(ref e2, 256usize) else { assert false; return }
+  assert ct_eq(d2, s2)
+
+  // Non-1s padding must be rejected (RFC 7541 §5.2: trailing 7 bits 1111110 != all 1s)
+  let bad_pad = b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xfe"
+  assert hpack_huffman_decode(ref bad_pad, 256usize).is_err()
+  // Padding > 7 bits (extra 0xff byte) must be rejected
+  let long_pad = b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff\xff"
+  assert hpack_huffman_decode(ref long_pad, 256usize).is_err()
+
+  // Embedded 30-bit EOS (0x3fffffff) must be rejected
+  let eos_bad = b"\xff\xff\xff\xff"
+  assert hpack_huffman_decode(ref eos_bad, 256usize).is_err()
+
+  // All 256 byte values round-trip cleanly through Huffman encode/decode
+  var all256 = Bytes.with_capacity(256usize)
+  var i: USize = 0usize
+  while i < 256usize {
+    (inout all256).push(to_u8(i))
+    i += 1usize
+  }
+  let enc256 = hpack_huffman_encode(ref all256)
+  let dec256 = hpack_huffman_decode(ref enc256, 512usize) else { assert false; return }
+  assert ct_eq(dec256, all256)
+}
+
+test "hpack dynamic table round-trip and anti-hpack-bomb enforcement" {
+  var enc = HpackEncoder.new(4096usize)
+  var dec = HpackDecoder.new(4096usize, 4096usize, 64usize)
+
+  var h1: List[H2Header] = List.empty()
+  (inout h1).push(H2Header(name: ":method", value: "GET"))
+  (inout h1).push(H2Header(name: ":scheme", value: "https"))
+  (inout h1).push(H2Header(name: ":authority", value: "api.sweat.test"))
+  (inout h1).push(H2Header(name: ":path", value: "/v1/items"))
+  (inout h1).push(H2Header(name: "x-custom-token", value: "dynamic-table-value-1234567890"))
+  (inout h1).push(H2Header(name: "authorization", value: "Bearer secret-never-indexed"))
+
+  let b1 = (inout enc).encode(ref h1)
+  let d1 = (inout dec).decode(ref b1) else { assert false; return }
+  assert d1.len() == h1.len()
+  assert d1[4usize].name == "x-custom-token"
+  assert d1[4usize].value == "dynamic-table-value-1234567890"
+  assert d1[5usize].value == "Bearer secret-never-indexed"
+  // authorization must NEVER be added to dynamic table; x-custom-token IS indexed
+  assert enc.dynamic_table_len() == 3usize
+  assert dec.dynamic_table_len() == 3usize
+
+  // Second request with same custom header must compress much smaller via dynamic table index!
+  let b2 = (inout enc).encode(ref h1)
+  assert b2.len() < b1.len()
+  let d2 = (inout dec).decode(ref b2) else { assert false; return }
+  assert d2.len() == h1.len() && d2[4usize].value == "dynamic-table-value-1234567890"
+
+  // HPACK bomb: index 62 repeated 100 times -> small wire payload expanding past max_header_list_size!
+  var bomb_dec = HpackDecoder.new(4096usize, 512usize, 64usize)
+  var bomb = Bytes.empty()
+  // Literal with incremental indexing: name "a", value 200 bytes
+  (inout bomb).push(0x40u8)
+  (inout bomb).push(1u8)
+  (inout bomb).push(97u8)
+  hpack_encode_int(inout bomb, 200usize, 7u8, 0x00u8)
+  var k: USize = 0usize
+  while k < 200usize { (inout bomb).push(120u8); k += 1usize }
+  // Now repeat indexed reference 62 (0x80 | 62 = 0xbe) 20 times -> 20 * 233 = 4660 bytes >> 512 cap!
+  k = 0usize
+  while k < 20usize { (inout bomb).push(0xbeu8); k += 1usize }
+  assert (inout bomb_dec).decode(ref bomb).is_err()
+}
+
+test "h2 frame codec round-trip and frame size cap" {
+  let payload = b"hello-h2"
+  let wire = h2_encode_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, 7u32, ref payload)
+  var pos: USize = 0usize
+  let f = match h2_try_decode_frame(ref wire, inout pos, 16384u32) {
+    .ok(opt) {
+      match opt {
+        .some(fr) { fr }
+        .none { assert false; return }
+      }
+    }
+    .err(_) { assert false; return }
+  }
+  assert f.frame_type == H2_FRAME_DATA
+  assert f.flags == H2_FLAG_END_STREAM
+  assert f.stream_id == 7u32
+  assert ct_eq(f.payload, payload)
+  assert pos == wire.len()
+
+  // Oversized frame header (> max_frame_size) must fail with H2_ERR_FRAME_SIZE_ERROR
+  var pos2: USize = 0usize
+  let res = h2_try_decode_frame(ref wire, inout pos2, 4u32)
+  match res {
+    .err(ec) { assert ec == H2_ERR_FRAME_SIZE_ERROR }
+    .ok(_) { assert false }
+  }
+
+  // Out-of-bounds offset pos > buf.len() must fail cleanly
+  var pos3: USize = wire.len() + 5usize
+  match h2_try_decode_frame(ref wire, inout pos3, 16384u32) {
+    .err(ec) { assert ec == H2_ERR_INTERNAL_ERROR }
+    .ok(_) { assert false }
+  }
+}
+
+test "h2 RFC 9113 header validation, Content-Length parsing, and dynamic window threshold" {
+  let ok_name = "x-custom_1.token"
+  let bad_sp = "x-bad name"
+  let bad_conn_sp = "connection "
+  let bad_up = "X-Upper"
+  assert h2_header_name_valid(ref ok_name)
+  assert !h2_header_name_valid(ref bad_sp)
+  assert !h2_header_name_valid(ref bad_conn_sp)
+  assert !h2_header_name_valid(ref bad_up)
+
+  let ok_val = "hello\tworld"
+  let bad_lead = " leading"
+  let bad_trail = "trailing\t"
+  let bad_ctl = "bell\x07char"
+  let bad_del = "del\x7fchar"
+  assert h2_header_value_valid(ref ok_val)
+  assert !h2_header_value_valid(ref bad_lead)
+  assert !h2_header_value_valid(ref bad_trail)
+  assert !h2_header_value_valid(ref bad_ctl)
+  assert !h2_header_value_valid(ref bad_del)
+
+  // Conflicting and malformed Content-Length headers rejected
+  var bad_cl: List[H2Header] = List.empty()
+  (inout bad_cl).push(H2Header(name: ":method", value: "POST"))
+  (inout bad_cl).push(H2Header(name: ":scheme", value: "https"))
+  (inout bad_cl).push(H2Header(name: ":path", value: "/"))
+  (inout bad_cl).push(H2Header(name: "content-length", value: "10"))
+  (inout bad_cl).push(H2Header(name: "content-length", value: "20"))
+  assert h2_validate_request_headers(ref bad_cl).is_err()
+
+  var alpha_cl: List[H2Header] = List.empty()
+  (inout alpha_cl).push(H2Header(name: ":status", value: "200"))
+  (inout alpha_cl).push(H2Header(name: "content-length", value: "12a"))
+  assert h2_validate_response_headers(ref alpha_cl).is_err()
+
+  assert h2_window_update_threshold(8192) == 4096
+  assert h2_window_update_threshold(65535) == 16384
+  assert h2_window_update_threshold(1) == 1
+}

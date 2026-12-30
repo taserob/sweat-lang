@@ -1,0 +1,171 @@
+@forbid(unsafe)
+module kv.manifest
+
+use std.fs (Directory)
+use std.pqc (blake3_256, ct_bytes_eq)
+use std.rt (to_u32, to_usize)
+use kv.codec (
+  KvError,
+  put_u32_le, put_u64_le, get_u32_le, get_u64_le, usize_checked_add
+)
+use kv.fs_safe (atomic_write_in_dir, read_optional_regular_in_dir)
+
+pub(pkg) const MANIFEST_FILENAME: String = "MANIFEST"
+const MANIFEST_MAX_BYTES: USize = 16777216usize
+const MANIFEST_HEADER_LEN: USize = 48usize
+const MANIFEST_ENTRY_LEN: USize = 84usize
+
+/// Live SSTable descriptor recorded atomically in MANIFEST.
+pub(pkg) struct ManifestSstEntry {
+  pub sst_id: U64
+  pub level: U32
+  pub min_seq: U64
+  pub max_seq: U64
+  pub entry_count: U64
+  pub live_count: U64
+  pub file_size: U64
+  pub file_blake3: Bytes
+}
+
+/// Durable database metadata state published atomically via temp + fsync + rename.
+pub(pkg) struct Manifest {
+  pub next_sst_id: U64
+  pub next_seq: U64
+  pub wal_id: U64
+  pub compaction_count: U64
+  pub sstables: List[ManifestSstEntry]
+}
+
+impl Manifest {
+  pub fn empty() -> Manifest {
+    Manifest(
+      next_sst_id: 1u64,
+      next_seq: 1u64,
+      wal_id: 1u64,
+      compaction_count: 0u64,
+      sstables: List.empty(),
+    )
+  }
+
+  pub fn encode(ref self) -> Bytes {
+    let n = self.sstables.len()
+    var out = Bytes.with_capacity(MANIFEST_HEADER_LEN + n * MANIFEST_ENTRY_LEN + 32usize)
+    // 8-byte magic "SWKVMNF1" + version(u32) + sst_count(u32) + 4*u64 = 48 bytes
+    (inout out).extend(b"SWKVMNF1")
+    put_u32_le(inout out, 1u32)
+    put_u32_le(inout out, to_u32(n))
+    put_u64_le(inout out, self.next_sst_id)
+    put_u64_le(inout out, self.next_seq)
+    put_u64_le(inout out, self.wal_id)
+    put_u64_le(inout out, self.compaction_count)
+    for e in self.sstables {
+      put_u64_le(inout out, e.sst_id)
+      put_u32_le(inout out, e.level)
+      put_u64_le(inout out, e.min_seq)
+      put_u64_le(inout out, e.max_seq)
+      put_u64_le(inout out, e.entry_count)
+      put_u64_le(inout out, e.live_count)
+      put_u64_le(inout out, e.file_size)
+      if e.file_blake3.len() == 32usize {
+        (inout out).extend(e.file_blake3)
+      } else {
+        (inout out).extend(Bytes.filled(32usize, 0u8))
+      }
+    }
+    let checksum = blake3_256(out)
+    (inout out).extend(checksum)
+    out
+  }
+
+  pub fn decode(ref data: Bytes) fails KvError -> Manifest {
+    if data.len() < MANIFEST_HEADER_LEN + 32usize {
+      fail KvError.corrupt(message: "MANIFEST truncated")
+    }
+    if data[0usize] != 83u8 || data[1usize] != 87u8 || data[2usize] != 75u8 ||
+       data[3usize] != 86u8 || data[4usize] != 77u8 || data[5usize] != 78u8 ||
+       data[6usize] != 70u8 || data[7usize] != 49u8 {
+      fail KvError.corrupt(message: "MANIFEST magic mismatch")
+    }
+    let body_len = data.len() - 32usize
+    let body = data.copy_range(0usize, body_len)
+    let stored = data.copy_range(body_len, 32usize)
+    let actual = blake3_256(body)
+    if !ct_bytes_eq(actual, stored) {
+      fail KvError.corrupt(message: "MANIFEST BLAKE3 checksum mismatch")
+    }
+    let ver = get_u32_le(data, 8usize)
+    if ver != 1u32 {
+      fail KvError.corrupt(message: "MANIFEST unsupported version")
+    }
+    let sst_count = to_usize(get_u32_le(data, 12usize))
+    let expected_len = usize_checked_add(MANIFEST_HEADER_LEN + 32usize, sst_count * MANIFEST_ENTRY_LEN)?
+    if data.len() != expected_len {
+      fail KvError.corrupt(message: "MANIFEST length does not match entry count")
+    }
+    let next_sst_id = get_u64_le(data, 16usize)
+    let next_seq = get_u64_le(data, 24usize)
+    let wal_id = get_u64_le(data, 32usize)
+    let compaction_count = get_u64_le(data, 40usize)
+    if wal_id == 0u64 || next_sst_id == 0u64 || next_seq == 0u64 {
+      fail KvError.corrupt(message: "MANIFEST counters must be non-zero")
+    }
+    if wal_id == 0xffffffffffffffffu64 || next_sst_id == 0xffffffffffffffffu64 ||
+       next_seq == 0xffffffffffffffffu64 || compaction_count == 0xffffffffffffffffu64 {
+      fail KvError.corrupt(message: "MANIFEST counter exhausted (U64.max)")
+    }
+    var sstables: List[ManifestSstEntry] = List.with_capacity(sst_count)
+    var seen_ids: Map[U64, Bool] = Map.empty()
+    var pos = MANIFEST_HEADER_LEN
+    for _i in 0usize..sst_count {
+      let sst_id = get_u64_le(data, pos)
+      let level = get_u32_le(data, pos + 8usize)
+      let min_seq = get_u64_le(data, pos + 12usize)
+      let max_seq = get_u64_le(data, pos + 20usize)
+      let entry_count = get_u64_le(data, pos + 28usize)
+      let live_count = get_u64_le(data, pos + 36usize)
+      let file_size = get_u64_le(data, pos + 44usize)
+      let hash = data.copy_range(pos + 52usize, 32usize)
+      if sst_id == 0u64 || sst_id >= next_sst_id || min_seq > max_seq || live_count > entry_count {
+        fail KvError.corrupt(message: "MANIFEST SSTable entry metadata invalid")
+      }
+      if seen_ids.get(sst_id) else false {
+        fail KvError.corrupt(message: "MANIFEST contains duplicate sst_id")
+      }
+      (inout seen_ids).set(sst_id, true)
+      (inout sstables).push(ManifestSstEntry(
+        sst_id: sst_id,
+        level: level,
+        min_seq: min_seq,
+        max_seq: max_seq,
+        entry_count: entry_count,
+        live_count: live_count,
+        file_size: file_size,
+        file_blake3: hash,
+      ))
+      pos += MANIFEST_ENTRY_LEN
+    }
+    Manifest(
+      next_sst_id: next_sst_id,
+      next_seq: next_seq,
+      wal_id: wal_id,
+      compaction_count: compaction_count,
+      sstables: sstables,
+    )
+  }
+
+  pub fn save(ref self, ref dir: Directory) io fails KvError -> Unit {
+    let encoded = self.encode()
+    atomic_write_in_dir(dir, MANIFEST_FILENAME, encoded)?
+  }
+
+  pub fn load_or_create(ref dir: Directory) io fails KvError -> Manifest {
+    match read_optional_regular_in_dir(dir, MANIFEST_FILENAME, MANIFEST_MAX_BYTES)? {
+      .some(raw) { Manifest.decode(raw)? }
+      .none {
+        let m = Manifest.empty()
+        m.save(dir)?
+        m
+      }
+    }
+  }
+}

@@ -1,0 +1,1788 @@
+module sweat_gpu.compute_graph
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (
+  abs_f32, ceil_f32, cos_f32, exp_f32, floor_f32, fma_f32, ln_f32,
+  max_f32, min_f32, pow_f32, round_f32, sin_f32, sqrt_f32
+)
+use std.pqc (blake3_256, bytes_to_hex)
+use std.rt (
+  checked_add, checked_mul, f32_bits, f32_from_bits, f64_to_int, to_f32, to_f64,
+  to_i32, to_int, to_u8, to_u16, to_u32, to_u64, to_usize, wrapping_add,
+  wrapping_mul, wrapping_sub, zeroed_bytes
+)
+use std.time (monotonic_ns)
+use sweat_gpu.reflect (SpvModuleInfo, bytes_to_spv_words, reflect_spirv, validate_shader_module)
+use sweat_gpu.vk_backend (
+  VkBarrierSpec, VkGpu, VkPassSpec, vk_execute_compute_graph
+)
+
+// =========================================================================
+// Ergonomic ComputeContext, ComputeGraph (DAG Barrier & Timeline Sync),
+// Pipeline Cache by SPIR-V BLAKE3 Hash, and Deterministic SPIR-V 1.3 VM
+// =========================================================================
+
+/// Vulkan shader read access bit for compute barriers.
+pub const ACCESS_SHADER_READ: U32 = 0x20u32
+/// Vulkan shader write access bit for compute barriers.
+pub const ACCESS_SHADER_WRITE: U32 = 0x40u32
+
+/// Maximum single compute buffer allocation in bytes (256 MiB).
+pub const MAX_COMPUTE_BUFFER_BYTES: USize = 268435456usize
+/// Maximum workgroup shared memory words permitted in the deterministic SPIR-V CPU VM.
+const MAX_VM_WG_WORDS: USize = 65536usize
+/// Maximum total workgroups executed in one CPU VM dispatch.
+const MAX_VM_TOTAL_WORKGROUPS: U64 = 1048576u64
+
+/// Ceiling integer division `ceil(n / d)` for compute workgroup counts.
+/// Compute `ceil(n / d)` for positive divisor `d` (returns `0` when `n == 0`).
+pub fn ceil_div_u32(n: U32, d: U32) -> U32 {
+  if n == 0u32 { return 0u32 }
+  let denom = if d == 0u32 { 1u32 } else { d }
+  (n - 1u32) / denom + 1u32
+}
+
+/// Append a little-endian `U32` to `out`.
+pub fn push_u32_le(inout out: Bytes, v: U32) -> Unit {
+  out.push(to_u8(v & 255u32))
+  out.push(to_u8((v >> 8u32) & 255u32))
+  out.push(to_u8((v >> 16u32) & 255u32))
+  out.push(to_u8((v >> 24u32) & 255u32))
+}
+
+/// Append an IEEE-754 little-endian `F32` to `out`.
+pub fn push_f32_le(inout out: Bytes, v: F32) -> Unit {
+  push_u32_le(inout out, f32_bits(v))
+}
+
+/// Pack a list of `U32` values into little-endian push constant bytes.
+pub fn pack_push_u32s(ref vals: List[U32]) -> Bytes {
+  var out = Bytes.with_capacity(vals.len() * 4usize)
+  var i = 0usize
+  while i < vals.len() {
+    push_u32_le(inout out, vals[i])
+    i += 1usize
+  }
+  out
+}
+
+/// Pack a list of `F32` values into little-endian push constant bytes.
+pub fn pack_push_f32s(ref vals: List[F32]) -> Bytes {
+  var out = Bytes.with_capacity(vals.len() * 4usize)
+  var i = 0usize
+  while i < vals.len() {
+    push_f32_le(inout out, vals[i])
+    i += 1usize
+  }
+  out
+}
+
+/// Encode a `List[F32]` as contiguous little-endian bytes.
+pub fn f32_list_to_bytes(ref vals: List[F32]) -> Bytes {
+  var out = zeroed_bytes(vals.len() * 4usize)
+  var i = 0usize
+  while i < vals.len() {
+    let bits = f32_bits(vals[i])
+    let off = i * 4usize
+    out[off] = to_u8(bits & 255u32)
+    out[off + 1usize] = to_u8((bits >> 8u32) & 255u32)
+    out[off + 2usize] = to_u8((bits >> 16u32) & 255u32)
+    out[off + 3usize] = to_u8((bits >> 24u32) & 255u32)
+    i += 1usize
+  }
+  out
+}
+
+/// Decode contiguous little-endian bytes into a `List[F32]`.
+pub fn bytes_to_f32_list(ref raw: Bytes) -> List[F32] {
+  let n = raw.len() / 4usize
+  var out: List[F32] = List.with_capacity(n)
+  var i = 0usize
+  while i < n {
+    let off = i * 4usize
+    let bits = to_u32(raw[off])
+      | (to_u32(raw[off + 1usize]) << 8u32)
+      | (to_u32(raw[off + 2usize]) << 16u32)
+      | (to_u32(raw[off + 3usize]) << 24u32)
+    out.push(f32_from_bits(bits))
+    i += 1usize
+  }
+  out
+}
+
+/// Encode a `List[U32]` as contiguous little-endian bytes.
+pub fn u32_list_to_bytes(ref vals: List[U32]) -> Bytes {
+  var out = zeroed_bytes(vals.len() * 4usize)
+  var i = 0usize
+  while i < vals.len() {
+    let w = vals[i]
+    let off = i * 4usize
+    out[off] = to_u8(w & 255u32)
+    out[off + 1usize] = to_u8((w >> 8u32) & 255u32)
+    out[off + 2usize] = to_u8((w >> 16u32) & 255u32)
+    out[off + 3usize] = to_u8((w >> 24u32) & 255u32)
+    i += 1usize
+  }
+  out
+}
+
+/// Decode contiguous little-endian bytes into a `List[U32]`.
+pub fn bytes_to_u32_list(ref raw: Bytes) -> List[U32] {
+  let n = raw.len() / 4usize
+  var out: List[U32] = List.with_capacity(n)
+  var i = 0usize
+  while i < n {
+    let off = i * 4usize
+    let w = to_u32(raw[off])
+      | (to_u32(raw[off + 1usize]) << 8u32)
+      | (to_u32(raw[off + 2usize]) << 16u32)
+      | (to_u32(raw[off + 3usize]) << 24u32)
+    out.push(w)
+    i += 1usize
+  }
+  out
+}
+
+// =========================================================================
+// IEEE-754 F16 Decode (for GLSL.std.450 UnpackHalf2x16 in SPIR-V 1.3 VM)
+// =========================================================================
+
+fn spv_f16_to_f32(h: U16) -> F32 {
+  let bits = to_u32(h)
+  let sign = (bits & 0x8000u32) << 16u32
+  let exp = (bits >> 10u32) & 0x1fu32
+  let mant = bits & 0x03ffu32
+  if exp == 0u32 {
+    if mant == 0u32 {
+      return f32_from_bits(sign)
+    }
+    // Subnormal: normalize mantissa
+    var m = mant
+    var e: U32 = 127u32 - 14u32
+    while (m & 0x0400u32) == 0u32 {
+      m = m << 1u32
+      e -= 1u32
+    }
+    m = m & 0x03ffu32
+    return f32_from_bits(sign | (e << 23u32) | (m << 13u32))
+  }
+  if exp == 31u32 {
+    // Inf or NaN
+    return f32_from_bits(sign | 0x7f800000u32 | (mant << 13u32))
+  }
+  let fexp = exp + 112u32
+  f32_from_bits(sign | (fexp << 23u32) | (mant << 13u32))
+}
+
+fn spv_tanh_f32(x: F32) -> F32 {
+  if x > 10.0f32 { return 1.0f32 }
+  if x < -10.0f32 { return -1.0f32 }
+  let e2 = exp_f32(2.0f32 * x)
+  (e2 - 1.0f32) / (e2 + 1.0f32)
+}
+
+fn read_word_le(ref b: Bytes, byte_off: USize) -> U32 {
+  if byte_off + 4usize > b.len() { return 0u32 }
+  to_u32(b[byte_off])
+    | (to_u32(b[byte_off + 1usize]) << 8u32)
+    | (to_u32(b[byte_off + 2usize]) << 16u32)
+    | (to_u32(b[byte_off + 3usize]) << 24u32)
+}
+
+fn write_word_le(inout b: Bytes, byte_off: USize, val: U32) -> Unit {
+  if byte_off + 4usize > b.len() { return }
+  b[byte_off] = to_u8(val & 255u32)
+  b[byte_off + 1usize] = to_u8((val >> 8u32) & 255u32)
+  b[byte_off + 2usize] = to_u8((val >> 16u32) & 255u32)
+  b[byte_off + 3usize] = to_u8((val >> 24u32) & 255u32)
+}
+
+// =========================================================================
+// Deterministic SPIR-V 1.3 Compute Bytecode Interpreter (Mock Backend)
+// =========================================================================
+
+// Pointer address tags encoded into ptr_kind/ptr_base/ptr_index tables
+const PTR_NONE: U8 = 0u8
+const PTR_SSBO: U8 = 1u8
+const PTR_PUSH: U8 = 2u8
+const PTR_BUILTIN: U8 = 3u8
+const PTR_WORKGROUP: U8 = 4u8
+const PTR_LOCAL: U8 = 5u8
+
+struct SpvInst {
+  op: U32
+  a0: U32
+  a1: U32
+  a2: U32
+  a3: U32
+  a4: U32
+  a5: U32
+  a6: U32
+  argc: USize
+}
+
+struct SpvWgDecl {
+  var_id: U32
+  len: USize
+}
+
+struct SpvProgram {
+  id_bound: USize
+  local_x: U32
+  local_y: U32
+  local_z: U32
+  consts: List[U32]
+  has_const: List[Bool]
+  ssbo_binding_by_var: Map[U32, U32]
+  push_var_id: U32
+  builtin_by_var: Map[U32, U32]
+  wg_slot_by_var: Map[U32, USize]
+  wg_decls: List[SpvWgDecl]
+  local_slot_by_var: Map[U32, USize]
+  num_locals: USize
+  label_pc: Map[U32, USize]
+  insts: List[SpvInst]
+}
+
+fn check_spv_id(id: U32, bound: USize, ctx: String) fails String -> Unit {
+  if to_usize(id) >= bound {
+    fail "SPIR-V VM: {ctx} ID %{id} >= id_bound {bound}"
+  }
+}
+
+fn validate_spv_inst_ids(ref ins: SpvInst, bound: USize) fails String -> Unit {
+  let op = ins.op
+  if op == 248u32 || op == 246u32 || op == 247u32 || op == 253u32 || op == 224u32 || op == 249u32 {
+    return
+  }
+  if op == 250u32 {
+    if ins.argc < 3usize { fail "SPIR-V VM: truncated OpBranchConditional" }
+    check_spv_id(ins.a0, bound, "OpBranchConditional cond")?
+    return
+  }
+  if op == 65u32 {
+    // OpAccessChain %ty %res %base %idx0 [%idx1]
+    if ins.argc < 4usize { fail "SPIR-V VM: truncated OpAccessChain" }
+    check_spv_id(ins.a1, bound, "OpAccessChain res")?
+    check_spv_id(ins.a2, bound, "OpAccessChain base")?
+    check_spv_id(ins.a3, bound, "OpAccessChain idx0")?
+    if ins.argc >= 5usize { check_spv_id(ins.a4, bound, "OpAccessChain idx1")? }
+    return
+  }
+  if op == 61u32 {
+    if ins.argc < 3usize { fail "SPIR-V VM: truncated OpLoad" }
+    check_spv_id(ins.a1, bound, "OpLoad res")?
+    check_spv_id(ins.a2, bound, "OpLoad ptr")?
+    return
+  }
+  if op == 62u32 {
+    if ins.argc < 2usize { fail "SPIR-V VM: truncated OpStore" }
+    check_spv_id(ins.a0, bound, "OpStore ptr")?
+    check_spv_id(ins.a1, bound, "OpStore val")?
+    return
+  }
+  if op == 81u32 {
+    if ins.argc < 4usize { fail "SPIR-V VM: truncated OpCompositeExtract" }
+    check_spv_id(ins.a1, bound, "OpCompositeExtract res")?
+    check_spv_id(ins.a2, bound, "OpCompositeExtract comp")?
+    return
+  }
+  if op == 12u32 {
+    // OpExtInst %ty %res %set %ext_op %op0 [%op1 [%op2]]
+    if ins.argc < 5usize { fail "SPIR-V VM: truncated OpExtInst" }
+    check_spv_id(ins.a1, bound, "OpExtInst res")?
+    check_spv_id(ins.a4, bound, "OpExtInst op0")?
+    let ext_op = ins.a3
+    if ext_op == 26u32 || ext_op == 37u32 || ext_op == 40u32 {
+      if ins.argc < 6usize { fail "SPIR-V VM: truncated binary OpExtInst" }
+      check_spv_id(ins.a5, bound, "OpExtInst op1")?
+    } else if ext_op == 50u32 || ext_op == 43u32 {
+      if ins.argc < 7usize { fail "SPIR-V VM: truncated ternary OpExtInst" }
+      check_spv_id(ins.a5, bound, "OpExtInst op1")?
+      check_spv_id(ins.a6, bound, "OpExtInst op2")?
+    }
+    return
+  }
+  // Unary ops (%ty %res %op0)
+  if op == 124u32 || op == 112u32 || op == 111u32 || op == 109u32 || op == 110u32 || op == 127u32 || op == 126u32 || op == 168u32 {
+    if ins.argc < 3usize { fail "SPIR-V VM: truncated unary opcode {op}" }
+    check_spv_id(ins.a1, bound, "unary res")?
+    check_spv_id(ins.a2, bound, "unary op0")?
+    return
+  }
+  // Ternary ops (%ty %res %op0 %op1 %op2)
+  if op == 202u32 || op == 203u32 || op == 169u32 {
+    if ins.argc < 5usize { fail "SPIR-V VM: truncated ternary opcode {op}" }
+    check_spv_id(ins.a1, bound, "ternary res")?
+    check_spv_id(ins.a2, bound, "ternary op0")?
+    check_spv_id(ins.a3, bound, "ternary op1")?
+    check_spv_id(ins.a4, bound, "ternary op2")?
+    return
+  }
+  // Standard binary ops (%ty %res %op0 %op1)
+  if ins.argc < 4usize {
+    fail "SPIR-V VM: truncated opcode {op} (argc={ins.argc})"
+  }
+  check_spv_id(ins.a1, bound, "binary res")?
+  check_spv_id(ins.a2, bound, "binary op0")?
+  check_spv_id(ins.a3, bound, "binary op1")?
+}
+
+fn decode_spirv_program(ref spv_bytes: Bytes) fails String -> SpvProgram {
+  let words = bytes_to_spv_words(spv_bytes)?
+  if words.len() < 5usize || words[0usize] != 0x07230203u32 {
+    fail "SPIR-V VM: invalid magic"
+  }
+  let bound = to_usize(words[3usize])
+  if bound == 0usize || bound > 1048576usize {
+    fail "SPIR-V VM: invalid id_bound {bound}"
+  }
+
+  var local_x = 1u32
+  var local_y = 1u32
+  var local_z = 1u32
+  var consts: List[U32] = List.filled(bound, 0u32)
+  var has_const: List[Bool] = List.filled(bound, false)
+  var binding_deco: Map[U32, U32] = Map.empty()
+  var builtin_deco: Map[U32, U32] = Map.empty()
+  var array_len_by_type: Map[U32, U32] = Map.empty()
+  var ptr_pointee: Map[U32, U32] = Map.empty()
+  var ssbo_binding_by_var: Map[U32, U32] = Map.empty()
+  var push_var_id = 0u32
+  var builtin_by_var: Map[U32, U32] = Map.empty()
+  var wg_slot_by_var: Map[U32, USize] = Map.empty()
+  var wg_decls: List[SpvWgDecl] = List.empty()
+  var total_wg_words = 0usize
+  var local_slot_by_var: Map[U32, USize] = Map.empty()
+  var num_locals = 0usize
+  var label_pc: Map[U32, USize] = Map.empty()
+  var insts: List[SpvInst] = List.empty()
+
+  var in_func = false
+  var pos = 5usize
+  while pos < words.len() {
+    let hdr = words[pos]
+    let wc = to_usize(hdr >> 16u32)
+    let op = hdr & 0xffffu32
+    if wc == 0usize || pos + wc > words.len() {
+      fail "SPIR-V VM: truncated instruction at word {pos}"
+    }
+    let a0 = if wc > 1usize { words[pos + 1usize] } else { 0u32 }
+    let a1 = if wc > 2usize { words[pos + 2usize] } else { 0u32 }
+    let a2 = if wc > 3usize { words[pos + 3usize] } else { 0u32 }
+    let a3 = if wc > 4usize { words[pos + 4usize] } else { 0u32 }
+    let a4 = if wc > 5usize { words[pos + 5usize] } else { 0u32 }
+    let a5 = if wc > 6usize { words[pos + 6usize] } else { 0u32 }
+    let a6 = if wc > 7usize { words[pos + 7usize] } else { 0u32 }
+
+    if op == 16u32 && wc >= 6usize && a1 == 17u32 {
+      // OpExecutionMode LocalSize
+      local_x = a2
+      local_y = a3
+      local_z = a4
+    } else if op == 71u32 && wc >= 4usize {
+      // OpDecorate
+      if a1 == 33u32 { binding_deco.set(a0, a2) }
+      else if a1 == 11u32 { builtin_deco.set(a0, a2) }
+    } else if op == 28u32 && wc >= 4usize {
+      // OpTypeArray %id %elem %len_const_id
+      array_len_by_type.set(a0, a2)
+    } else if op == 32u32 && wc >= 4usize {
+      // OpTypePointer %id %sc %pointee
+      ptr_pointee.set(a0, a2)
+    } else if op == 41u32 && wc >= 3usize {
+      // OpConstantTrue
+      let id = to_usize(a1)
+      if id < bound { consts[id] = 1u32; has_const[id] = true }
+    } else if op == 42u32 && wc >= 3usize {
+      // OpConstantFalse
+      let id = to_usize(a1)
+      if id < bound { consts[id] = 0u32; has_const[id] = true }
+    } else if op == 43u32 && wc >= 4usize {
+      // OpConstant
+      let id = to_usize(a1)
+      if id < bound { consts[id] = a2; has_const[id] = true }
+    } else if op == 59u32 && wc >= 4usize {
+      // OpVariable %ptr_ty %res_id %sc
+      let sc = a2
+      if sc == 12u32 {
+        let b = binding_deco.get(a1) else 0u32
+        ssbo_binding_by_var.set(a1, b)
+      } else if sc == 9u32 {
+        push_var_id = a1
+      } else if sc == 1u32 {
+        match builtin_deco.get(a1) {
+          .some(bi) { builtin_by_var.set(a1, bi) }
+          .none {}
+        }
+      } else if sc == 4u32 {
+        // Workgroup array (bounded to prevent host OOM bombs)
+        let arr_ty = ptr_pointee.get(a0) else 0u32
+        let len_cid = array_len_by_type.get(arr_ty) else 0u32
+        let arr_len = if to_usize(len_cid) < bound && has_const[to_usize(len_cid)] {
+          to_usize(consts[to_usize(len_cid)])
+        } else {
+          1usize
+        }
+        if arr_len == 0usize || arr_len > MAX_VM_WG_WORDS {
+          fail "SPIR-V VM: workgroup array length ({arr_len}) exceeds limit ({MAX_VM_WG_WORDS})"
+        }
+        let next_total = checked_add(total_wg_words, arr_len) else {
+          fail "SPIR-V VM: workgroup shared memory size overflow"
+        }
+        if next_total > MAX_VM_WG_WORDS {
+          fail "SPIR-V VM: total workgroup shared memory ({next_total} words) exceeds limit ({MAX_VM_WG_WORDS})"
+        }
+        total_wg_words = next_total
+        let slot = wg_decls.len()
+        wg_decls.push(SpvWgDecl(var_id: a1, len: arr_len))
+        wg_slot_by_var.set(a1, slot)
+      } else if sc == 7u32 {
+        // Function-scope mutable local
+        local_slot_by_var.set(a1, num_locals)
+        num_locals += 1usize
+      }
+    } else if op == 54u32 {
+      in_func = true
+    } else if op == 56u32 {
+      in_func = false
+    } else if in_func {
+      if op == 248u32 && wc >= 2usize {
+        label_pc.set(a0, insts.len())
+      }
+      let decoded = SpvInst(op: op, a0: a0, a1: a1, a2: a2, a3: a3, a4: a4, a5: a5, a6: a6, argc: wc - 1usize)
+      validate_spv_inst_ids(decoded, bound)?
+      insts.push(decoded)
+    }
+    pos += wc
+  }
+
+  SpvProgram(
+    id_bound: bound,
+    local_x: local_x,
+    local_y: local_y,
+    local_z: local_z,
+    consts: consts,
+    has_const: has_const,
+    ssbo_binding_by_var: ssbo_binding_by_var,
+    push_var_id: push_var_id,
+    builtin_by_var: builtin_by_var,
+    wg_slot_by_var: wg_slot_by_var,
+    wg_decls: wg_decls,
+    local_slot_by_var: local_slot_by_var,
+    num_locals: num_locals,
+    label_pc: label_pc,
+    insts: insts
+  )
+}
+
+struct SpvFiber {
+  pc: USize
+  done: Bool
+  at_barrier: Bool
+  gx: U32
+  gy: U32
+  gz: U32
+  lx: U32
+  ly: U32
+  lz: U32
+  wx: U32
+  wy: U32
+  wz: U32
+  lidx: U32
+  regs: List[U32]
+  ptr_kind: List[U8]
+  ptr_base: List[U32]
+  ptr_idx: List[U32]
+  locals: List[U32]
+}
+
+fn eval_builtin_vec3(builtin_code: U32, comp: U32, ref f: SpvFiber) -> U32 {
+  if builtin_code == 28u32 {
+    if comp == 0u32 { return f.gx }
+    if comp == 1u32 { return f.gy }
+    return f.gz
+  }
+  if builtin_code == 27u32 {
+    if comp == 0u32 { return f.lx }
+    if comp == 1u32 { return f.ly }
+    return f.lz
+  }
+  if builtin_code == 26u32 {
+    if comp == 0u32 { return f.wx }
+    if comp == 1u32 { return f.wy }
+    return f.wz
+  }
+  if builtin_code == 29u32 {
+    return f.lidx
+  }
+  0u32
+}
+
+fn step_fiber(
+  ref prog: SpvProgram,
+  inout f: SpvFiber,
+  inout buffers: List[Bytes],
+  ref slot_to_buf: Map[U32, USize],
+  ref push_bytes: Bytes,
+  inout wg_mem: List[List[U32]]
+) fails String -> Unit {
+  var fuel = 10000000usize
+  while !f.done && !f.at_barrier && f.pc < prog.insts.len() {
+    if fuel == 0usize { fail "SPIR-V VM: execution step limit exceeded (infinite loop)" }
+    fuel -= 1usize
+    let ins = prog.insts[f.pc]
+    let op = ins.op
+    f.pc += 1usize
+
+    if op == 248u32 || op == 246u32 || op == 247u32 {
+      // OpLabel / OpLoopMerge / OpSelectionMerge
+    } else if op == 253u32 {
+      // OpReturn
+      f.done = true
+    } else if op == 224u32 {
+      // OpControlBarrier
+      f.at_barrier = true
+    } else if op == 249u32 {
+      // OpBranch %target
+      let tgt = prog.label_pc.get(ins.a0) else { fail "SPIR-V VM: unknown branch label {ins.a0}" }
+      f.pc = tgt
+    } else if op == 250u32 {
+      // OpBranchConditional %cond %true_lbl %false_lbl
+      let cond_v = f.regs[to_usize(ins.a0)]
+      let lbl = if cond_v != 0u32 { ins.a1 } else { ins.a2 }
+      let tgt = prog.label_pc.get(lbl) else { fail "SPIR-V VM: unknown conditional label {lbl}" }
+      f.pc = tgt
+    } else if op == 65u32 {
+      // OpAccessChain %res_ty %res %base %idx0 [%idx1]
+      let res = to_usize(ins.a1)
+      let base = ins.a2
+      match prog.ssbo_binding_by_var.get(base) {
+        .some(binding) {
+          let elem_idx = if ins.argc >= 5usize { f.regs[to_usize(ins.a4)] } else { f.regs[to_usize(ins.a3)] }
+          f.ptr_kind[res] = PTR_SSBO
+          f.ptr_base[res] = binding
+          f.ptr_idx[res] = elem_idx
+        }
+        .none {
+          if base == prog.push_var_id {
+            let field_idx = f.regs[to_usize(ins.a3)]
+            f.ptr_kind[res] = PTR_PUSH
+            f.ptr_base[res] = 0u32
+            f.ptr_idx[res] = field_idx
+          } else {
+            match prog.builtin_by_var.get(base) {
+              .some(bcode) {
+                let comp = f.regs[to_usize(ins.a3)]
+                f.ptr_kind[res] = PTR_BUILTIN
+                f.ptr_base[res] = bcode
+                f.ptr_idx[res] = comp
+              }
+              .none {
+                match prog.wg_slot_by_var.get(base) {
+                  .some(wslot) {
+                    let eidx = f.regs[to_usize(ins.a3)]
+                    f.ptr_kind[res] = PTR_WORKGROUP
+                    f.ptr_base[res] = to_u32(wslot)
+                    f.ptr_idx[res] = eidx
+                  }
+                  .none { fail "SPIR-V VM: unsupported OpAccessChain base %{base}" }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if op == 61u32 {
+      // OpLoad %ty %res %ptr
+      let res = to_usize(ins.a1)
+      let ptr = ins.a2
+      let pk = f.ptr_kind[to_usize(ptr)]
+      if pk == PTR_SSBO {
+        let binding = f.ptr_base[to_usize(ptr)]
+        let eidx = to_usize(f.ptr_idx[to_usize(ptr)])
+        match slot_to_buf.get(binding) {
+          .some(bidx) { f.regs[res] = read_word_le(buffers[bidx], eidx * 4usize) }
+          .none { fail "SPIR-V VM: unbound SSBO binding {binding}" }
+        }
+      } else if pk == PTR_PUSH {
+        let fidx = to_usize(f.ptr_idx[to_usize(ptr)])
+        f.regs[res] = read_word_le(push_bytes, fidx * 4usize)
+      } else if pk == PTR_BUILTIN {
+        f.regs[res] = eval_builtin_vec3(f.ptr_base[to_usize(ptr)], f.ptr_idx[to_usize(ptr)], f)
+      } else if pk == PTR_WORKGROUP {
+        let wslot = to_usize(f.ptr_base[to_usize(ptr)])
+        let eidx = to_usize(f.ptr_idx[to_usize(ptr)])
+        if wslot < wg_mem.len() && eidx < wg_mem[wslot].len() {
+          f.regs[res] = wg_mem[wslot][eidx]
+        } else {
+          f.regs[res] = 0u32
+        }
+      } else {
+        match prog.local_slot_by_var.get(ptr) {
+          .some(lslot) { f.regs[res] = f.locals[lslot] }
+          .none {
+            match prog.builtin_by_var.get(ptr) {
+              .some(bcode) { f.regs[res] = eval_builtin_vec3(bcode, 0u32, f) }
+              .none { fail "SPIR-V VM: unsupported OpLoad pointer %{ptr}" }
+            }
+          }
+        }
+      }
+    } else if op == 62u32 {
+      // OpStore %ptr %obj
+      let ptr = ins.a0
+      let val = f.regs[to_usize(ins.a1)]
+      let pk = f.ptr_kind[to_usize(ptr)]
+      if pk == PTR_SSBO {
+        let binding = f.ptr_base[to_usize(ptr)]
+        let eidx = to_usize(f.ptr_idx[to_usize(ptr)])
+        match slot_to_buf.get(binding) {
+          .some(bidx) { write_word_le(inout buffers[bidx], eidx * 4usize, val) }
+          .none { fail "SPIR-V VM: unbound SSBO binding {binding}" }
+        }
+      } else if pk == PTR_WORKGROUP {
+        let wslot = to_usize(f.ptr_base[to_usize(ptr)])
+        let eidx = to_usize(f.ptr_idx[to_usize(ptr)])
+        if wslot < wg_mem.len() && eidx < wg_mem[wslot].len() {
+          wg_mem[wslot][eidx] = val
+        }
+      } else {
+        match prog.local_slot_by_var.get(ptr) {
+          .some(lslot) { f.locals[lslot] = val }
+          .none { fail "SPIR-V VM: unsupported OpStore pointer %{ptr}" }
+        }
+      }
+    } else if op == 81u32 {
+      // OpCompositeExtract %ty %res %comp %idx
+      // Used for UnpackHalf2x16 lo/hi extraction (stored packed in f.regs[comp] for our VM)
+      let res = to_usize(ins.a1)
+      let packed = f.regs[to_usize(ins.a2)]
+      let idx = ins.a3
+      let h = if idx == 0u32 { to_u16(packed & 0xffffu32) } else { to_u16((packed >> 16u32) & 0xffffu32) }
+      f.regs[res] = f32_bits(spv_f16_to_f32(h))
+    } else if op == 124u32 {
+      // OpBitcast
+      f.regs[to_usize(ins.a1)] = f.regs[to_usize(ins.a2)]
+    } else if op == 112u32 {
+      // OpConvertUToF
+      f.regs[to_usize(ins.a1)] = f32_bits(to_f32(to_usize(f.regs[to_usize(ins.a2)])))
+    } else if op == 111u32 {
+      // OpConvertSToF
+      f.regs[to_usize(ins.a1)] = f32_bits(to_f32(to_int(to_i32(f.regs[to_usize(ins.a2)]))))
+    } else if op == 109u32 {
+      // OpConvertFToU (saturating on NaN / out-of-range)
+      let v = to_f64(f32_from_bits(f.regs[to_usize(ins.a2)]))
+      let iv = if !(v > 0.0) { 0 } else if v >= 4294967295.0 { 4294967295 } else { f64_to_int(v) }
+      f.regs[to_usize(ins.a1)] = to_u32(iv)
+    } else if op == 110u32 {
+      // OpConvertFToS (saturating on NaN / out-of-range)
+      let v = to_f64(f32_from_bits(f.regs[to_usize(ins.a2)]))
+      let iv = if !(v == v) { 0 } else if v <= -2147483648.0 { -2147483648 } else if v >= 2147483647.0 { 2147483647 } else { f64_to_int(v) }
+      f.regs[to_usize(ins.a1)] = to_u32(to_i32(iv))
+    } else if op == 127u32 {
+      // OpFNegate
+      f.regs[to_usize(ins.a1)] = f32_bits(0.0f32 - f32_from_bits(f.regs[to_usize(ins.a2)]))
+    } else if op == 126u32 {
+      // OpSNegate
+      f.regs[to_usize(ins.a1)] = wrapping_sub(0u32, f.regs[to_usize(ins.a2)])
+    } else if op == 128u32 {
+      // OpIAdd
+      f.regs[to_usize(ins.a1)] = wrapping_add(f.regs[to_usize(ins.a2)], f.regs[to_usize(ins.a3)])
+    } else if op == 130u32 {
+      // OpISub
+      f.regs[to_usize(ins.a1)] = wrapping_sub(f.regs[to_usize(ins.a2)], f.regs[to_usize(ins.a3)])
+    } else if op == 132u32 {
+      // OpIMul
+      f.regs[to_usize(ins.a1)] = wrapping_mul(f.regs[to_usize(ins.a2)], f.regs[to_usize(ins.a3)])
+    } else if op == 134u32 {
+      // OpUDiv
+      let b = f.regs[to_usize(ins.a3)]
+      f.regs[to_usize(ins.a1)] = if b == 0u32 { 0u32 } else { f.regs[to_usize(ins.a2)] / b }
+    } else if op == 135u32 {
+      // OpSDiv (guard I32.min / -1 overflow trap)
+      let b = to_i32(f.regs[to_usize(ins.a3)])
+      let a = to_i32(f.regs[to_usize(ins.a2)])
+      if b == 0i32 {
+        f.regs[to_usize(ins.a1)] = 0u32
+      } else if a == -2147483648i32 && b == -1i32 {
+        f.regs[to_usize(ins.a1)] = 0x80000000u32
+      } else {
+        f.regs[to_usize(ins.a1)] = to_u32(a / b)
+      }
+    } else if op == 137u32 {
+      // OpUMod
+      let b = f.regs[to_usize(ins.a3)]
+      f.regs[to_usize(ins.a1)] = if b == 0u32 { 0u32 } else { f.regs[to_usize(ins.a2)] % b }
+    } else if op == 138u32 {
+      // OpSRem (guard I32.min % -1 overflow trap)
+      let b = to_i32(f.regs[to_usize(ins.a3)])
+      let a = to_i32(f.regs[to_usize(ins.a2)])
+      if b == 0i32 || (a == -2147483648i32 && b == -1i32) {
+        f.regs[to_usize(ins.a1)] = 0u32
+      } else {
+        f.regs[to_usize(ins.a1)] = to_u32(a % b)
+      }
+    } else if op == 129u32 {
+      // OpFAdd
+      f.regs[to_usize(ins.a1)] = f32_bits(f32_from_bits(f.regs[to_usize(ins.a2)]) + f32_from_bits(f.regs[to_usize(ins.a3)]))
+    } else if op == 131u32 {
+      // OpFSub
+      f.regs[to_usize(ins.a1)] = f32_bits(f32_from_bits(f.regs[to_usize(ins.a2)]) - f32_from_bits(f.regs[to_usize(ins.a3)]))
+    } else if op == 133u32 {
+      // OpFMul
+      f.regs[to_usize(ins.a1)] = f32_bits(f32_from_bits(f.regs[to_usize(ins.a2)]) * f32_from_bits(f.regs[to_usize(ins.a3)]))
+    } else if op == 136u32 {
+      // OpFDiv
+      f.regs[to_usize(ins.a1)] = f32_bits(f32_from_bits(f.regs[to_usize(ins.a2)]) / f32_from_bits(f.regs[to_usize(ins.a3)]))
+    } else if op == 199u32 {
+      f.regs[to_usize(ins.a1)] = f.regs[to_usize(ins.a2)] & f.regs[to_usize(ins.a3)]
+    } else if op == 197u32 {
+      f.regs[to_usize(ins.a1)] = f.regs[to_usize(ins.a2)] | f.regs[to_usize(ins.a3)]
+    } else if op == 198u32 {
+      f.regs[to_usize(ins.a1)] = f.regs[to_usize(ins.a2)] ^ f.regs[to_usize(ins.a3)]
+    } else if op == 196u32 {
+      f.regs[to_usize(ins.a1)] = f.regs[to_usize(ins.a2)] << (f.regs[to_usize(ins.a3)] & 31u32)
+    } else if op == 194u32 {
+      f.regs[to_usize(ins.a1)] = f.regs[to_usize(ins.a2)] >> (f.regs[to_usize(ins.a3)] & 31u32)
+    } else if op == 195u32 {
+      let sv = to_i32(f.regs[to_usize(ins.a2)]) >> to_i32(f.regs[to_usize(ins.a3)] & 31u32)
+      f.regs[to_usize(ins.a1)] = to_u32(sv)
+    } else if op == 203u32 {
+      // OpBitFieldUExtract %ty %res %base %off %cnt
+      let base = f.regs[to_usize(ins.a2)]
+      let off = f.regs[to_usize(ins.a3)] & 31u32
+      let cnt = f.regs[to_usize(ins.a4)]
+      let mask = if cnt >= 32u32 { 0xffffffffu32 } else if cnt == 0u32 { 0u32 } else { (1u32 << cnt) - 1u32 }
+      f.regs[to_usize(ins.a1)] = (base >> off) & mask
+    } else if op == 202u32 {
+      // OpBitFieldSExtract %ty %res %base %off %cnt
+      let base = f.regs[to_usize(ins.a2)]
+      let off = f.regs[to_usize(ins.a3)] & 31u32
+      let cnt = f.regs[to_usize(ins.a4)]
+      if cnt == 0u32 {
+        f.regs[to_usize(ins.a1)] = 0u32
+      } else if cnt >= 32u32 {
+        f.regs[to_usize(ins.a1)] = base
+      } else {
+        let mask = (1u32 << cnt) - 1u32
+        let raw = (base >> off) & mask
+        let sign_bit = 1u32 << (cnt - 1u32)
+        f.regs[to_usize(ins.a1)] = if (raw & sign_bit) != 0u32 { raw | (0xffffffffu32 ^ mask) } else { raw }
+      }
+    } else if op == 176u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] < f.regs[to_usize(ins.a3)] { 1u32 } else { 0u32 }
+    } else if op == 178u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] <= f.regs[to_usize(ins.a3)] { 1u32 } else { 0u32 }
+    } else if op == 172u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] > f.regs[to_usize(ins.a3)] { 1u32 } else { 0u32 }
+    } else if op == 174u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] >= f.regs[to_usize(ins.a3)] { 1u32 } else { 0u32 }
+    } else if op == 177u32 {
+      f.regs[to_usize(ins.a1)] = if to_i32(f.regs[to_usize(ins.a2)]) < to_i32(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 179u32 {
+      f.regs[to_usize(ins.a1)] = if to_i32(f.regs[to_usize(ins.a2)]) <= to_i32(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 173u32 {
+      f.regs[to_usize(ins.a1)] = if to_i32(f.regs[to_usize(ins.a2)]) > to_i32(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 175u32 {
+      f.regs[to_usize(ins.a1)] = if to_i32(f.regs[to_usize(ins.a2)]) >= to_i32(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 170u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] == f.regs[to_usize(ins.a3)] { 1u32 } else { 0u32 }
+    } else if op == 171u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] != f.regs[to_usize(ins.a3)] { 1u32 } else { 0u32 }
+    } else if op == 180u32 {
+      f.regs[to_usize(ins.a1)] = if f32_from_bits(f.regs[to_usize(ins.a2)]) == f32_from_bits(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 182u32 {
+      f.regs[to_usize(ins.a1)] = if f32_from_bits(f.regs[to_usize(ins.a2)]) != f32_from_bits(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 184u32 {
+      f.regs[to_usize(ins.a1)] = if f32_from_bits(f.regs[to_usize(ins.a2)]) < f32_from_bits(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 188u32 {
+      f.regs[to_usize(ins.a1)] = if f32_from_bits(f.regs[to_usize(ins.a2)]) <= f32_from_bits(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 186u32 {
+      f.regs[to_usize(ins.a1)] = if f32_from_bits(f.regs[to_usize(ins.a2)]) > f32_from_bits(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 190u32 {
+      f.regs[to_usize(ins.a1)] = if f32_from_bits(f.regs[to_usize(ins.a2)]) >= f32_from_bits(f.regs[to_usize(ins.a3)]) { 1u32 } else { 0u32 }
+    } else if op == 167u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] != 0u32 && f.regs[to_usize(ins.a3)] != 0u32 { 1u32 } else { 0u32 }
+    } else if op == 166u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] != 0u32 || f.regs[to_usize(ins.a3)] != 0u32 { 1u32 } else { 0u32 }
+    } else if op == 168u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] == 0u32 { 1u32 } else { 0u32 }
+    } else if op == 164u32 {
+      f.regs[to_usize(ins.a1)] = if (f.regs[to_usize(ins.a2)] != 0u32) == (f.regs[to_usize(ins.a3)] != 0u32) { 1u32 } else { 0u32 }
+    } else if op == 165u32 {
+      f.regs[to_usize(ins.a1)] = if (f.regs[to_usize(ins.a2)] != 0u32) != (f.regs[to_usize(ins.a3)] != 0u32) { 1u32 } else { 0u32 }
+    } else if op == 169u32 {
+      f.regs[to_usize(ins.a1)] = if f.regs[to_usize(ins.a2)] != 0u32 { f.regs[to_usize(ins.a3)] } else { f.regs[to_usize(ins.a4)] }
+    } else if op == 12u32 {
+      // OpExtInst %ty %res %ext_set %inst %op0 [%op1 [%op2]]
+      let res = to_usize(ins.a1)
+      let ext_op = ins.a3
+      let x = f32_from_bits(f.regs[to_usize(ins.a4)])
+      if ext_op == 62u32 {
+        // UnpackHalf2x16: keep raw U32; OpCompositeExtract unpacks lo/hi F16
+        f.regs[res] = f.regs[to_usize(ins.a4)]
+      } else if ext_op == 50u32 {
+        let y = f32_from_bits(f.regs[to_usize(ins.a5)])
+        let z = f32_from_bits(f.regs[to_usize(ins.a6)])
+        f.regs[res] = f32_bits(fma_f32(x, y, z))
+      } else if ext_op == 43u32 {
+        let lo = f32_from_bits(f.regs[to_usize(ins.a5)])
+        let hi = f32_from_bits(f.regs[to_usize(ins.a6)])
+        f.regs[res] = f32_bits(min_f32(max_f32(x, lo), hi))
+      } else if ext_op == 4u32 {
+        f.regs[res] = f32_bits(abs_f32(x))
+      } else if ext_op == 8u32 {
+        f.regs[res] = f32_bits(floor_f32(x))
+      } else if ext_op == 9u32 {
+        f.regs[res] = f32_bits(ceil_f32(x))
+      } else if ext_op == 1u32 {
+        f.regs[res] = f32_bits(round_f32(x))
+      } else if ext_op == 13u32 {
+        f.regs[res] = f32_bits(sin_f32(x))
+      } else if ext_op == 14u32 {
+        f.regs[res] = f32_bits(cos_f32(x))
+      } else if ext_op == 21u32 {
+        f.regs[res] = f32_bits(spv_tanh_f32(x))
+      } else if ext_op == 27u32 {
+        f.regs[res] = f32_bits(exp_f32(x))
+      } else if ext_op == 28u32 {
+        f.regs[res] = f32_bits(ln_f32(x))
+      } else if ext_op == 31u32 {
+        f.regs[res] = f32_bits(sqrt_f32(x))
+      } else if ext_op == 32u32 {
+        f.regs[res] = f32_bits(1.0f32 / sqrt_f32(x))
+      } else if ext_op == 26u32 {
+        let y = f32_from_bits(f.regs[to_usize(ins.a5)])
+        f.regs[res] = f32_bits(pow_f32(x, y))
+      } else if ext_op == 37u32 {
+        let y = f32_from_bits(f.regs[to_usize(ins.a5)])
+        f.regs[res] = f32_bits(min_f32(x, y))
+      } else if ext_op == 40u32 {
+        let y = f32_from_bits(f.regs[to_usize(ins.a5)])
+        f.regs[res] = f32_bits(max_f32(x, y))
+      } else {
+        fail "SPIR-V VM: unsupported GLSL.std.450 ext op {ext_op}"
+      }
+    } else {
+      fail "SPIR-V VM: unsupported opcode {op}"
+    }
+  }
+}
+
+/// Deterministically execute a SPIR-V 1.3 compute module on the CPU VM with
+/// full workgroup shared memory and lockstep `OpControlBarrier` synchronization.
+pub fn execute_spirv_compute_cpu(
+  ref spv_bytes: Bytes,
+  inout buffers: List[Bytes],
+  ref binding_slots: List[U32],
+  ref binding_buffers: List[USize],
+  ref push_bytes: Bytes,
+  gx: U32,
+  gy: U32,
+  gz: U32
+) fails String -> Unit {
+  if gx == 0u32 || gy == 0u32 || gz == 0u32 {
+    fail "workgroup counts must be positive"
+  }
+  if binding_slots.len() != binding_buffers.len() {
+    fail "SPIR-V VM: binding_slots length ({binding_slots.len()}) != binding_buffers length ({binding_buffers.len()})"
+  }
+  let gxy = checked_mul(to_u64(gx), to_u64(gy)) else { fail "SPIR-V VM: workgroup count overflow" }
+  let gxyz = checked_mul(gxy, to_u64(gz)) else { fail "SPIR-V VM: workgroup count overflow" }
+  if gxyz > MAX_VM_TOTAL_WORKGROUPS {
+    fail "SPIR-V VM: total workgroups ({gxyz}) exceeds limit ({MAX_VM_TOTAL_WORKGROUPS})"
+  }
+  let prog = decode_spirv_program(spv_bytes)?
+  var slot_to_buf: Map[U32, USize] = Map.empty()
+  var bi = 0usize
+  while bi < binding_slots.len() {
+    let slot = binding_slots[bi]
+    let bidx = binding_buffers[bi]
+    if bidx >= buffers.len() {
+      fail "SPIR-V VM: binding {slot} buffer index {bidx} out of bounds (have {buffers.len()})"
+    }
+    if slot_to_buf.get(slot).is_some() {
+      fail "SPIR-V VM: duplicate binding slot {slot}"
+    }
+    slot_to_buf.set(slot, bidx)
+    bi += 1usize
+  }
+
+  let lxs = prog.local_x
+  let lys = prog.local_y
+  let lzs = prog.local_z
+  if lxs == 0u32 || lys == 0u32 || lzs == 0u32 || lxs > 1024u32 || lys > 1024u32 || lzs > 1024u32 {
+    fail "SPIR-V VM: invalid LocalSize ({lxs}, {lys}, {lzs})"
+  }
+  let wg_inv_count = to_usize(lxs) * to_usize(lys) * to_usize(lzs)
+  if wg_inv_count > 1024usize {
+    fail "SPIR-V VM: workgroup invocation count ({wg_inv_count}) exceeds 1024"
+  }
+  let _ = checked_mul(gx, lxs) else { fail "SPIR-V VM: global X invocation count overflow" }
+  let _ = checked_mul(gy, lys) else { fail "SPIR-V VM: global Y invocation count overflow" }
+  let _ = checked_mul(gz, lzs) else { fail "SPIR-V VM: global Z invocation count overflow" }
+
+  var wz = 0u32
+  while wz < gz {
+    var wy = 0u32
+    while wy < gy {
+      var wx = 0u32
+      while wx < gx {
+        // Fresh workgroup shared memory for each workgroup
+        var wg_mem: List[List[U32]] = List.with_capacity(prog.wg_decls.len())
+        var di = 0usize
+        while di < prog.wg_decls.len() {
+          wg_mem.push(List.filled(prog.wg_decls[di].len, 0u32))
+          di += 1usize
+        }
+
+        // Spawn invocation fibers for this workgroup
+        var fibers: List[SpvFiber] = List.with_capacity(wg_inv_count)
+        var lz = 0u32
+        while lz < lzs {
+          var ly = 0u32
+          while ly < lys {
+            var lx = 0u32
+            while lx < lxs {
+              let lidx = (lz * lys + ly) * lxs + lx
+              let regs = prog.consts
+              let pkind: List[U8] = List.filled(prog.id_bound, PTR_NONE)
+              let pbase: List[U32] = List.filled(prog.id_bound, 0u32)
+              let pidx: List[U32] = List.filled(prog.id_bound, 0u32)
+              let locs: List[U32] = List.filled(prog.num_locals, 0u32)
+              fibers.push(SpvFiber(
+                pc: 0usize,
+                done: false,
+                at_barrier: false,
+                gx: wx * lxs + lx,
+                gy: wy * lys + ly,
+                gz: wz * lzs + lz,
+                lx: lx,
+                ly: ly,
+                lz: lz,
+                wx: wx,
+                wy: wy,
+                wz: wz,
+                lidx: lidx,
+                regs: regs,
+                ptr_kind: pkind,
+                ptr_base: pbase,
+                ptr_idx: pidx,
+                locals: locs
+              ))
+              lx += 1u32
+            }
+            ly += 1u32
+          }
+          lz += 1u32
+        }
+
+        // Run lockstep barrier epochs until all invocations finish
+        var epoch_limit = 100000usize
+        loop {
+          var any_active = false
+          var fi = 0usize
+          while fi < fibers.len() {
+            if !fibers[fi].done {
+              any_active = true
+              fibers[fi].at_barrier = false
+              step_fiber(prog, inout fibers[fi], inout buffers, slot_to_buf, push_bytes, inout wg_mem)?
+            }
+            fi += 1usize
+          }
+          if !any_active { break }
+          var all_done = true
+          fi = 0usize
+          while fi < fibers.len() {
+            if !fibers[fi].done { all_done = false; break }
+            fi += 1usize
+          }
+          if all_done { break }
+          if epoch_limit == 0usize { fail "SPIR-V VM: barrier epoch limit exceeded" }
+          epoch_limit -= 1usize
+        }
+
+        wx += 1u32
+      }
+      wy += 1u32
+    }
+    wz += 1u32
+  }
+}
+
+// =========================================================================
+// ComputeContext & ComputeGraph (DAG Barrier Insertion + Timeline Sync)
+// =========================================================================
+
+/// Buffer access mode for a compute pass binding.
+@derive(Eq)
+pub enum BufferAccess {
+  read
+  write
+  read_write
+}
+
+/// Data dependency hazard kind between compute passes sharing a buffer.
+@derive(Eq)
+pub enum HazardKind {
+  raw
+  war
+  waw
+}
+
+/// Typed handle to a storage buffer allocated in a `ComputeContext`.
+pub struct BufferId {
+  pub id: USize
+  pub byte_size: USize
+}
+
+/// Handle to a compiled compute pipeline cached by SPIR-V BLAKE3 hash.
+pub struct PipelineHandle {
+  pub id: USize
+  pub blake3_hex: String
+  pub local_size_x: U32
+  pub local_size_y: U32
+  pub local_size_z: U32
+  pub push_constant_size: U32
+}
+
+/// Binding of a storage buffer to a descriptor slot with its access mode.
+pub struct BufferBinding {
+  pub binding: U32
+  pub buffer: BufferId
+  pub access: BufferAccess
+}
+
+/// Recorded compute dispatch node inside a `ComputeGraph`.
+pub struct ComputePass {
+  pub name: String
+  pub pipeline: PipelineHandle
+  pub bindings: List[BufferBinding]
+  pub push_bytes: Bytes
+  pub gx: U32
+  pub gy: U32
+  pub gz: U32
+}
+
+/// Coalesced memory barrier inserted between compute DAG waves.
+pub struct ComputeBarrier {
+  pub after_wave: USize
+  pub before_wave: USize
+  pub buffer_id: USize
+  pub kind: HazardKind
+  pub src_access: U32
+  pub dst_access: U32
+}
+
+/// Monotonic timeline semaphore wait/signal pair for one DAG wave.
+pub struct TimelineSync {
+  pub wave: USize
+  pub wait_value: U64
+  pub signal_value: U64
+}
+
+/// Compiled compute DAG schedule, hazards, barriers, and timeline schedule.
+pub struct CompiledComputeGraph {
+  pub pass_waves: List[USize]
+  pub wave_order: List[USize]
+  pub num_waves: USize
+  pub barriers: List[ComputeBarrier]
+  pub timeline: List[TimelineSync]
+  pub raw_hazards: USize
+  pub war_hazards: USize
+  pub waw_hazards: USize
+}
+
+/// Execution summary returned by `ComputeContext.execute_graph`.
+pub struct ComputeGraphReport {
+  pub backend: String
+  pub device_name: String
+  pub passes_executed: USize
+  pub waves: USize
+  pub barriers_inserted: USize
+  pub raw_hazards: USize
+  pub war_hazards: USize
+  pub waw_hazards: USize
+  pub timeline_final_value: U64
+  pub pipeline_cache_hits: U64
+  pub pipeline_cache_misses: U64
+  pub elapsed_ns: U64
+}
+
+/// Directed acyclic graph of compute passes with automatic hazard tracking.
+pub struct ComputeGraph {
+  passes: List[ComputePass]
+}
+
+struct BufHazardState {
+  has_writer: Bool
+  last_writer: USize
+  active_readers: List[USize]
+}
+
+struct RawEdge {
+  from_pass: USize
+  to_pass: USize
+  buffer_id: USize
+  kind: HazardKind
+}
+
+impl ComputeGraph {
+  pub fn new() -> ComputeGraph {
+    ComputeGraph(passes: List.empty())
+  }
+
+  pub fn pass_count(ref self) -> USize { self.passes.len() }
+
+  pub fn add_pass(
+    inout self,
+    name: String,
+    pipeline: PipelineHandle,
+    bindings: List[BufferBinding],
+    push_bytes: Bytes,
+    gx: U32,
+    gy: U32,
+    gz: U32
+  ) fails String -> USize {
+    if gx == 0u32 || gy == 0u32 || gz == 0u32 {
+      fail "ComputeGraph pass '{name}' requires positive workgroup counts"
+    }
+    var seen_slots: Map[U32, Bool] = Map.empty()
+    var bi = 0usize
+    while bi < bindings.len() {
+      let slot = bindings[bi].binding
+      if seen_slots.get(slot).is_some() {
+        fail "ComputeGraph pass '{name}' has duplicate binding slot {slot}"
+      }
+      seen_slots.set(slot, true)
+      bi += 1usize
+    }
+    let idx = self.passes.len()
+    self.passes.push(ComputePass(
+      name: name,
+      pipeline: pipeline,
+      bindings: bindings,
+      push_bytes: push_bytes,
+      gx: gx,
+      gy: gy,
+      gz: gz
+    ))
+    idx
+  }
+
+  /// Auto-dispatch 1D pass with `gx = ceil_div(element_count, pipeline.local_size_x)`.
+  pub fn add_pass_1d(
+    inout self,
+    name: String,
+    pipeline: PipelineHandle,
+    bindings: List[BufferBinding],
+    push_bytes: Bytes,
+    element_count: U32
+  ) fails String -> USize {
+    let gx = ceil_div_u32(element_count, pipeline.local_size_x)
+    self.add_pass(name, pipeline, bindings, push_bytes, if gx == 0u32 { 1u32 } else { gx }, 1u32, 1u32)?
+  }
+
+  /// Auto-dispatch 2D pass with `gx = ceil_div(width, local_x)`, `gy = ceil_div(height, local_y)`.
+  pub fn add_pass_2d(
+    inout self,
+    name: String,
+    pipeline: PipelineHandle,
+    bindings: List[BufferBinding],
+    push_bytes: Bytes,
+    width: U32,
+    height: U32
+  ) fails String -> USize {
+    let gx = ceil_div_u32(width, pipeline.local_size_x)
+    let gy = ceil_div_u32(height, pipeline.local_size_y)
+    self.add_pass(
+      name,
+      pipeline,
+      bindings,
+      push_bytes,
+      if gx == 0u32 { 1u32 } else { gx },
+      if gy == 0u32 { 1u32 } else { gy },
+      1u32
+    )?
+  }
+
+  /// Analyze buffer read/write hazards (RAW/WAR/WAW), compute optimal DAG wave
+  /// levels, coalesce per-wave memory barriers, and build timeline semaphore sync.
+  pub fn compile(ref self) fails String -> CompiledComputeGraph {
+    let n = self.passes.len()
+    if n == 0usize {
+      return CompiledComputeGraph(
+        pass_waves: List.empty(),
+        wave_order: List.empty(),
+        num_waves: 0usize,
+        barriers: List.empty(),
+        timeline: List.empty(),
+        raw_hazards: 0usize,
+        war_hazards: 0usize,
+        waw_hazards: 0usize
+      )
+    }
+
+    var state: Map[USize, BufHazardState] = Map.empty()
+    var edges: List[RawEdge] = List.empty()
+    var pass_wave: List[USize] = List.filled(n, 0usize)
+    var raw_cnt = 0usize
+    var war_cnt = 0usize
+    var waw_cnt = 0usize
+
+    var pi = 0usize
+    while pi < n {
+      let p = self.passes[pi]
+      // Deduplicate accesses per buffer within the same pass (promoting to read_write if both)
+      var pass_buf_ids: List[USize] = List.empty()
+      var pass_buf_reads: List[Bool] = List.empty()
+      var pass_buf_writes: List[Bool] = List.empty()
+
+      var bi = 0usize
+      while bi < p.bindings.len() {
+        let b = p.bindings[bi]
+        let bid = b.buffer.id
+        let is_r = b.access == BufferAccess.read || b.access == BufferAccess.read_write
+        let is_w = b.access == BufferAccess.write || b.access == BufferAccess.read_write
+        var found = false
+        var j = 0usize
+        while j < pass_buf_ids.len() {
+          if pass_buf_ids[j] == bid {
+            if is_r { pass_buf_reads[j] = true }
+            if is_w { pass_buf_writes[j] = true }
+            found = true
+            break
+          }
+          j += 1usize
+        }
+        if !found {
+          pass_buf_ids.push(bid)
+          pass_buf_reads.push(is_r)
+          pass_buf_writes.push(is_w)
+        }
+        bi += 1usize
+      }
+
+      var min_wave = 0usize
+      var j = 0usize
+      while j < pass_buf_ids.len() {
+        let bid = pass_buf_ids[j]
+        let is_r = pass_buf_reads[j]
+        let is_w = pass_buf_writes[j]
+        var st = match state.get(bid) {
+          .some(s) { s }
+          .none { BufHazardState(has_writer: false, last_writer: 0usize, active_readers: List.empty()) }
+        }
+
+        if is_w {
+          // If this pass ALSO reads the buffer (read_write) and a previous writer exists,
+          // we MUST record a RAW hazard so the coalesced barrier includes ACCESS_SHADER_READ!
+          if is_r && st.has_writer {
+            let wpass = st.last_writer
+            if pass_wave[wpass] + 1usize > min_wave { min_wave = pass_wave[wpass] + 1usize }
+            edges.push(RawEdge(from_pass: wpass, to_pass: pi, buffer_id: bid, kind: HazardKind.raw))
+            raw_cnt += 1usize
+          }
+          // WAR hazards against all active readers since last writer
+          if st.active_readers.len() > 0usize {
+            var ri = 0usize
+            while ri < st.active_readers.len() {
+              let rpass = st.active_readers[ri]
+              if pass_wave[rpass] + 1usize > min_wave { min_wave = pass_wave[rpass] + 1usize }
+              edges.push(RawEdge(from_pass: rpass, to_pass: pi, buffer_id: bid, kind: HazardKind.war))
+              war_cnt += 1usize
+              ri += 1usize
+            }
+          } else if st.has_writer {
+            // WAW hazard against previous writer
+            let wpass = st.last_writer
+            if pass_wave[wpass] + 1usize > min_wave { min_wave = pass_wave[wpass] + 1usize }
+            edges.push(RawEdge(from_pass: wpass, to_pass: pi, buffer_id: bid, kind: HazardKind.waw))
+            waw_cnt += 1usize
+          }
+          st.has_writer = true
+          st.last_writer = pi
+          st.active_readers = List.empty()
+        } else if is_r {
+          // RAW hazard against previous writer
+          if st.has_writer {
+            let wpass = st.last_writer
+            if pass_wave[wpass] + 1usize > min_wave { min_wave = pass_wave[wpass] + 1usize }
+            edges.push(RawEdge(from_pass: wpass, to_pass: pi, buffer_id: bid, kind: HazardKind.raw))
+            raw_cnt += 1usize
+          }
+          st.active_readers.push(pi)
+        }
+        state.set(bid, st)
+        j += 1usize
+      }
+
+      pass_wave[pi] = min_wave
+      pi += 1usize
+    }
+
+    var num_waves = 0usize
+    pi = 0usize
+    while pi < n {
+      if pass_wave[pi] + 1usize > num_waves { num_waves = pass_wave[pi] + 1usize }
+      pi += 1usize
+    }
+
+    // Build wave execution order (declaration order within each wave)
+    var wave_order: List[USize] = List.with_capacity(n)
+    var w = 0usize
+    while w < num_waves {
+      pi = 0usize
+      while pi < n {
+        if pass_wave[pi] == w { wave_order.push(pi) }
+        pi += 1usize
+      }
+      w += 1usize
+    }
+
+    // Coalesce optimal memory barriers per (after_wave, buffer_id)
+    var barriers: List[ComputeBarrier] = List.empty()
+    var bar_idx_map: Map[String, USize] = Map.empty()
+    var ei = 0usize
+    while ei < edges.len() {
+      let e = edges[ei]
+      let fw = pass_wave[e.from_pass]
+      let tw = pass_wave[e.to_pass]
+      let src_acc = if e.kind == HazardKind.war { ACCESS_SHADER_READ } else { ACCESS_SHADER_WRITE }
+      let dst_acc = if e.kind == HazardKind.raw { ACCESS_SHADER_READ } else { ACCESS_SHADER_WRITE }
+      let key = "{fw}:{e.buffer_id}"
+      match bar_idx_map.get(key) {
+        .some(idx) {
+          barriers[idx].src_access = barriers[idx].src_access | src_acc
+          barriers[idx].dst_access = barriers[idx].dst_access | dst_acc
+          if tw < barriers[idx].before_wave { barriers[idx].before_wave = tw }
+        }
+        .none {
+          let idx = barriers.len()
+          bar_idx_map.set(key, idx)
+          barriers.push(ComputeBarrier(
+            after_wave: fw,
+            before_wave: tw,
+            buffer_id: e.buffer_id,
+            kind: e.kind,
+            src_access: src_acc,
+            dst_access: dst_acc
+          ))
+        }
+      }
+      ei += 1usize
+    }
+
+    // Build timeline semaphore synchronization schedule (monotonic 0 -> num_waves)
+    var timeline: List[TimelineSync] = List.with_capacity(num_waves)
+    w = 0usize
+    while w < num_waves {
+      timeline.push(TimelineSync(
+        wave: w,
+        wait_value: to_u64(w),
+        signal_value: to_u64(w + 1usize)
+      ))
+      w += 1usize
+    }
+
+    CompiledComputeGraph(
+      pass_waves: pass_wave,
+      wave_order: wave_order,
+      num_waves: num_waves,
+      barriers: barriers,
+      timeline: timeline,
+      raw_hazards: raw_cnt,
+      war_hazards: war_cnt,
+      waw_hazards: waw_cnt
+    )
+  }
+}
+
+struct CachedPipeline {
+  spv_bytes: Bytes
+  info: SpvModuleInfo
+  handle: PipelineHandle
+}
+
+/// High-level GPU compute context managing typed buffers, cached SPIR-V
+/// pipelines, and deterministic CPU VM or live Vulkan 1.3 execution.
+pub struct ComputeContext {
+  backend_name: String
+  device_name: String
+  use_vulkan: Bool
+  vk: List[VkGpu]
+  buffers: List[Bytes]
+  pipelines: List[CachedPipeline]
+  pipeline_by_hash: Map[String, USize]
+  pub pipeline_cache_hits: U64
+  pub pipeline_cache_misses: U64
+  pub timeline_counter: U64
+}
+
+impl ComputeContext {
+  pub fn init_mock() -> ComputeContext {
+    ComputeContext(
+      backend_name: "mock",
+      device_name: "sweat-gpu-spirv-vm",
+      use_vulkan: false,
+      vk: List.empty(),
+      buffers: List.empty(),
+      pipelines: List.empty(),
+      pipeline_by_hash: Map.empty(),
+      pipeline_cache_hits: 0u64,
+      pipeline_cache_misses: 0u64,
+      timeline_counter: 0u64
+    )
+  }
+
+  pub fn init_vulkan(validate: Bool) io fails String -> ComputeContext {
+    let dev = VkGpu.init_headless(validate)?
+    let dname = dev.device_name
+    var vks: List[VkGpu] = List.empty()
+    vks.push(dev)
+    ComputeContext(
+      backend_name: "vulkan",
+      device_name: dname,
+      use_vulkan: true,
+      vk: vks,
+      buffers: List.empty(),
+      pipelines: List.empty(),
+      pipeline_by_hash: Map.empty(),
+      pipeline_cache_hits: 0u64,
+      pipeline_cache_misses: 0u64,
+      timeline_counter: 0u64
+    )
+  }
+
+  pub fn init_auto(validate: Bool) io -> ComputeContext {
+    match VkGpu.init_headless(validate) {
+      .ok(dev) {
+        let dname = dev.device_name
+        var vks: List[VkGpu] = List.empty()
+        vks.push(dev)
+        ComputeContext(
+          backend_name: "vulkan",
+          device_name: dname,
+          use_vulkan: true,
+          vk: vks,
+          buffers: List.empty(),
+          pipelines: List.empty(),
+          pipeline_by_hash: Map.empty(),
+          pipeline_cache_hits: 0u64,
+          pipeline_cache_misses: 0u64,
+          timeline_counter: 0u64
+        )
+      }
+      .err(_) { ComputeContext.init_mock() }
+    }
+  }
+
+  pub fn backend(ref self) -> String { self.backend_name }
+  pub fn device_name(ref self) -> String { self.device_name }
+  pub fn is_vulkan(ref self) -> Bool { self.use_vulkan }
+
+  // ---- Zero-Boilerplate Typed Buffer API ----
+
+  /// Allocate a zero-filled compute buffer of `byte_size` bytes (overflow & size-cap checked).
+  pub fn alloc_bytes(inout self, byte_size: USize) fails String -> BufferId {
+    if byte_size > MAX_COMPUTE_BUFFER_BYTES {
+      fail "ComputeContext.alloc_bytes size ({byte_size}) exceeds limit ({MAX_COMPUTE_BUFFER_BYTES})"
+    }
+    let id = self.buffers.len()
+    self.buffers.push(zeroed_bytes(byte_size))
+    BufferId(id: id, byte_size: byte_size)
+  }
+
+  /// Allocate a zero-filled compute buffer for `count` F32 values (overflow checked).
+  pub fn alloc_f32(inout self, count: USize) fails String -> BufferId {
+    let bytes = checked_mul(count, 4usize) else { fail "ComputeContext.alloc_f32 byte size overflow" }
+    self.alloc_bytes(bytes)?
+  }
+
+  /// Allocate a zero-filled compute buffer for `count` U32 values (overflow checked).
+  pub fn alloc_u32(inout self, count: USize) fails String -> BufferId {
+    let bytes = checked_mul(count, 4usize) else { fail "ComputeContext.alloc_u32 byte size overflow" }
+    self.alloc_bytes(bytes)?
+  }
+
+  pub fn upload_bytes(inout self, ref data: Bytes) -> BufferId {
+    let id = self.buffers.len()
+    self.buffers.push(data)
+    BufferId(id: id, byte_size: data.len())
+  }
+
+  pub fn upload_f32(inout self, ref data: List[F32]) -> BufferId {
+    let raw = f32_list_to_bytes(data)
+    self.upload_bytes(raw)
+  }
+
+  pub fn upload_u32(inout self, ref data: List[U32]) -> BufferId {
+    let raw = u32_list_to_bytes(data)
+    self.upload_bytes(raw)
+  }
+
+  pub fn write_bytes(inout self, buf: BufferId, ref data: Bytes) fails String -> Unit {
+    if buf.id >= self.buffers.len() { fail "invalid BufferId {buf.id}" }
+    self.buffers[buf.id] = data
+  }
+
+  pub fn write_f32(inout self, buf: BufferId, ref data: List[F32]) fails String -> Unit {
+    self.write_bytes(buf, f32_list_to_bytes(data))?
+  }
+
+  pub fn write_u32(inout self, buf: BufferId, ref data: List[U32]) fails String -> Unit {
+    self.write_bytes(buf, u32_list_to_bytes(data))?
+  }
+
+  pub fn download_bytes(ref self, buf: BufferId) fails String -> Bytes {
+    if buf.id >= self.buffers.len() { fail "invalid BufferId {buf.id}" }
+    self.buffers[buf.id]
+  }
+
+  pub fn download_f32(ref self, buf: BufferId) fails String -> List[F32] {
+    let raw = self.download_bytes(buf)?
+    bytes_to_f32_list(raw)
+  }
+
+  pub fn download_u32(ref self, buf: BufferId) fails String -> List[U32] {
+    let raw = self.download_bytes(buf)?
+    bytes_to_u32_list(raw)
+  }
+
+  // ---- Pipeline Cache by SPIR-V BLAKE3 Hash ----
+
+  pub fn register_pipeline(inout self, ref spv_bytes: Bytes) fails String -> PipelineHandle {
+    let digest = bytes_to_hex(blake3_256(spv_bytes))
+    match self.pipeline_by_hash.get(digest) {
+      .some(idx) {
+        self.pipeline_cache_hits += 1u64
+        return self.pipelines[idx].handle
+      }
+      .none {}
+    }
+    let info = reflect_spirv(spv_bytes)?
+    if info.stage != "compute" {
+      fail "ComputeContext.register_pipeline expected compute shader, got {info.stage}"
+    }
+    let diags = validate_shader_module(info)
+    if diags.len() > 0usize {
+      fail "SPIR-V validation failed: {diags[0usize]}"
+    }
+    let pc_sz = if info.push_constants.len() > 0usize { info.push_constants[0usize].struct_size } else { 0u32 }
+    let pid = self.pipelines.len()
+    let handle = PipelineHandle(
+      id: pid,
+      blake3_hex: digest,
+      local_size_x: info.local_size_x,
+      local_size_y: info.local_size_y,
+      local_size_z: info.local_size_z,
+      push_constant_size: pc_sz
+    )
+    self.pipelines.push(CachedPipeline(spv_bytes: spv_bytes, info: info, handle: handle))
+    self.pipeline_by_hash.set(digest, pid)
+    self.pipeline_cache_misses += 1u64
+    handle
+  }
+
+  pub fn pipeline_info(ref self, handle: PipelineHandle) fails String -> SpvModuleInfo {
+    if handle.id >= self.pipelines.len() { fail "invalid PipelineHandle {handle.id}" }
+    self.pipelines[handle.id].info
+  }
+
+  // ---- Convenience Single-Pass Auto-Dispatch ----
+
+  pub fn dispatch_1d(
+    inout self,
+    pipeline: PipelineHandle,
+    bindings: List[BufferBinding],
+    push_bytes: Bytes,
+    element_count: U32
+  ) io fails String -> ComputeGraphReport {
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_1d("dispatch_1d", pipeline, bindings, push_bytes, element_count)?
+    self.execute_graph(g)?
+  }
+
+  pub fn dispatch_2d(
+    inout self,
+    pipeline: PipelineHandle,
+    bindings: List[BufferBinding],
+    push_bytes: Bytes,
+    width: U32,
+    height: U32
+  ) io fails String -> ComputeGraphReport {
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_2d("dispatch_2d", pipeline, bindings, push_bytes, width, height)?
+    self.execute_graph(g)?
+  }
+
+  pub fn dispatch_3d(
+    inout self,
+    pipeline: PipelineHandle,
+    bindings: List[BufferBinding],
+    push_bytes: Bytes,
+    gx: U32,
+    gy: U32,
+    gz: U32
+  ) io fails String -> ComputeGraphReport {
+    var g = ComputeGraph.new()
+    let _ = g.add_pass("dispatch_3d", pipeline, bindings, push_bytes, gx, gy, gz)?
+    self.execute_graph(g)?
+  }
+
+  // ---- Execute Full ComputeGraph (Mock SPIR-V VM or Live Vulkan 1.3) ----
+
+  pub fn execute_graph(inout self, ref graph: ComputeGraph) io fails String -> ComputeGraphReport {
+    let compiled = graph.compile()?
+    let n = graph.passes.len()
+    let t0 = monotonic_ns()
+
+    // Validate all pipeline handles, buffer IDs, reflected bindings, and push-constant sizes up front
+    var pi = 0usize
+    while pi < n {
+      let p = graph.passes[pi]
+      if p.pipeline.id >= self.pipelines.len() {
+        fail "pass '{p.name}' references invalid pipeline {p.pipeline.id}"
+      }
+      let cp = self.pipelines[p.pipeline.id]
+      let expected_pc = to_usize(cp.handle.push_constant_size)
+      if p.push_bytes.len() > expected_pc {
+        fail "pass '{p.name}' push constants ({p.push_bytes.len()} B) exceed shader push constant size ({expected_pc} B)"
+      }
+      if p.push_bytes.len() > 128usize {
+        fail "pass '{p.name}' push constants ({p.push_bytes.len()} B) exceed 128 B limit"
+      }
+      var bound_map: Map[U32, BufferBinding] = Map.empty()
+      var bi = 0usize
+      while bi < p.bindings.len() {
+        let bb = p.bindings[bi]
+        if bb.buffer.id >= self.buffers.len() {
+          fail "pass '{p.name}' references invalid buffer {bb.buffer.id}"
+        }
+        if bound_map.get(bb.binding).is_some() {
+          fail "pass '{p.name}' has duplicate binding slot {bb.binding}"
+        }
+        bound_map.set(bb.binding, bb)
+        bi += 1usize
+      }
+      // Every binding declared by the reflected SPIR-V shader must be present
+      var ri = 0usize
+      while ri < cp.info.bindings.len() {
+        let decl = cp.info.bindings[ri]
+        let actual = match bound_map.get(decl.binding) {
+          .some(b) { b }
+          .none { fail "pass '{p.name}' missing required shader binding {decl.binding} ({decl.name})" }
+        }
+        if decl.readonly && actual.access != BufferAccess.read {
+          fail "pass '{p.name}' writes to readonly shader binding {decl.binding} ({decl.name})"
+        }
+        ri += 1usize
+      }
+      // Reject undeclared extra binding slots
+      if p.bindings.len() != cp.info.bindings.len() {
+        fail "pass '{p.name}' binding count ({p.bindings.len()}) does not match shader bindings ({cp.info.bindings.len()})"
+      }
+      pi += 1usize
+    }
+
+    var elapsed_ns = 0u64
+    if self.use_vulkan && self.vk.len() > 0usize {
+      var vk_passes: List[VkPassSpec] = List.with_capacity(n)
+      pi = 0usize
+      while pi < n {
+        let p = graph.passes[pi]
+        let cp = self.pipelines[p.pipeline.id]
+        var slots: List[U32] = List.with_capacity(p.bindings.len())
+        var bufs: List[USize] = List.with_capacity(p.bindings.len())
+        var bi = 0usize
+        while bi < p.bindings.len() {
+          slots.push(p.bindings[bi].binding)
+          bufs.push(p.bindings[bi].buffer.id)
+          bi += 1usize
+        }
+        vk_passes.push(VkPassSpec(
+          spv_bytes: cp.spv_bytes,
+          spv_hash: cp.handle.blake3_hex,
+          entry_point: cp.info.entry_point,
+          binding_slots: slots,
+          binding_buffers: bufs,
+          push_bytes: p.push_bytes,
+          pc_size: cp.handle.push_constant_size,
+          gx: p.gx,
+          gy: p.gy,
+          gz: p.gz,
+          wave: compiled.pass_waves[pi]
+        ))
+        pi += 1usize
+      }
+      var vk_bars: List[VkBarrierSpec] = List.with_capacity(compiled.barriers.len())
+      var bari = 0usize
+      while bari < compiled.barriers.len() {
+        let b = compiled.barriers[bari]
+        vk_bars.push(VkBarrierSpec(
+          after_wave: b.after_wave,
+          buffer_idx: b.buffer_id,
+          src_access: b.src_access,
+          dst_access: b.dst_access
+        ))
+        bari += 1usize
+      }
+      let vk_res = vk_execute_compute_graph(
+        inout self.vk[0usize],
+        self.buffers,
+        vk_passes,
+        vk_bars,
+        compiled.num_waves
+      )?
+      self.buffers = vk_res.buffers
+      elapsed_ns = if vk_res.elapsed_ns > 0u64 { vk_res.elapsed_ns } else { monotonic_ns() - t0 }
+    } else {
+      // Deterministic SPIR-V 1.3 VM execution in exact compiled wave order
+      var oi = 0usize
+      while oi < compiled.wave_order.len() {
+        let pidx = compiled.wave_order[oi]
+        let p = graph.passes[pidx]
+        let cp = self.pipelines[p.pipeline.id]
+        var slots: List[U32] = List.with_capacity(p.bindings.len())
+        var bufs: List[USize] = List.with_capacity(p.bindings.len())
+        var bi = 0usize
+        while bi < p.bindings.len() {
+          slots.push(p.bindings[bi].binding)
+          bufs.push(p.bindings[bi].buffer.id)
+          bi += 1usize
+        }
+        execute_spirv_compute_cpu(
+          cp.spv_bytes,
+          inout self.buffers,
+          slots,
+          bufs,
+          p.push_bytes,
+          p.gx,
+          p.gy,
+          p.gz
+        )?
+        oi += 1usize
+      }
+      elapsed_ns = monotonic_ns() - t0
+    }
+
+    self.timeline_counter += to_u64(compiled.num_waves)
+    ComputeGraphReport(
+      backend: self.backend_name,
+      device_name: self.device_name,
+      passes_executed: n,
+      waves: compiled.num_waves,
+      barriers_inserted: compiled.barriers.len(),
+      raw_hazards: compiled.raw_hazards,
+      war_hazards: compiled.war_hazards,
+      waw_hazards: compiled.waw_hazards,
+      timeline_final_value: self.timeline_counter,
+      pipeline_cache_hits: self.pipeline_cache_hits,
+      pipeline_cache_misses: self.pipeline_cache_misses,
+      elapsed_ns: elapsed_ns
+    )
+  }
+}

@@ -223,10 +223,12 @@ def verify_abi(exe):
         fn = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
         assert fn, name
         body = re.sub(r"^\s*[\da-f]+:\s*", "", fn[1], flags=re.M)
-        # The tag consumes only EAX, even when the high 32 bits are payload.
-        assert re.search(rf"call[^\n]*slot_{ty}[^\n]*\s+cmp\s+eax,\s*(?:0x)?1\b", body), body
-        if ty != "Int":
-            assert re.search(r"\bshr\s+rax,\s*(?:0x20|32)\b", body), body
+        # Compact 1-byte Option tag consumes only AL, even when higher bits hold payload.
+        assert re.search(rf"call[^\n]*slot_{ty}[^\n]*\s+(?:mov[^\n]*\s+shr[^\n]*\s+)?cmp\s+al,\s*(?:0x)?1\b", body), body
+        if ty == "U8":
+            assert re.search(r"\bshr\s+r[ad]x,\s*(?:0x0?8|8)\b", body), body
+        elif ty == "I16":
+            assert re.search(r"\bshr\s+r[ad]x,\s*(?:0x10|16)\b", body), body
 
 
 def main():

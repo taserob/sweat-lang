@@ -1,0 +1,453 @@
+module fibers.wheel
+
+@forbid(unsafe)
+
+// Zero-FD 4-Level Hierarchical Hashed Timing Wheel (1 ms tick resolution).
+// - Level 0: 256 buckets x 1 ms         = 256 ms
+// - Level 1:  64 buckets x 256 ms       = 16.384 s
+// - Level 2:  64 buckets x 16,384 ms    = 17.476 min
+// - Level 3:  64 buckets x 1,048,576 ms = 18.641 hr
+// - Overflow bucket for deadlines >= 18.641 hr ahead (up to U64.max)
+//
+// O(1) insert, O(1) cancel (intrusive doubly-linked list per bucket), O(1)
+// next-deadline lookup taking the exact minimum across ALL levels via U64
+// occupancy bitmaps + hardware `trailing_zeros()`, saturating U64 arithmetic,
+// and O(1) empty-window fast-forwarding without ever skipping a cascade boundary.
+
+use std.rt (to_u16, to_u32, to_u64, to_usize)
+
+const NONE_IDX: USize = 0xffffffffffffffffusize
+const U64_MAX: U64 = 0xffffffffffffffffu64
+const L0_SPAN: U64 = 256u64
+const L1_SPAN: U64 = 16384u64
+const L2_SPAN: U64 = 1048576u64
+const L3_SPAN: U64 = 67108864u64
+
+fn sat_add(a: U64, b: U64) -> U64 {
+  if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+fn min_nz(a: U64, b: U64) -> U64 {
+  if a == 0u64 { return b }
+  if b == 0u64 { return a }
+  if a < b { a } else { b }
+}
+
+fn shift_boundary_safe(base: U64, shift: U64) -> U64 {
+  let max_base = U64_MAX >> shift
+  if base > max_base { U64_MAX } else { base << shift }
+}
+
+struct TimerNode {
+  deadline_ms: U64
+  slot_idx: USize
+  wait_gen: U64
+  gen: U32
+  level: U8
+  bucket: U16
+  active: Bool
+  prev: USize
+  next: USize
+}
+
+pub(pkg) struct TimerWheel {
+  pub cursor_ms: U64
+  pub active_count: USize
+  nodes: List[TimerNode]
+  free_head: USize
+  next_gen: U32
+  b0: [U64; 4]
+  b1: U64
+  b2: U64
+  b3: U64
+  l0: List[USize]
+  l1: List[USize]
+  l2: List[USize]
+  l3: List[USize]
+  overflow_head: USize
+}
+
+impl TimerWheel {
+  pub(pkg) fn new(now_ms: U64) -> TimerWheel {
+    var l0: List[USize] = List.with_capacity(256usize)
+    for _ in 0usize..256usize { (inout l0).push(NONE_IDX) }
+    var l1: List[USize] = List.with_capacity(64usize)
+    var l2: List[USize] = List.with_capacity(64usize)
+    var l3: List[USize] = List.with_capacity(64usize)
+    for _ in 0usize..64usize {
+      (inout l1).push(NONE_IDX)
+      (inout l2).push(NONE_IDX)
+      (inout l3).push(NONE_IDX)
+    }
+    TimerWheel(
+      cursor_ms: now_ms,
+      active_count: 0usize,
+      nodes: List.empty(),
+      free_head: NONE_IDX,
+      next_gen: 1u32,
+      b0: [0u64, 0u64, 0u64, 0u64],
+      b1: 0u64,
+      b2: 0u64,
+      b3: 0u64,
+      l0: l0,
+      l1: l1,
+      l2: l2,
+      l3: l3,
+      overflow_head: NONE_IDX
+    )
+  }
+
+  fn get_head(ref self, level: U8, bucket: USize) -> USize {
+    if level == 0u8 { return self.l0[bucket] }
+    if level == 1u8 { return self.l1[bucket] }
+    if level == 2u8 { return self.l2[bucket] }
+    if level == 3u8 { return self.l3[bucket] }
+    self.overflow_head
+  }
+
+  fn set_head(inout self, level: U8, bucket: USize, head: USize) -> Unit {
+    if level == 0u8 {
+      self.l0[bucket] = head
+      let w = bucket >> 6usize
+      let bit = 1u64 << to_u64(bucket & 63usize)
+      if head == NONE_IDX { self.b0[w] = self.b0[w] & (bit ^ U64_MAX) }
+      else { self.b0[w] = self.b0[w] | bit }
+      return
+    }
+    if level == 1u8 {
+      self.l1[bucket] = head
+      let bit = 1u64 << to_u64(bucket)
+      if head == NONE_IDX { self.b1 = self.b1 & (bit ^ U64_MAX) }
+      else { self.b1 = self.b1 | bit }
+      return
+    }
+    if level == 2u8 {
+      self.l2[bucket] = head
+      let bit = 1u64 << to_u64(bucket)
+      if head == NONE_IDX { self.b2 = self.b2 & (bit ^ U64_MAX) }
+      else { self.b2 = self.b2 | bit }
+      return
+    }
+    if level == 3u8 {
+      self.l3[bucket] = head
+      let bit = 1u64 << to_u64(bucket)
+      if head == NONE_IDX { self.b3 = self.b3 & (bit ^ U64_MAX) }
+      else { self.b3 = self.b3 | bit }
+      return
+    }
+    self.overflow_head = head
+  }
+
+  fn link_node(inout self, idx: USize, level: U8, bucket: USize) -> Unit {
+    let old_head = self.get_head(level, bucket)
+    self.nodes[idx].level = level
+    self.nodes[idx].bucket = to_u16(bucket)
+    self.nodes[idx].prev = NONE_IDX
+    self.nodes[idx].next = old_head
+    if old_head != NONE_IDX {
+      self.nodes[old_head].prev = idx
+    }
+    (inout self).set_head(level, bucket, idx)
+  }
+
+  fn unlink_node(inout self, idx: USize) -> Unit {
+    let level = self.nodes[idx].level
+    let bucket = to_usize(self.nodes[idx].bucket)
+    let p = self.nodes[idx].prev
+    let n = self.nodes[idx].next
+    if p != NONE_IDX {
+      self.nodes[p].next = n
+    } else {
+      (inout self).set_head(level, bucket, n)
+    }
+    if n != NONE_IDX {
+      self.nodes[n].prev = p
+    }
+    self.nodes[idx].prev = NONE_IDX
+    self.nodes[idx].next = NONE_IDX
+  }
+
+  fn place_existing(inout self, idx: USize) -> Unit {
+    let dl = self.nodes[idx].deadline_ms
+    let cur = self.cursor_ms
+    let eff_dl = if dl <= cur { cur } else { dl }
+    let delta = eff_dl - cur
+    if delta < L0_SPAN {
+      let b = to_usize(eff_dl & 255u64)
+      (inout self).link_node(idx, 0u8, b)
+    } else if delta < L1_SPAN {
+      let b = to_usize((eff_dl >> 8u64) & 63u64)
+      (inout self).link_node(idx, 1u8, b)
+    } else if delta < L2_SPAN {
+      let b = to_usize((eff_dl >> 14u64) & 63u64)
+      (inout self).link_node(idx, 2u8, b)
+    } else if delta < L3_SPAN {
+      let b = to_usize((eff_dl >> 20u64) & 63u64)
+      (inout self).link_node(idx, 3u8, b)
+    } else {
+      (inout self).link_node(idx, 4u8, 0usize)
+    }
+  }
+
+  fn free_node(inout self, idx: USize) -> Unit {
+    self.nodes[idx].active = false
+    self.nodes[idx].prev = NONE_IDX
+    self.nodes[idx].next = self.free_head
+    self.free_head = idx
+  }
+
+  /// Insert a timer expiring at `deadline_ms`. Returns an ABA-safe handle (> 0).
+  pub(pkg) fn insert(inout self, deadline_ms: U64, slot_idx: USize, wait_gen: U64) -> U64 {
+    let g = self.next_gen
+    self.next_gen = if g == 0xffffffffu32 { 1u32 } else { g + 1u32 }
+    var idx: USize = 0usize
+    if self.free_head != NONE_IDX {
+      idx = self.free_head
+      self.free_head = self.nodes[idx].next
+      self.nodes[idx] = TimerNode(
+        deadline_ms: deadline_ms,
+        slot_idx: slot_idx,
+        wait_gen: wait_gen,
+        gen: g,
+        level: 0u8,
+        bucket: 0u16,
+        active: true,
+        prev: NONE_IDX,
+        next: NONE_IDX
+      )
+    } else {
+      idx = self.nodes.len()
+      (inout self.nodes).push(TimerNode(
+        deadline_ms: deadline_ms,
+        slot_idx: slot_idx,
+        wait_gen: wait_gen,
+        gen: g,
+        level: 0u8,
+        bucket: 0u16,
+        active: true,
+        prev: NONE_IDX,
+        next: NONE_IDX
+      ))
+    }
+    self.active_count += 1usize
+    (inout self).place_existing(idx)
+    (to_u64(g) << 32u64) | to_u64(idx)
+  }
+
+  /// O(1) timer cancellation. Safe to call with 0 or an already-fired handle.
+  pub(pkg) fn cancel(inout self, handle: U64) -> Bool {
+    if handle == 0u64 { return false }
+    let idx = to_usize(handle & 0xffffffffu64)
+    let g = to_u32(handle >> 32u64)
+    if idx >= self.nodes.len() { return false }
+    if !self.nodes[idx].active || self.nodes[idx].gen != g { return false }
+    (inout self).unlink_node(idx)
+    (inout self).free_node(idx)
+    if self.active_count > 0usize { self.active_count -= 1usize }
+    true
+  }
+
+  fn ctz_from_64(mask: U64, start: USize) -> USize {
+    if mask == 0u64 { return 64usize }
+    let s = start & 63usize
+    let hi = mask >> to_u64(s)
+    if hi != 0u64 { return to_usize(hi.trailing_zeros()) }
+    to_usize(mask.trailing_zeros()) + (64usize - s)
+  }
+
+  fn ctz_from_256(ref self, start: USize) -> USize {
+    let s = start & 255usize
+    let w0 = s >> 6usize
+    let b0 = s & 63usize
+    var off: USize = 0usize
+    var i: USize = 0usize
+    while i < 4usize {
+      let wi = (w0 + i) & 3usize
+      let word = self.b0[wi]
+      if i == 0usize {
+        let shifted = word >> to_u64(b0)
+        if shifted != 0u64 { return to_usize(shifted.trailing_zeros()) }
+        off = 64usize - b0
+      } else {
+        if word != 0u64 { return off + to_usize(word.trailing_zeros()) }
+        off += 64usize
+      }
+      i += 1usize
+    }
+    if b0 > 0usize {
+      let low_mask = (1u64 << to_u64(b0)) - 1u64
+      let wrapped = self.b0[w0] & low_mask
+      if wrapped != 0u64 { return off + to_usize(wrapped.trailing_zeros()) }
+    }
+    256usize
+  }
+
+  fn overflow_min_dl(ref self) -> U64 {
+    var best: U64 = 0u64
+    var cur_n = self.overflow_head
+    while cur_n != NONE_IDX {
+      let dl = self.nodes[cur_n].deadline_ms
+      best = min_nz(best, dl)
+      cur_n = self.nodes[cur_n].next
+    }
+    best
+  }
+
+  /// Return the earliest wakeup timestamp in ms across ALL wheel levels (0 if empty).
+  /// Taking the minimum across L0, L1, L2, L3, and overflow ensures `advance`
+  /// never skips past an earlier higher-level cascade boundary.
+  pub(pkg) fn next_deadline_ms(ref self) -> U64 {
+    if self.active_count == 0usize { return 0u64 }
+    let cur = self.cursor_ms
+    var best: U64 = 0u64
+
+    // Level 0 (1 ms resolution)
+    if self.b0[0usize] != 0u64 || self.b0[1usize] != 0u64 || self.b0[2usize] != 0u64 || self.b0[3usize] != 0u64 {
+      let d0 = self.ctz_from_256(to_usize(cur & 255u64))
+      if d0 < 256usize {
+        best = min_nz(best, sat_add(cur, to_u64(d0)))
+      }
+    }
+
+    // Level 1 (256 ms bucket boundaries)
+    if self.b1 != 0u64 {
+      let next_b1 = sat_add(cur >> 8u64, 1u64)
+      let d1 = TimerWheel.ctz_from_64(self.b1, to_usize(next_b1 & 63u64))
+      if d1 < 64usize {
+        let base_b1 = sat_add(next_b1, to_u64(d1))
+        best = min_nz(best, shift_boundary_safe(base_b1, 8u64))
+      }
+    }
+
+    // Level 2 (16,384 ms bucket boundaries)
+    if self.b2 != 0u64 {
+      let next_b2 = sat_add(cur >> 14u64, 1u64)
+      let d2 = TimerWheel.ctz_from_64(self.b2, to_usize(next_b2 & 63u64))
+      if d2 < 64usize {
+        let base_b2 = sat_add(next_b2, to_u64(d2))
+        best = min_nz(best, shift_boundary_safe(base_b2, 14u64))
+      }
+    }
+
+    // Level 3 (1,048,576 ms bucket boundaries)
+    if self.b3 != 0u64 {
+      let next_b3 = sat_add(cur >> 20u64, 1u64)
+      let d3 = TimerWheel.ctz_from_64(self.b3, to_usize(next_b3 & 63u64))
+      if d3 < 64usize {
+        let base_b3 = sat_add(next_b3, to_u64(d3))
+        best = min_nz(best, shift_boundary_safe(base_b3, 20u64))
+      }
+    }
+
+    // Overflow bucket (>= 67,108,864 ms ahead)
+    if self.overflow_head != NONE_IDX {
+      best = min_nz(best, self.overflow_min_dl())
+    }
+
+    best
+  }
+
+  fn cascade_bucket(inout self, level: U8, bucket: USize, now_ms: U64, inout out_slots: List[USize], inout out_gens: List[U64]) -> Unit {
+    var cur_n = self.get_head(level, bucket)
+    if cur_n == NONE_IDX { return }
+    (inout self).set_head(level, bucket, NONE_IDX)
+    while cur_n != NONE_IDX {
+      let nxt = self.nodes[cur_n].next
+      self.nodes[cur_n].prev = NONE_IDX
+      self.nodes[cur_n].next = NONE_IDX
+      if self.nodes[cur_n].deadline_ms <= now_ms {
+        (inout out_slots).push(self.nodes[cur_n].slot_idx)
+        (inout out_gens).push(self.nodes[cur_n].wait_gen)
+        (inout self).free_node(cur_n)
+        if self.active_count > 0usize { self.active_count -= 1usize }
+      } else {
+        (inout self).place_existing(cur_n)
+      }
+      cur_n = nxt
+    }
+  }
+
+  fn drain_l0_bucket(inout self, bucket: USize, now_ms: U64, inout out_slots: List[USize], inout out_gens: List[U64]) -> Unit {
+    var cur_n = self.l0[bucket]
+    if cur_n == NONE_IDX { return }
+    (inout self).set_head(0u8, bucket, NONE_IDX)
+    while cur_n != NONE_IDX {
+      let nxt = self.nodes[cur_n].next
+      self.nodes[cur_n].prev = NONE_IDX
+      self.nodes[cur_n].next = NONE_IDX
+      if self.nodes[cur_n].deadline_ms <= now_ms {
+        (inout out_slots).push(self.nodes[cur_n].slot_idx)
+        (inout out_gens).push(self.nodes[cur_n].wait_gen)
+        (inout self).free_node(cur_n)
+        if self.active_count > 0usize { self.active_count -= 1usize }
+      } else {
+        (inout self).place_existing(cur_n)
+      }
+      cur_n = nxt
+    }
+  }
+
+  /// Advance wheel clock to `now_ms`, appending all expired `(slot_idx, wait_gen)`
+  /// pairs to `out_slots`/`out_gens`. Fast-skips empty windows in O(1) while
+  /// never jumping over any occupied L0 tick, L1/L2/L3 cascade boundary, or overflow timer.
+  pub(pkg) fn advance(inout self, now_ms: U64, inout out_slots: List[USize], inout out_gens: List[U64]) -> Unit {
+    if now_ms < self.cursor_ms { return }
+    if self.active_count == 0usize {
+      self.cursor_ms = now_ms
+      return
+    }
+    loop {
+      let cur = self.cursor_ms
+      let b0 = to_usize(cur & 255u64)
+      if self.l0[b0] != NONE_IDX {
+        (inout self).drain_l0_bucket(b0, now_ms, inout out_slots, inout out_gens)
+      }
+      if self.active_count == 0usize {
+        self.cursor_ms = now_ms
+        return
+      }
+      // If overflow holds any timer already due or within L3_SPAN of cur, cascade it now.
+      if self.overflow_head != NONE_IDX {
+        let ov_min = self.overflow_min_dl()
+        if ov_min <= now_ms || (ov_min >= cur && ov_min - cur < L3_SPAN) {
+          (inout self).cascade_bucket(4u8, 0usize, now_ms, inout out_slots, inout out_gens)
+          if self.active_count == 0usize {
+            self.cursor_ms = now_ms
+            return
+          }
+          continue
+        }
+      }
+      if cur >= now_ms { return }
+
+      let ndl = self.next_deadline_ms()
+      if ndl == 0u64 || ndl > now_ms {
+        self.cursor_ms = now_ms
+        return
+      }
+
+      // Advance cursor directly to the earliest occupied tick or cascade boundary <= now_ms.
+      let target = if ndl > cur { ndl } else { sat_add(cur, 1u64) }
+      self.cursor_ms = if target > now_ms { now_ms } else { target }
+      let t = self.cursor_ms
+      if (t & 255u64) == 0u64 {
+        let lb1 = to_usize((t >> 8u64) & 63u64)
+        (inout self).cascade_bucket(1u8, lb1, now_ms, inout out_slots, inout out_gens)
+      }
+      if (t & 16383u64) == 0u64 {
+        let lb2 = to_usize((t >> 14u64) & 63u64)
+        (inout self).cascade_bucket(2u8, lb2, now_ms, inout out_slots, inout out_gens)
+      }
+      if (t & 1048575u64) == 0u64 {
+        let lb3 = to_usize((t >> 20u64) & 63u64)
+        (inout self).cascade_bucket(3u8, lb3, now_ms, inout out_slots, inout out_gens)
+      }
+      if self.overflow_head != NONE_IDX {
+        let ov_min2 = self.overflow_min_dl()
+        if ov_min2 <= now_ms || (ov_min2 >= t && ov_min2 - t < L3_SPAN) {
+          (inout self).cascade_bucket(4u8, 0usize, now_ms, inout out_slots, inout out_gens)
+        }
+      }
+    }
+  }
+}

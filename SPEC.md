@@ -593,6 +593,7 @@ item_body: fn_item
          | struct_item
          | error_item
          | enum_item
+         | effect_item
          | trait_item
          | impl_item
          | type_item
@@ -683,7 +684,8 @@ each_clause: EACH_DEFAULT each_range? for_step?
 test_item: TEST STRING block
 export_item: EXPORT STRING? fn_sig fn_body
 
-struct_item: RESOURCE? STRUCT IDENT type_params? where_clause? LBRACE struct_member* RBRACE
+// Contextual `linear` modifier (the compiler verifies IDENT is spelled `linear`).
+struct_item: (RESOURCE | IDENT)? STRUCT IDENT type_params? where_clause? LBRACE struct_member* RBRACE
 error_item: IDENT IDENT type_params? where_clause? (LBRACE struct_member* RBRACE | SEMI)
 struct_member: DOC* attr* vis? method_sig fn_body
              | struct_field
@@ -691,7 +693,7 @@ struct_field: DOC* vis? field_name COLON type (EQ line_expr)? field_sep
 field_sep: SEMI | TYPESEMI SEMI? | COMMA SEMI?
 field: DOC* vis? field_name COLON type SEMI
 
-enum_item: RESOURCE? ENUM IDENT type_params? where_clause? LBRACE variant* RBRACE
+enum_item: (RESOURCE | IDENT)? ENUM IDENT type_params? where_clause? LBRACE variant* RBRACE
 variant: DOC* IDENT (LPAR variant_fields RPAR)? SEMI
 variant_fields: named_fields | type_list
 named_fields: field_name COLON type (COMMA field_name COLON type)* COMMA?
@@ -707,7 +709,11 @@ impl_head: type FOR type where_clause?
 impl_member: DOC* vis? assoc_type
            | DOC* vis? method_sig fn_body
 
-type_item: TYPE IDENT type_params? EQ type SEMI
+// Contextual `shareable` modifier (the compiler verifies IDENT is spelled `shareable`).
+effect_item: IDENT? EFFECT IDENT type_params? LBRACE effect_member* RBRACE
+effect_member: DOC* method_sig SEMI
+
+type_item: TYPE IDENT type_params? EQ type (WHERE line_expr)? SEMI
 type_function: COMPTIME FN IDENT LPAR type_input (COMMA type_input)* COMMA? RPAR ARROW TYPE type_block
 type_input: IDENT COLON TYPE
 type_block: LBRACE (type | type_if) SEMI? RBRACE
@@ -740,7 +746,9 @@ params: param (COMMA param)* COMMA?
 param: (REF | INOUT)? (SELF | decl_name COLON type)
 
 effects: effect+
-effect: UNSAFE | ASYNC | FAILS type | path_seg
+effect: UNSAFE | ASYNC | FAILS (errset_type | type) | path_seg
+errset_type: LBRACE SEMI? errset_elem (COMMA SEMI? errset_elem)* COMMA? SEMI? RBRACE
+errset_elem: errset_type | type
 
 type: ELLIPSIS? type_core ELLIPSIS?
 type_core: fn_type | atom_type
@@ -811,6 +819,7 @@ stmt: let_line
     | BREAK line_expr term
     | CONTINUE term
     | ASSERT line_expr term
+    // Contextual `errdefer stmt` runs LIFO only when exiting via `fail` or `?`.
     | DEFER stmt
     | local_import
     | par_assign term
@@ -905,12 +914,14 @@ type_ann: COLON type
 
 compound: if_expr
         | match_expr
+        | try_catch_expr
         | while_expr
         | for_expr
         | loop_expr
         | scope_expr
         | scoped_all
         | with_expr
+        | provide_expr
         | select_expr
         | unsafe_expr
         | closure_block
@@ -930,6 +941,8 @@ else_clause: ELSE if_expr
            | ELSE bare_body
 
 match_expr: MATCH line_expr LBRACE arm+ RBRACE
+// Contextual `try { ... } catch { arm+ }` (the compiler verifies `try`/`catch`).
+try_catch_expr: IDENT block IDENT LBRACE arm+ RBRACE
 arm: pattern (IF line_expr)? block
 
 while_expr: WHILE line_expr while_body
@@ -983,6 +996,11 @@ scope_expr: SCOPE block
 scoped_all: IDENT LPAR decl_name RPAR LBRACE scoped_arm (COMMA SEMI? scoped_arm)+ COMMA? SEMI? RBRACE
 scoped_arm: (path_seg | SELF) (DOT field_seg | DOT LSQB generic_args RSQB)* LPAR args? RPAR QMARK?
 with_expr: WITH line_expr AS pattern block
+// Contextual `provide { layer, ... } { body }` (the compiler verifies IDENT is spelled `provide`).
+provide_expr: IDENT LBRACE SEMI? provide_layer (COMMA SEMI? provide_layer)* COMMA? SEMI? RBRACE block
+provide_layer: WITH path (LSQB generic_args RSQB)? LBRACE provide_op* RBRACE
+             | line_expr
+provide_op: FN? decl_name LPAR cparams? RPAR block
 unsafe_expr: UNSAFE block
 select_expr: SELECT LBRACE select_arm+ RBRACE
 select_arm: DEFAULT block
@@ -1274,6 +1292,7 @@ stream_op_sec: cmp_op range_expr (cmp_op range_expr)*
 cmp_tail: cmp_op range_expr (cmp_op range_expr)*
         | IN in_rhs
         | divides_op range_expr
+        | IS pattern
 divides_op: IDENT
 cmp_op: EQEQ | BANGEQ | LT | LE | GT | GE
 // Containment at comparison precedence: `x in lo..hi`, `x in lo..=hi`,
@@ -1340,6 +1359,8 @@ atom: reduction_expr | path_seg | extrema_atom
     | AT FIELD_READ LPAR line_expr COMMA field_key RPAR
     | AT COMPILE_ERROR LPAR STRING RPAR
     | SELF
+    | DOT decl_name
+    | tagged_tmpl
     | literal
     | LPAR RPAR
     | LPAR INOUT place RPAR
@@ -1351,12 +1372,19 @@ atom: reduction_expr | path_seg | extrema_atom
     | LPAR line_expr RPAR
     | LPAR line_expr COMMA line_expr (COMMA line_expr)* COMMA? RPAR
     | array_lit
+    | list_comp
     | RESULT
     | OLD LPAR line_expr RPAR
 extrema_atom: IDENT INT
+// Contextual tagged template literal: IDENT physically adjacent to STRING (no whitespace).
+tagged_tmpl: IDENT STRING
 
 literal: INT | FLOAT | STRING | CHAR | BYTES | TRUE | FALSE
 array_lit: LSQB (line_expr (COMMA line_expr)* COMMA?)? RSQB
+list_comp: LSQB line_expr comp_for comp_clause* RSQB
+comp_clause: comp_for | comp_if
+comp_for: FOR for_pattern for_sep (line_expr | INOUT place) for_step?
+comp_if: IF line_expr
 // Contextual keywords: `scope`, `dyn`, and `pkg` are names in
 // every unambiguous name position (see SPEC 5.3): `decl_name` below,
 // `path_seg`, and `field_name`. They keep keyword meaning only as a
@@ -1642,6 +1670,7 @@ OR: "or"
 NOT: "not"
 TO: "to"
 WHEN: "when"
+IS: "is"
 // Contextual loop-prefix tokens: only for the exact same-line prefix
 // sequences in `for_prefix`; every other `simd`/`par` is an IDENT.
 SIMD: "simd"
@@ -2105,6 +2134,46 @@ All value-producing exits of a `loop` must agree in type (`E0601`). A complete b
 `break` and `continue` target the innermost enclosing `loop`, `while` or `for` **body** in the same function. A `match` or `scope` introduces no loop target. A `while` condition, a `while let` scrutinee and a `for` iterable (including the endpoints and step of a range) run outside that loop's body. A jump there targets an enclosing loop body, if any. For example, in `loop { for i in 5 by if stop { break 7 } else { 2 } {} break 9 }`, `stop` selects the value `7` for the outer `loop` before the `for` starts. A `return` in a header leaves the function.
 
 **Divisibility.** `d divides x` is a `Bool` comparison. Evaluate `d` once, then `x` once, and test `x % d == 0` with the ordinary remainder rules, including traps. As with `in`, comparison chaining requires separate tests joined by `&&`. In short bodies, `divides` followed by `(`, `[` or `-` keeps its identifier reading (for example, `x:=n divides(x)` ends in a call). Bind such a right operand to a name first.
+
+**Pattern-match test (`expr is pattern`).** `expr is pattern` is a `Bool` comparison at comparison precedence that evaluates `expr` once and matches it against Sweat's full pattern grammar (`.variant(...)`, literals, `-INT`, tuples, wildcards `_`, nested patterns, and or-patterns `p1 | p2`). `is` is contextual — not a reserved keyword — so `let is = 1`, `fn is(x: Int) -> Int`, `s.is`, `is(42)`, and `is + 1` retain their ordinary identifier meanings. As with `in` and `divides`, comparison chaining requires `&&` or `and`. Bindings introduced by `e is pattern` are lexically scoped to subsequent `&&`/`and` conjuncts on the right, the `then` body of `if` (including `else if` chains and ternary `cond ? a : b`), the loop body of `while`, and subsequent `for`/`if` clauses plus the element expression of a list comprehension. Bindings never escape into `else`, after `if`/`while`, across `||`/`or`, or out of `!`/`not`; a standalone `is` expression (or the final conjunct outside `if`/`while`) that introduces a named binding is a compile error (`E0601`), while non-binding forms such as `let ok = e is .post(_, _)` and `if !(e is .login(_))` are valid `Bool` expressions.
+
+**List comprehensions.** `[elem for pat in iter (for pat2 in iter2 | if cond)*]` builds a `List[T]` whose element type `T` is inferred from `elem` (or guided by an expected `List[T]` type). Each `for` clause accepts the same forms as a `for` loop (`in` or `=`, indexed `i, x in xs`, ranges `0..n` / `0..=n` / `0 to n`, `by step`, and `inout place`), and each `if` guard filters iterations and participates in `expr is pattern` scoping. Comprehensions may be written on one line or across multiple lines inside `[...]`, may be nested, and propagate `?` errors directly from the enclosing function while dropping partially built storage cleanly. Ordinary array literals `[a, b, c]`, empty `[]`, and repeats `[val; N]` are unaffected.
+
+```sweat
+module comp_is
+
+enum Event {
+  login(String)
+  post(String, String)
+}
+
+enum Cmd {
+  join(String)
+  other
+}
+
+fn parse_cmd(body: String) -> Cmd {
+  if body.starts_with("/join ") {
+    return Cmd.join(body.slice(6usize, body.len()))
+  }
+  Cmd.other
+}
+
+fn collect_messages(events: List[Event]) -> (List[String], List[String]) {
+  let chat = [
+    "{user}: {body}"
+    for e in events
+    if e is .post(user, body)
+  ]
+  let joins = [
+    "{user} -> #{room}"
+    for e in events
+    if e is .post(user, body)
+    && parse_cmd(body) is .join(room)
+  ]
+  (chat, joins)
+}
+```
 
 **Repeated exact division.** `while x /= d exactly` abbreviates `while x % d == 0 { x /= d }`. The target is a mutable name; the divisor is a name or an integer literal. Each test and each update read the current operands. For example, starting from `-72`, `while x /= 2 exactly` leaves `-9`. A zero divisor traps on the test. Guard against nontermination: zero stays zero with a nonzero divisor, and division by `1` or `-1` need not make progress.
 
@@ -3323,7 +3392,70 @@ fn main() async io {
 
 ### 25.2 Algebraic Effects, Effect Polymorphism, Multi-Shot Continuations, & Metaprogramming
 
-- **User-defined algebraic effects & handlers:** `effect State { fn get() -> Int ... }` and generic `effect Ask[T] { fn ask() -> T }` declare algebraic effects checked statically alongside `io`/`async`/`unsafe`/`fails E` (`E0801` on unhandled `perform`, unhandled effectful calls, or coercing effectful functions/closures into pure function types). `handle { body } with Effect { fn op(args..., resume) { ... } }` executes over a demand-emitted zero-libc runtime (0 bytes when unused; O(1)-stack tail-resumptive dispatch, deep non-tail handlers, one-shot continuation enforcement, cooperative abort unwinding with deterministic RC/`Drop` cleanup, and lock-free per-TID `.bss` TLS when combined with OS threads).
+- **User-defined algebraic effects & handlers:** `effect State { fn get() -> Int ... }` and generic `effect Ask[T] { fn ask() -> T }` declare algebraic effects checked statically alongside `io`/`async`/`unsafe`/`fails E` (`E0801` on unhandled `perform`, unhandled effectful calls, or coercing effectful functions/closures into pure function types). `handle { body } with Effect [shallow | multishot] { [return(x) { ... }] fn op(args..., resume) { ... } }` executes over a demand-emitted zero-libc runtime (0 bytes when unused). When all operation clauses are statically tail-resumptive (`HAND_TAIL_ONLY`: every clause finishes by returning `resume(expr)` and never aborts or captures the continuation), x86-64 runs the body directly on the caller's stack with a 32-byte stack `EffFrame` and direct-call dispatch — zero `mmap`/`mprotect`/`munmap`, zero context switches — and `@realtime` permits `HAND_TAIL_ONLY` `handle`/`perform` when all operation clauses pass `@realtime`. Non-tail, aborting, and `shallow` (single-operation) handlers use deep/shallow fiber dispatch with deterministic RC/`Drop` cleanup and lock-free per-TID `.bss` TLS when combined with OS threads; optional `return(x) { ... }` clauses transform normal completion values before returning from `handle`.
+- **Linear types (`linear struct` / `linear enum`) & transactional `errdefer`:** Contextual `linear` declares a must-consume value (`TF_LINEAR`) that cannot be silently dropped at scope exit, on branch mismatches, on `while`/`loop`/`for` `break`/`continue` exits, or via `let _ =` (`E1051`), and forbids `impl Drop` (`E1052`). String interpolation `"{x}"` borrows `linear` values (`is_borrow_ctx = true`) rather than consuming or double-dropping them, so a formatted `linear struct` (such as `SecretBytes`) still requires explicit `.wipe()`/consumption. Contextual `errdefer stmt` (or `errdefer { ... }`) runs LIFO only when leaving the enclosing scope via `fail` or `?` propagation (never on normal `return` or fallthrough, and forbidden to `fail` itself with `E0652`), satisfying linear consumption along error paths.
+- **Structural multi-error sets (`fails { E1, E2 }`), target-typed `fail .Variant`, & `try { ... } catch { ... }`:** `fails { E1, E2, ... }` canonicalizes into a sorted, deduplicated, flattened structural error enum (`{A, B} == {B, A}`, `{E} == E`) with automatic `?`/`fail` subset lifting without `From` boilerplate. Shorthand `.Variant` and `.Variant(args...)` infer the target enum type from expected type context, including `fail .Variant` when `.Variant` uniquely matches an enum in the enclosing function's `fails` error set (`E0601` if ambiguous, `E0401` if absent). Contextual `try { ... } catch { ... }` locally intercepts errors from `fail`/`?` with exhaustive pattern matching (`E0901`).
+- **Refinement types (`type Name = Base where pred`):** `type Percent = U64 where self <= 100` (with optional `pub`, generic parameters, and `@derive(...)`) declares a nominal single-field wrapper struct `Name` with `Name.check(v: Base) -> Option[Name]`, `Name.new(v: Base) -> Name` carrying `requires <pred>` (statically proved by `--verify-traps`/`--verify-contracts` and trapped at runtime on violation), and `Name.value(self) -> Base`.
+- **Declarative `provide { L1, L2, ... } { body }` DI sugar & `shareable effect`:** Contextual `provide { layer1, layer2, ... } { body }` flattens multi-layer dependency injection over Sweat's algebraic effects by desugaring right-to-left (preserving LIFO teardown) into nested provider calls (`layer(..., fn() { ... })`) and inline `with Effect { op(..., resume) { ... } }` handlers, remaining backwards-compatible with function calls such as `std.caps.provide(val, fn() { ... })`. Declaring `shareable effect E { ... }` marks an effect safe for cross-thread sharing; capturing or performing a non-`shareable` effect across `spawn` (`E1203`), `all(pool)` (`E1203`), or `par for` (`E0661`) boundaries is statically rejected.
+- **Contextual tagged template literals (`sql"..."`, `html"..."`, `<tag>"..."`):** An identifier physically adjacent to a string literal (no intervening whitespace, with zero conflict with raw strings `r"..."`/`r#"..."#` or byte strings `b"..."`) parses `$ident`, `${expr}`, and literal `$$` interpolations and lowers to `<tag>_template(parts, args)` (or directly to `SqlQuery.from_template` for `sql"..."` with `packages/sql` and XSS-escaping `std.safe.SafeHtml` composition for `html"..."`).
+- **Per-function `@overflow(wrap)` attribute:** Inside an `@overflow(wrap)` function or method, integer `+`, `-`, `*`, `+=`, `-=`, `*=`, and unary `-` lower in sema to `wrapping_add`, `wrapping_sub`, and `wrapping_mul` while leaving non-integer operators and default (`@overflow(trap)`/`@overflow(checked)`) functions unchanged.
+- **Built-in high-value derives (`@derive(SoA, Cli, SqlRow, Abi)`) & pure-Sweat `@deriver(comptime_fn)`:** `@derive(SoA)` synthesizes a parallel-column `<Name>SoA` struct (`new`/`with_capacity`/`push`/`len`/`is_empty`/`get`); `@derive(Cli)` generates `parse_args(args: List[String]) -> Result[Self, String]` and `help_text() -> String`; `@derive(SqlRow)` generates `columns()`, `column_list()`, and `from_row(ref row: SqlRow) fails SqlError -> Self`; `@derive(Abi)` generates C11 `c_header() -> String` (with `_Static_assert`s driven by `@size_of`/`@align_of`/`@field_offset`) and `wgsl_struct() -> String`. Pure-Sweat `@deriver(comptime_fn)` (attached to a `trait` for `@derive(Trait)` or directly to a `struct`/`enum`) invokes `comptime_fn` under the standard `comptime` evaluator (`E1302`-bounded) and parses its returned Sweat source items into the module, inspectable with `sweat expand`.
+
+```sweat2
+module blood_ergonomics
+
+pub type Percent = U64 where self <= 100
+
+pub shareable effect Audit {
+  fn record(code: Int) -> Unit
+}
+
+enum ParseErr {
+  empty
+  bad(msg: String)
+}
+
+@derive(SoA, Cli, Abi)
+struct Metrics {
+  count: U32
+  name: String
+}
+
+@overflow(wrap)
+fn wrap_add(a: U8, b: U8) -> U8 {
+  var acc = a + b
+  acc -= 1u8
+  acc
+}
+
+fn parse_code(k: Int) fails ParseErr -> Int {
+  errdefer { let _ = k }
+  if k == 0 {
+    fail .empty
+  }
+  if k < 0 {
+    fail .bad(msg: "neg")
+  }
+  k
+}
+
+fn render_query(id: Int, title: String) -> String {
+  let _ = sql"SELECT * FROM items WHERE id = $id"
+  let _ = html"<h1>$title</h1>"
+  provide {
+    with Audit {
+      record(code, resume) {
+        let _ = code
+        resume(())
+      }
+    },
+  } {
+    perform Audit.record(id)
+    title
+  }
+}
+```
+- **Static trap verification (`--verify-traps`) & `--strict-security` taint lints:** `sweat check`/`build`/`run`/`test --verify-traps` propagates `for i in lo..hi` / `lo..=hi` and `#xs`/`.len()` bounds across loops without wiping unmodified outer locals, rejects statically guaranteed integer overflow, division-by-zero, shift-width, and out-of-bounds index traps (`E1911`), and elides proved-safe traps (`MF_TRAP_PROVED`). `--strict-security` enables intra-procedural taint lints `L2225` (path traversal), `L2226` (command injection), `L2227` (XSS), and `L2228` (SSRF), cleared by `SafePath`/`SafeHtml`/`SafeSql`/`SafeUrl`.
 - **Effect-polymorphic closures & HOFs:** closures support explicit user effects (`fn(x: Int) Log -> Int`, `fn(x: Int) Log { ... }`), body effect inference, and sound effect subtyping (`fn(T) -> U` coerces to `fn(T) Log -> U`, never vice versa). All `List` HOFs (`map`, `filter`, `fold`, `sort_by`, `any`, `all`, `find`) and user generic HOFs (`fn apply[T, U, effect E](x: T, f: fn(T) E -> U) E -> U`) propagate callback effect rows statically (`E0801` if unhandled) and unwind cleanly with 0 leaks on aborting handlers.
 - **Multi-shot algebraic continuations on Linux x86-64 and AArch64 (`multishot`):** `handle { ... } with Eff multishot { ... }` supports calling `resume(...)` zero, one, or multiple times (including arbitrarily nested one-shot and `multishot` handlers) using refcounted segmented fiber-stack snapshots and exact per-call-site RC stack maps (`MsFrame`), guaranteeing 0 heap leaks, balanced `mmap`/`munmap` fiber-stack reclamation, multi-threaded per-TID TLS isolation, and runtime rejection (`rc=101`) if a live `CLASS_RESOURCE` (`Drop`) value spans a captured multi-shot continuation. One-shot handlers remain zero-overhead and trap on double `resume`.
 - **Native handler stack depth.** On x86-64 and AArch64 each `handle` runs its body on a separately `mmap`ed fiber stack: 256 KiB, demand-paged, with a 4 KiB `PROT_NONE` guard page below it (the same layout as `Thread.start` stacks). `RLIMIT_STACK` (`ulimit -s`) does not change this budget. Recursion inside a handled body therefore has about 1/32 of the depth available to unhandled code on a default 8 MiB main stack. Frames are constant per level and do not grow per `perform`/`resume`. Measured on x86-64 (debug and `--release` are equal): a 48 B frame for `descend(n - 1) + 1` gives 5,457 levels, and mutually recursive `odd`/`even` with a `String` local (128 B + 208 B per pair) gives 1,558 levels. AArch64 gives 5,455 and 1,721 levels. A non-tail `resume(v) + k` nests the next operation clause on the caller's stack, which grows with `RLIMIT_STACK` (about 144 B per operation on x86-64). Overflowing a fiber hits its guard page and the process dies with `SIGSEGV`. This is the same policy as ordinary stack overflow in Sweat. There is no `sigaltstack` handler that converts an overflow into a panic. Use iteration, or an explicit work list, for recursion depths above about 1,500 levels inside a `handle`.

@@ -1,0 +1,889 @@
+module tensor.kernels
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (abs_f32, dot_f32, is_finite_f32)
+use std.rt (checked_add, checked_mul, f64_to_int, to_f32, to_f64, to_int, to_u8, to_u16, to_u32)
+use std.simd (F32x4, F32x8)
+use std.thread (SyncMutex, TaskPool)
+use tensor.core (Tensor, checked_numel, contiguous_strides)
+use tensor.dtype (
+  DType, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_BLOCK_SIZE,
+  clamp_i8_to_u8, f16_to_f32, f32_to_f16, push_u16_le, u8_to_i8_int
+)
+
+// =========================================================================
+// High-Performance CPU GEMM & Quantized Q8_0 / Q4_0 Kernels (@forbid(unsafe))
+// =========================================================================
+
+fn read_u16_le_unchecked(ref b: Bytes, off: USize) -> U16 {
+  to_u16(to_u32(b[off]) | (to_u32(b[off + 1usize]) << 8u32))
+}
+
+fn round_f32_to_int(x: F32) -> Int {
+  let d = to_f64(x)
+  if d >= 0.0 { f64_to_int(d + 0.5) } else { f64_to_int(d - 0.5) }
+}
+
+/// Cache-blocked 2D transpose of row-major `B[k, n]` into `BT[n, k]`.
+fn transpose_f32_blocked(ref b: List[F32], k: USize, n: USize) -> List[F32] {
+  var bt: List[F32] = List.filled(n * k, 0.0f32)
+  let tile = 32usize
+  var r0 = 0usize
+  while r0 < k {
+    let r1 = if r0 + tile < k { r0 + tile } else { k }
+    var c0 = 0usize
+    while c0 < n {
+      let c1 = if c0 + tile < n { c0 + tile } else { n }
+      var r = r0
+      while r < r1 {
+        let br = r * n
+        var c = c0
+        while c < c1 {
+          bt[c * k + r] = b[br + c]
+          c += 1usize
+        }
+        r += 1usize
+      }
+      c0 += tile
+    }
+    r0 += tile
+  }
+  bt
+}
+
+/// Compute a contiguous row strip `[r0, r1)` of `C = A[M, K] @ BT[N, K]^T` using
+/// cache-blocked hardware SIMD `dot_f32` (8-wide SSE2 blocks) and `F32x8` register tiling.
+fn gemm_row_strip(
+  ref a: List[F32],
+  ref bt: List[F32],
+  r0: USize,
+  r1: USize,
+  n: USize,
+  k: USize
+) -> List[F32] {
+  let rows = r1 - r0
+  var out: List[F32] = List.filled(rows * n, 0.0f32)
+  let mc = 32usize
+  let nc = 32usize
+  var ii = 0usize
+  while ii < rows {
+    let i_end = if ii + mc < rows { ii + mc } else { rows }
+    var jj = 0usize
+    while jj < n {
+      let j_end = if jj + nc < n { jj + nc } else { n }
+      var i = ii
+      while i + 1usize < i_end {
+        let a_off0 = (r0 + i) * k
+        let a_off1 = (r0 + i + 1usize) * k
+        let c_off0 = i * n
+        let c_off1 = (i + 1usize) * n
+        var j = jj
+        while j + 3usize < j_end {
+          let b_off0 = j * k
+          let b_off1 = (j + 1usize) * k
+          let b_off2 = (j + 2usize) * k
+          let b_off3 = (j + 3usize) * k
+          let v0 = F32x4.new(
+            dot_f32(a, a_off0, bt, b_off0, k),
+            dot_f32(a, a_off0, bt, b_off1, k),
+            dot_f32(a, a_off0, bt, b_off2, k),
+            dot_f32(a, a_off0, bt, b_off3, k)
+          )
+          let v1 = F32x4.new(
+            dot_f32(a, a_off1, bt, b_off0, k),
+            dot_f32(a, a_off1, bt, b_off1, k),
+            dot_f32(a, a_off1, bt, b_off2, k),
+            dot_f32(a, a_off1, bt, b_off3, k)
+          )
+          v0.store(inout out, c_off0 + j)
+          v1.store(inout out, c_off1 + j)
+          j += 4usize
+        }
+        while j < j_end {
+          let b_off = j * k
+          out[c_off0 + j] = dot_f32(a, a_off0, bt, b_off, k)
+          out[c_off1 + j] = dot_f32(a, a_off1, bt, b_off, k)
+          j += 1usize
+        }
+        i += 2usize
+      }
+      while i < i_end {
+        let a_off = (r0 + i) * k
+        let c_off = i * n
+        var j = jj
+        while j < j_end {
+          out[c_off + j] = dot_f32(a, a_off, bt, j * k, k)
+          j += 1usize
+        }
+        i += 1usize
+      }
+      jj += nc
+    }
+    ii += mc
+  }
+  out
+}
+
+/// Naive triple-loop `i-j-k` reference GEMM (`C[M, N] = A[M, K] @ B[K, N]`) for accuracy and speedup baselines.
+pub fn matmul_naive(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_naive requires 2D tensors, got ranks {a.rank()} and {b.rank()}"
+  }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb {
+    fail "matmul dimension mismatch: ({m}, {k}) @ ({kb}, {n})"
+  }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  var i = 0usize
+  while i < m {
+    let a_row = i * k
+    let c_row = i * n
+    var j = 0usize
+    while j < n {
+      var acc = 0.0f32
+      var p = 0usize
+      while p < k {
+        acc += af.f32_data[a_row + p] * bf.f32_data[p * n + j]
+        p += 1usize
+      }
+      out[c_row + j] = acc
+      j += 1usize
+    }
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Cache-blocked `F32x8` micro-kernel GEMM (`C[M, N] = A[M, K] @ B[K, N]`, single-threaded).
+/// Accumulates 8 columns simultaneously using `std.simd.F32x8.fma`.
+pub fn matmul_f32x8(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_f32x8 requires 2D tensors"
+  }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb {
+    fail "matmul dimension mismatch: ({m}, {k}) @ ({kb}, {n})"
+  }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  let kc = 64usize
+  let nc = 64usize
+  var k0 = 0usize
+  while k0 < k {
+    let k1 = if k0 + kc < k { k0 + kc } else { k }
+    var j0 = 0usize
+    while j0 < n {
+      let j1 = if j0 + nc < n { j0 + nc } else { n }
+      var i = 0usize
+      while i < m {
+        let a_row = i * k
+        let c_row = i * n
+        var j = j0
+        while j + 8usize <= j1 {
+          var acc = F32x8.load(out, c_row + j)
+          var p = k0
+          while p < k1 {
+            let av = F32x8.splat(af.f32_data[a_row + p])
+            let bv = F32x8.load(bf.f32_data, p * n + j)
+            acc = av.fma(bv, acc)
+            p += 1usize
+          }
+          acc.store(inout out, c_row + j)
+          j += 8usize
+        }
+        while j < j1 {
+          var acc = out[c_row + j]
+          var p = k0
+          while p < k1 {
+            acc += af.f32_data[a_row + p] * bf.f32_data[p * n + j]
+            p += 1usize
+          }
+          out[c_row + j] = acc
+          j += 1usize
+        }
+        i += 1usize
+      }
+      j0 += nc
+    }
+    k0 += kc
+  }
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// High-performance cache-blocked single-core SIMD GEMM (`C[M, N] = A[M, K] @ B[K, N]`).
+pub fn matmul(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul requires 2D tensors, got ranks {a.rank()} and {b.rank()}"
+  }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb {
+    fail "matmul dimension mismatch: ({m}, {k}) @ ({kb}, {n})"
+  }
+  let _ = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let bt = transpose_f32_blocked(bf.f32_data, k, n)
+  let out = gemm_row_strip(af.f32_data, bt, 0usize, m, n, k)
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Multi-core cache-blocked SIMD GEMM reusing an existing `std.thread.TaskPool`.
+/// Splits rows into disjoint tiles across `workers` threads with zero inner-loop contention.
+pub fn matmul_with_pool(
+  ref a: Tensor,
+  ref b: Tensor,
+  ref pool: TaskPool,
+  workers: USize
+) io fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_with_pool requires 2D tensors, got ranks {a.rank()} and {b.rank()}"
+  }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb {
+    fail "matmul dimension mismatch: ({m}, {k}) @ ({kb}, {n})"
+  }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let bt = transpose_f32_blocked(bf.f32_data, k, n)
+
+  var lanes = if workers < 1usize { 1usize } else { workers }
+  if lanes > m { lanes = m }
+  let small_work = match checked_mul(out_numel, k) {
+    .some(ops) { ops < 16384usize }
+    .none { false }
+  }
+  if lanes <= 1usize || small_work {
+    let out = gemm_row_strip(af.f32_data, bt, 0usize, m, n, k)
+    return Tensor.from_f32(List.from([m, n]), out)?
+  }
+
+  let a_ref = af.f32_data
+  let empty_strip: List[F32] = List.empty()
+  let strips_lock: SyncMutex[List[List[F32]]] = SyncMutex.new(List.filled(lanes, empty_strip))
+  let _ = pool.parallel_for(lanes, fn(lane: USize) io -> Int {
+    let r0 = (lane * m) / lanes
+    let r1 = ((lane + 1usize) * m) / lanes
+    let part = gemm_row_strip(a_ref, bt, r0, r1, n, k)
+    strips_lock.lock()
+    var cur = strips_lock.get()
+    cur[lane] = part
+    strips_lock.set(cur)
+    strips_lock.unlock()
+    0
+  })
+
+  strips_lock.lock()
+  let strips = strips_lock.get()
+  strips_lock.unlock()
+
+  var out: List[F32] = List.with_capacity(m * n)
+  var li = 0usize
+  while li < lanes {
+    out.extend(strips[li])
+    li += 1usize
+  }
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Multi-core cache-blocked SIMD GEMM managing a temporary `TaskPool` (0 leaks).
+pub fn matmul_par(ref a: Tensor, ref b: Tensor, workers: USize) io fails String -> Tensor {
+  let w = if workers < 1usize { 1usize } else { workers }
+  if w <= 1usize {
+    return matmul(a, b)?
+  }
+  let pool = TaskPool.new(w)
+  let res = matmul_with_pool(a, b, pool, w)
+  pool.shutdown()
+  res?
+}
+
+// =========================================================================
+// Quantized Q8_0 (32-elem block: F16 scale + 32 x I8) Kernels
+// =========================================================================
+
+/// Quantize a contiguous `List[F32]` (length multiple of 32) into GGML `Q8_0` bytes.
+pub fn quantize_q8_0(ref src: List[F32]) fails String -> Bytes {
+  let n = src.len()
+  if (n % QK_BLOCK_SIZE) != 0usize {
+    fail "quantize_q8_0 length ({n}) must be a multiple of 32"
+  }
+  let nblocks = n / QK_BLOCK_SIZE
+  var out = Bytes.with_capacity(nblocks * Q8_0_BLOCK_BYTES)
+  var b = 0usize
+  while b < nblocks {
+    let base = b * QK_BLOCK_SIZE
+    var amax = 0.0f32
+    var i = 0usize
+    while i < QK_BLOCK_SIZE {
+      let v = src[base + i]
+      if !is_finite_f32(v) { fail "quantize_q8_0: non-finite input at index {base + i}" }
+      let a = abs_f32(v)
+      if a > amax { amax = a }
+      i += 1usize
+    }
+    let d = amax / 127.0f32
+    if d > 65504.0f32 {
+      fail "quantize_q8_0: block {b} scale ({d}) overflows F16 maximum (65504.0)"
+    }
+    let d_f16 = f32_to_f16(d)
+    let d_actual = f16_to_f32(d_f16)
+    let inv_d = if d_actual != 0.0f32 { 1.0f32 / d_actual } else { 0.0f32 }
+    push_u16_le(inout out, d_f16)
+    i = 0usize
+    while i < QK_BLOCK_SIZE {
+      let q = round_f32_to_int(src[base + i] * inv_d)
+      let clamped = if q > 127 { 127 } else if q < -127 { -127 } else { q }
+      out.push(clamp_i8_to_u8(clamped))
+      i += 1usize
+    }
+    b += 1usize
+  }
+  out
+}
+
+/// Quantize any `Tensor` (with `numel % 32 == 0`) into a `DType.q8_0` tensor.
+pub fn quantize_tensor_q8_0(ref t: Tensor) fails String -> Tensor {
+  let f = t.to_f32()?
+  let raw = quantize_q8_0(f.f32_data)?
+  Tensor.from_raw_bytes(DType.q8_0, t.shape, raw)?
+}
+
+/// Dequantize GGML `Q8_0` bytes into `List[F32]`.
+pub fn dequantize_q8_0(ref raw: Bytes, byte_off: USize, numel: USize) fails String -> List[F32] {
+  let _ = checked_numel(List.from([numel]))?
+  if (numel % QK_BLOCK_SIZE) != 0usize {
+    fail "dequantize_q8_0 numel ({numel}) must be a multiple of 32"
+  }
+  let nblocks = numel / QK_BLOCK_SIZE
+  let need = checked_mul(nblocks, Q8_0_BLOCK_BYTES) else { fail "dequantize_q8_0 byte length overflow" }
+  let end = checked_add(byte_off, need) else { fail "dequantize_q8_0 byte offset overflow" }
+  if end > raw.len() {
+    fail "dequantize_q8_0 buffer truncated"
+  }
+  var out: List[F32] = List.with_capacity(numel)
+  var b = 0usize
+  while b < nblocks {
+    let off = byte_off + b * Q8_0_BLOCK_BYTES
+    let d = f16_to_f32(read_u16_le_unchecked(raw, off))
+    var i = 0usize
+    while i < QK_BLOCK_SIZE {
+      out.push(d * to_f32(u8_to_i8_int(raw[off + 2usize + i])))
+      i += 1usize
+    }
+    b += 1usize
+  }
+  out
+}
+
+fn dot_q8_0_f32_unchecked(
+  ref q_bytes: Bytes,
+  q_byte_off: USize,
+  ref x: List[F32],
+  x_off: USize,
+  k: USize
+) -> F32 {
+  let nblocks = k / QK_BLOCK_SIZE
+  var total = 0.0f32
+  var b = 0usize
+  while b < nblocks {
+    let boff = q_byte_off + b * Q8_0_BLOCK_BYTES
+    let d = f16_to_f32(read_u16_le_unchecked(q_bytes, boff))
+    let qbase = boff + 2usize
+    let xbase = x_off + b * QK_BLOCK_SIZE
+    var acc = F32x8.zero()
+    var g = 0usize
+    while g < 32usize {
+      let qb = qbase + g
+      let qv = F32x8.new(
+        to_f32(u8_to_i8_int(q_bytes[qb])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 1usize])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 2usize])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 3usize])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 4usize])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 5usize])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 6usize])),
+        to_f32(u8_to_i8_int(q_bytes[qb + 7usize]))
+      )
+      let xv = F32x8.load(x, xbase + g)
+      acc = qv.fma(xv, acc)
+      g += 8usize
+    }
+    total += d * acc.hsum()
+    b += 1usize
+  }
+  total
+}
+
+/// Bounds-checked SIMD `F32x8` dequant-dot between one GGML `Q8_0` row and an `F32` vector slice of length `k`.
+pub fn dot_q8_0_f32(
+  ref q_bytes: Bytes,
+  q_byte_off: USize,
+  ref x: List[F32],
+  x_off: USize,
+  k: USize
+) fails String -> F32 {
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "dot_q8_0_f32 requires k ({k}) multiple of 32" }
+  let q_need = checked_mul(k / QK_BLOCK_SIZE, Q8_0_BLOCK_BYTES) else { fail "dot_q8_0_f32 byte length overflow" }
+  let q_end = checked_add(q_byte_off, q_need) else { fail "dot_q8_0_f32 offset overflow" }
+  if q_end > q_bytes.len() { fail "dot_q8_0_f32 quantized buffer out of bounds" }
+  let x_end = checked_add(x_off, k) else { fail "dot_q8_0_f32 input offset overflow" }
+  if x_end > x.len() { fail "dot_q8_0_f32 input vector out of bounds" }
+  dot_q8_0_f32_unchecked(q_bytes, q_byte_off, x, x_off, k)
+}
+
+/// Quantized `Q8_0` matrix-vector product: `y[M] = W_q8[M, K] @ x[K]`.
+pub fn matvec_q8_0(ref w_q8: Tensor, ref x: Tensor) fails String -> Tensor {
+  if w_q8.dtype != DType.q8_0 { fail "matvec_q8_0 requires DType.q8_0 weight tensor" }
+  if w_q8.rank() != 2usize || x.rank() != 1usize {
+    fail "matvec_q8_0 expects 2D weight [M, K] and 1D input [K]"
+  }
+  let m = w_q8.shape[0usize]
+  let k = w_q8.shape[1usize]
+  if x.shape[0usize] != k {
+    fail "matvec_q8_0 dim mismatch: W=({m}, {k}), x=({x.shape[0usize]})"
+  }
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "matvec_q8_0 requires K multiple of 32" }
+  let xf = x.to_f32()?
+  let row_bytes = (k / QK_BLOCK_SIZE) * Q8_0_BLOCK_BYTES
+  var out: List[F32] = List.with_capacity(m)
+  var r = 0usize
+  while r < m {
+    out.push(dot_q8_0_f32_unchecked(w_q8.raw_data, w_q8.raw_byte_offset + r * row_bytes, xf.f32_data, 0usize, k))
+    r += 1usize
+  }
+  Tensor.from_f32(List.from([m]), out)?
+}
+
+/// Multi-core quantized `Q8_0` matrix-vector product using `std.thread.TaskPool`.
+pub fn matvec_q8_0_with_pool(
+  ref w_q8: Tensor,
+  ref x: Tensor,
+  ref pool: TaskPool,
+  workers: USize
+) io fails String -> Tensor {
+  if w_q8.dtype != DType.q8_0 { fail "matvec_q8_0_with_pool requires DType.q8_0 weight tensor" }
+  if w_q8.rank() != 2usize || x.rank() != 1usize {
+    fail "matvec_q8_0_with_pool expects 2D weight [M, K] and 1D input [K]"
+  }
+  let m = w_q8.shape[0usize]
+  let k = w_q8.shape[1usize]
+  if x.shape[0usize] != k { fail "matvec_q8_0_with_pool dim mismatch" }
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "matvec_q8_0_with_pool requires K multiple of 32" }
+  var lanes = if workers < 1usize { 1usize } else { workers }
+  if lanes > m { lanes = m }
+  if lanes <= 1usize || m < 32usize {
+    return matvec_q8_0(w_q8, x)?
+  }
+  let xf = x.to_f32()?
+  let x_ref = xf.f32_data
+  let q_raw = w_q8.raw_data
+  let q_base = w_q8.raw_byte_offset
+  let row_bytes = (k / QK_BLOCK_SIZE) * Q8_0_BLOCK_BYTES
+  let empty_strip: List[F32] = List.empty()
+  let strips_lock: SyncMutex[List[List[F32]]] = SyncMutex.new(List.filled(lanes, empty_strip))
+  let _ = pool.parallel_for(lanes, fn(lane: USize) io -> Int {
+    let r0 = (lane * m) / lanes
+    let r1 = ((lane + 1usize) * m) / lanes
+    var part: List[F32] = List.with_capacity(r1 - r0)
+    var r = r0
+    while r < r1 {
+      part.push(dot_q8_0_f32_unchecked(q_raw, q_base + r * row_bytes, x_ref, 0usize, k))
+      r += 1usize
+    }
+    strips_lock.lock()
+    var cur = strips_lock.get()
+    cur[lane] = part
+    strips_lock.set(cur)
+    strips_lock.unlock()
+    0
+  })
+  strips_lock.lock()
+  let strips = strips_lock.get()
+  strips_lock.unlock()
+  var out: List[F32] = List.with_capacity(m)
+  var li = 0usize
+  while li < lanes {
+    out.extend(strips[li])
+    li += 1usize
+  }
+  Tensor.from_f32(List.from([m]), out)?
+}
+
+/// Quantized `Q8_0` batched matmul: `Y[M, N] = X[M, K] @ W_q8[N, K]^T`.
+pub fn matmul_q8_0(ref x: Tensor, ref w_q8: Tensor) fails String -> Tensor {
+  if w_q8.dtype != DType.q8_0 { fail "matmul_q8_0 requires DType.q8_0 weight tensor" }
+  if x.rank() != 2usize || w_q8.rank() != 2usize {
+    fail "matmul_q8_0 requires 2D tensors X[M, K] and W_q8[N, K]"
+  }
+  let m = x.shape[0usize]
+  let k = x.shape[1usize]
+  let n = w_q8.shape[0usize]
+  if w_q8.shape[1usize] != k { fail "matmul_q8_0 K mismatch: {k} vs {w_q8.shape[1usize]}" }
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "matmul_q8_0 requires K multiple of 32" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let xf = x.to_f32()?
+  let row_bytes = (k / QK_BLOCK_SIZE) * Q8_0_BLOCK_BYTES
+  var out: List[F32] = List.with_capacity(out_numel)
+  var i = 0usize
+  while i < m {
+    let x_off = i * k
+    var j = 0usize
+    while j < n {
+      out.push(dot_q8_0_f32_unchecked(w_q8.raw_data, w_q8.raw_byte_offset + j * row_bytes, xf.f32_data, x_off, k))
+      j += 1usize
+    }
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+// =========================================================================
+// Quantized Q4_0 (32-elem block: F16 scale + 16 packed nibbles) Kernels
+// =========================================================================
+
+/// Quantize a contiguous `List[F32]` (length multiple of 32) into GGML `Q4_0` bytes.
+/// Follows exact GGML layout: low nibbles = elements `0..15`, high nibbles = elements `16..31`, offset +8.
+pub fn quantize_q4_0(ref src: List[F32]) fails String -> Bytes {
+  let n = src.len()
+  if (n % QK_BLOCK_SIZE) != 0usize {
+    fail "quantize_q4_0 length ({n}) must be a multiple of 32"
+  }
+  let nblocks = n / QK_BLOCK_SIZE
+  var out = Bytes.with_capacity(nblocks * Q4_0_BLOCK_BYTES)
+  var b = 0usize
+  while b < nblocks {
+    let base = b * QK_BLOCK_SIZE
+    var amax = 0.0f32
+    var max_val = 0.0f32
+    var i = 0usize
+    while i < QK_BLOCK_SIZE {
+      let v = src[base + i]
+      if !is_finite_f32(v) { fail "quantize_q4_0: non-finite input at index {base + i}" }
+      let a = abs_f32(v)
+      if a > amax {
+        amax = a
+        max_val = v
+      }
+      i += 1usize
+    }
+    // Standard GGML Q4_0 scale: d = max / -8.0 so max maps cleanly into [-8, 7]
+    let d = max_val / -8.0f32
+    if abs_f32(d) > 65504.0f32 {
+      fail "quantize_q4_0: block {b} scale ({d}) overflows F16 maximum (65504.0)"
+    }
+    let d_f16 = f32_to_f16(d)
+    let d_actual = f16_to_f32(d_f16)
+    let inv_d = if d_actual != 0.0f32 { 1.0f32 / d_actual } else { 0.0f32 }
+    push_u16_le(inout out, d_f16)
+    var j = 0usize
+    while j < 16usize {
+      let v0 = src[base + j] * inv_d
+      let v1 = src[base + 16usize + j] * inv_d
+      var q0 = f64_to_int(to_f64(v0) + 8.5)
+      var q1 = f64_to_int(to_f64(v1) + 8.5)
+      if q0 < 0 { q0 = 0 } else if q0 > 15 { q0 = 15 }
+      if q1 < 0 { q1 = 0 } else if q1 > 15 { q1 = 15 }
+      out.push(to_u8(q0) | (to_u8(q1) << 4u8))
+      j += 1usize
+    }
+    b += 1usize
+  }
+  out
+}
+
+/// Quantize any `Tensor` (with `numel % 32 == 0`) into a `DType.q4_0` tensor.
+pub fn quantize_tensor_q4_0(ref t: Tensor) fails String -> Tensor {
+  let f = t.to_f32()?
+  let raw = quantize_q4_0(f.f32_data)?
+  Tensor.from_raw_bytes(DType.q4_0, t.shape, raw)?
+}
+
+/// Dequantize GGML `Q4_0` bytes into `List[F32]`.
+pub fn dequantize_q4_0(ref raw: Bytes, byte_off: USize, numel: USize) fails String -> List[F32] {
+  let _ = checked_numel(List.from([numel]))?
+  if (numel % QK_BLOCK_SIZE) != 0usize {
+    fail "dequantize_q4_0 numel ({numel}) must be a multiple of 32"
+  }
+  let nblocks = numel / QK_BLOCK_SIZE
+  let need = checked_mul(nblocks, Q4_0_BLOCK_BYTES) else { fail "dequantize_q4_0 byte length overflow" }
+  let end = checked_add(byte_off, need) else { fail "dequantize_q4_0 byte offset overflow" }
+  if end > raw.len() {
+    fail "dequantize_q4_0 buffer truncated"
+  }
+  var out: List[F32] = List.with_capacity(numel)
+  var b = 0usize
+  while b < nblocks {
+    let off = byte_off + b * Q4_0_BLOCK_BYTES
+    let d = f16_to_f32(read_u16_le_unchecked(raw, off))
+    var j = 0usize
+    while j < 16usize {
+      let q = to_int(raw[off + 2usize + j] & 0x0fu8) - 8
+      out.push(d * to_f32(q))
+      j += 1usize
+    }
+    j = 0usize
+    while j < 16usize {
+      let q = to_int(raw[off + 2usize + j] >> 4u8) - 8
+      out.push(d * to_f32(q))
+      j += 1usize
+    }
+    b += 1usize
+  }
+  out
+}
+
+fn dot_q4_0_f32_unchecked(
+  ref q_bytes: Bytes,
+  q_byte_off: USize,
+  ref x: List[F32],
+  x_off: USize,
+  k: USize
+) -> F32 {
+  let nblocks = k / QK_BLOCK_SIZE
+  var total = 0.0f32
+  var b = 0usize
+  while b < nblocks {
+    let boff = q_byte_off + b * Q4_0_BLOCK_BYTES
+    let d = f16_to_f32(read_u16_le_unchecked(q_bytes, boff))
+    let qbase = boff + 2usize
+    let xbase = x_off + b * QK_BLOCK_SIZE
+    var acc_lo = F32x8.zero()
+    var acc_hi = F32x8.zero()
+    var g = 0usize
+    while g < 16usize {
+      let p0 = q_bytes[qbase + g]
+      let p1 = q_bytes[qbase + g + 1usize]
+      let p2 = q_bytes[qbase + g + 2usize]
+      let p3 = q_bytes[qbase + g + 3usize]
+      let p4 = q_bytes[qbase + g + 4usize]
+      let p5 = q_bytes[qbase + g + 5usize]
+      let p6 = q_bytes[qbase + g + 6usize]
+      let p7 = q_bytes[qbase + g + 7usize]
+      let qlo = F32x8.new(
+        to_f32(to_int(p0 & 0x0fu8) - 8),
+        to_f32(to_int(p1 & 0x0fu8) - 8),
+        to_f32(to_int(p2 & 0x0fu8) - 8),
+        to_f32(to_int(p3 & 0x0fu8) - 8),
+        to_f32(to_int(p4 & 0x0fu8) - 8),
+        to_f32(to_int(p5 & 0x0fu8) - 8),
+        to_f32(to_int(p6 & 0x0fu8) - 8),
+        to_f32(to_int(p7 & 0x0fu8) - 8)
+      )
+      let qhi = F32x8.new(
+        to_f32(to_int(p0 >> 4u8) - 8),
+        to_f32(to_int(p1 >> 4u8) - 8),
+        to_f32(to_int(p2 >> 4u8) - 8),
+        to_f32(to_int(p3 >> 4u8) - 8),
+        to_f32(to_int(p4 >> 4u8) - 8),
+        to_f32(to_int(p5 >> 4u8) - 8),
+        to_f32(to_int(p6 >> 4u8) - 8),
+        to_f32(to_int(p7 >> 4u8) - 8)
+      )
+      acc_lo = qlo.fma(F32x8.load(x, xbase + g), acc_lo)
+      acc_hi = qhi.fma(F32x8.load(x, xbase + 16usize + g), acc_hi)
+      g += 8usize
+    }
+    total += d * (acc_lo.hsum() + acc_hi.hsum())
+    b += 1usize
+  }
+  total
+}
+
+/// Bounds-checked SIMD `F32x8` dequant-dot between one GGML `Q4_0` row and an `F32` vector slice of length `k`.
+pub fn dot_q4_0_f32(
+  ref q_bytes: Bytes,
+  q_byte_off: USize,
+  ref x: List[F32],
+  x_off: USize,
+  k: USize
+) fails String -> F32 {
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "dot_q4_0_f32 requires k ({k}) multiple of 32" }
+  let q_need = checked_mul(k / QK_BLOCK_SIZE, Q4_0_BLOCK_BYTES) else { fail "dot_q4_0_f32 byte length overflow" }
+  let q_end = checked_add(q_byte_off, q_need) else { fail "dot_q4_0_f32 offset overflow" }
+  if q_end > q_bytes.len() { fail "dot_q4_0_f32 quantized buffer out of bounds" }
+  let x_end = checked_add(x_off, k) else { fail "dot_q4_0_f32 input offset overflow" }
+  if x_end > x.len() { fail "dot_q4_0_f32 input vector out of bounds" }
+  dot_q4_0_f32_unchecked(q_bytes, q_byte_off, x, x_off, k)
+}
+
+/// Quantized `Q4_0` matrix-vector product: `y[M] = W_q4[M, K] @ x[K]`.
+pub fn matvec_q4_0(ref w_q4: Tensor, ref x: Tensor) fails String -> Tensor {
+  if w_q4.dtype != DType.q4_0 { fail "matvec_q4_0 requires DType.q4_0 weight tensor" }
+  if w_q4.rank() != 2usize || x.rank() != 1usize {
+    fail "matvec_q4_0 expects 2D weight [M, K] and 1D input [K]"
+  }
+  let m = w_q4.shape[0usize]
+  let k = w_q4.shape[1usize]
+  if x.shape[0usize] != k {
+    fail "matvec_q4_0 dim mismatch: W=({m}, {k}), x=({x.shape[0usize]})"
+  }
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "matvec_q4_0 requires K multiple of 32" }
+  let xf = x.to_f32()?
+  let row_bytes = (k / QK_BLOCK_SIZE) * Q4_0_BLOCK_BYTES
+  var out: List[F32] = List.with_capacity(m)
+  var r = 0usize
+  while r < m {
+    out.push(dot_q4_0_f32_unchecked(w_q4.raw_data, w_q4.raw_byte_offset + r * row_bytes, xf.f32_data, 0usize, k))
+    r += 1usize
+  }
+  Tensor.from_f32(List.from([m]), out)?
+}
+
+/// Multi-core quantized `Q4_0` matrix-vector product using `std.thread.TaskPool`.
+pub fn matvec_q4_0_with_pool(
+  ref w_q4: Tensor,
+  ref x: Tensor,
+  ref pool: TaskPool,
+  workers: USize
+) io fails String -> Tensor {
+  if w_q4.dtype != DType.q4_0 { fail "matvec_q4_0_with_pool requires DType.q4_0 weight tensor" }
+  if w_q4.rank() != 2usize || x.rank() != 1usize {
+    fail "matvec_q4_0_with_pool expects 2D weight [M, K] and 1D input [K]"
+  }
+  let m = w_q4.shape[0usize]
+  let k = w_q4.shape[1usize]
+  if x.shape[0usize] != k { fail "matvec_q4_0_with_pool dim mismatch" }
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "matvec_q4_0_with_pool requires K multiple of 32" }
+  var lanes = if workers < 1usize { 1usize } else { workers }
+  if lanes > m { lanes = m }
+  if lanes <= 1usize || m < 32usize {
+    return matvec_q4_0(w_q4, x)?
+  }
+  let xf = x.to_f32()?
+  let x_ref = xf.f32_data
+  let q_raw = w_q4.raw_data
+  let q_base = w_q4.raw_byte_offset
+  let row_bytes = (k / QK_BLOCK_SIZE) * Q4_0_BLOCK_BYTES
+  let empty_strip: List[F32] = List.empty()
+  let strips_lock: SyncMutex[List[List[F32]]] = SyncMutex.new(List.filled(lanes, empty_strip))
+  let _ = pool.parallel_for(lanes, fn(lane: USize) io -> Int {
+    let r0 = (lane * m) / lanes
+    let r1 = ((lane + 1usize) * m) / lanes
+    var part: List[F32] = List.with_capacity(r1 - r0)
+    var r = r0
+    while r < r1 {
+      part.push(dot_q4_0_f32_unchecked(q_raw, q_base + r * row_bytes, x_ref, 0usize, k))
+      r += 1usize
+    }
+    strips_lock.lock()
+    var cur = strips_lock.get()
+    cur[lane] = part
+    strips_lock.set(cur)
+    strips_lock.unlock()
+    0
+  })
+  strips_lock.lock()
+  let strips = strips_lock.get()
+  strips_lock.unlock()
+  var out: List[F32] = List.with_capacity(m)
+  var li = 0usize
+  while li < lanes {
+    out.extend(strips[li])
+    li += 1usize
+  }
+  Tensor.from_f32(List.from([m]), out)?
+}
+
+/// Quantized `Q4_0` batched matmul: `Y[M, N] = X[M, K] @ W_q4[N, K]^T`.
+pub fn matmul_q4_0(ref x: Tensor, ref w_q4: Tensor) fails String -> Tensor {
+  if w_q4.dtype != DType.q4_0 { fail "matmul_q4_0 requires DType.q4_0 weight tensor" }
+  if x.rank() != 2usize || w_q4.rank() != 2usize {
+    fail "matmul_q4_0 requires 2D tensors X[M, K] and W_q4[N, K]"
+  }
+  let m = x.shape[0usize]
+  let k = x.shape[1usize]
+  let n = w_q4.shape[0usize]
+  if w_q4.shape[1usize] != k { fail "matmul_q4_0 K mismatch: {k} vs {w_q4.shape[1usize]}" }
+  if (k % QK_BLOCK_SIZE) != 0usize { fail "matmul_q4_0 requires K multiple of 32" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let xf = x.to_f32()?
+  let row_bytes = (k / QK_BLOCK_SIZE) * Q4_0_BLOCK_BYTES
+  var out: List[F32] = List.with_capacity(out_numel)
+  var i = 0usize
+  while i < m {
+    let x_off = i * k
+    var j = 0usize
+    while j < n {
+      out.push(dot_q4_0_f32_unchecked(w_q4.raw_data, w_q4.raw_byte_offset + j * row_bytes, xf.f32_data, x_off, k))
+      j += 1usize
+    }
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Unified linear projection `y[Out] = W[Out, In] @ x[In]` dispatching automatically
+/// across `F32` (SIMD `dot_f32`), `F16`, `Q8_0`, and `Q4_0` weights.
+pub fn linear_vec(ref x: Tensor, ref w: Tensor) fails String -> Tensor {
+  if x.rank() != 1usize || w.rank() != 2usize {
+    fail "linear_vec expects 1D x [In] and 2D W [Out, In]"
+  }
+  let out_dim = w.shape[0usize]
+  let in_dim = w.shape[1usize]
+  if x.shape[0usize] != in_dim {
+    fail "linear_vec dim mismatch: x=({x.shape[0usize]}), W=({out_dim}, {in_dim})"
+  }
+  if w.dtype == DType.q8_0 {
+    return matvec_q8_0(w, x)?
+  }
+  if w.dtype == DType.q4_0 {
+    return matvec_q4_0(w, x)?
+  }
+  let xf = x.to_f32()?
+  if w.dtype == DType.f32 && w.is_contiguous() {
+    var out: List[F32] = List.with_capacity(out_dim)
+    var r = 0usize
+    while r < out_dim {
+      out.push(dot_f32(w.f32_data, w.offset + r * in_dim, xf.f32_data, 0usize, in_dim))
+      r += 1usize
+    }
+    return Tensor.from_f32(List.from([out_dim]), out)?
+  }
+  let wf = w.to_f32()?
+  let _ = contiguous_strides(wf.shape)?
+  var out: List[F32] = List.with_capacity(out_dim)
+  var r = 0usize
+  while r < out_dim {
+    out.push(dot_f32(wf.f32_data, r * in_dim, xf.f32_data, 0usize, in_dim))
+    r += 1usize
+  }
+  Tensor.from_f32(List.from([out_dim]), out)?
+}

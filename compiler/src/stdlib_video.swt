@@ -1,0 +1,4942 @@
+module sweatc.stdlib_video
+
+use sweatc.mem (Str, Arena, ByteBuf, bbuf_new, bbuf_lit, bbuf_as_cstr)
+
+/* =========================================================================
+   std.video — Zero-Libc, Zero-Alloc-Per-Frame Video Processing, Containers
+               (Y4M, IVF, MP4/fMP4, WebM/EBML, MJPEG), and A/V Sync Primitives
+   ========================================================================= */
+
+fn append_video_0(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"module std.video
+
+use std.fs (atomic_write_bytes, read_bounded)
+use std.image (Image, ImageLimits, jpeg_encode, jpeg_decode_with_limits)
+use std.ring (RingBuf)
+use std.rt (
+  addr_of, copy_bytes, zeroed_bytes, load_u8, load_u16, load_u32, load_u64,
+  store_u8, store_u16, store_u32, store_u64,
+  syscall, heap_alloc, heap_free, str_ptr, str_len,
+  to_f64, to_i32, to_int, to_u8, to_u16, to_u32, to_u64, to_usize,
+  f64_to_int, wrapping_add, wrapping_sub, wrapping_mul, ptr_from_int, int_from_ptr
+)
+use std.simd (
+  yuv420p_to_rgba_into, nv12_to_rgba_into, rgba_to_yuv420p_into, rgba_to_nv12_into,
+  rgb24_to_rgba_into, rgba_to_rgb24_into, u8_rgba_to_bgra
+)
+use std.time (monotonic_ns)
+
+pub const VIDEO_MAX_DIM: U32 = 16384u32
+pub const VIDEO_MAX_FILE_BYTES: USize = 268435456usize
+
+pub struct VideoError {
+  pub message: String
+}
+
+impl VideoError {
+  pub fn new(msg: String) -> VideoError {
+    VideoError(message: msg)
+  }
+}
+
+@derive(Eq)
+pub enum PixelFormat {
+  Rgba8
+  Bgra8
+  Rgb24
+  Yuv420p
+  Nv12
+  Yuv422p
+  Yuyv422
+  Gray8
+}
+
+@derive(Eq)
+pub enum ColorMatrix {
+  Bt601
+  Bt709
+  Bt2020
+}
+
+@derive(Eq)
+pub enum ColorRange {
+  Limited
+  Full
+}
+
+/// Exact rational timebase / frame rate (`num / den`).
+@derive(Eq)
+pub struct Rational {
+  pub num: Int
+  pub den: Int
+}
+
+impl Rational {
+  pub fn new(num: Int, den: Int) fails VideoError -> Rational {
+    if den <= 0 { fail VideoError.new("video: rational denominator must be > 0") }
+    Rational(num: num, den: den)
+  }
+  pub fn fps_24() -> Rational { Rational(num: 24, den: 1) }
+  pub fn fps_30() -> Rational { Rational(num: 30, den: 1) }
+  pub fn fps_60() -> Rational { Rational(num: 60, den: 1) }
+  pub fn ntsc_2997() -> Rational { Rational(num: 30000, den: 1001) }
+  pub fn timebase_ms() -> Rational { Rational(num: 1, den: 1000) }
+  pub fn timebase_90k() -> Rational { Rational(num: 1, den: 90000) }
+
+  pub fn as_f64(ref self) -> F64 {
+    if self.den == 0 { return 0.0 }
+    to_f64(self.num) / to_f64(self.den)
+  }
+
+  /// Convert a timestamp `pts` in units of `self` seconds into nanoseconds.
+  pub fn to_ns(ref self, pts: Int) -> Int {
+    if self.den <= 0 { return 0 }
+    // Split to avoid overflow for multi-day 90kHz PTS values
+    let secs = (pts / self.den) * self.num
+    let rem = (pts % self.den) * self.num
+    secs * 1000000000 + (rem * 1000000000) / self.den
+  }
+
+  /// Convert nanoseconds into integer ticks in units of `self` seconds (exact truncation).
+  pub fn from_ns(ref self, ns: Int) -> Int {
+    if self.num <= 0 || self.den <= 0 { return 0 }
+    let neg = ns < 0
+    let abs_ns = if neg { 0 - ns } else { ns }
+    let secs = abs_ns / 1000000000
+    let rem_ns = abs_ns % 1000000000
+    let s_q = secs / self.num
+    let s_r = secs % self.num
+    let num_hi = s_r * self.den
+    let q0 = s_q * self.den + num_hi / self.num
+    let r0 = num_hi % self.num
+    let denom_limit = 9000000000000000000 / 1000000000
+    let q_rem = if self.num <= denom_limit && self.den <= denom_limit {
+      let rem_num = r0 * 1000000000 + rem_ns * self.den
+      rem_num / (self.num * 1000000000)
+    } else {
+      f64_to_int((to_f64(r0) * 1000000000.0 + to_f64(rem_ns) * to_f64(self.den)) / (to_f64(self.num) * 1000000000.0))
+    }
+    let out = q0 + q_rem
+    if neg { 0 - out } else { out }
+  }
+
+  /// Rescale `pts` from `self` timebase into `dst` timebase.
+  pub fn rescale(ref self, pts: Int, dst: Rational) -> Int {
+    let ns = self.to_ns(pts)
+    dst.from_ns(ns)
+  }
+}
+
+pub struct PlaneDesc {
+  pub offset: USize
+  pub stride: USize
+  pub rows: U32
+}
+
+impl PlaneDesc {
+  pub fn empty() -> PlaneDesc {
+    PlaneDesc(offset: 0usize, stride: 0usize, rows: 0u32)
+  }
+}
+
+@inline(always)
+fn vid_align64(v: USize) -> USize {
+  (v + 63usize) & (USize.max - 63usize)
+}
+
+fn vid_compute_layout(w: U32, h: U32, fmt: PixelFormat) fails VideoError -> ([PlaneDesc; 3], U8, USize) {
+  if w == 0u32 || h == 0u32 || w > VIDEO_MAX_DIM || h > VIDEO_MAX_DIM {
+    fail VideoError.new("video: invalid frame dimensions")
+  }
+  let wu = to_usize(w)
+  let hu = to_usize(h)
+  var planes: [PlaneDesc; 3] = [PlaneDesc.empty(), PlaneDesc.empty(), PlaneDesc.empty()]
+  match fmt {
+    .Rgba8 {
+      let s0 = vid_align64(wu * 4usize)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      return (planes, 1u8, s0 * hu)
+    }
+    .Bgra8 {
+      let s0 = vid_align64(wu * 4usize)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      return (planes, 1u8, s0 * hu)
+    }
+    .Rgb24 {
+      let s0 = vid_align64(wu * 3usize)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      return (planes, 1u8, s0 * hu)
+    }
+    .Gray8 {
+      let s0 = vid_align64(wu)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      return (planes, 1u8, s0 * hu)
+    }
+    .Yuyv422 {
+      if (w & 1u32) != 0u32 { fail VideoError.new("video: YUYV422 requires even width") }
+      let s0 = vid_align64(wu * 2usize)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      return (planes, 1u8, s0 * hu)
+    }
+    .Yuv420p {
+      let cw = (wu + 1usize) >> 1usize
+      let ch = (hu + 1usize) >> 1usize
+      let s0 = vid_align64(wu)
+      let s1 = vid_align64(cw)
+      let off1 = vid_align64(s0 * hu)
+      let off2 = vid_align64(off1 + s1 * ch)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      planes[1usize] = PlaneDesc(offset: off1, stride: s1, rows: to_u32(ch))
+      planes[2usize] = PlaneDesc(offset: off2, stride: s1, rows: to_u32(ch))
+      return (planes, 3u8, off2 + s1 * ch)
+    }
+    .Nv12 {
+      let cw = (wu + 1usize) >> 1usize
+      let ch = (hu + 1usize) >> 1usize
+      let s0 = vid_align64(wu)
+      let s1 = vid_align64(cw * 2usize)
+      let off1 = vid_align64(s0 * hu)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      planes[1usize] = PlaneDesc(offset: off1, stride: s1, rows: to_u32(ch))
+      return (planes, 2u8, off1 + s1 * ch)
+    }
+    .Yuv422p {
+      let cw = (wu + 1usize) >> 1usize
+      let s0 = vid_align64(wu)
+      let s1 = vid_align64(cw)
+      let off1 = vid_align64(s0 * hu)
+      let off2 = vid_align64(off1 + s1 * hu)
+      planes[0usize] = PlaneDesc(offset: 0usize, stride: s0, rows: h)
+      planes[1usize] = PlaneDesc(offset: off1, stride: s1, rows: h)
+      planes[2usize] = PlaneDesc(offset: off2, stride: s1, rows: h)
+      return (planes, 3u8, off2 + s1 * hu)
+    }
+  }
+}
+
+/// Zero-copy rectangular view into a `VideoFrame` (adjusted plane offsets, shared CoW `Bytes`,
+/// original row strides — 0 bytes copied on `crop_view`).
+pub struct FrameView {
+  pub width: U32
+  pub height: U32
+  pub format: PixelFormat
+  pub matrix: ColorMatrix
+  pub range: ColorRange
+  pub planes: [PlaneDesc; 3]
+  pub plane_count: U8
+  pub data: Bytes
+}
+
+/// Single-allocation, 64-byte-stride-aligned multi-planar video frame.
+pub struct VideoFrame {
+  pub width: U32
+  pub height: U32
+  pub format: PixelFormat
+  pub matrix: ColorMatrix
+  pub range: ColorRange
+  pub pts: Int
+  pub duration: Int
+  pub time_base: Rational
+  pub keyframe: Bool
+  pub planes: [PlaneDesc; 3]
+  pub plane_count: U8
+  pub data: Bytes
+}
+
+fn vid_plane_fits(buf_len: USize, off: USize, stride: USize, row_bytes: USize, rows: USize) -> Bool {
+  if rows == 0usize || row_bytes == 0usize { return true }
+  if stride < row_bytes || off > buf_len { return false }
+  let avail = buf_len - off
+  if avail < row_bytes { return false }
+  if rows == 1usize { return true }
+  stride <= (avail - row_bytes) / (rows - 1usize)
+}
+
+fn vid_frame_valid(ref f: VideoFrame) -> Bool {
+  if f.width == 0u32 || f.height == 0u32 || f.width > VIDEO_MAX_DIM || f.height > VIDEO_MAX_DIM {
+    return false
+  }
+  let w = to_usize(f.width)
+  let h = to_usize(f.height)
+  let cw = (w + 1usize) >> 1usize
+  let ch = (h + 1usize) >> 1usize
+  let blen = f.data.len()
+  match f.format {
+    .Rgba8 {
+      f.plane_count >= 1u8 && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w * 4usize, h)
+    }
+    .Bgra8 {
+      f.plane_count >= 1u8 && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w * 4usize, h)
+    }
+    .Rgb24 {
+      f.plane_count >= 1u8 && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w * 3usize, h)
+    }
+    .Gray8 {
+      f.plane_count >= 1u8 && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w, h)
+    }
+    .Yuyv422 {
+      f.plane_count >= 1u8 && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, ((w + 1usize) >> 1usize) * 4usize, h)
+    }
+    .Yuv420p {
+      f.plane_count >= 3u8
+        && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w, h)
+        && vid_plane_fits(blen, f.planes[1usize].offset, f.planes[1usize].stride, cw, ch)
+        && vid_plane_fits(blen, f.planes[2usize].offset, f.planes[2usize].stride, cw, ch)
+    }
+    .Nv12 {
+      f.plane_count >= 2u8
+        && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w, h)
+        && vid_plane_fits(blen, f.planes[1usize].offset, f.planes[1usize].stride, cw * 2usize, ch)
+    }
+    .Yuv422p {
+      f.plane_count >= 3u8
+        && vid_plane_fits(blen, f.planes[0usize].offset, f.planes[0usize].stride, w, h)
+        && vid_plane_fits(blen, f.planes[1usize].offset, f.planes[1usize].stride, cw, h)
+        && vid_plane_fits(blen, f.planes[2usize].offset, f.planes[2usize].stride, cw, h)
+    }
+  }
+}
+
+fn vid_image_valid(ref img: Image) -> Bool {
+  if img.width == 0u32 || img.height == 0u32 || img.width > VIDEO_MAX_DIM || img.height > VIDEO_MAX_DIM {
+    return false
+  }
+  let w = to_usize(img.width)
+  let h = to_usize(img.height)
+  vid_plane_fits(img.pixels.len(), 0usize, w * 4usize, w * 4usize, h)
+}
+
+impl VideoFrame {
+  pub fn alloc_with_color(w: U32, h: U32, fmt: PixelFormat, matrix: ColorMatrix, range: ColorRange) fails VideoError -> VideoFrame {
+    let (planes, pcnt, total) = vid_compute_layout(w, h, fmt)?
+    VideoFrame(
+      width: w,
+      height: h,
+      format: fmt,
+      matrix: matrix,
+      range: range,
+      pts: 0,
+      duration: 0,
+      time_base: Rational.timebase_ms(),
+      keyframe: false,
+      planes: planes,
+      plane_count: pcnt,
+      data: zeroed_bytes(total)
+    )
+  }
+
+  pub fn alloc(w: U32, h: U32, fmt: PixelFormat) fails VideoError -> VideoFrame {
+    VideoFrame.alloc_with_color(w, h, fmt, ColorMatrix.Bt709, ColorRange.Limited)?
+  }
+
+  pub fn byte_size(ref self) -> USize { self.data.len() }
+
+  /// Zero-copy sub-rectangle view. For 4:2:0 formats (`Yuv420p`/`Nv12`), `x` and `y` must be even;
+  /// for 4:2:2 formats (`Yuv422p`/`Yuyv422`), `x` must be even.
+  pub fn crop_view(ref self, x: U32, y: U32, w: U32, h: U32) fails VideoError -> FrameView {
+    if !vid_frame_valid(self) {
+      fail VideoError.new("video: invalid or out-of-bounds VideoFrame plane layout")
+    }
+    if w == 0u32 || h == 0u32 || x > self.width || y > self.height || w > self.width - x || h > self.height - y {
+      fail VideoError.new("video: crop rectangle out of bounds")
+    }
+    var vp = self.planes
+    let xu = to_usize(x)
+    let yu = to_usize(y)
+    match self.format {
+      .Rgba8 {
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu * 4usize
+        vp[0usize].rows = h
+      }
+      .Bgra8 {
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu * 4usize
+        vp[0usize].rows = h
+      }
+      .Rgb24 {
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu * 3usize
+        vp[0usize].rows = h
+      }
+      .Gray8 {
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu
+        vp[0usize].rows = h
+      }
+      .Yuyv422 {
+        if (x & 1u32) != 0u32 || (w & 1u32) != 0u32 { fail VideoError.new("video: YUYV422 crop requires even x and width") }
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu * 2usize
+        vp[0usize].rows = h
+      }
+      .Yuv420p {
+        if (x & 1u32) != 0u32 || (y & 1u32) != 0u32 { fail VideoError.new("video: YUV420p crop requires even x and y") }
+        let ch = (h + 1u32) >> 1u32
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu
+        vp[0usize].rows = h
+        vp[1usize].offset = vp[1usize].offset + (yu >> 1usize) * vp[1usize].stride + (xu >> 1usize)
+        vp[1usize].rows = ch
+        vp[2usize].offset = vp[2usize].offset + (yu >> 1usize) * vp[2usize].stride + (xu >> 1usize)
+        vp[2usize].rows = ch
+      }
+      .Nv12 {
+        if (x & 1u32) != 0u32 || (y & 1u32) != 0u32 { fail VideoError.new("video: NV12 crop requires even x and y") }
+        let ch = (h + 1u32) >> 1u32
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu
+        vp[0usize].rows = h
+        vp[1usize].offset = vp[1usize].offset + (yu >> 1usize) * vp[1usize].stride + xu
+        vp[1usize].rows = ch
+      }
+      .Yuv422p {
+        if (x & 1u32) != 0u32 { fail VideoError.new("video: YUV422p crop requires even x") }
+        vp[0usize].offset = vp[0usize].offset + yu * vp[0usize].stride + xu
+        vp[0usize].rows = h
+        vp[1usize].offset = vp[1usize].offset + yu * vp[1usize].stride + (xu >> 1usize)
+        vp[1usize].rows = h
+        vp[2usize].offset = vp[2usize].offset + yu * vp[2usize].stride + (xu >> 1usize)
+        vp[2usize].rows = h
+      }
+    }
+    FrameView(
+      width: w,
+      height: h,
+      format: self.format,
+      matrix: self.matrix,
+      range: self.range,
+      planes: vp,
+      plane_count: self.plane_count,
+      data: self.data
+    )
+  }
+
+  /// Copy this frame into a pre-allocated `std.image.Image` (0 steady-state allocations).
+  pub fn to_image_into(ref self, inout dst: Image) fails VideoError -> Unit {
+    if !vid_frame_valid(self) {
+      fail VideoError.new("video: invalid source VideoFrame plane layout")
+    }
+    if !vid_image_valid(dst) || dst.width != self.width || dst.height != self.height {
+      fail VideoError.new("video: destination Image dimensions or buffer mismatch")
+    }
+    let w = to_usize(self.width)
+    let h = to_usize(self.height)
+    let dst_stride = w * 4usize
+    if dst.pixels.len() < dst_stride * h {
+      fail VideoError.new("video: destination Image pixel buffer too small")
+    }
+    let bt709 = self.matrix != ColorMatrix.Bt601
+    let full = self.range == ColorRange.Full
+    match self.format {
+      .Rgba8 {
+        let sstride = self.planes[0usize].stride
+        let soff = self.planes[0usize].offset
+        unsafe {
+          let dp = (inout dst.pixels).writable_at(0usize)
+          let sp = addr_of(self.data[soff])
+          var y: USize = 0usize
+          while y < h {
+            copy_bytes(ptr_from_int(int_from_ptr(dp) + y * dst_stride), ptr_from_int(int_from_ptr(sp) + y * sstride), dst_stride)
+            y += 1usize
+          }
+        }
+      }
+      .Yuv420p {
+        let _ = yuv420p_to_rgba_into(
+          self.data, self.planes[0usize].offset, self.planes[0usize].stride,
+          self.data, self.planes[1usize].offset, self.planes[1usize].stride,
+          self.data, self.planes[2usize].offset, self.planes[2usize].stride,
+          self.width, self.height, bt709, full,
+          inout dst.pixels, 0usize, dst_stride
+        )
+      }
+      .Nv12 {
+        let _ = nv12_to_rgba_into(
+          self.data, self.planes[0usize].offset, self.planes[0usize].stride,
+          self.data, self.planes[1usize].offset, self.planes[1usize].stride,
+          self.width, self.height, bt709, full,
+          inout dst.pixels, 0usize, dst_stride
+        )
+      }
+      .Rgb24 {
+        let _ = rgb24_to_rgba_into(
+          self.data, self.planes[0usize].offset, self.planes[0usize].stride,
+          self.width, self.height,
+          inout dst.pixels, 0usize, dst_stride
+        )
+      }
+      _ {
+        var tmp = VideoFrame.alloc_with_color(self.width, self.height, PixelFormat.Rgba8, self.matrix, self.range)?
+        convert_into(self, inout tmp)?
+        tmp.to_image_into(inout dst)?
+      }
+    }
+  }
+
+  /// Populate a pre-allocated `VideoFrame` from a `std.image.Image` (0 allocations).
+  pub fn from_image_into(ref src: Image, inout dst: VideoFrame) fails VideoError -> Unit {
+    if !vid_image_valid(src) {
+      fail VideoError.new("video: invalid source Image pixel buffer")
+    }
+    if !vid_frame_valid(dst) {
+      fail VideoError.new("video: invalid destination VideoFrame plane layout")
+    }
+    if src.width != dst.width || src.height != dst.height {
+      fail VideoError.new("video: source Image dimensions mismatch")
+    }
+    let w = to_usize(src.width)
+    let h = to_usize(src.height)
+    let src_stride = w * 4usize
+    if src.pixels.len() < src_stride * h {
+      fail VideoError.new("video: source Image pixel buffer too small")
+    }
+    let bt709 = dst.matrix != ColorMatrix.Bt601
+    let full = dst.range == ColorRange.Full
+    match dst.format {
+      .Rgba8 {
+        let dstride = dst.planes[0usize].stride
+        let doff = dst.planes[0usize].offset
+        unsafe {
+          let dp = (inout dst.data).writable_at(doff)
+          let sp = addr_of(src.pixels[0usize])
+          var y: USize = 0usize
+          while y < h {
+            copy_bytes(ptr_from_int(int_from_ptr(dp) + y * dstride), ptr_from_int(int_from_ptr(sp) + y * src_stride), src_stride)
+            y += 1usize
+          }
+        }
+      }
+      .Yuv420p {
+        let _ = rgba_to_yuv420p_into(
+          src.pixels, 0usize, src_stride, src.width, src.height, bt709, full,
+          inout dst.data,
+          dst.planes[0usize].offset, dst.planes[0usize].stride,
+          dst.planes[1usize].offset, dst.planes[1usize].stride,
+          dst.planes[2usize].offset, dst.planes[2usize].stride
+        )
+      }
+      .Nv12 {
+        let _ = rgba_to_nv12_into(
+          src.pixels, 0usize, src_stride, src.width, src.height, bt709, full,
+          inout dst.data,
+          dst.planes[0usize].offset, dst.planes[0usize].stride,
+          dst.planes[1usize].offset, dst.planes[1usize].stride
+        )
+      }
+      .Rgb24 {
+        let _ = rgba_to_rgb24_into(
+          src.pixels, 0usize, src_stride, src.width, src.height,
+          inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride
+        )
+      }
+      _ {
+        fail VideoError.new("video: unsupported destination format for from_image_into")
+      }
+    }
+  }
+}
+
+/// Fixed-capacity pool of pre-allocated `VideoFrame` buffers.
+/// Steady-state `acquire()` and `release()` perform ZERO heap allocations.
+pub struct FramePool {
+  free: List[VideoFrame]
+  cap: USize
+  pub width: U32
+  pub height: U32
+  pub format: PixelFormat
+}
+
+impl FramePool {
+  pub fn new(capacity: USize, w: U32, h: U32, fmt: PixelFormat) fails VideoError -> FramePool {
+    if capacity == 0usize { fail VideoError.new("video: FramePool capacity must be > 0") }
+    var free: List[VideoFrame] = List.with_capacity(capacity)
+    var i: USize = 0usize
+    while i < capacity {
+      let f = VideoFrame.alloc(w, h, fmt)?
+      (inout free).push(f)
+      i += 1usize
+    }
+    FramePool(free: free, cap: capacity, width: w, height: h, format: fmt)
+  }
+
+  pub fn acquire(inout self) -> Option[VideoFrame] {
+    (inout self.free).pop()
+  }
+
+  pub fn release(inout self, frame: VideoFrame) -> Bool {
+    if self.free.len() >= self.cap || frame.width != self.width || frame.height != self.height || frame.format != self.format {
+      return false
+    }
+    (inout self.free).push(frame)
+    true
+  }
+
+  pub fn available(ref self) -> USize { self.free.len() }
+  pub fn capacity(ref self) -> USize { self.cap }
+}
+"###)
+}
+
+fn append_video_1(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* ---- Zero-Alloc Pixel Conversion, Scaling, Letterbox & Compositing ---- */
+
+fn vid_copy_plane(ref src: Bytes, soff: USize, sstride: USize, inout dst: Bytes, doff: USize, dstride: USize, row_bytes: USize, rows: USize) -> Unit {
+  if row_bytes == 0usize || rows == 0usize { return }
+  unsafe {
+    let dp = (inout dst).writable_at(doff)
+    let sp = addr_of(src[soff])
+    var y: USize = 0usize
+    while y < rows {
+      copy_bytes(ptr_from_int(int_from_ptr(dp) + y * dstride), ptr_from_int(int_from_ptr(sp) + y * sstride), row_bytes)
+      y += 1usize
+    }
+  }
+}
+
+fn vid_swap_rb_strided(ref src: Bytes, soff: USize, sstride: USize, inout dst: Bytes, doff: USize, dstride: USize, w: USize, h: USize) -> Unit {
+  unsafe {
+    let dp = (inout dst).writable_at(doff)
+    let sp = addr_of(src[soff])
+    var y: USize = 0usize
+    while y < h {
+      let sr = y * sstride
+      let dr = y * dstride
+      var x: USize = 0usize
+      while x < w {
+        let p = load_u32(sp, sr + (x << 2usize))
+        let sw = (p & 0xff00ff00u32) | ((p & 255u32) << 16u32) | ((p >> 16u32) & 255u32)
+        store_u32(dp, dr + (x << 2usize), sw)
+        x += 1usize
+      }
+      y += 1usize
+    }
+  }
+}
+
+/// Convert `src` into pre-allocated `dst` of identical `(width, height)` with ZERO steady-state allocations.
+pub fn convert_into(ref src: VideoFrame, inout dst: VideoFrame) fails VideoError -> Unit {
+  if !vid_frame_valid(src) || !vid_frame_valid(dst) {
+    fail VideoError.new("video: convert_into received invalid or out-of-bounds VideoFrame plane layout")
+  }
+  if src.width != dst.width || src.height != dst.height {
+    fail VideoError.new("video: convert_into requires matching dimensions")
+  }
+  let w = to_usize(src.width)
+  let h = to_usize(src.height)
+  let bt709 = src.matrix != ColorMatrix.Bt601
+  let full = src.range == ColorRange.Full
+  dst.pts = src.pts
+  dst.duration = src.duration
+  dst.time_base = src.time_base
+  dst.keyframe = src.keyframe
+
+  if src.format == dst.format {
+    var pi: USize = 0usize
+    let pc = to_usize(src.plane_count)
+    while pi < pc {
+      let rbytes = if pi == 0usize {
+        match src.format {
+          .Rgba8 { w * 4usize }
+          .Bgra8 { w * 4usize }
+          .Rgb24 { w * 3usize }
+          .Yuyv422 { w * 2usize }
+          _ { w }
+        }
+      } else {
+        match src.format {
+          .Nv12 { ((w + 1usize) >> 1usize) * 2usize }
+          _ { (w + 1usize) >> 1usize }
+        }
+      }
+      vid_copy_plane(src.data, src.planes[pi].offset, src.planes[pi].stride, inout dst.data, dst.planes[pi].offset, dst.planes[pi].stride, rbytes, to_usize(src.planes[pi].rows))
+      pi += 1usize
+    }
+    return
+  }
+
+  // Fast direct paths
+  if src.format == PixelFormat.Yuv420p && dst.format == PixelFormat.Rgba8 {
+    let _ = yuv420p_to_rgba_into(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      src.data, src.planes[1usize].offset, src.planes[1usize].stride,
+      src.data, src.planes[2usize].offset, src.planes[2usize].stride,
+      src.width, src.height, bt709, full,
+      inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride
+    )
+    return
+  }
+  if src.format == PixelFormat.Nv12 && dst.format == PixelFormat.Rgba8 {
+    let _ = nv12_to_rgba_into(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      src.data, src.planes[1usize].offset, src.planes[1usize].stride,
+      src.width, src.height, bt709, full,
+      inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride
+    )
+    return
+  }
+  if src.format == PixelFormat.Rgba8 && dst.format == PixelFormat.Yuv420p {
+    let _ = rgba_to_yuv420p_into(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      src.width, src.height, dst.matrix != ColorMatrix.Bt601, dst.range == ColorRange.Full,
+      inout dst.data,
+      dst.planes[0usize].offset, dst.planes[0usize].stride,
+      dst.planes[1usize].offset, dst.planes[1usize].stride,
+      dst.planes[2usize].offset, dst.planes[2usize].stride
+    )
+    return
+  }
+  if src.format == PixelFormat.Rgba8 && dst.format == PixelFormat.Nv12 {
+    let _ = rgba_to_nv12_into(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      src.width, src.height, dst.matrix != ColorMatrix.Bt601, dst.range == ColorRange.Full,
+      inout dst.data,
+      dst.planes[0usize].offset, dst.planes[0usize].stride,
+      dst.planes[1usize].offset, dst.planes[1usize].stride
+    )
+    return
+  }
+  if src.format == PixelFormat.Yuv420p && dst.format == PixelFormat.Nv12 {
+    vid_copy_plane(src.data, src.planes[0usize].offset, src.planes[0usize].stride, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    let cw = (w + 1usize) >> 1usize
+    let ch = (h + 1usize) >> 1usize
+    unsafe {
+      let pu = addr_of(src.data[src.planes[1usize].offset])
+      let pv = addr_of(src.data[src.planes[2usize].offset])
+      let puv = (inout dst.data).writable_at(dst.planes[1usize].offset)
+      var y: USize = 0usize
+      while y < ch {
+        let ur = y * src.planes[1usize].stride
+        let vr = y * src.planes[2usize].stride
+        let dr = y * dst.planes[1usize].stride
+        var x: USize = 0usize
+        while x < cw {
+          let u8v = load_u8(pu, ur + x)
+          let v8v = load_u8(pv, vr + x)
+          store_u16(puv, dr + (x << 1usize), to_u16(u8v) | (to_u16(v8v) << 8u16))
+          x += 1usize
+        }
+        y += 1usize
+      }
+    }
+    return
+  }
+  if src.format == PixelFormat.Nv12 && dst.format == PixelFormat.Yuv420p {
+    vid_copy_plane(src.data, src.planes[0usize].offset, src.planes[0usize].stride, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    let cw = (w + 1usize) >> 1usize
+    let ch = (h + 1usize) >> 1usize
+    unsafe {
+      let puv = addr_of(src.data[src.planes[1usize].offset])
+      let _ = (inout dst.data).writable_at(0usize)
+      let pu = addr_of(dst.data[dst.planes[1usize].offset])
+      let pv = addr_of(dst.data[dst.planes[2usize].offset])
+      var y: USize = 0usize
+      while y < ch {
+        let sr = y * src.planes[1usize].stride
+        let ur = y * dst.planes[1usize].stride
+        let vr = y * dst.planes[2usize].stride
+        var x: USize = 0usize
+        while x < cw {
+          let pair = load_u16(puv, sr + (x << 1usize))
+          store_u8(pu, ur + x, to_u8(pair & 255u16))
+          store_u8(pv, vr + x, to_u8(pair >> 8u16))
+          x += 1usize
+        }
+        y += 1usize
+      }
+    }
+    return
+  }
+  if (src.format == PixelFormat.Rgba8 && dst.format == PixelFormat.Bgra8) || (src.format == PixelFormat.Bgra8 && dst.format == PixelFormat.Rgba8) {
+    vid_swap_rb_strided(src.data, src.planes[0usize].offset, src.planes[0usize].stride, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    return
+  }
+  if src.format == PixelFormat.Rgb24 && dst.format == PixelFormat.Rgba8 {
+    let _ = rgb24_to_rgba_into(src.data, src.planes[0usize].offset, src.planes[0usize].stride, src.width, src.height, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride)
+    return
+  }
+  if src.format == PixelFormat.Rgba8 && dst.format == PixelFormat.Rgb24 {
+    let _ = rgba_to_rgb24_into(src.data, src.planes[0usize].offset, src.planes[0usize].stride, src.width, src.height, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride)
+    return
+  }
+  if src.format == PixelFormat.Gray8 && dst.format == PixelFormat.Rgba8 {
+    unsafe {
+      let sp = addr_of(src.data[src.planes[0usize].offset])
+      let dp = (inout dst.data).writable_at(dst.planes[0usize].offset)
+      var y: USize = 0usize
+      while y < h {
+        let sr = y * src.planes[0usize].stride
+        let dr = y * dst.planes[0usize].stride
+        var x: USize = 0usize
+        while x < w {
+          let g = to_u32(load_u8(sp, sr + x))
+          store_u32(dp, dr + (x << 2usize), g | (g << 8u32) | (g << 16u32) | 0xff000000u32)
+          x += 1usize
+        }
+        y += 1usize
+      }
+    }
+    return
+  }
+  if src.format == PixelFormat.Rgba8 && dst.format == PixelFormat.Gray8 {
+    unsafe {
+      let sp = addr_of(src.data[src.planes[0usize].offset])
+      let dp = (inout dst.data).writable_at(dst.planes[0usize].offset)
+      var y: USize = 0usize
+      while y < h {
+        let sr = y * src.planes[0usize].stride
+        let dr = y * dst.planes[0usize].stride
+        var x: USize = 0usize
+        while x < w {
+          let p = load_u32(sp, sr + (x << 2usize))
+          let r = to_u32(p & 255u32)
+          let g = to_u32((p >> 8u32) & 255u32)
+          let b = to_u32((p >> 16u32) & 255u32)
+          store_u8(dp, dr + x, to_u8((r * 54u32 + g * 183u32 + b * 19u32 + 128u32) >> 8u32))
+          x += 1usize
+        }
+        y += 1usize
+      }
+    }
+    return
+  }
+  if src.format == PixelFormat.Yuv420p && dst.format == PixelFormat.Gray8 {
+    vid_copy_plane(src.data, src.planes[0usize].offset, src.planes[0usize].stride, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    return
+  }
+  if src.format == PixelFormat.Gray8 && dst.format == PixelFormat.Yuv420p {
+    vid_copy_plane(src.data, src.planes[0usize].offset, src.planes[0usize].stride, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    let cw = (w + 1usize) >> 1usize
+    let ch = (h + 1usize) >> 1usize
+    unsafe {
+      let _ = (inout dst.data).writable_at(0usize)
+      let pu = addr_of(dst.data[dst.planes[1usize].offset])
+      let pv = addr_of(dst.data[dst.planes[2usize].offset])
+      var y: USize = 0usize
+      while y < ch {
+        let ur = y * dst.planes[1usize].stride
+        let vr = y * dst.planes[2usize].stride
+        var x: USize = 0usize
+        while x < cw {
+          store_u8(pu, ur + x, 128u8)
+          store_u8(pv, vr + x, 128u8)
+          x += 1usize
+        }
+        y += 1usize
+      }
+    }
+    return
+  }
+  if src.format == PixelFormat.Yuv420p && dst.format == PixelFormat.Bgra8 {
+    let _ = yuv420p_to_rgba_into(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      src.data, src.planes[1usize].offset, src.planes[1usize].stride,
+      src.data, src.planes[2usize].offset, src.planes[2usize].stride,
+      src.width, src.height, bt709, full,
+      inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride
+    )
+    vid_swap_rb_inplace(inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    return
+  }
+  if src.format == PixelFormat.Nv12 && dst.format == PixelFormat.Bgra8 {
+    let _ = nv12_to_rgba_into(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      src.data, src.planes[1usize].offset, src.planes[1usize].stride,
+      src.width, src.height, bt709, full,
+      inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride
+    )
+    vid_swap_rb_inplace(inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    return
+  }
+  if src.format == PixelFormat.Yuyv422 && (dst.format == PixelFormat.Rgba8 || dst.format == PixelFormat.Bgra8) {
+    vid_yuyv422_to_rgba_or_bgra(
+      src.data, src.planes[0usize].offset, src.planes[0usize].stride,
+      w, h, bt709, full, dst.format == PixelFormat.Bgra8,
+      inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride
+    )
+    return
+  }
+  if src.format == PixelFormat.Rgb24 && dst.format == PixelFormat.Bgra8 {
+    let _ = rgb24_to_rgba_into(src.data, src.planes[0usize].offset, src.planes[0usize].stride, src.width, src.height, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride)
+    vid_swap_rb_inplace(inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    return
+  }
+  if src.format == PixelFormat.Gray8 && dst.format == PixelFormat.Bgra8 {
+    unsafe {
+      let sp = addr_of(src.data[src.planes[0usize].offset])
+      let dp = (inout dst.data).writable_at(dst.planes[0usize].offset)
+      var y: USize = 0usize
+      while y < h {
+        let sr = y * src.planes[0usize].stride
+        let dr = y * dst.planes[0usize].stride
+        var x: USize = 0usize
+        while x < w {
+          let g = to_u32(load_u8(sp, sr + x))
+          store_u32(dp, dr + (x << 2usize), g | (g << 8u32) | (g << 16u32) | 0xff000000u32)
+          x += 1usize
+        }
+        y += 1usize
+      }
+    }
+    return
+  }
+  fail VideoError.new("video: unsupported pixel format conversion pair")
+}
+
+fn vid_swap_rb_inplace(inout buf: Bytes, off: USize, stride: USize, w: USize, h: USize) -> Unit {
+  unsafe {
+    let dp = (inout buf).writable_at(off)
+    var y: USize = 0usize
+    while y < h {
+      let dr = y * stride
+      var x: USize = 0usize
+      while x < w {
+        let p = load_u32(dp, dr + (x << 2usize))
+        let sw = (p & 0xff00ff00u32) | ((p & 255u32) << 16u32) | ((p >> 16u32) & 255u32)
+        store_u32(dp, dr + (x << 2usize), sw)
+        x += 1usize
+      }
+      y += 1usize
+    }
+  }
+}
+
+@inline(always)
+fn vid_clamp_u8(v: Int) -> U32 {
+  if v <= 0 { 0u32 } else if v >= 255 { 255u32 } else { to_u32(v) }
+}
+
+fn vid_yuyv422_to_rgba_or_bgra(
+  ref src: Bytes, soff: USize, sstride: USize,
+  w: USize, h: USize, bt709: Bool, full: Bool, as_bgra: Bool,
+  inout dst: Bytes, doff: USize, dstride: USize
+) -> Unit {
+  let y_mul = if full { 65536 } else { 76309 }
+  let y_sub = if full { 0 } else { 16 }
+  let rv_c = if bt709 { if full { 103206 } else { 117504 } } else { if full { 91881 } else { 104597 } }
+  let gu_c = if bt709 { if full { -12276 } else { -13954 } } else { if full { -22554 } else { -25675 } }
+  let gv_c = if bt709 { if full { -30679 } else { -34903 } } else { if full { -46802 } else { -53279 } }
+  let bu_c = if bt709 { if full { 121609 } else { 138453 } } else { if full { 116130 } else { 132201 } }
+  let pairs = w >> 1usize
+  unsafe {
+    let sp = addr_of(src[soff])
+    let dp = (inout dst).writable_at(doff)
+    var y: USize = 0usize
+    while y < h {
+      let sr = y * sstride
+      let dr = y * dstride
+      var p: USize = 0usize
+      while p < pairs {
+        let so = sr + (p << 2usize)
+        let y0 = (to_int(load_u8(sp, so)) - y_sub) * y_mul + 32768
+        let u = to_int(load_u8(sp, so + 1usize)) - 128
+        let y1 = (to_int(load_u8(sp, so + 2usize)) - y_sub) * y_mul + 32768
+        let v = to_int(load_u8(sp, so + 3usize)) - 128
+        let r_add = rv_c * v
+        let g_add = gu_c * u + gv_c * v
+        let b_add = bu_c * u
+        let r0 = vid_clamp_u8((y0 + r_add) >> 16)
+        let g0 = vid_clamp_u8((y0 + g_add) >> 16)
+        let b0 = vid_clamp_u8((y0 + b_add) >> 16)
+        let r1 = vid_clamp_u8((y1 + r_add) >> 16)
+        let g1 = vid_clamp_u8((y1 + g_add) >> 16)
+        let b1 = vid_clamp_u8((y1 + b_add) >> 16)
+        let do_ = dr + (p << 3usize)
+        if as_bgra {
+          store_u32(dp, do_, b0 | (g0 << 8u32) | (r0 << 16u32) | 0xff000000u32)
+          store_u32(dp, do_ + 4usize, b1 | (g1 << 8u32) | (r1 << 16u32) | 0xff000000u32)
+        } else {
+          store_u32(dp, do_, r0 | (g0 << 8u32) | (b0 << 16u32) | 0xff000000u32)
+          store_u32(dp, do_ + 4usize, r1 | (g1 << 8u32) | (b1 << 16u32) | 0xff000000u32)
+        }
+        p += 1usize
+      }
+      y += 1usize
+    }
+  }
+}
+
+fn vid_scale_plane_u8_nearest(
+  ref src: Bytes, soff: USize, sstride: USize, sw: USize, sh: USize,
+  inout dst: Bytes, doff: USize, dstride: USize, dw: USize, dh: USize,
+  bpp: USize
+) -> Unit {
+  if sw == 0usize || sh == 0usize || dw == 0usize || dh == 0usize { return }
+  unsafe {
+    let sp = addr_of(src[soff])
+    let dp = (inout dst).writable_at(doff)
+    var y: USize = 0usize
+    while y < dh {
+      let sy = (y * sh) / dh
+      let sr = sy * sstride
+      let dr = y * dstride
+      var x: USize = 0usize
+      while x < dw {
+        let sx = (x * sw) / dw
+        if bpp == 1usize {
+          store_u8(dp, dr + x, load_u8(sp, sr + sx))
+        } else if bpp == 2usize {
+          store_u16(dp, dr + (x << 1usize), load_u16(sp, sr + (sx << 1usize)))
+        } else if bpp == 4usize {
+          store_u32(dp, dr + (x << 2usize), load_u32(sp, sr + (sx << 2usize)))
+        } else {
+          let so = sr + sx * bpp
+          let do_ = dr + x * bpp
+          var c: USize = 0usize
+          while c < bpp {
+            store_u8(dp, do_ + c, load_u8(sp, so + c))
+            c += 1usize
+          }
+        }
+        x += 1usize
+      }
+      y += 1usize
+    }
+  }
+}
+
+fn vid_scale_plane_u8_bilinear(
+  ref src: Bytes, soff: USize, sstride: USize, sw: USize, sh: USize,
+  inout dst: Bytes, doff: USize, dstride: USize, dw: USize, dh: USize,
+  bpp: USize
+) -> Unit {
+  if sw == 0usize || sh == 0usize || dw == 0usize || dh == 0usize { return }
+  unsafe {
+    let sp = addr_of(src[soff])
+    let dp = (inout dst).writable_at(doff)
+    var y: USize = 0usize
+    while y < dh {
+      let fy = if dh > 1usize { (y * (sh - 1usize) * 256usize) / (dh - 1usize) } else { 0usize }
+      let y0 = fy >> 8usize
+      let wy = to_u32(fy & 255usize)
+      let iwy = 256u32 - wy
+      let y1 = if y0 + 1usize < sh { y0 + 1usize } else { sh - 1usize }
+      let sr0 = y0 * sstride
+      let sr1 = y1 * sstride
+      let dr = y * dstride
+      var x: USize = 0usize
+      while x < dw {
+        let fx = if dw > 1usize { (x * (sw - 1usize) * 256usize) / (dw - 1usize) } else { 0usize }
+        let x0 = fx >> 8usize
+        let wx = to_u32(fx & 255usize)
+        let iwx = 256u32 - wx
+        let x1 = if x0 + 1usize < sw { x0 + 1usize } else { sw - 1usize }
+        var c: USize = 0usize
+        while c < bpp {
+          let p00 = to_u32(load_u8(sp, sr0 + x0 * bpp + c))
+          let p01 = to_u32(load_u8(sp, sr0 + x1 * bpp + c))
+          let p10 = to_u32(load_u8(sp, sr1 + x0 * bpp + c))
+          let p11 = to_u32(load_u8(sp, sr1 + x1 * bpp + c))
+          let top = p00 * iwx + p01 * wx
+          let bot = p10 * iwx + p11 * wx
+          let val = (top * iwy + bot * wy + 32768u32) >> 16u32
+          store_u8(dp, dr + x * bpp + c, to_u8(val))
+          c += 1usize
+        }
+        x += 1usize
+      }
+      y += 1usize
+    }
+  }
+}
+
+/// Zero-alloc nearest-neighbor scaling across matching pixel formats (planar or packed).
+pub fn scale_nearest_into(ref src: VideoFrame, inout dst: VideoFrame) fails VideoError -> Unit {
+  if !vid_frame_valid(src) || !vid_frame_valid(dst) {
+    fail VideoError.new("video: scale_nearest_into received invalid VideoFrame plane layout")
+  }
+  if src.format != dst.format { fail VideoError.new("video: scale_nearest_into requires matching pixel formats") }
+  dst.pts = src.pts; dst.duration = src.duration; dst.time_base = src.time_base; dst.keyframe = src.keyframe
+  let sw = to_usize(src.width); let sh = to_usize(src.height)
+  let dw = to_usize(dst.width); let dh = to_usize(dst.height)
+  match src.format {
+    .Rgba8 { vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 4usize) }
+    .Bgra8 { vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 4usize) }
+    .Rgb24 { vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 3usize) }
+    .Gray8 { vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize) }
+    .Yuv420p {
+      vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize)
+      vid_scale_plane_u8_nearest(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (sw + 1usize) >> 1usize, (sh + 1usize) >> 1usize, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, (dw + 1usize) >> 1usize, (dh + 1usize) >> 1usize, 1usize)
+      vid_scale_plane_u8_nearest(src.data, src.planes[2usize].offset, src.planes[2usize].stride, (sw + 1usize) >> 1usize, (sh + 1usize) >> 1usize, inout dst.data, dst.planes[2usize].offset, dst.planes[2usize].stride, (dw + 1usize) >> 1usize, (dh + 1usize) >> 1usize, 1usize)
+    }
+    .Nv12 {
+      vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize)
+      vid_scale_plane_u8_nearest(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (sw + 1usize) >> 1usize, (sh + 1usize) >> 1usize, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, (dw + 1usize) >> 1usize, (dh + 1usize) >> 1usize, 2usize)
+    }
+    .Yuv422p {
+      vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize)
+      vid_scale_plane_u8_nearest(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (sw + 1usize) >> 1usize, sh, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, (dw + 1usize) >> 1usize, dh, 1usize)
+      vid_scale_plane_u8_nearest(src.data, src.planes[2usize].offset, src.planes[2usize].stride, (sw + 1usize) >> 1usize, sh, inout dst.data, dst.planes[2usize].offset, dst.planes[2usize].stride, (dw + 1usize) >> 1usize, dh, 1usize)
+    }
+    .Yuyv422 {
+      vid_scale_plane_u8_nearest(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw >> 1usize, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw >> 1usize, dh, 4usize)
+    }
+  }
+}
+
+/// Zero-alloc bilinear scaling across matching pixel formats (planar or packed).
+pub fn scale_bilinear_into(ref src: VideoFrame, inout dst: VideoFrame) fails VideoError -> Unit {
+  if !vid_frame_valid(src) || !vid_frame_valid(dst) {
+    fail VideoError.new("video: scale_bilinear_into received invalid VideoFrame plane layout")
+  }
+  if src.format != dst.format { fail VideoError.new("video: scale_bilinear_into requires matching pixel formats") }
+  dst.pts = src.pts; dst.duration = src.duration; dst.time_base = src.time_base; dst.keyframe = src.keyframe
+  let sw = to_usize(src.width); let sh = to_usize(src.height)
+  let dw = to_usize(dst.width); let dh = to_usize(dst.height)
+  match src.format {
+    .Rgba8 { vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 4usize) }
+    .Bgra8 { vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 4usize) }
+    .Rgb24 { vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 3usize) }
+    .Gray8 { vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize) }
+    .Yuv420p {
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (sw + 1usize) >> 1usize, (sh + 1usize) >> 1usize, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, (dw + 1usize) >> 1usize, (dh + 1usize) >> 1usize, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[2usize].offset, src.planes[2usize].stride, (sw + 1usize) >> 1usize, (sh + 1usize) >> 1usize, inout dst.data, dst.planes[2usize].offset, dst.planes[2usize].stride, (dw + 1usize) >> 1usize, (dh + 1usize) >> 1usize, 1usize)
+    }
+    .Nv12 {
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (sw + 1usize) >> 1usize, (sh + 1usize) >> 1usize, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, (dw + 1usize) >> 1usize, (dh + 1usize) >> 1usize, 2usize)
+    }
+    .Yuv422p {
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, sw, sh, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, dw, dh, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (sw + 1usize) >> 1usize, sh, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, (dw + 1usize) >> 1usize, dh, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[2usize].offset, src.planes[2usize].stride, (sw + 1usize) >> 1usize, sh, inout dst.data, dst.planes[2usize].offset, dst.planes[2usize].stride, (dw + 1usize) >> 1usize, dh, 1usize)
+    }
+    .Yuyv422 {
+      scale_nearest_into(src, inout dst)?
+    }
+  }
+}
+
+fn vid_fill_solid_frame(inout dst: VideoFrame, bg_rgba: U32) -> Unit {
+  let r = to_int((bg_rgba >> 24u32) & 255u32)
+  let g = to_int((bg_rgba >> 16u32) & 255u32)
+  let b = to_int((bg_rgba >> 8u32) & 255u32)
+  let a = to_int(bg_rgba & 255u32)
+  let w = to_usize(dst.width)
+  let h = to_usize(dst.height)
+  unsafe {
+    let _ = (inout dst.data).writable_at(0usize)
+    match dst.format {
+      .Rgba8 {
+        let px = to_u32(r) | (to_u32(g) << 8u32) | (to_u32(b) << 16u32) | (to_u32(a) << 24u32)
+        let dp = addr_of(dst.data[dst.planes[0usize].offset])
+        var y: USize = 0usize
+        while y < h {
+          let dr = y * dst.planes[0usize].stride
+          var x: USize = 0usize
+          while x < w { store_u32(dp, dr + (x << 2usize), px); x += 1usize }
+          y += 1usize
+        }
+      }
+      .Bgra8 {
+        let px = to_u32(b) | (to_u32(g) << 8u32) | (to_u32(r) << 16u32) | (to_u32(a) << 24u32)
+        let dp = addr_of(dst.data[dst.planes[0usize].offset])
+        var y: USize = 0usize
+        while y < h {
+          let dr = y * dst.planes[0usize].stride
+          var x: USize = 0usize
+          while x < w { store_u32(dp, dr + (x << 2usize), px); x += 1usize }
+          y += 1usize
+        }
+      }
+      .Yuv420p {
+        let yv = to_u8((11966 * r + 40254 * g + 4064 * b + 1081344) >> 16)
+        let uv = to_u8((-6596 * r - 22189 * g + 28784 * b + 8421376) >> 16)
+        let vv = to_u8((28784 * r - 26145 * g - 2639 * b + 8421376) >> 16)
+        let py = addr_of(dst.data[dst.planes[0usize].offset])
+        let pu = addr_of(dst.data[dst.planes[1usize].offset])
+        let pv = addr_of(dst.data[dst.planes[2usize].offset])
+        var y: USize = 0usize
+        while y < h {
+          let yr = y * dst.planes[0usize].stride
+          var x: USize = 0usize
+          while x < w { store_u8(py, yr + x, yv); x += 1usize }
+          y += 1usize
+        }
+        let cw = (w + 1usize) >> 1usize; let ch = (h + 1usize) >> 1usize
+        y = 0usize
+        while y < ch {
+          let ur = y * dst.planes[1usize].stride; let vr = y * dst.planes[2usize].stride
+          var x: USize = 0usize
+          while x < cw { store_u8(pu, ur + x, uv); store_u8(pv, vr + x, vv); x += 1usize }
+          y += 1usize
+        }
+      }
+      .Nv12 {
+        let yv = to_u8((11966 * r + 40254 * g + 4064 * b + 1081344) >> 16)
+        let uv = to_u8((-6596 * r - 22189 * g + 28784 * b + 8421376) >> 16)
+        let vv = to_u8((28784 * r - 26145 * g - 2639 * b + 8421376) >> 16)
+        let pair = to_u16(uv) | (to_u16(vv) << 8u16)
+        let py = addr_of(dst.data[dst.planes[0usize].offset])
+        let puv = addr_of(dst.data[dst.planes[1usize].offset])
+        var y: USize = 0usize
+        while y < h {
+          let yr = y * dst.planes[0usize].stride
+          var x: USize = 0usize
+          while x < w { store_u8(py, yr + x, yv); x += 1usize }
+          y += 1usize
+        }
+        let cw = (w + 1usize) >> 1usize; let ch = (h + 1usize) >> 1usize
+        y = 0usize
+        while y < ch {
+          let uvr = y * dst.planes[1usize].stride
+          var x: USize = 0usize
+          while x < cw { store_u16(puv, uvr + (x << 1usize), pair); x += 1usize }
+          y += 1usize
+        }
+      }
+      _ {}
+    }
+  }
+}
+
+/// Aspect-ratio-preserving bilinear letterbox/pillarbox scaling into `dst` (0 heap allocations).
+pub fn letterbox_into(ref src: VideoFrame, inout dst: VideoFrame, bg_rgba: U32) fails VideoError -> Unit {
+  if !vid_frame_valid(src) || !vid_frame_valid(dst) {
+    fail VideoError.new("video: letterbox_into received invalid VideoFrame plane layout")
+  }
+  if src.format != dst.format { fail VideoError.new("video: letterbox_into requires matching pixel formats") }
+  let sw = to_u64(src.width); let sh = to_u64(src.height)
+  let dw = to_u64(dst.width); let dh = to_u64(dst.height)
+  let is_420 = dst.format == PixelFormat.Yuv420p || dst.format == PixelFormat.Nv12
+  if is_420 && (dw < 2u64 || dh < 2u64) {
+    fail VideoError.new("video: letterbox_into 4:2:0 destination must be at least 2x2")
+  }
+  vid_fill_solid_frame(inout dst, bg_rgba)
+  var rw = dw
+  var rh = (sh * dw) / sw
+  if rh > dh {
+    rh = dh
+    rw = (sw * dh) / sh
+  }
+  if rw < 1u64 { rw = 1u64 }
+  if rh < 1u64 { rh = 1u64 }
+  if rw > dw { rw = dw }
+  if rh > dh { rh = dh }
+  var ox = (dw - rw) >> 1u64
+  var oy = (dh - rh) >> 1u64
+  if is_420 {
+    rw = rw & (U64.max - 1u64)
+    rh = rh & (U64.max - 1u64)
+    if rw < 2u64 { rw = 2u64 }
+    if rh < 2u64 { rh = 2u64 }
+    if rw > dw { rw = dw & (U64.max - 1u64) }
+    if rh > dh { rh = dh & (U64.max - 1u64) }
+    ox = ((dw - rw) >> 1u64) & (U64.max - 1u64)
+    oy = ((dh - rh) >> 1u64) & (U64.max - 1u64)
+  }
+  let oxu = to_usize(ox); let oyu = to_usize(oy)
+  let rwu = to_usize(rw); let rhu = to_usize(rh)
+  let swu = to_usize(sw); let shu = to_usize(sh)
+  dst.pts = src.pts; dst.duration = src.duration; dst.time_base = src.time_base; dst.keyframe = src.keyframe
+  match dst.format {
+    .Rgba8 {
+      let doff = dst.planes[0usize].offset + oyu * dst.planes[0usize].stride + oxu * 4usize
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, swu, shu, inout dst.data, doff, dst.planes[0usize].stride, rwu, rhu, 4usize)
+    }
+    .Bgra8 {
+      let doff = dst.planes[0usize].offset + oyu * dst.planes[0usize].stride + oxu * 4usize
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, swu, shu, inout dst.data, doff, dst.planes[0usize].stride, rwu, rhu, 4usize)
+    }
+    .Yuv420p {
+      let dy = dst.planes[0usize].offset + oyu * dst.planes[0usize].stride + oxu
+      let du = dst.planes[1usize].offset + (oyu >> 1usize) * dst.planes[1usize].stride + (oxu >> 1usize)
+      let dv = dst.planes[2usize].offset + (oyu >> 1usize) * dst.planes[2usize].stride + (oxu >> 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, swu, shu, inout dst.data, dy, dst.planes[0usize].stride, rwu, rhu, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (swu + 1usize) >> 1usize, (shu + 1usize) >> 1usize, inout dst.data, du, dst.planes[1usize].stride, (rwu + 1usize) >> 1usize, (rhu + 1usize) >> 1usize, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[2usize].offset, src.planes[2usize].stride, (swu + 1usize) >> 1usize, (shu + 1usize) >> 1usize, inout dst.data, dv, dst.planes[2usize].stride, (rwu + 1usize) >> 1usize, (rhu + 1usize) >> 1usize, 1usize)
+    }
+    .Nv12 {
+      let dy = dst.planes[0usize].offset + oyu * dst.planes[0usize].stride + oxu
+      let duv = dst.planes[1usize].offset + (oyu >> 1usize) * dst.planes[1usize].stride + oxu
+      vid_scale_plane_u8_bilinear(src.data, src.planes[0usize].offset, src.planes[0usize].stride, swu, shu, inout dst.data, dy, dst.planes[0usize].stride, rwu, rhu, 1usize)
+      vid_scale_plane_u8_bilinear(src.data, src.planes[1usize].offset, src.planes[1usize].stride, (swu + 1usize) >> 1usize, (shu + 1usize) >> 1usize, inout dst.data, duv, dst.planes[1usize].stride, (rwu + 1usize) >> 1usize, (rhu + 1usize) >> 1usize, 2usize)
+    }
+    _ {
+      scale_bilinear_into(src, inout dst)?
+    }
+  }
+}
+
+/// Zero-alloc alpha-blended RGBA overlay onto `Rgba8`, `Bgra8`, `Yuv420p`, or `Nv12` `VideoFrame`.
+/// Composites directly in YUV space for YUV420p/NV12 without full-frame RGBA conversion!
+pub fn overlay_rgba_into(inout dst: VideoFrame, ref overlay: Image, dx: I32, dy: I32, opacity: U8) -> Unit {
+  if opacity == 0u8 || !vid_frame_valid(dst) || !vid_image_valid(overlay) {
+    return
+  }
+  let dxi = to_int(dx); let dyi = to_int(dy)
+  let x0 = if dxi > 0 { dxi } else { 0 }
+  let y0 = if dyi > 0 { dyi } else { 0 }
+  let ex = dxi + to_int(overlay.width)
+  let ey = dyi + to_int(overlay.height)
+  let dw = to_int(dst.width); let dh = to_int(dst.height)
+  let x1 = if ex < dw { ex } else { dw }
+  let y1 = if ey < dh { ey } else { dh }
+  if x0 >= x1 || y0 >= y1 { return }
+  let ostr = to_usize(overlay.width) * 4usize
+  let op_u = to_u32(opacity)
+  let bt709 = dst.matrix != ColorMatrix.Bt601
+  let full = dst.range == ColorRange.Full
+  let yr_c = if bt709 { if full { 13933 } else { 11966 } } else { if full { 19595 } else { 16829 } }
+  let yg_c = if bt709 { if full { 46871 } else { 40254 } } else { if full { 38470 } else { 33039 } }
+  let yb_c = if bt709 { if full { 4732 } else { 4064 } } else { if full { 7471 } else { 6416 } }
+  let y_add = if full { 32768 } else { 1081344 }
+  let ur_c = if bt709 { if full { -7510 } else { -6596 } } else { if full { -11056 } else { -9714 } }
+  let ug_c = if bt709 { if full { -25258 } else { -22189 } } else { if full { -21712 } else { -19070 } }
+  let ub_c = if full { 32768 } else { 28784 }
+  let vr_c = if full { 32768 } else { 28784 }
+  let vg_c = if bt709 { if full { -29763 } else { -26145 } } else { if full { -27440 } else { -24103 } }
+  let vb_c = if bt709 { if full { -3005 } else { -2639 } } else { if full { -5328 } else { -4681 } }
+  unsafe {
+    let sp = addr_of(overlay.pixels[0usize])
+    let _ = (inout dst.data).writable_at(0usize)
+    match dst.format {
+      .Rgba8 {
+        let dp = addr_of(dst.data[dst.planes[0usize].offset])
+        let dstr = dst.planes[0usize].stride
+        var py = y0
+        while py < y1 {
+          let sr = to_usize(py - dyi) * ostr
+          let dr = to_usize(py) * dstr
+          var px = x0
+          while px < x1 {
+            let so = sr + to_usize(px - dxi) * 4usize
+            let spx = load_u32(sp, so)
+            let sa0 = spx >> 24u32
+            let sa = if op_u == 255u32 { sa0 } else { (sa0 * op_u + 127u32) / 255u32 }
+            if sa > 0u32 {
+              let do_ = dr + to_usize(px) * 4usize
+              if sa == 255u32 {
+                store_u32(dp, do_, spx)
+              } else {
+                let dpx = load_u32(dp, do_)
+                let inv = 255u32 - sa
+                let nr = ((spx & 255u32) * sa + (dpx & 255u32) * inv + 128u32) / 255u32
+                let ng = (((spx >> 8u32) & 255u32) * sa + ((dpx >> 8u32) & 255u32) * inv + 128u32) / 255u32
+                let nb = (((spx >> 16u32) & 255u32) * sa + ((dpx >> 16u32) & 255u32) * inv + 128u32) / 255u32
+                let na = sa + (((dpx >> 24u32) * inv + 128u32) / 255u32)
+                store_u32(dp, do_, nr | (ng << 8u32) | (nb << 16u32) | (na << 24u32))
+              }
+            }
+            px += 1
+          }
+          py += 1
+        }
+      }
+      .Bgra8 {
+        let dp = addr_of(dst.data[dst.planes[0usize].offset])
+        let dstr = dst.planes[0usize].stride
+        var py = y0
+        while py < y1 {
+          let sr = to_usize(py - dyi) * ostr
+          let dr = to_usize(py) * dstr
+          var px = x0
+          while px < x1 {
+            let so = sr + to_usize(px - dxi) * 4usize
+            let spx = load_u32(sp, so)
+            let sa0 = spx >> 24u32
+            let sa = if op_u == 255u32 { sa0 } else { (sa0 * op_u + 127u32) / 255u32 }
+            if sa > 0u32 {
+              let sr_c = spx & 255u32
+              let sg_c = (spx >> 8u32) & 255u32
+              let sb_c = (spx >> 16u32) & 255u32
+              let do_ = dr + to_usize(px) * 4usize
+              if sa == 255u32 {
+                store_u32(dp, do_, sb_c | (sg_c << 8u32) | (sr_c << 16u32) | 0xff000000u32)
+              } else {
+                let dpx = load_u32(dp, do_)
+                let inv = 255u32 - sa
+                let nb = (sb_c * sa + (dpx & 255u32) * inv + 128u32) / 255u32
+                let ng = (sg_c * sa + ((dpx >> 8u32) & 255u32) * inv + 128u32) / 255u32
+                let nr = (sr_c * sa + ((dpx >> 16u32) & 255u32) * inv + 128u32) / 255u32
+                let na = sa + (((dpx >> 24u32) * inv + 128u32) / 255u32)
+                store_u32(dp, do_, nb | (ng << 8u32) | (nr << 16u32) | (na << 24u32))
+              }
+            }
+            px += 1
+          }
+          py += 1
+        }
+      }
+      .Yuv420p {
+        let py_p = addr_of(dst.data[dst.planes[0usize].offset])
+        let pu_p = addr_of(dst.data[dst.planes[1usize].offset])
+        let pv_p = addr_of(dst.data[dst.planes[2usize].offset])
+        let ystr = dst.planes[0usize].stride
+        let ustr = dst.planes[1usize].stride
+        let vstr = dst.planes[2usize].stride
+        var py = y0
+        while py < y1 {
+          let sr = to_usize(py - dyi) * ostr
+          let yr = to_usize(py) * ystr
+          let cr = to_usize(py >> 1) * ustr
+          let vr = to_usize(py >> 1) * vstr
+          var px = x0
+          while px < x1 {
+            let so = sr + to_usize(px - dxi) * 4usize
+            let spx = load_u32(sp, so)
+            let sa0 = spx >> 24u32
+            let sa = if op_u == 255u32 { sa0 } else { (sa0 * op_u + 127u32) / 255u32 }
+            if sa > 0u32 {
+              let r = to_int(spx & 255u32)
+              let g = to_int((spx >> 8u32) & 255u32)
+              let b = to_int((spx >> 16u32) & 255u32)
+              let sy = (yr_c * r + yg_c * g + yb_c * b + y_add) >> 16
+              let dy_v = to_int(load_u8(py_p, yr + to_usize(px)))
+              let inv = 255 - to_int(sa)
+              store_u8(py_p, yr + to_usize(px), to_u8((sy * to_int(sa) + dy_v * inv + 128) / 255))
+              if (py & 1) == 0 && (px & 1) == 0 {
+                let cx = to_usize(px >> 1)
+                let su = (ur_c * r + ug_c * g + ub_c * b + 8421376) >> 16
+                let sv = (vr_c * r + vg_c * g + vb_c * b + 8421376) >> 16
+                let du_v = to_int(load_u8(pu_p, cr + cx))
+                let dv_v = to_int(load_u8(pv_p, vr + cx))
+                store_u8(pu_p, cr + cx, to_u8((su * to_int(sa) + du_v * inv + 128) / 255))
+                store_u8(pv_p, vr + cx, to_u8((sv * to_int(sa) + dv_v * inv + 128) / 255))
+              }
+            }
+            px += 1
+          }
+          py += 1
+        }
+      }
+      .Nv12 {
+        let py_p = addr_of(dst.data[dst.planes[0usize].offset])
+        let puv_p = addr_of(dst.data[dst.planes[1usize].offset])
+        let ystr = dst.planes[0usize].stride
+        let uvstr = dst.planes[1usize].stride
+        var py = y0
+        while py < y1 {
+          let sr = to_usize(py - dyi) * ostr
+          let yr = to_usize(py) * ystr
+          let uvr = to_usize(py >> 1) * uvstr
+          var px = x0
+          while px < x1 {
+            let so = sr + to_usize(px - dxi) * 4usize
+            let spx = load_u32(sp, so)
+            let sa0 = spx >> 24u32
+            let sa = if op_u == 255u32 { sa0 } else { (sa0 * op_u + 127u32) / 255u32 }
+            if sa > 0u32 {
+              let r = to_int(spx & 255u32)
+              let g = to_int((spx >> 8u32) & 255u32)
+              let b = to_int((spx >> 16u32) & 255u32)
+              let sy = (yr_c * r + yg_c * g + yb_c * b + y_add) >> 16
+              let dy_v = to_int(load_u8(py_p, yr + to_usize(px)))
+              let inv = 255 - to_int(sa)
+              store_u8(py_p, yr + to_usize(px), to_u8((sy * to_int(sa) + dy_v * inv + 128) / 255))
+              if (py & 1) == 0 && (px & 1) == 0 {
+                let cx2 = to_usize(px)
+                let su = (ur_c * r + ug_c * g + ub_c * b + 8421376) >> 16
+                let sv = (vr_c * r + vg_c * g + vb_c * b + 8421376) >> 16
+                let pair = load_u16(puv_p, uvr + cx2)
+                let du_v = to_int(pair & 255u16)
+                let dv_v = to_int(pair >> 8u16)
+                let nu = to_u16((su * to_int(sa) + du_v * inv + 128) / 255)
+                let nv = to_u16((sv * to_int(sa) + dv_v * inv + 128) / 255)
+                store_u16(puv_p, uvr + cx2, nu | (nv << 8u16))
+              }
+            }
+            px += 1
+          }
+          py += 1
+        }
+      }
+      _ {}
+    }
+  }
+}
+"###)
+}
+
+fn append_video_2(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* ---- Compressed Packet Representation ---- */
+
+pub struct Packet {
+  pub track_id: U32
+  pub pts: Int
+  pub dts: Int
+  pub duration: Int
+  pub keyframe: Bool
+  pub data: Bytes
+}
+
+impl Packet {
+  pub fn empty() -> Packet {
+    Packet(track_id: 1u32, pts: 0, dts: 0, duration: 0, keyframe: false, data: Bytes.empty())
+  }
+  pub fn new(pts: Int, keyframe: Bool, data: Bytes) -> Packet {
+    Packet(track_id: 1u32, pts: pts, dts: pts, duration: 0, keyframe: keyframe, data: data)
+  }
+}
+
+/* ---- Binary Helpers ---- */
+
+fn vid_push_u16_le(inout b: Bytes, v: U16) -> Unit {
+  (inout b).push(to_u8(v & 255u16))
+  (inout b).push(to_u8((v >> 8u16) & 255u16))
+}
+fn vid_push_u32_le(inout b: Bytes, v: U32) -> Unit {
+  (inout b).push(to_u8(v & 255u32))
+  (inout b).push(to_u8((v >> 8u32) & 255u32))
+  (inout b).push(to_u8((v >> 16u32) & 255u32))
+  (inout b).push(to_u8((v >> 24u32) & 255u32))
+}
+fn vid_push_u64_le(inout b: Bytes, v: U64) -> Unit {
+  var i: USize = 0usize
+  while i < 8usize {
+    (inout b).push(to_u8((v >> to_u64(i * 8usize)) & 255u64))
+    i += 1usize
+  }
+}
+fn vid_push_u16_be(inout b: Bytes, v: U16) -> Unit {
+  (inout b).push(to_u8((v >> 8u16) & 255u16))
+  (inout b).push(to_u8(v & 255u16))
+}
+fn vid_push_u32_be(inout b: Bytes, v: U32) -> Unit {
+  (inout b).push(to_u8((v >> 24u32) & 255u32))
+  (inout b).push(to_u8((v >> 16u32) & 255u32))
+  (inout b).push(to_u8((v >> 8u32) & 255u32))
+  (inout b).push(to_u8(v & 255u32))
+}
+fn vid_push_u64_be(inout b: Bytes, v: U64) -> Unit {
+  var i: USize = 0usize
+  while i < 8usize {
+    (inout b).push(to_u8((v >> to_u64((7usize - i) * 8usize)) & 255u64))
+    i += 1usize
+  }
+}
+fn vid_rd_u16_le(ref b: Bytes, off: USize) -> U16 {
+  to_u16(b[off]) | (to_u16(b[off + 1usize]) << 8u16)
+}
+fn vid_rd_u32_le(ref b: Bytes, off: USize) -> U32 {
+  to_u32(b[off]) | (to_u32(b[off + 1usize]) << 8u32) | (to_u32(b[off + 2usize]) << 16u32) | (to_u32(b[off + 3usize]) << 24u32)
+}
+fn vid_rd_u64_le(ref b: Bytes, off: USize) -> U64 {
+  var v: U64 = 0u64
+  var i: USize = 0usize
+  while i < 8usize {
+    v = v | (to_u64(b[off + i]) << to_u64(i * 8usize))
+    i += 1usize
+  }
+  v
+}
+fn vid_rd_u16_be(ref b: Bytes, off: USize) -> U16 {
+  (to_u16(b[off]) << 8u16) | to_u16(b[off + 1usize])
+}
+fn vid_rd_u32_be(ref b: Bytes, off: USize) -> U32 {
+  (to_u32(b[off]) << 24u32) | (to_u32(b[off + 1usize]) << 16u32) | (to_u32(b[off + 2usize]) << 8u32) | to_u32(b[off + 3usize])
+}
+fn vid_rd_u64_be(ref b: Bytes, off: USize) -> U64 {
+  var v: U64 = 0u64
+  var i: USize = 0usize
+  while i < 8usize {
+    v = (v << 8u64) | to_u64(b[off + i])
+    i += 1usize
+  }
+  v
+}
+fn vid_patch_u32_be(inout b: Bytes, off: USize, v: U32) -> Unit {
+  b[off] = to_u8((v >> 24u32) & 255u32)
+  b[off + 1usize] = to_u8((v >> 16u32) & 255u32)
+  b[off + 2usize] = to_u8((v >> 8u32) & 255u32)
+  b[off + 3usize] = to_u8(v & 255u32)
+}
+
+/* ---- 1. Y4M (YUV4MPEG2) Streaming Reader & Writer ---- */
+
+pub struct Y4mHeader {
+  pub width: U32
+  pub height: U32
+  pub fps: Rational
+  pub format: PixelFormat
+  pub range: ColorRange
+}
+
+pub struct Y4mReader {
+  data: Bytes
+  pos: USize
+  pub header: Y4mHeader
+  frame_index: Int
+}
+
+impl Y4mReader {
+  pub fn from_bytes(data: Bytes) fails VideoError -> Y4mReader {
+    let nl = data.find_byte(10u8, 0usize) else {
+      fail VideoError.new("y4m: missing header newline")
+    }
+    let line = String.from_bytes(data.copy_range(0usize, nl))
+    if !line.starts_with("YUV4MPEG2 ") {
+      fail VideoError.new("y4m: missing YUV4MPEG2 magic")
+    }
+    var w: U32 = 0u32
+    var h: U32 = 0u32
+    var fps = Rational.fps_30()
+    var fmt = PixelFormat.Yuv420p
+    var rng = ColorRange.Limited
+    let toks = line.split(" ")
+    var i: USize = 1usize
+    while i < toks.len() {
+      let t = toks[i]
+      if t.starts_with("W") {
+        let iv = t.slice(1usize, t.len()).parse_int() else { fail VideoError.new("y4m: invalid width") }
+        if iv <= 0 || iv > to_int(VIDEO_MAX_DIM) { fail VideoError.new("y4m: width out of bounds") }
+        w = to_u32(iv)
+      } else if t.starts_with("H") {
+        let iv = t.slice(1usize, t.len()).parse_int() else { fail VideoError.new("y4m: invalid height") }
+        if iv <= 0 || iv > to_int(VIDEO_MAX_DIM) { fail VideoError.new("y4m: height out of bounds") }
+        h = to_u32(iv)
+      } else if t.starts_with("F") {
+        let fs = t.slice(1usize, t.len())
+        if let col = fs.index_of(":") {
+          let num = fs.slice(0usize, col).parse_int().unwrap_or(30)
+          let den = fs.slice(col + 1usize, fs.len()).parse_int().unwrap_or(1)
+          if num > 0 && den > 0 { fps = Rational(num: num, den: den) }
+        }
+      } else if t.starts_with("C") {
+        let cs = t.slice(1usize, t.len())
+        if cs == "420" || cs == "420mpeg2" || cs == "420paldv" { fmt = PixelFormat.Yuv420p }
+        else if cs == "420jpeg" { fmt = PixelFormat.Yuv420p; rng = ColorRange.Full }
+        else if cs == "422" { fmt = PixelFormat.Yuv422p }
+        else if cs == "mono" { fmt = PixelFormat.Gray8 }
+        else { fail VideoError.new("y4m: unsupported chroma subsampling C" + cs) }
+      }
+      i += 1usize
+    }
+    if w == 0u32 || h == 0u32 { fail VideoError.new("y4m: missing W or H tag") }
+    Y4mReader(
+      data: data,
+      pos: nl + 1usize,
+      header: Y4mHeader(width: w, height: h, fps: fps, format: fmt, range: rng),
+      frame_index: 0
+    )
+  }
+
+  pub fn open(path: String) io fails VideoError -> Y4mReader {
+    let raw = read_bounded(path, VIDEO_MAX_FILE_BYTES) else {
+      fail VideoError.new("y4m: cannot read file: " + path)
+    }
+    Y4mReader.from_bytes(raw.as_bytes())?
+  }
+
+  /// Read the next Y4M frame directly into pre-allocated `dst` (0 heap allocations per frame!).
+  /// Returns `false` on clean EOF.
+  pub fn read_frame_into(inout self, inout dst: VideoFrame) fails VideoError -> Bool {
+    if self.pos >= self.data.len() { return false }
+    if !vid_frame_valid(dst) { fail VideoError.new("y4m: invalid destination VideoFrame plane layout") }
+    if dst.width != self.header.width || dst.height != self.header.height || dst.format != self.header.format {
+      fail VideoError.new("y4m: destination VideoFrame format/dimensions mismatch")
+    }
+    let nl = self.data.find_byte(10u8, self.pos) else {
+      fail VideoError.new("y4m: truncated FRAME header")
+    }
+    if nl < self.pos + 5usize
+      || self.data[self.pos] != 70u8 || self.data[self.pos + 1usize] != 82u8
+      || self.data[self.pos + 2usize] != 65u8 || self.data[self.pos + 3usize] != 77u8
+      || self.data[self.pos + 4usize] != 69u8 {
+      fail VideoError.new("y4m: expected FRAME magic")
+    }
+    var off = nl + 1usize
+    let w = to_usize(self.header.width)
+    let h = to_usize(self.header.height)
+    let cw = (w + 1usize) >> 1usize
+    let ch = if self.header.format == PixelFormat.Yuv420p { (h + 1usize) >> 1usize } else { h }
+    let need = match self.header.format {
+      .Gray8 { w * h }
+      .Yuv420p { w * h + cw * ch * 2usize }
+      .Yuv422p { w * h + cw * h * 2usize }
+      _ { fail VideoError.new("y4m: unsupported format") }
+    }
+    if need > self.data.len() - off {
+      fail VideoError.new("y4m: truncated frame payload")
+    }
+    vid_copy_plane(self.data, off, w, inout dst.data, dst.planes[0usize].offset, dst.planes[0usize].stride, w, h)
+    off += w * h
+    if self.header.format == PixelFormat.Yuv420p || self.header.format == PixelFormat.Yuv422p {
+      vid_copy_plane(self.data, off, cw, inout dst.data, dst.planes[1usize].offset, dst.planes[1usize].stride, cw, ch)
+      off += cw * ch
+      vid_copy_plane(self.data, off, cw, inout dst.data, dst.planes[2usize].offset, dst.planes[2usize].stride, cw, ch)
+      off += cw * ch
+    }
+    self.pos = off
+    dst.pts = self.frame_index
+    dst.duration = 1
+    dst.time_base = Rational(num: self.header.fps.den, den: self.header.fps.num)
+    dst.keyframe = true
+    self.frame_index += 1
+    true
+  }
+}
+
+pub struct Y4mWriter {
+  out: Bytes
+  path: String
+  pub width: U32
+  pub height: U32
+  pub fps: Rational
+  pub format: PixelFormat
+}
+
+impl Y4mWriter {
+  pub fn to_memory(w: U32, h: U32, fps: Rational, fmt: PixelFormat) fails VideoError -> Y4mWriter {
+    if w == 0u32 || h == 0u32 || w > VIDEO_MAX_DIM || h > VIDEO_MAX_DIM {
+      fail VideoError.new("y4m: invalid dimensions")
+    }
+    let cs = match fmt {
+      .Yuv420p { "420" }
+      .Yuv422p { "422" }
+      .Gray8 { "mono" }
+      _ { fail VideoError.new("y4m: writer supports Yuv420p, Yuv422p, or Gray8") }
+    }
+    let hdr = "YUV4MPEG2 W" + String.from_u64(to_u64(w)) + " H" + String.from_u64(to_u64(h))
+      + " F" + String.from_int(fps.num) + ":" + String.from_int(fps.den)
+      + " Ip A0:0 C" + cs + "\n"
+    var out = Bytes.with_capacity(hdr.len() + to_usize(w) * to_usize(h) * 2usize)
+    (inout out).extend(hdr)
+    Y4mWriter(out: out, path: "", width: w, height: h, fps: fps, format: fmt)
+  }
+
+  pub fn create(path: String, w: U32, h: U32, fps: Rational, fmt: PixelFormat) fails VideoError -> Y4mWriter {
+    var wr = Y4mWriter.to_memory(w, h, fps, fmt)?
+    wr.path = path
+    wr
+  }
+
+  pub fn write_frame(inout self, ref frame: VideoFrame) fails VideoError -> Unit {
+    if !vid_frame_valid(frame) { fail VideoError.new("y4m: invalid VideoFrame plane layout") }
+    if frame.width != self.width || frame.height != self.height || frame.format != self.format {
+      fail VideoError.new("y4m: frame dimensions or format mismatch")
+    }
+    (inout self.out).extend("FRAME\n")
+    let w = to_usize(self.width); let h = to_usize(self.height)
+    let cw = (w + 1usize) >> 1usize
+    let ch = if self.format == PixelFormat.Yuv420p { (h + 1usize) >> 1usize } else { h }
+    let extra = if self.format == PixelFormat.Gray8 { w * h } else { w * h + cw * ch * 2usize }
+    let base_off = self.out.len()
+    unsafe {
+      let _ = (inout self.out).reserve_tail(extra)
+      (inout self.out).commit_len(base_off + extra)
+    }
+    var dst_off = base_off
+    vid_copy_plane(frame.data, frame.planes[0usize].offset, frame.planes[0usize].stride, inout self.out, dst_off, w, w, h)
+    dst_off += w * h
+    if self.format == PixelFormat.Yuv420p || self.format == PixelFormat.Yuv422p {
+      vid_copy_plane(frame.data, frame.planes[1usize].offset, frame.planes[1usize].stride, inout self.out, dst_off, cw, cw, ch)
+      dst_off += cw * ch
+      vid_copy_plane(frame.data, frame.planes[2usize].offset, frame.planes[2usize].stride, inout self.out, dst_off, cw, cw, ch)
+    }
+  }
+
+  pub fn finish_bytes(ref self) -> Bytes { self.out }
+
+  pub fn finish(ref self) io fails VideoError -> Bytes {
+    if !self.path.is_empty() {
+      atomic_write_bytes(self.path, self.out) else {
+        fail VideoError.new("y4m: failed writing file: " + self.path)
+      }
+    }
+    self.out
+  }
+}
+
+/* ---- 2. IVF (VP8/VP9/AV1) Demuxer & Muxer ---- */
+
+pub struct IvfHeader {
+  pub fourcc: String
+  pub width: U32
+  pub height: U32
+  pub time_base: Rational
+  pub frame_count: U32
+}
+
+pub struct IvfReader {
+  data: Bytes
+  pos: USize
+  pub header: IvfHeader
+}
+
+impl IvfReader {
+  pub fn from_bytes(data: Bytes) fails VideoError -> IvfReader {
+    if data.len() < 32usize { fail VideoError.new("ivf: file shorter than 32-byte header") }
+    if data[0usize] != 68u8 || data[1usize] != 75u8 || data[2usize] != 73u8 || data[3usize] != 70u8 {
+      fail VideoError.new("ivf: invalid DKIF signature")
+    }
+    let fourcc = String.from_bytes(data.copy_range(8usize, 4usize))
+    let w = to_u32(vid_rd_u16_le(data, 12usize))
+    let h = to_u32(vid_rd_u16_le(data, 14usize))
+    if w == 0u32 || h == 0u32 || w > VIDEO_MAX_DIM || h > VIDEO_MAX_DIM {
+      fail VideoError.new("ivf: invalid video dimensions")
+    }
+    let tb_den = to_int(vid_rd_u32_le(data, 16usize))
+    let tb_num = to_int(vid_rd_u32_le(data, 20usize))
+    let frames = vid_rd_u32_le(data, 24usize)
+    let tb = if tb_den > 0 && tb_num > 0 { Rational(num: tb_num, den: tb_den) } else { Rational(num: 1, den: 30) }
+    IvfReader(data: data, pos: 32usize, header: IvfHeader(fourcc: fourcc, width: w, height: h, time_base: tb, frame_count: frames))
+  }
+
+  pub fn open(path: String) io fails VideoError -> IvfReader {
+    let raw = read_bounded(path, VIDEO_MAX_FILE_BYTES) else { fail VideoError.new("ivf: cannot read file") }
+    IvfReader.from_bytes(raw.as_bytes())?
+  }
+
+  pub fn read_packet_into(inout self, inout pkt: Packet) fails VideoError -> Bool {
+    if self.pos >= self.data.len() { return false }
+    if self.data.len() - self.pos < 12usize { fail VideoError.new("ivf: truncated frame header") }
+    let sz = to_usize(vid_rd_u32_le(self.data, self.pos))
+    let pts = to_int(vid_rd_u64_le(self.data, self.pos + 4usize))
+    self.pos += 12usize
+    if sz > self.data.len() - self.pos { fail VideoError.new("ivf: truncated frame payload") }
+    pkt.track_id = 1u32
+    pkt.pts = pts
+    pkt.dts = pts
+    pkt.duration = 1
+    pkt.keyframe = pts == 0
+    (inout pkt.data).truncate(0usize)
+    if sz > 0usize {
+      unsafe {
+        let dst = (inout pkt.data).reserve_tail(sz)
+        copy_bytes(dst, addr_of(self.data[self.pos]), sz)
+        (inout pkt.data).commit_len(sz)
+      }
+    }
+    self.pos += sz
+    true
+  }
+}
+
+pub struct IvfWriter {
+  out: Bytes
+  frame_count: U32
+}
+
+impl IvfWriter {
+  pub fn new(fourcc: String, width: U32, height: U32, fps: Rational) fails VideoError -> IvfWriter {
+    if fourcc.len() != 4usize { fail VideoError.new("ivf: fourcc must be exactly 4 ASCII bytes (e.g. AV01, VP90)") }
+    if width == 0u32 || height == 0u32 || width > VIDEO_MAX_DIM || height > VIDEO_MAX_DIM || width > 65535u32 || height > 65535u32 {
+      fail VideoError.new("ivf: invalid dimensions")
+    }
+    var out = Bytes.with_capacity(4096usize)
+    (inout out).extend("DKIF")
+    vid_push_u16_le(inout out, 0u16)
+    vid_push_u16_le(inout out, 32u16)
+    (inout out).extend(fourcc)
+    vid_push_u16_le(inout out, to_u16(width))
+    vid_push_u16_le(inout out, to_u16(height))
+    vid_push_u32_le(inout out, to_u32(fps.num))
+    vid_push_u32_le(inout out, to_u32(fps.den))
+    vid_push_u32_le(inout out, 0u32)
+    vid_push_u32_le(inout out, 0u32)
+    IvfWriter(out: out, frame_count: 0u32)
+  }
+
+  pub fn write_packet(inout self, ref pkt: Packet) -> Unit {
+    vid_push_u32_le(inout self.out, to_u32(pkt.data.len()))
+    vid_push_u64_le(inout self.out, to_u64(pkt.pts))
+    (inout self.out).extend(pkt.data)
+    self.frame_count += 1u32
+  }
+
+  pub fn finish(inout self) -> Bytes {
+    let fc = self.frame_count
+    self.out[24usize] = to_u8(fc & 255u32)
+    self.out[25usize] = to_u8((fc >> 8u32) & 255u32)
+    self.out[26usize] = to_u8((fc >> 16u32) & 255u32)
+    self.out[27usize] = to_u8((fc >> 24u32) & 255u32)
+    self.out
+  }
+}
+"###)
+}
+
+fn append_video_3(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* ---- 3. ISOBMFF / Fragmented MP4 (fMP4) Muxer & Demuxer ---- */
+
+pub struct Mp4TrackInfo {
+  pub track_id: U32
+  pub codec: String
+  pub width: U32
+  pub height: U32
+  pub timescale: U32
+  pub sample_count: USize
+}
+
+fn mp4_box_begin(inout out: Bytes, fourcc: String) -> USize {
+  let start = out.len()
+  vid_push_u32_be(inout out, 0u32)
+  (inout out).extend(fourcc)
+  start
+}
+
+fn mp4_box_end(inout out: Bytes, start: USize) -> Unit {
+  let sz = to_u32(out.len() - start)
+  vid_patch_u32_be(inout out, start, sz)
+}
+
+/// Pure zero-libc Fragmented MP4 (ISOBMFF `ftyp`/`moov`/`mvex` + `moof`/`mdat`) muxer.
+/// Produces MSE/HLS/DASH-compatible init segments and media fragments.
+pub struct FragmentedMp4Muxer {
+  pub track_id: U32
+  pub codec_fourcc: String
+  pub width: U32
+  pub height: U32
+  pub timescale: U32
+  pub default_duration: U32
+  seq_num: U32
+  base_decode_time: U64
+}
+
+impl FragmentedMp4Muxer {
+  pub fn new(codec_fourcc: String, width: U32, height: U32, timescale: U32, default_duration: U32) fails VideoError -> FragmentedMp4Muxer {
+    if codec_fourcc.len() != 4usize { fail VideoError.new("mp4: codec fourcc must be 4 bytes (e.g. avc1, hvc1, av01, vp09)") }
+    if width == 0u32 || height == 0u32 || width > VIDEO_MAX_DIM || height > VIDEO_MAX_DIM || width > 65535u32 || height > 65535u32 || timescale == 0u32 {
+      fail VideoError.new("mp4: invalid track dimensions or timescale")
+    }
+    FragmentedMp4Muxer(
+      track_id: 1u32,
+      codec_fourcc: codec_fourcc,
+      width: width,
+      height: height,
+      timescale: timescale,
+      default_duration: default_duration,
+      seq_num: 1u32,
+      base_decode_time: 0u64
+    )
+  }
+
+  pub fn init_segment(ref self) -> Bytes {
+    var out = Bytes.with_capacity(512usize)
+    // ftyp
+    let ftyp = mp4_box_begin(inout out, "ftyp")
+    (inout out).extend("iso5")
+    vid_push_u32_be(inout out, 512u32)
+    (inout out).extend("iso5iso6mp41")
+    mp4_box_end(inout out, ftyp)
+
+    // moov
+    let moov = mp4_box_begin(inout out, "moov")
+    // mvhd (version 0)
+    let mvhd = mp4_box_begin(inout out, "mvhd")
+    vid_push_u32_be(inout out, 0u32) // version+flags
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32) // creation/mod
+    vid_push_u32_be(inout out, self.timescale)
+    vid_push_u32_be(inout out, 0u32) // duration
+    vid_push_u32_be(inout out, 0x00010000u32) // rate 1.0
+    vid_push_u16_be(inout out, 0x0100u16) // volume 1.0
+    vid_push_u16_be(inout out, 0u16); vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    // unity matrix (9 x u32)
+    vid_push_u32_be(inout out, 0x00010000u32); vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0x00010000u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0x40000000u32)
+    for _ in 0..6 { vid_push_u32_be(inout out, 0u32) }
+    vid_push_u32_be(inout out, self.track_id + 1u32)
+    mp4_box_end(inout out, mvhd)
+
+    // trak
+    let trak = mp4_box_begin(inout out, "trak")
+    let tkhd = mp4_box_begin(inout out, "tkhd")
+    vid_push_u32_be(inout out, 3u32) // v0, enabled|in_movie
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, self.track_id)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0x00010000u32); vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0x00010000u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0x40000000u32)
+    vid_push_u32_be(inout out, self.width << 16u32)
+    vid_push_u32_be(inout out, self.height << 16u32)
+    mp4_box_end(inout out, tkhd)
+
+    let mdia = mp4_box_begin(inout out, "mdia")
+    let mdhd = mp4_box_begin(inout out, "mdhd")
+    vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, self.timescale)
+    vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0x55c40000u32) // lang=und
+    mp4_box_end(inout out, mdhd)
+
+    let hdlr = mp4_box_begin(inout out, "hdlr")
+    vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32)
+    (inout out).extend("vide")
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 0u32)
+    (inout out).extend("SweatVideo\0")
+    mp4_box_end(inout out, hdlr)
+
+    let minf = mp4_box_begin(inout out, "minf")
+    let vmhd = mp4_box_begin(inout out, "vmhd")
+    vid_push_u32_be(inout out, 1u32); vid_push_u64_be(inout out, 0u64)
+    mp4_box_end(inout out, vmhd)
+
+    let stbl = mp4_box_begin(inout out, "stbl")
+    let stsd = mp4_box_begin(inout out, "stsd")
+    vid_push_u32_be(inout out, 0u32); vid_push_u32_be(inout out, 1u32)
+    let entry = mp4_box_begin(inout out, self.codec_fourcc)
+    for _ in 0..6 { (inout out).push(0u8) }
+    vid_push_u16_be(inout out, 1u16)
+    for _ in 0..4 { vid_push_u32_be(inout out, 0u32) }
+    vid_push_u16_be(inout out, to_u16(self.width))
+    vid_push_u16_be(inout out, to_u16(self.height))
+    vid_push_u32_be(inout out, 0x00480000u32); vid_push_u32_be(inout out, 0x00480000u32)
+    vid_push_u32_be(inout out, 0u32); vid_push_u16_be(inout out, 1u16)
+    for _ in 0..32 { (inout out).push(0u8) }
+    vid_push_u16_be(inout out, 0x0018u16); vid_push_u16_be(inout out, 0xffffu16)
+    mp4_box_end(inout out, entry)
+    mp4_box_end(inout out, stsd)
+    let stts = mp4_box_begin(inout out, "stts"); vid_push_u64_be(inout out, 0u64); mp4_box_end(inout out, stts)
+    let stsc = mp4_box_begin(inout out, "stsc"); vid_push_u64_be(inout out, 0u64); mp4_box_end(inout out, stsc)
+    let stsz = mp4_box_begin(inout out, "stsz"); vid_push_u64_be(inout out, 0u64); vid_push_u32_be(inout out, 0u32); mp4_box_end(inout out, stsz)
+    let stco = mp4_box_begin(inout out, "stco"); vid_push_u64_be(inout out, 0u64); mp4_box_end(inout out, stco)
+    mp4_box_end(inout out, stbl)
+    mp4_box_end(inout out, minf)
+    mp4_box_end(inout out, mdia)
+    mp4_box_end(inout out, trak)
+
+    // mvex / trex
+    let mvex = mp4_box_begin(inout out, "mvex")
+    let trex = mp4_box_begin(inout out, "trex")
+    vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, self.track_id)
+    vid_push_u32_be(inout out, 1u32)
+    vid_push_u32_be(inout out, self.default_duration)
+    vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, 0u32)
+    mp4_box_end(inout out, trex)
+    mp4_box_end(inout out, mvex)
+    mp4_box_end(inout out, moov)
+    out
+  }
+
+  /// Emit one `moof` + `mdat` media fragment for `packets`.
+  pub fn write_fragment(inout self, ref packets: List[Packet]) fails VideoError -> Bytes {
+    if packets.len() == 0usize { fail VideoError.new("mp4: fragment requires at least one packet") }
+    var out = Bytes.with_capacity(256usize)
+    let moof = mp4_box_begin(inout out, "moof")
+    let mfhd = mp4_box_begin(inout out, "mfhd")
+    vid_push_u32_be(inout out, 0u32)
+    vid_push_u32_be(inout out, self.seq_num)
+    mp4_box_end(inout out, mfhd)
+
+    let traf = mp4_box_begin(inout out, "traf")
+    let tfhd = mp4_box_begin(inout out, "tfhd")
+    vid_push_u32_be(inout out, 0x020000u32) // default-base-is-moof
+    vid_push_u32_be(inout out, self.track_id)
+    mp4_box_end(inout out, tfhd)
+
+    let tfdt = mp4_box_begin(inout out, "tfdt")
+    vid_push_u32_be(inout out, 0x01000000u32) // version 1 (64-bit baseMediaDecodeTime)
+    let bdt = if packets[0usize].pts >= 0 { to_u64(packets[0usize].pts) } else { self.base_decode_time }
+    vid_push_u64_be(inout out, bdt)
+    mp4_box_end(inout out, tfdt)
+
+    // trun flags: 0x000701 = data-offset(1) | sample-duration(0x100) | sample-size(0x200) | sample-flags(0x400)
+    let trun = mp4_box_begin(inout out, "trun")
+    vid_push_u32_be(inout out, 0x00000701u32)
+    vid_push_u32_be(inout out, to_u32(packets.len()))
+    let data_offset_pos = out.len()
+    vid_push_u32_be(inout out, 0u32) // patched once moof size is known
+    var frag_dur: U64 = 0u64
+    var i: USize = 0usize
+    while i < packets.len() {
+      let dur = if packets[i].duration > 0 { to_u32(packets[i].duration) } else { self.default_duration }
+      let flags = if packets[i].keyframe { 0x02000000u32 } else { 0x01010000u32 }
+      vid_push_u32_be(inout out, dur)
+      vid_push_u32_be(inout out, to_u32(packets[i].data.len()))
+      vid_push_u32_be(inout out, flags)
+      frag_dur += to_u64(dur)
+      i += 1usize
+    }
+    mp4_box_end(inout out, trun)
+    mp4_box_end(inout out, traf)
+    mp4_box_end(inout out, moof)
+
+    let moof_size = out.len() - moof
+    vid_patch_u32_be(inout out, data_offset_pos, to_u32(moof_size + 8usize))
+
+    let mdat = mp4_box_begin(inout out, "mdat")
+    i = 0usize
+    while i < packets.len() {
+      (inout out).extend(packets[i].data)
+      i += 1usize
+    }
+    mp4_box_end(inout out, mdat)
+
+    self.seq_num += 1u32
+    self.base_decode_time = bdt + frag_dur
+    out
+  }
+}
+
+struct Mp4SampleEntry {
+  offset: USize
+  size: USize
+  pts: Int
+  duration: Int
+  keyframe: Bool
+}
+
+/// Pure zero-libc ISOBMFF / MP4 + fMP4 demuxer with strict box-size bounds validation.
+pub struct Mp4Demuxer {
+  data: Bytes
+  pub track: Mp4TrackInfo
+  samples: List[Mp4SampleEntry]
+}
+
+fn mp4_fourcc(ref data: Bytes, off: USize) -> String {
+  String.from_bytes(data.copy_range(off, 4usize))
+}
+
+fn mp4_next_box(ref data: Bytes, pos: USize, limit: USize) fails VideoError -> Option[(String, USize, USize, USize)] {
+  if pos >= limit { return Option.none }
+  if limit - pos < 8usize { fail VideoError.new("mp4: truncated box header") }
+  let sz32 = vid_rd_u32_be(data, pos)
+  let fcc = mp4_fourcc(data, pos + 4usize)
+  var hdr_len = 8usize
+  var box_sz = to_usize(sz32)
+  if sz32 == 1u32 {
+    if limit - pos < 16usize { fail VideoError.new("mp4: truncated 64-bit box header") }
+    let sz64 = vid_rd_u64_be(data, pos + 8usize)
+    if sz64 < 16u64 || sz64 > to_u64(limit - pos) { fail VideoError.new("mp4: invalid 64-bit box size") }
+    hdr_len = 16usize
+    box_sz = to_usize(sz64)
+  } else if sz32 == 0u32 {
+    box_sz = limit - pos
+  } else if box_sz < 8usize || box_sz > limit - pos {
+    fail VideoError.new("mp4: box size out of bounds")
+  }
+  Option.some((fcc, pos, pos + hdr_len, pos + box_sz))
+}
+
+impl Mp4Demuxer {
+  pub fn from_bytes(data: Bytes) fails VideoError -> Mp4Demuxer {
+    var track = Mp4TrackInfo(track_id: 1u32, codec: "", width: 0u32, height: 0u32, timescale: 1000u32, sample_count: 0usize)
+    var samples: List[Mp4SampleEntry] = List.empty()
+    var default_dur: U32 = 1u32
+    var pos: USize = 0usize
+    let limit = data.len()
+    var saw_ftyp = false
+    while let bx = mp4_next_box(data, pos, limit)? {
+      let (fcc, box_start, body_start, box_end) = bx
+      if fcc == "ftyp" { saw_ftyp = true }
+      else if fcc == "moov" {
+        var mp = body_start
+        while let mb = mp4_next_box(data, mp, box_end)? {
+          let (mf, _, mbs, mbe) = mb
+          if mf == "trak" {
+            var tp = mbs
+            while let tb = mp4_next_box(data, tp, mbe)? {
+              let (tf, _, tbs, tbe) = tb
+              if tf == "tkhd" && tbe - tbs >= 84usize {
+                let ver = data[tbs]
+                if ver == 0u8 {
+                  track.track_id = vid_rd_u32_be(data, tbs + 12usize)
+                  track.width = vid_rd_u32_be(data, tbs + 76usize) >> 16u32
+                  track.height = vid_rd_u32_be(data, tbs + 80usize) >> 16u32
+                }
+              } else if tf == "mdia" {
+                var dp = tbs
+                while let db = mp4_next_box(data, dp, tbe)? {
+                  let (df, _, dbs, dbe) = db
+                  if df == "mdhd" && dbe - dbs >= 20usize {
+                    let ver = data[dbs]
+                    if ver == 0u8 { track.timescale = vid_rd_u32_be(data, dbs + 12usize) }
+                  } else if df == "minf" {
+                    var np = dbs
+                    while let nb = mp4_next_box(data, np, dbe)? {
+                      let (nf, _, nbs, nbe) = nb
+                      if nf == "stbl" {
+                        var sp = nbs
+                        while let sb = mp4_next_box(data, sp, nbe)? {
+                          let (sf, _, sbs, sbe) = sb
+                          if sf == "stsd" && sbe - sbs >= 16usize {
+                            track.codec = mp4_fourcc(data, sbs + 12usize)
+                          }
+                          sp = sbe
+                        }
+                      }
+                      np = nbe
+                    }
+                  }
+                  dp = dbe
+                }
+              }
+              tp = tbe
+            }
+          } else if mf == "mvex" {
+            var vp = mbs
+            while let vb = mp4_next_box(data, vp, mbe)? {
+              let (vf, _, vbs, vbe) = vb
+              if vf == "trex" && vbe - vbs >= 24usize {
+                default_dur = vid_rd_u32_be(data, vbs + 12usize)
+              }
+              vp = vbe
+            }
+          }
+          mp = mbe
+        }
+      } else if fcc == "moof" {
+        var fp = body_start
+        while let fb = mp4_next_box(data, fp, box_end)? {
+          let (ff, _, fbs, fbe) = fb
+          if ff == "traf" {
+            var base_time: Int = 0
+            var rp = fbs
+            while let rb = mp4_next_box(data, rp, fbe)? {
+              let (rf, _, rbs, rbe) = rb
+              if rf == "tfdt" && rbe - rbs >= 8usize {
+                let ver = data[rbs]
+                if ver == 1u8 && rbe - rbs >= 12usize { base_time = to_int(vid_rd_u64_be(data, rbs + 4usize)) }
+                else { base_time = to_int(vid_rd_u32_be(data, rbs + 4usize)) }
+              } else if rf == "trun" && rbe - rbs >= 8usize {
+                let flags = vid_rd_u32_be(data, rbs) & 0x00ffffffu32
+                let scnt = to_usize(vid_rd_u32_be(data, rbs + 4usize))
+                var tp = rbs + 8usize
+                var data_off: USize = box_start
+                if (flags & 0x000001u32) != 0u32 {
+                  if rbe - tp < 4usize { fail VideoError.new("mp4: truncated trun data_offset") }
+                  data_off = box_start + to_usize(vid_rd_u32_be(data, tp))
+                  tp += 4usize
+                }
+                if (flags & 0x000004u32) != 0u32 {
+                  if rbe - tp < 4usize { fail VideoError.new("mp4: truncated trun first_sample_flags") }
+                  tp += 4usize
+                }
+                let max_samples: USize = 2000000usize
+                if scnt > max_samples || samples.len() > max_samples - scnt {
+                  fail VideoError.new("mp4: trun sample count exceeds maximum limit")
+                }
+                var entry_stride: USize = 0usize
+                if (flags & 0x000100u32) != 0u32 { entry_stride += 4usize }
+                if (flags & 0x000200u32) != 0u32 { entry_stride += 4usize }
+                if (flags & 0x000400u32) != 0u32 { entry_stride += 4usize }
+                if (flags & 0x000800u32) != 0u32 { entry_stride += 4usize }
+                if scnt > 0usize && entry_stride == 0usize {
+                  fail VideoError.new("mp4: unbounded zero-entry trun sample count")
+                }
+                if entry_stride > 0usize && scnt > (rbe - tp) / entry_stride {
+                  fail VideoError.new("mp4: truncated trun sample table")
+                }
+                var cur_off = data_off
+                var cur_pts = base_time
+                var si: USize = 0usize
+                while si < scnt {
+                  var sdur = to_int(default_dur)
+                  var ssz: USize = 0usize
+                  var sflags: U32 = 0u32
+                  if (flags & 0x000100u32) != 0u32 {
+                    if rbe - tp < 4usize { fail VideoError.new("mp4: truncated trun sample duration") }
+                    sdur = to_int(vid_rd_u32_be(data, tp)); tp += 4usize
+                  }
+                  if (flags & 0x000200u32) != 0u32 {
+                    if rbe - tp < 4usize { fail VideoError.new("mp4: truncated trun sample size") }
+                    ssz = to_usize(vid_rd_u32_be(data, tp)); tp += 4usize
+                  }
+                  if (flags & 0x000400u32) != 0u32 {
+                    if rbe - tp < 4usize { fail VideoError.new("mp4: truncated trun sample flags") }
+                    sflags = vid_rd_u32_be(data, tp); tp += 4usize
+                  }
+                  if (flags & 0x000800u32) != 0u32 {
+                    if rbe - tp < 4usize { fail VideoError.new("mp4: truncated trun composition time offset") }
+                    tp += 4usize
+                  }
+                  if cur_off > limit || ssz > limit - cur_off { fail VideoError.new("mp4: trun sample out of bounds") }
+                  let is_kf = (sflags & 0x00010000u32) == 0u32
+                  (inout samples).push(Mp4SampleEntry(offset: cur_off, size: ssz, pts: cur_pts, duration: sdur, keyframe: is_kf))
+                  cur_off += ssz
+                  cur_pts += sdur
+                  si += 1usize
+                }
+              }
+              rp = rbe
+            }
+          }
+          fp = fbe
+        }
+      }
+      pos = box_end
+    }
+    if !saw_ftyp { fail VideoError.new("mp4: missing ftyp box") }
+    track.sample_count = samples.len()
+    Mp4Demuxer(data: data, track: track, samples: samples)
+  }
+
+  pub fn open(path: String) io fails VideoError -> Mp4Demuxer {
+    let raw = read_bounded(path, VIDEO_MAX_FILE_BYTES) else { fail VideoError.new("mp4: cannot read file") }
+    Mp4Demuxer.from_bytes(raw.as_bytes())?
+  }
+
+  pub fn sample_count(ref self) -> USize { self.samples.len() }
+
+  pub fn read_sample_into(ref self, index: USize, inout pkt: Packet) fails VideoError -> Bool {
+    if index >= self.samples.len() { return false }
+    let s = self.samples[index]
+    pkt.track_id = self.track.track_id
+    pkt.pts = s.pts
+    pkt.dts = s.pts
+    pkt.duration = s.duration
+    pkt.keyframe = s.keyframe
+    (inout pkt.data).truncate(0usize)
+    if s.size > 0usize {
+      unsafe {
+        let dst = (inout pkt.data).reserve_tail(s.size)
+        copy_bytes(dst, addr_of(self.data[s.offset]), s.size)
+        (inout pkt.data).commit_len(s.size)
+      }
+    }
+    true
+  }
+}
+"###)
+}
+
+fn append_video_4(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* ---- 4. WebM / Matroska (EBML) Muxer & Demuxer ---- */
+
+pub struct WebmTrackInfo {
+  pub track_number: U32
+  pub codec_id: String
+  pub width: U32
+  pub height: U32
+  pub timecode_scale_ns: U64
+}
+
+fn ebml_push_id(inout out: Bytes, id: U32) -> Unit {
+  if id > 0xffffffu32 {
+    vid_push_u32_be(inout out, id)
+  } else if id > 0xffffu32 {
+    (inout out).push(to_u8((id >> 16u32) & 255u32))
+    (inout out).push(to_u8((id >> 8u32) & 255u32))
+    (inout out).push(to_u8(id & 255u32))
+  } else if id > 0xffu32 {
+    vid_push_u16_be(inout out, to_u16(id))
+  } else {
+    (inout out).push(to_u8(id))
+  }
+}
+
+fn ebml_push_vint_size(inout out: Bytes, val: U64) -> Unit {
+  if val < 127u64 {
+    (inout out).push(to_u8(0x80u64 | val))
+  } else if val < 16383u64 {
+    (inout out).push(to_u8(0x40u64 | (val >> 8u64)))
+    (inout out).push(to_u8(val & 255u64))
+  } else if val < 2097151u64 {
+    (inout out).push(to_u8(0x20u64 | (val >> 16u64)))
+    (inout out).push(to_u8((val >> 8u64) & 255u64))
+    (inout out).push(to_u8(val & 255u64))
+  } else if val < 268435455u64 {
+    (inout out).push(to_u8(0x10u64 | (val >> 24u64)))
+    (inout out).push(to_u8((val >> 16u64) & 255u64))
+    (inout out).push(to_u8((val >> 8u64) & 255u64))
+    (inout out).push(to_u8(val & 255u64))
+  } else {
+    // 8-byte EBML VINT size supports up to 2^56 - 2 bytes without truncation.
+    (inout out).push(0x01u8)
+    (inout out).push(to_u8((val >> 48u64) & 255u64))
+    (inout out).push(to_u8((val >> 40u64) & 255u64))
+    (inout out).push(to_u8((val >> 32u64) & 255u64))
+    (inout out).push(to_u8((val >> 24u64) & 255u64))
+    (inout out).push(to_u8((val >> 16u64) & 255u64))
+    (inout out).push(to_u8((val >> 8u64) & 255u64))
+    (inout out).push(to_u8(val & 255u64))
+  }
+}
+
+fn ebml_push_uint_elem(inout out: Bytes, id: U32, v: U64) -> Unit {
+  ebml_push_id(inout out, id)
+  if v <= 255u64 {
+    ebml_push_vint_size(inout out, 1u64)
+    (inout out).push(to_u8(v))
+  } else if v <= 65535u64 {
+    ebml_push_vint_size(inout out, 2u64)
+    vid_push_u16_be(inout out, to_u16(v))
+  } else if v <= 4294967295u64 {
+    ebml_push_vint_size(inout out, 4u64)
+    vid_push_u32_be(inout out, to_u32(v))
+  } else {
+    ebml_push_vint_size(inout out, 8u64)
+    vid_push_u64_be(inout out, v)
+  }
+}
+
+fn ebml_push_str_elem(inout out: Bytes, id: U32, s: String) -> Unit {
+  ebml_push_id(inout out, id)
+  ebml_push_vint_size(inout out, to_u64(s.len()))
+  (inout out).extend(s)
+}
+
+fn ebml_push_master(inout out: Bytes, id: U32, ref payload: Bytes) -> Unit {
+  ebml_push_id(inout out, id)
+  ebml_push_vint_size(inout out, to_u64(payload.len()))
+  (inout out).extend(payload)
+}
+
+fn ebml_read_vint(ref data: Bytes, pos: USize, limit: USize, strip_marker: Bool) fails VideoError -> (U64, USize) {
+  if pos >= limit { fail VideoError.new("webm: unexpected EOF reading EBML VINT") }
+  let b0 = data[pos]
+  if b0 == 0u8 { fail VideoError.new("webm: invalid zero EBML VINT") }
+  var len: USize = 1usize
+  var mask: U8 = 0x80u8
+  while len <= 8usize && (b0 & mask) == 0u8 {
+    len += 1usize
+    mask = mask >> 1u8
+  }
+  if len > 8usize || len > limit - pos { fail VideoError.new("webm: truncated EBML VINT") }
+  var val: U64 = if strip_marker { to_u64(b0 & (mask - 1u8)) } else { to_u64(b0) }
+  var i: USize = 1usize
+  while i < len {
+    val = (val << 8u64) | to_u64(data[pos + i])
+    i += 1usize
+  }
+  (val, pos + len)
+}
+
+fn ebml_read_uint(ref data: Bytes, start: USize, sz: USize) -> U64 {
+  var v: U64 = 0u64
+  var i: USize = 0usize
+  while i < sz && i < 8usize {
+    v = (v << 8u64) | to_u64(data[start + i])
+    i += 1usize
+  }
+  v
+}
+
+pub struct WebmMuxer {
+  pub codec_id: String
+  pub width: U32
+  pub height: U32
+  packets: List[Packet]
+}
+
+impl WebmMuxer {
+  pub fn new(codec_id: String, width: U32, height: U32) fails VideoError -> WebmMuxer {
+    if codec_id.is_empty() || width == 0u32 || height == 0u32 || width > VIDEO_MAX_DIM || height > VIDEO_MAX_DIM {
+      fail VideoError.new("webm: invalid codec_id or dimensions")
+    }
+    WebmMuxer(codec_id: codec_id, width: width, height: height, packets: List.empty())
+  }
+
+  pub fn write_packet(inout self, ref pkt: Packet) -> Unit {
+    (inout self.packets).push(pkt)
+  }
+
+  pub fn finish(ref self) -> Bytes {
+    var out = Bytes.with_capacity(1024usize)
+    // EBML Header (0x1A45DFA3)
+    var eh = Bytes.empty()
+    ebml_push_uint_elem(inout eh, 0x4286u32, 1u64) // EBMLVersion
+    ebml_push_uint_elem(inout eh, 0x42f7u32, 1u64) // EBMLReadVersion
+    ebml_push_uint_elem(inout eh, 0x42f2u32, 4u64) // EBMLMaxIDLength
+    ebml_push_uint_elem(inout eh, 0x42f3u32, 8u64) // EBMLMaxSizeLength
+    ebml_push_str_elem(inout eh, 0x4282u32, "webm") // DocType
+    ebml_push_uint_elem(inout eh, 0x4287u32, 4u64) // DocTypeVersion
+    ebml_push_uint_elem(inout eh, 0x4285u32, 2u64) // DocTypeReadVersion
+    ebml_push_master(inout out, 0x1a45dfa3u32, eh)
+
+    // Segment body
+    var seg = Bytes.with_capacity(1024usize)
+    // Info (0x1549A966)
+    var info = Bytes.empty()
+    ebml_push_uint_elem(inout info, 0x2ad7b1u32, 1000000u64) // TimecodeScale = 1ms
+    ebml_push_str_elem(inout info, 0x4d80u32, "Sweat")
+    ebml_push_master(inout seg, 0x1549a966u32, info)
+
+    // Tracks (0x1654AE6B)
+    var vid = Bytes.empty()
+    ebml_push_uint_elem(inout vid, 0xb0u32, to_u64(self.width))
+    ebml_push_uint_elem(inout vid, 0xbau32, to_u64(self.height))
+    var te = Bytes.empty()
+    ebml_push_uint_elem(inout te, 0xd7u32, 1u64) // TrackNumber
+    ebml_push_uint_elem(inout te, 0x73c5u32, 1u64) // TrackUID
+    ebml_push_uint_elem(inout te, 0x83u32, 1u64) // TrackType = video
+    ebml_push_str_elem(inout te, 0x86u32, self.codec_id)
+    ebml_push_master(inout te, 0xe0u32, vid)
+    var tracks = Bytes.empty()
+    ebml_push_master(inout tracks, 0xaeu32, te)
+    ebml_push_master(inout seg, 0x1654ae6bu32, tracks)
+
+    // Clusters (0x1F43B675) — split whenever relative timestamp exceeds signed 16-bit range (+32767ms).
+    if self.packets.len() > 0usize {
+      var base_tc = if self.packets[0usize].pts >= 0 { self.packets[0usize].pts } else { 0 }
+      var cluster = Bytes.with_capacity(256usize)
+      ebml_push_uint_elem(inout cluster, 0xe7u32, to_u64(base_tc)) // Cluster Timestamp
+      var i: USize = 0usize
+      while i < self.packets.len() {
+        let p = self.packets[i]
+        var rel = p.pts - base_tc
+        if rel < -32768 || rel > 32767 {
+          ebml_push_master(inout seg, 0x1f43b675u32, cluster)
+          base_tc = if p.pts >= 0 { p.pts } else { 0 }
+          cluster = Bytes.with_capacity(256usize)
+          ebml_push_uint_elem(inout cluster, 0xe7u32, to_u64(base_tc))
+          rel = p.pts - base_tc
+        }
+        var blk = Bytes.with_capacity(4usize + p.data.len())
+        (inout blk).push(0x81u8) // track 1 VINT
+        vid_push_u16_be(inout blk, to_u16(rel & 0xffff))
+        (inout blk).push(if p.keyframe { 0x80u8 } else { 0u8 })
+        (inout blk).extend(p.data)
+        ebml_push_master(inout cluster, 0xa3u32, blk)
+        i += 1usize
+      }
+      ebml_push_master(inout seg, 0x1f43b675u32, cluster)
+    }
+    ebml_push_master(inout out, 0x18538067u32, seg)
+    out
+  }
+}
+
+struct WebmBlockRef {
+  offset: USize
+  size: USize
+  pts: Int
+  track_num: U32
+  keyframe: Bool
+}
+
+pub struct WebmDemuxer {
+  data: Bytes
+  pub track: WebmTrackInfo
+  blocks: List[WebmBlockRef]
+  cursor: USize
+}
+
+impl WebmDemuxer {
+  pub fn from_bytes(data: Bytes) fails VideoError -> WebmDemuxer {
+    let limit = data.len()
+    if limit < 8usize { fail VideoError.new("webm: input too small") }
+    var track = WebmTrackInfo(track_number: 1u32, codec_id: "", width: 0u32, height: 0u32, timecode_scale_ns: 1000000u64)
+    var blocks: List[WebmBlockRef] = List.empty()
+    var pos: USize = 0usize
+    var saw_ebml = false
+    while pos < limit {
+      let (eid, p1) = ebml_read_vint(data, pos, limit, false)?
+      let (esz, p2) = ebml_read_vint(data, p1, limit, true)?
+      let end = if esz > to_u64(limit - p2) { limit } else { p2 + to_usize(esz) }
+      if eid == 0x1a45dfa3u64 {
+        saw_ebml = true
+      } else if eid == 0x18538067u64 {
+        // Segment
+        var sp = p2
+        while sp < end {
+          let (sid, sp1) = ebml_read_vint(data, sp, end, false)?
+          let (ssz, sp2) = ebml_read_vint(data, sp1, end, true)?
+          let send = if ssz > to_u64(end - sp2) { end } else { sp2 + to_usize(ssz) }
+          if sid == 0x1549a966u64 {
+            var ip = sp2
+            while ip < send {
+              let (iid, ip1) = ebml_read_vint(data, ip, send, false)?
+              let (isz, ip2) = ebml_read_vint(data, ip1, send, true)?
+              let iend = if isz > to_u64(send - ip2) { send } else { ip2 + to_usize(isz) }
+              if iid == 0x2ad7b1u64 { track.timecode_scale_ns = ebml_read_uint(data, ip2, iend - ip2) }
+              ip = iend
+            }
+          } else if sid == 0x1654ae6bu64 {
+            var tp = sp2
+            while tp < send {
+              let (tid, tp1) = ebml_read_vint(data, tp, send, false)?
+              let (tsz, tp2) = ebml_read_vint(data, tp1, send, true)?
+              let tend = if tsz > to_u64(send - tp2) { send } else { tp2 + to_usize(tsz) }
+              if tid == 0xaeu64 {
+                var ep = tp2
+                while ep < tend {
+                  let (fid, fp1) = ebml_read_vint(data, ep, tend, false)?
+                  let (fsz, fp2) = ebml_read_vint(data, fp1, tend, true)?
+                  let fend = if fsz > to_u64(tend - fp2) { tend } else { fp2 + to_usize(fsz) }
+                  if fid == 0xd7u64 { track.track_number = to_u32(ebml_read_uint(data, fp2, fend - fp2)) }
+                  else if fid == 0x86u64 { track.codec_id = String.from_bytes(data.copy_range(fp2, fend - fp2)) }
+                  else if fid == 0xe0u64 {
+                    var vp = fp2
+                    while vp < fend {
+                      let (vid_id, vp1) = ebml_read_vint(data, vp, fend, false)?
+                      let (vsz, vp2) = ebml_read_vint(data, vp1, fend, true)?
+                      let vend = if vsz > to_u64(fend - vp2) { fend } else { vp2 + to_usize(vsz) }
+                      if vid_id == 0xb0u64 { track.width = to_u32(ebml_read_uint(data, vp2, vend - vp2)) }
+                      else if vid_id == 0xbau64 { track.height = to_u32(ebml_read_uint(data, vp2, vend - vp2)) }
+                      vp = vend
+                    }
+                  }
+                  ep = fend
+                }
+              }
+              tp = tend
+            }
+          } else if sid == 0x1f43b675u64 {
+            var cluster_tc: Int = 0
+            var cp = sp2
+            while cp < send {
+              let (cid, cp1) = ebml_read_vint(data, cp, send, false)?
+              let (csz, cp2) = ebml_read_vint(data, cp1, send, true)?
+              let cend = if csz > to_u64(send - cp2) { send } else { cp2 + to_usize(csz) }
+              if cid == 0xe7u64 {
+                cluster_tc = to_int(ebml_read_uint(data, cp2, cend - cp2))
+              } else if cid == 0xa3u64 && cend - cp2 >= 4usize {
+                let (tr_num, bp1) = ebml_read_vint(data, cp2, cend, true)?
+                if cend - bp1 >= 3usize {
+                  let rel_u = to_int(vid_rd_u16_be(data, bp1))
+                  let rel = if rel_u >= 32768 { rel_u - 65536 } else { rel_u }
+                  let fl = data[bp1 + 2usize]
+                  let payload_off = bp1 + 3usize
+                  (inout blocks).push(WebmBlockRef(
+                    offset: payload_off,
+                    size: cend - payload_off,
+                    pts: cluster_tc + rel,
+                    track_num: to_u32(tr_num),
+                    keyframe: (fl & 0x80u8) != 0u8
+                  ))
+                }
+              }
+              cp = cend
+            }
+          }
+          sp = send
+        }
+      }
+      pos = end
+    }
+    if !saw_ebml { fail VideoError.new("webm: missing EBML header") }
+    if track.width > VIDEO_MAX_DIM || track.height > VIDEO_MAX_DIM {
+      fail VideoError.new("webm: video dimensions exceed VIDEO_MAX_DIM")
+    }
+    WebmDemuxer(data: data, track: track, blocks: blocks, cursor: 0usize)
+  }
+
+  pub fn open(path: String) io fails VideoError -> WebmDemuxer {
+    let raw = read_bounded(path, VIDEO_MAX_FILE_BYTES) else { fail VideoError.new("webm: cannot read file") }
+    WebmDemuxer.from_bytes(raw.as_bytes())?
+  }
+
+  pub fn packet_count(ref self) -> USize { self.blocks.len() }
+
+  pub fn read_packet_into(inout self, inout pkt: Packet) -> Bool {
+    if self.cursor >= self.blocks.len() { return false }
+    let b = self.blocks[self.cursor]
+    self.cursor += 1usize
+    pkt.track_id = b.track_num
+    pkt.pts = b.pts
+    pkt.dts = b.pts
+    pkt.duration = 0
+    pkt.keyframe = b.keyframe
+    (inout pkt.data).truncate(0usize)
+    if b.size > 0usize {
+      unsafe {
+        let dst = (inout pkt.data).reserve_tail(b.size)
+        copy_bytes(dst, addr_of(self.data[b.offset]), b.size)
+        (inout pkt.data).commit_len(b.size)
+      }
+    }
+    true
+  }
+}
+
+/* ---- 5. MJPEG Stream Writer & Reader (Reuses std.image JPEG Codec) ---- */
+
+pub struct MjpegWriter {
+  out: Bytes
+  pub quality: U8
+  pub boundary: String
+  pub frame_count: USize
+}
+
+impl MjpegWriter {
+  pub fn new(quality: U8, boundary: String) -> MjpegWriter {
+    let q = if quality == 0u8 { 85u8 } else if quality > 100u8 { 100u8 } else { quality }
+    MjpegWriter(out: Bytes.empty(), quality: q, boundary: boundary, frame_count: 0usize)
+  }
+
+  pub fn write_image(inout self, ref img: Image) fails VideoError -> Unit {
+    let jpg = jpeg_encode(img, self.quality) else {
+      fail VideoError.new("mjpeg: jpeg encode failed")
+    }
+    if !self.boundary.is_empty() {
+      (inout self.out).extend("--" + self.boundary + "\r\nContent-Type: image/jpeg\r\nContent-Length: " + String.from_u64(to_u64(jpg.len())) + "\r\n\r\n")
+      (inout self.out).extend(jpg)
+      (inout self.out).extend("\r\n")
+    } else {
+      (inout self.out).extend(jpg)
+    }
+    self.frame_count += 1usize
+  }
+
+  pub fn write_frame(inout self, ref frame: VideoFrame) fails VideoError -> Unit {
+    var img = Image.new(frame.width, frame.height)
+    frame.to_image_into(inout img)?
+    (inout self).write_image(img)?
+  }
+
+  pub fn finish(ref self) -> Bytes { self.out }
+}
+
+pub struct MjpegReader {
+  data: Bytes
+  pos: USize
+  limits: ImageLimits
+}
+
+impl MjpegReader {
+  pub fn from_bytes(data: Bytes) -> MjpegReader {
+    MjpegReader(data: data, pos: 0usize, limits: ImageLimits.defaults())
+  }
+
+  pub fn read_image(inout self) fails VideoError -> Option[Image] {
+    let n = self.data.len()
+    var p = self.pos
+    var soi = n
+    while p + 1usize < n {
+      if self.data[p] == 0xffu8 && self.data[p + 1usize] == 0xd8u8 {
+        soi = p
+        break
+      }
+      p += 1usize
+    }
+    if soi >= n {
+      self.pos = n
+      return Option.none
+    }
+    var q = soi + 2usize
+    var eoi = n
+    var found_eoi = false
+    while q + 1usize < n {
+      if self.data[q] == 0xffu8 && self.data[q + 1usize] == 0xd9u8 {
+        eoi = q + 2usize
+        found_eoi = true
+        break
+      }
+      q += 1usize
+    }
+    if !found_eoi { fail VideoError.new("mjpeg: unterminated JPEG frame") }
+    let slice = self.data.copy_range(soi, eoi - soi)
+    self.pos = eoi
+    let img = jpeg_decode_with_limits(slice, self.limits) else {
+      fail VideoError.new("mjpeg: jpeg decode failed")
+    }
+    Option.some(img)
+  }
+
+  pub fn read_frame_into(inout self, inout dst: VideoFrame) fails VideoError -> Bool {
+    match (inout self).read_image()? {
+      .none { false }
+      .some(img) {
+        VideoFrame.from_image_into(img, inout dst)?
+        true
+      }
+    }
+  }
+}
+
+/* ---- 6. A/V Sync Clock & Lock-Free SPSC Video/Audio Rings ---- */
+
+@derive(Eq)
+pub enum SyncDecision {
+  PresentNow
+  WaitNs(ns: U64)
+  DropLate(late_ns: Int)
+}
+
+/// Media synchronization clock supporting monotonic-master and audio-master A/V sync,
+/// playback speed scaling, pause/resume, and seek.
+pub struct MediaClock {
+  pub audio_master: Bool
+  origin_wall_ns: U64
+  origin_media_ns: Int
+  audio_pts_ns: Int
+  audio_updated_wall_ns: U64
+  has_audio: Bool
+  pub rate: F64
+  pub paused: Bool
+  paused_media_ns: Int
+  pub early_window_ns: Int
+  pub late_drop_ns: Int
+}
+
+impl MediaClock {
+  pub fn new_monotonic(start_wall_ns: U64) -> MediaClock {
+    MediaClock(
+      audio_master: false,
+      origin_wall_ns: start_wall_ns,
+      origin_media_ns: 0,
+      audio_pts_ns: 0,
+      audio_updated_wall_ns: start_wall_ns,
+      has_audio: false,
+      rate: 1.0,
+      paused: false,
+      paused_media_ns: 0,
+      early_window_ns: 2000000,
+      late_drop_ns: 40000000
+    )
+  }
+
+  pub fn new_audio_master(start_wall_ns: U64) -> MediaClock {
+    var c = MediaClock.new_monotonic(start_wall_ns)
+    c.audio_master = true
+    c
+  }
+
+  pub fn update_audio_pts(inout self, audio_pts_ns: Int, now_wall_ns: U64) -> Unit {
+    self.audio_pts_ns = audio_pts_ns
+    self.audio_updated_wall_ns = now_wall_ns
+    self.has_audio = true
+  }
+
+  pub fn clock_ns(ref self, now_wall_ns: U64) -> Int {
+    if self.paused { return self.paused_media_ns }
+    if self.audio_master && self.has_audio {
+      let dt = if now_wall_ns >= self.audio_updated_wall_ns { to_int(now_wall_ns - self.audio_updated_wall_ns) } else { 0 }
+      return self.audio_pts_ns + f64_to_int(to_f64(dt) * self.rate)
+    }
+    let dt = if now_wall_ns >= self.origin_wall_ns { to_int(now_wall_ns - self.origin_wall_ns) } else { 0 }
+    self.origin_media_ns + f64_to_int(to_f64(dt) * self.rate)
+  }
+
+  pub fn sync(ref self, frame_pts: Int, tb: Rational, now_wall_ns: U64) -> SyncDecision {
+    let target_ns = tb.to_ns(frame_pts)
+    let cur_ns = self.clock_ns(now_wall_ns)
+    let delta = target_ns - cur_ns
+    if delta > self.early_window_ns {
+      let wait_wall = if self.rate > 0.01 { f64_to_int(to_f64(delta) / self.rate) } else { delta }
+      return SyncDecision.WaitNs(ns: to_u64(if wait_wall > 0 { wait_wall } else { 0 }))
+    }
+    if delta < 0 - self.late_drop_ns {
+      return SyncDecision.DropLate(late_ns: 0 - delta)
+    }
+    SyncDecision.PresentNow
+  }
+
+  pub fn pause(inout self, now_wall_ns: U64) -> Unit {
+    if self.paused { return }
+    self.paused_media_ns = self.clock_ns(now_wall_ns)
+    self.paused = true
+  }
+
+  pub fn resume(inout self, now_wall_ns: U64) -> Unit {
+    if !self.paused { return }
+    self.origin_media_ns = self.paused_media_ns
+    self.origin_wall_ns = now_wall_ns
+    if self.has_audio {
+      self.audio_pts_ns = self.paused_media_ns
+      self.audio_updated_wall_ns = now_wall_ns
+    }
+    self.paused = false
+  }
+
+  pub fn seek(inout self, target_media_ns: Int, now_wall_ns: U64) -> Unit {
+    self.origin_media_ns = target_media_ns
+    self.origin_wall_ns = now_wall_ns
+    self.paused_media_ns = target_media_ns
+    if self.has_audio {
+      self.audio_pts_ns = target_media_ns
+      self.audio_updated_wall_ns = now_wall_ns
+    }
+  }
+
+  pub fn set_rate(inout self, new_rate: F64, now_wall_ns: U64) -> Unit {
+    if new_rate <= 0.0 { return }
+    let cur = self.clock_ns(now_wall_ns)
+    self.origin_media_ns = cur
+    self.origin_wall_ns = now_wall_ns
+    if self.has_audio {
+      self.audio_pts_ns = cur
+      self.audio_updated_wall_ns = now_wall_ns
+    }
+    self.rate = new_rate
+  }
+}
+
+@derive(Eq)
+pub enum VideoRingPolicy {
+  Block
+  DropOldest
+}
+
+/// Lock-free SPSC bounded video frame ring buffer.
+pub struct VideoRing {
+  ring: RingBuf[VideoFrame]
+  pub policy: VideoRingPolicy
+  pub dropped: U64
+}
+
+impl VideoRing {
+  pub fn new(cap_pow2: USize, policy: VideoRingPolicy) -> VideoRing {
+    VideoRing(ring: RingBuf.new(cap_pow2), policy: policy, dropped: 0u64)
+  }
+
+  pub fn try_push(ref self, frame: VideoFrame) -> Bool {
+    self.ring.try_push(frame)
+  }
+
+  /// Push a frame according to `self.policy`. Under `DropOldest`, returns the evicted
+  /// oldest frame so the caller can recycle it back to `FramePool` with 0 leaks.
+  pub fn push_evicting(inout self, frame: VideoFrame) -> (Bool, Option[VideoFrame]) {
+    if self.ring.try_push(frame) {
+      return (true, Option.none)
+    }
+    if self.policy == VideoRingPolicy.DropOldest {
+      let evicted = self.ring.try_pop()
+      if evicted.is_some() { self.dropped += 1u64 }
+      let ok = self.ring.try_push(frame)
+      return (ok, evicted)
+    }
+    (false, Option.none)
+  }
+
+  pub fn try_pop(ref self) -> Option[VideoFrame] { self.ring.try_pop() }
+  pub fn len(ref self) -> USize { self.ring.len() }
+  pub fn capacity(ref self) -> USize { self.ring.capacity() }
+  pub fn is_empty(ref self) -> Bool { self.ring.is_empty() }
+}
+
+/// Timestamped PCM audio packet for synchronized A/V pipelines.
+pub struct AudioPacket {
+  pub pts: Int
+  pub time_base: Rational
+  pub sample_rate: U32
+  pub channels: U32
+  pub samples: List[F32]
+}
+
+/// Lock-free SPSC ring of timestamped audio packets.
+pub struct AudioPacketRing {
+  ring: RingBuf[AudioPacket]
+}
+
+impl AudioPacketRing {
+  pub fn new(cap_pow2: USize) -> AudioPacketRing {
+    AudioPacketRing(ring: RingBuf.new(cap_pow2))
+  }
+  pub fn try_push(ref self, pkt: AudioPacket) -> Bool { self.ring.try_push(pkt) }
+  pub fn try_pop(ref self) -> Option[AudioPacket] { self.ring.try_pop() }
+  pub fn len(ref self) -> USize { self.ring.len() }
+  pub fn capacity(ref self) -> USize { self.ring.capacity() }
+}
+"###)
+}
+
+fn append_video_5(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* =========================================================================
+   7. Pure-Sweat Zero-Copy Video Bitstream Parsers (H.264, AV1, VP9)
+   ========================================================================= */
+
+pub const BITSTREAM_MAX_UNITS: USize = 4096usize
+
+/// Bounded MSB-first bitstream reader with zero-alloc H.264 EPB (`0x00 0x00 0x03`) unescaping,
+/// Exp-Golomb `ue(v)`/`se(v)`, and AV1 unsigned LEB128 decoding.
+pub struct BitReader {
+  data: Bytes
+  start: USize
+  end: USize
+  byte_pos: USize
+  cur_byte: U8
+  bits_in_cur: U8
+  epb_unescape: Bool
+  zero_run: U8
+  total_bits_read: USize
+}
+
+impl BitReader {
+  pub fn new(data: Bytes) -> BitReader {
+    let n = data.len()
+    BitReader(
+      data: data,
+      start: 0usize,
+      end: n,
+      byte_pos: 0usize,
+      cur_byte: 0u8,
+      bits_in_cur: 0u8,
+      epb_unescape: false,
+      zero_run: 0u8,
+      total_bits_read: 0usize
+    )
+  }
+
+  pub fn slice(data: Bytes, start: USize, end: USize) fails VideoError -> BitReader {
+    if start > end || end > data.len() {
+      fail VideoError.new("bitstream: slice bounds out of range")
+    }
+    BitReader(
+      data: data,
+      start: start,
+      end: end,
+      byte_pos: start,
+      cur_byte: 0u8,
+      bits_in_cur: 0u8,
+      epb_unescape: false,
+      zero_run: 0u8,
+      total_bits_read: 0usize
+    )
+  }
+
+  /// Create a bounded H.264 RBSP reader over `[start..end)` that strips emulation-prevention
+  /// bytes (`0x00 0x00 0x03`) on the fly with zero heap allocation.
+  pub fn h264_rbsp(data: Bytes, start: USize, end: USize) fails VideoError -> BitReader {
+    if start > end || end > data.len() {
+      fail VideoError.new("bitstream: H.264 RBSP bounds out of range")
+    }
+    BitReader(
+      data: data,
+      start: start,
+      end: end,
+      byte_pos: start,
+      cur_byte: 0u8,
+      bits_in_cur: 0u8,
+      epb_unescape: true,
+      zero_run: 0u8,
+      total_bits_read: 0usize
+    )
+  }
+
+  fn next_byte_raw(inout self) fails VideoError -> U8 {
+    while self.byte_pos < self.end {
+      let b = self.data[self.byte_pos]
+      self.byte_pos += 1usize
+      if self.epb_unescape && self.zero_run >= 2u8 && b == 3u8 {
+        self.zero_run = 0u8
+        continue
+      }
+      if self.epb_unescape {
+        if b == 0u8 {
+          if self.zero_run < 2u8 { self.zero_run += 1u8 }
+        } else {
+          self.zero_run = 0u8
+        }
+      }
+      return b
+    }
+    fail VideoError.new("bitstream: unexpected EOF")
+  }
+
+  pub fn has_more_data(ref self) -> Bool {
+    if self.bits_in_cur > 0u8 { return true }
+    if !self.epb_unescape { return self.byte_pos < self.end }
+    var p = self.byte_pos
+    var zr = self.zero_run
+    while p < self.end {
+      let b = self.data[p]
+      p += 1usize
+      if zr >= 2u8 && b == 3u8 {
+        zr = 0u8
+        continue
+      }
+      return true
+    }
+    false
+  }
+
+  pub fn byte_position(ref self) -> USize { self.byte_pos }
+  pub fn bits_consumed(ref self) -> USize { self.total_bits_read }
+
+  pub fn align_byte(inout self) -> Unit {
+    self.total_bits_read += to_usize(self.bits_in_cur)
+    self.bits_in_cur = 0u8
+    self.cur_byte = 0u8
+  }
+
+  pub fn read_bit(inout self) fails VideoError -> U32 {
+    if self.bits_in_cur == 0u8 {
+      self.cur_byte = (inout self).next_byte_raw()?
+      self.bits_in_cur = 8u8
+    }
+    self.bits_in_cur -= 1u8
+    self.total_bits_read += 1usize
+    to_u32((self.cur_byte >> self.bits_in_cur) & 1u8)
+  }
+
+  pub fn read_bool(inout self) fails VideoError -> Bool {
+    (inout self).read_bit()? != 0u32
+  }
+
+  pub fn read_bits(inout self, n: U32) fails VideoError -> U64 {
+    if n == 0u32 { return 0u64 }
+    if n > 64u32 { fail VideoError.new("bitstream: read_bits width exceeds 64") }
+    var rem = n
+    var acc: U64 = 0u64
+    while rem > 0u32 {
+      if self.bits_in_cur == 0u8 {
+        self.cur_byte = (inout self).next_byte_raw()?
+        self.bits_in_cur = 8u8
+      }
+      let avail = to_u32(self.bits_in_cur)
+      let take = if rem < avail { rem } else { avail }
+      let shift = avail - take
+      let mask = (1u32 << take) - 1u32
+      let chunk = (to_u32(self.cur_byte) >> shift) & mask
+      acc = (acc << to_u64(take)) | to_u64(chunk)
+      self.bits_in_cur = to_u8(shift)
+      self.total_bits_read += to_usize(take)
+      rem -= take
+    }
+    acc
+  }
+
+  pub fn read_u32(inout self, n: U32) fails VideoError -> U32 {
+    if n > 32u32 { fail VideoError.new("bitstream: read_u32 width exceeds 32") }
+    to_u32((inout self).read_bits(n)?)
+  }
+
+  pub fn skip_bits(inout self, n: U64) fails VideoError -> Unit {
+    if n == 0u64 { return }
+    let max_avail = to_u64(self.end - self.byte_pos) * 8u64 + to_u64(self.bits_in_cur)
+    if n > max_avail {
+      fail VideoError.new("bitstream: skip_bits exceeds remaining input")
+    }
+    var rem = n
+    if self.bits_in_cur > 0u8 {
+      let avail = to_u64(self.bits_in_cur)
+      if rem < avail {
+        self.bits_in_cur = to_u8(avail - rem)
+        self.total_bits_read += to_usize(rem)
+        return
+      }
+      rem -= avail
+      self.total_bits_read += to_usize(avail)
+      self.bits_in_cur = 0u8
+      self.cur_byte = 0u8
+    }
+    if !self.epb_unescape && rem >= 8u64 {
+      let whole = to_usize(rem >> 3u64)
+      self.byte_pos += whole
+      self.total_bits_read += whole * 8usize
+      rem = rem & 7u64
+    }
+    while rem >= 8u64 {
+      let _ = (inout self).next_byte_raw()?
+      self.total_bits_read += 8usize
+      rem -= 8u64
+    }
+    if rem > 0u64 {
+      let _ = (inout self).read_bits(to_u32(rem))?
+    }
+  }
+
+  /// Unsigned Exp-Golomb code `ue(v)` (ITU-T H.264 §9.1), strictly bounded to 32 bits.
+  pub fn read_ue(inout self) fails VideoError -> U32 {
+    var lz: U32 = 0u32
+    while lz < 32u32 {
+      let bit = (inout self).read_bit()?
+      if bit != 0u32 { break }
+      lz += 1u32
+    }
+    if lz == 0u32 { return 0u32 }
+    if lz >= 32u32 {
+      fail VideoError.new("bitstream: Exp-Golomb ue(v) overflow")
+    }
+    let suffix = (inout self).read_bits(lz)?
+    let val = ((1u64 << to_u64(lz)) - 1u64) + suffix
+    if val > 0xffffffffu64 {
+      fail VideoError.new("bitstream: Exp-Golomb ue(v) exceeds U32")
+    }
+    to_u32(val)
+  }
+
+  /// Signed Exp-Golomb code `se(v)` (ITU-T H.264 §9.1.1).
+  pub fn read_se(inout self) fails VideoError -> I32 {
+    let code = (inout self).read_ue()?
+    if code == 0u32 { return 0i32 }
+    let mag = (to_u64(code) + 1u64) >> 1u64
+    if (code & 1u32) != 0u32 {
+      if mag > 2147483647u64 { fail VideoError.new("bitstream: Exp-Golomb se(v) overflow") }
+      return to_i32(mag)
+    }
+    if mag > 2147483648u64 { fail VideoError.new("bitstream: Exp-Golomb se(v) underflow") }
+    to_i32(0 - to_int(mag))
+  }
+
+  /// Byte-aligned unsigned LEB128 integer (AV1 §4.10.5, max 8 bytes, value < 2^32).
+  pub fn read_leb128(inout self) fails VideoError -> U64 {
+    if self.bits_in_cur != 0u8 {
+      fail VideoError.new("bitstream: LEB128 requires byte alignment")
+    }
+    var val: U64 = 0u64
+    var i: U32 = 0u32
+    while i < 8u32 {
+      let b = (inout self).next_byte_raw()?
+      self.total_bits_read += 8usize
+      val = val | (to_u64(b & 0x7fu8) << to_u64(i * 7u32))
+      if (b & 0x80u8) == 0u8 {
+        if val >= 4294967296u64 {
+          fail VideoError.new("bitstream: LEB128 exceeds 32-bit AV1 limit")
+        }
+        return val
+      }
+      i += 1u32
+    }
+    fail VideoError.new("bitstream: LEB128 exceeds 8 bytes")
+  }
+}
+
+fn vid_gcd_int(a0: Int, b0: Int) -> Int {
+  var a = if a0 < 0 { 0 - a0 } else { a0 }
+  var b = if b0 < 0 { 0 - b0 } else { b0 }
+  while b != 0 {
+    let t = a % b
+    a = b
+    b = t
+  }
+  if a == 0 { 1 } else { a }
+}
+
+fn vid_color_matrix_from_iso(mc: U8) -> ColorMatrix {
+  if mc == 5u8 || mc == 6u8 { return ColorMatrix.Bt601 }
+  if mc == 9u8 || mc == 10u8 { return ColorMatrix.Bt2020 }
+  ColorMatrix.Bt709
+}
+
+/* ---- H.264 Annex-B & AVCC NAL Unit Splitter + SPS/PPS/IDR Parser ---- */
+
+pub const H264_NAL_SLICE: U8 = 1u8
+pub const H264_NAL_IDR: U8 = 5u8
+pub const H264_NAL_SEI: U8 = 6u8
+pub const H264_NAL_SPS: U8 = 7u8
+pub const H264_NAL_PPS: U8 = 8u8
+pub const H264_NAL_AUD: U8 = 9u8
+
+/// Zero-copy span of one H.264 NAL unit inside a packet buffer (starting at the NAL header byte).
+@derive(Eq)
+pub struct H264NalSpan {
+  pub offset: USize
+  pub len: USize
+  pub nal_ref_idc: U8
+  pub nal_unit_type: U8
+  pub is_idr: Bool
+}
+
+pub struct H264Sps {
+  pub sps_id: U32
+  pub profile_idc: U8
+  pub constraint_set_flags: U8
+  pub level_idc: U8
+  pub chroma_format_idc: U8
+  pub separate_colour_plane: Bool
+  pub bit_depth_luma: U8
+  pub bit_depth_chroma: U8
+  pub width: U32
+  pub height: U32
+  pub frame_mbs_only: Bool
+  pub crop_left: U32
+  pub crop_right: U32
+  pub crop_top: U32
+  pub crop_bottom: U32
+  pub max_num_ref_frames: U32
+  pub has_vui: Bool
+  pub color_primaries: U8
+  pub transfer_characteristics: U8
+  pub matrix_coeffs: U8
+  pub color_matrix: ColorMatrix
+  pub color_range: ColorRange
+  pub sar_width: U16
+  pub sar_height: U16
+  pub has_timing: Bool
+  pub fps: Rational
+}
+
+pub struct H264Pps {
+  pub pps_id: U32
+  pub sps_id: U32
+  pub entropy_coding_cabac: Bool
+  pub bottom_field_pic_order_present: Bool
+  pub num_slice_groups_minus1: U32
+  pub num_ref_idx_l0_default_active: U32
+  pub num_ref_idx_l1_default_active: U32
+  pub weighted_pred: Bool
+  pub weighted_bipred_idc: U8
+  pub pic_init_qp_minus26: I32
+  pub pic_init_qs_minus26: I32
+  pub chroma_qp_index_offset: I32
+  pub deblocking_filter_control_present: Bool
+  pub constrained_intra_pred: Bool
+  pub redundant_pic_cnt_present: Bool
+}
+
+fn h264_find_start_code(ref data: Bytes, from: USize) -> (USize, USize) {
+  let n = data.len()
+  var i = from
+  while i + 2usize < n {
+    if data[i] == 0u8 && data[i + 1usize] == 0u8 {
+      if data[i + 2usize] == 1u8 {
+        return (i, i + 3usize)
+      }
+      if i + 3usize < n && data[i + 2usize] == 0u8 && data[i + 3usize] == 1u8 {
+        return (i, i + 4usize)
+      }
+    }
+    i += 1usize
+  }
+  (n, n)
+}
+
+/// Split an H.264 Annex-B byte stream (`00 00 01` / `00 00 00 01`) into zero-copy NAL spans,
+/// reusing `out` (zero heap allocations when `out` has sufficient capacity).
+pub fn h264_split_annexb_into(ref data: Bytes, inout out: List[H264NalSpan]) -> USize {
+  (inout out).truncate(0usize)
+  let n = data.len()
+  let (_, first_payload) = h264_find_start_code(data, 0usize)
+  var pos = first_payload
+  while pos < n && out.len() < BITSTREAM_MAX_UNITS {
+    let (sc_start, next_payload) = h264_find_start_code(data, pos)
+    var end = sc_start
+    while end > pos && data[end - 1usize] == 0u8 {
+      end -= 1usize
+    }
+    if end > pos {
+      let hdr = data[pos]
+      if (hdr & 0x80u8) == 0u8 {
+        let ntype = hdr & 0x1fu8
+        let nri = (hdr >> 5u8) & 3u8
+        (inout out).push(H264NalSpan(
+          offset: pos,
+          len: end - pos,
+          nal_ref_idc: nri,
+          nal_unit_type: ntype,
+          is_idr: ntype == H264_NAL_IDR
+        ))
+      }
+    }
+    pos = next_payload
+  }
+  out.len()
+}
+
+pub fn h264_split_annexb(ref data: Bytes) -> List[H264NalSpan] {
+  var out: List[H264NalSpan] = List.empty()
+  let _ = h264_split_annexb_into(data, inout out)
+  out
+}
+
+/// Split an H.264 AVCC length-prefixed packet (`nal_length_size` in {1, 2, 4}) into zero-copy spans.
+pub fn h264_split_avcc(ref data: Bytes, nal_length_size: U8) fails VideoError -> List[H264NalSpan] {
+  if nal_length_size != 1u8 && nal_length_size != 2u8 && nal_length_size != 4u8 {
+    fail VideoError.new("h264: AVCC nal_length_size must be 1, 2, or 4")
+  }
+  let lsz = to_usize(nal_length_size)
+  let n = data.len()
+  var out: List[H264NalSpan] = List.empty()
+  var pos: USize = 0usize
+  while pos < n {
+    if out.len() >= BITSTREAM_MAX_UNITS {
+      fail VideoError.new("h264: AVCC NAL unit count exceeds limit")
+    }
+    if n - pos < lsz {
+      fail VideoError.new("h264: truncated AVCC NAL length prefix")
+    }
+    var nlen: USize = 0usize
+    if lsz == 1usize {
+      nlen = to_usize(data[pos])
+    } else if lsz == 2usize {
+      nlen = to_usize(vid_rd_u16_be(data, pos))
+    } else {
+      nlen = to_usize(vid_rd_u32_be(data, pos))
+    }
+    pos += lsz
+    if nlen == 0usize || nlen > n - pos {
+      fail VideoError.new("h264: invalid or truncated AVCC NAL payload")
+    }
+    let hdr = data[pos]
+    if (hdr & 0x80u8) != 0u8 {
+      fail VideoError.new("h264: forbidden_zero_bit set in AVCC NAL header")
+    }
+    let ntype = hdr & 0x1fu8
+    let nri = (hdr >> 5u8) & 3u8
+    (inout out).push(H264NalSpan(
+      offset: pos,
+      len: nlen,
+      nal_ref_idc: nri,
+      nal_unit_type: ntype,
+      is_idr: ntype == H264_NAL_IDR
+    ))
+    pos += nlen
+  }
+  out
+}
+
+/// Parse an ISO 14496-15 `AVCDecoderConfigurationRecord` (`avcC` box payload), returning
+/// `(nal_length_size, sps_spans, pps_spans)`.
+pub fn h264_parse_avcc_config(ref avcc: Bytes) fails VideoError -> (U8, List[H264NalSpan], List[H264NalSpan]) {
+  let n = avcc.len()
+  if n < 7usize { fail VideoError.new("h264: truncated avcC configuration record") }
+  if avcc[0usize] != 1u8 { fail VideoError.new("h264: unsupported avcC configurationVersion") }
+  let nal_len_sz = (avcc[4usize] & 3u8) + 1u8
+  if nal_len_sz == 3u8 { fail VideoError.new("h264: unsupported 3-byte AVCC NAL length size") }
+  let num_sps = to_usize(avcc[5usize] & 0x1fu8)
+  var pos: USize = 6usize
+  var sps_list: List[H264NalSpan] = List.empty()
+  var i: USize = 0usize
+  while i < num_sps {
+    if n - pos < 2usize { fail VideoError.new("h264: truncated avcC SPS length") }
+    let slen = to_usize(vid_rd_u16_be(avcc, pos))
+    pos += 2usize
+    if slen == 0usize || slen > n - pos { fail VideoError.new("h264: truncated avcC SPS payload") }
+    let hdr = avcc[pos]
+    (inout sps_list).push(H264NalSpan(
+      offset: pos, len: slen, nal_ref_idc: (hdr >> 5u8) & 3u8,
+      nal_unit_type: hdr & 0x1fu8, is_idr: false
+    ))
+    pos += slen
+    i += 1usize
+  }
+  if pos >= n { fail VideoError.new("h264: truncated avcC numOfPictureParameterSets") }
+  let num_pps = to_usize(avcc[pos])
+  pos += 1usize
+  var pps_list: List[H264NalSpan] = List.empty()
+  i = 0usize
+  while i < num_pps {
+    if n - pos < 2usize { fail VideoError.new("h264: truncated avcC PPS length") }
+    let plen = to_usize(vid_rd_u16_be(avcc, pos))
+    pos += 2usize
+    if plen == 0usize || plen > n - pos { fail VideoError.new("h264: truncated avcC PPS payload") }
+    let hdr = avcc[pos]
+    (inout pps_list).push(H264NalSpan(
+      offset: pos, len: plen, nal_ref_idc: (hdr >> 5u8) & 3u8,
+      nal_unit_type: hdr & 0x1fu8, is_idr: false
+    ))
+    pos += plen
+    i += 1usize
+  }
+  (nal_len_sz, sps_list, pps_list)
+}
+
+pub fn h264_is_keyframe_annexb(ref data: Bytes) -> Bool {
+  let nals = h264_split_annexb(data)
+  var i: USize = 0usize
+  while i < nals.len() {
+    if nals[i].is_idr { return true }
+    i += 1usize
+  }
+  false
+}
+
+pub fn h264_is_keyframe_avcc(ref data: Bytes, nal_length_size: U8) -> Bool {
+  match h264_split_avcc(data, nal_length_size) {
+    .err(_) { false }
+    .ok(nals) {
+      var i: USize = 0usize
+      while i < nals.len() {
+        if nals[i].is_idr { return true }
+        i += 1usize
+      }
+      false
+    }
+  }
+}
+
+fn h264_skip_scaling_list(inout r: BitReader, size: USize) fails VideoError -> Unit {
+  var last_scale: Int = 8
+  var next_scale: Int = 8
+  var j: USize = 0usize
+  while j < size {
+    if next_scale != 0 {
+      let delta = to_int((inout r).read_se()?)
+      if delta < -128 || delta > 127 {
+        fail VideoError.new("h264: scaling list delta_scale out of range")
+      }
+      let rem = (last_scale + delta) % 256
+      next_scale = if rem < 0 { rem + 256 } else { rem }
+    }
+    if next_scale != 0 {
+      last_scale = next_scale
+    }
+    j += 1usize
+  }
+}
+
+fn h264_is_high_profile(p: U8) -> Bool {
+  p == 100u8 || p == 110u8 || p == 122u8 || p == 244u8 || p == 44u8
+    || p == 83u8 || p == 86u8 || p == 118u8 || p == 128u8
+    || p == 138u8 || p == 139u8 || p == 134u8 || p == 135u8
+}
+
+/// Parse an H.264 Sequence Parameter Set (SPS) NAL unit at `nal_bytes[offset..offset+len]`.
+pub fn h264_parse_sps(ref nal_bytes: Bytes, offset: USize, len: USize) fails VideoError -> H264Sps {
+  if len < 4usize || offset > nal_bytes.len() || len > nal_bytes.len() - offset {
+    fail VideoError.new("h264: SPS span out of bounds or too short")
+  }
+  let hdr = nal_bytes[offset]
+  if (hdr & 0x80u8) != 0u8 || (hdr & 0x1fu8) != H264_NAL_SPS {
+    fail VideoError.new("h264: NAL unit is not an SPS")
+  }
+  var r = BitReader.h264_rbsp(nal_bytes, offset + 1usize, offset + len)?
+  let profile_idc = to_u8((inout r).read_u32(8u32)?)
+  let constraint_set = to_u8((inout r).read_u32(8u32)?)
+  let level_idc = to_u8((inout r).read_u32(8u32)?)
+  let sps_id = (inout r).read_ue()?
+  if sps_id > 31u32 { fail VideoError.new("h264: sps_id exceeds 31") }
+
+  var chroma_format_idc: U32 = 1u32
+  var separate_colour_plane = false
+  var bit_depth_luma: U8 = 8u8
+  var bit_depth_chroma: U8 = 8u8
+  if h264_is_high_profile(profile_idc) {
+    chroma_format_idc = (inout r).read_ue()?
+    if chroma_format_idc > 3u32 { fail VideoError.new("h264: chroma_format_idc exceeds 3") }
+    if chroma_format_idc == 3u32 {
+      separate_colour_plane = (inout r).read_bool()?
+    }
+    let bd_luma_m8 = (inout r).read_ue()?
+    let bd_chroma_m8 = (inout r).read_ue()?
+    if bd_luma_m8 > 6u32 || bd_chroma_m8 > 6u32 {
+      fail VideoError.new("h264: bit_depth exceeds 14")
+    }
+    bit_depth_luma = to_u8(8u32 + bd_luma_m8)
+    bit_depth_chroma = to_u8(8u32 + bd_chroma_m8)
+    let _qpprime = (inout r).read_bool()?
+    let scaling_present = (inout r).read_bool()?
+    if scaling_present {
+      let sc_cnt: USize = if chroma_format_idc != 3u32 { 8usize } else { 12usize }
+      var si: USize = 0usize
+      while si < sc_cnt {
+        if (inout r).read_bool()? {
+          let sz: USize = if si < 6usize { 16usize } else { 64usize }
+          h264_skip_scaling_list(inout r, sz)?
+        }
+        si += 1usize
+      }
+    }
+  }
+
+  let log2_max_frame_num_m4 = (inout r).read_ue()?
+  if log2_max_frame_num_m4 > 12u32 { fail VideoError.new("h264: log2_max_frame_num_minus4 exceeds 12") }
+  let poc_type = (inout r).read_ue()?
+  if poc_type > 2u32 { fail VideoError.new("h264: pic_order_cnt_type exceeds 2") }
+  if poc_type == 0u32 {
+    let log2_poc = (inout r).read_ue()?
+    if log2_poc > 12u32 { fail VideoError.new("h264: log2_max_pic_order_cnt_lsb_minus4 exceeds 12") }
+  } else if poc_type == 1u32 {
+    let _ = (inout r).read_bool()?
+    let _ = (inout r).read_se()?
+    let _ = (inout r).read_se()?
+    let nref_poc = (inout r).read_ue()?
+    if nref_poc > 255u32 { fail VideoError.new("h264: num_ref_frames_in_pic_order_cnt_cycle exceeds 255") }
+    var pi: U32 = 0u32
+    while pi < nref_poc {
+      let _ = (inout r).read_se()?
+      pi += 1u32
+    }
+  }
+
+  let max_num_ref_frames = (inout r).read_ue()?
+  if max_num_ref_frames > 16u32 { fail VideoError.new("h264: max_num_ref_frames exceeds 16") }
+  let _gaps = (inout r).read_bool()?
+  let pic_w_mbs_m1 = (inout r).read_ue()?
+  let pic_h_map_m1 = (inout r).read_ue()?
+  if pic_w_mbs_m1 > 1023u32 || pic_h_map_m1 > 1023u32 {
+    fail VideoError.new("h264: SPS picture dimensions exceed VIDEO_MAX_DIM")
+  }
+  let frame_mbs_only = (inout r).read_bool()?
+  if !frame_mbs_only {
+    let _mbaff = (inout r).read_bool()?
+  }
+  let _direct_8x8 = (inout r).read_bool()?
+
+  var crop_left: U32 = 0u32
+  var crop_right: U32 = 0u32
+  var crop_top: U32 = 0u32
+  var crop_bottom: U32 = 0u32
+  if (inout r).read_bool()? {
+    crop_left = (inout r).read_ue()?
+    crop_right = (inout r).read_ue()?
+    crop_top = (inout r).read_ue()?
+    crop_bottom = (inout r).read_ue()?
+  }
+
+  let mbs_mul: U64 = if frame_mbs_only { 1u64 } else { 2u64 }
+  let raw_w = (to_u64(pic_w_mbs_m1) + 1u64) * 16u64
+  let raw_h = (to_u64(pic_h_map_m1) + 1u64) * 16u64 * mbs_mul
+  let chroma_arr = if separate_colour_plane { 0u32 } else { chroma_format_idc }
+  let sub_w: U64 = if chroma_arr == 1u32 || chroma_arr == 2u32 { 2u64 } else { 1u64 }
+  let sub_h: U64 = if chroma_arr == 1u32 { 2u64 } else { 1u64 }
+  let crop_unit_x: U64 = if chroma_arr == 0u32 { 1u64 } else { sub_w }
+  let crop_unit_y: U64 = if chroma_arr == 0u32 { mbs_mul } else { sub_h * mbs_mul }
+  let crop_x = (to_u64(crop_left) + to_u64(crop_right)) * crop_unit_x
+  let crop_y = (to_u64(crop_top) + to_u64(crop_bottom)) * crop_unit_y
+  if crop_x >= raw_w || crop_y >= raw_h {
+    fail VideoError.new("h264: SPS crop offsets exceed coded frame size")
+  }
+  let width = to_u32(raw_w - crop_x)
+  let height = to_u32(raw_h - crop_y)
+  if width == 0u32 || height == 0u32 || width > VIDEO_MAX_DIM || height > VIDEO_MAX_DIM {
+    fail VideoError.new("h264: SPS decoded dimensions out of bounds")
+  }
+
+  var has_vui = false
+  var color_primaries: U8 = 2u8
+  var transfer_chars: U8 = 2u8
+  var matrix_coeffs: U8 = 2u8
+  var color_matrix = if height >= 720u32 { ColorMatrix.Bt709 } else { ColorMatrix.Bt601 }
+  var color_range = ColorRange.Limited
+  var sar_w: U16 = 1u16
+  var sar_h: U16 = 1u16
+  var has_timing = false
+  var fps = Rational(num: 0, den: 1)
+
+  if r.has_more_data() {
+    let vui_present = (inout r).read_bool()?
+    if vui_present {
+      has_vui = true
+      if (inout r).read_bool()? {
+        let ar_idc = (inout r).read_u32(8u32)?
+        if ar_idc == 255u32 {
+          sar_w = to_u16((inout r).read_u32(16u32)?)
+          sar_h = to_u16((inout r).read_u32(16u32)?)
+        }
+      }
+      if (inout r).read_bool()? {
+        let _overscan = (inout r).read_bool()?
+      }
+      if (inout r).read_bool()? {
+        let _vfmt = (inout r).read_u32(3u32)?
+        let full_rng = (inout r).read_bool()?
+        color_range = if full_rng { ColorRange.Full } else { ColorRange.Limited }
+        if (inout r).read_bool()? {
+          color_primaries = to_u8((inout r).read_u32(8u32)?)
+          transfer_chars = to_u8((inout r).read_u32(8u32)?)
+          matrix_coeffs = to_u8((inout r).read_u32(8u32)?)
+          color_matrix = vid_color_matrix_from_iso(matrix_coeffs)
+        }
+      }
+      if (inout r).read_bool()? {
+        let _ = (inout r).read_ue()?
+        let _ = (inout r).read_ue()?
+      }
+      if (inout r).read_bool()? {
+        let num_units = (inout r).read_u32(32u32)?
+        let time_scale = (inout r).read_u32(32u32)?
+        let _fixed_fps = (inout r).read_bool()?
+        if num_units > 0u32 && time_scale > 0u32 {
+          let num_i = to_int(time_scale)
+          let den_i = 2 * to_int(num_units)
+          let g = vid_gcd_int(num_i, den_i)
+          fps = Rational(num: num_i / g, den: den_i / g)
+          has_timing = true
+        }
+      }
+    }
+  }
+
+  H264Sps(
+    sps_id: sps_id,
+    profile_idc: profile_idc,
+    constraint_set_flags: constraint_set,
+    level_idc: level_idc,
+    chroma_format_idc: to_u8(chroma_format_idc),
+    separate_colour_plane: separate_colour_plane,
+    bit_depth_luma: bit_depth_luma,
+    bit_depth_chroma: bit_depth_chroma,
+    width: width,
+    height: height,
+    frame_mbs_only: frame_mbs_only,
+    crop_left: crop_left,
+    crop_right: crop_right,
+    crop_top: crop_top,
+    crop_bottom: crop_bottom,
+    max_num_ref_frames: max_num_ref_frames,
+    has_vui: has_vui,
+    color_primaries: color_primaries,
+    transfer_characteristics: transfer_chars,
+    matrix_coeffs: matrix_coeffs,
+    color_matrix: color_matrix,
+    color_range: color_range,
+    sar_width: sar_w,
+    sar_height: sar_h,
+    has_timing: has_timing,
+    fps: fps
+  )
+}
+
+/// Parse an H.264 Picture Parameter Set (PPS) NAL unit at `nal_bytes[offset..offset+len]`.
+pub fn h264_parse_pps(ref nal_bytes: Bytes, offset: USize, len: USize) fails VideoError -> H264Pps {
+  if len < 2usize || offset > nal_bytes.len() || len > nal_bytes.len() - offset {
+    fail VideoError.new("h264: PPS span out of bounds or too short")
+  }
+  let hdr = nal_bytes[offset]
+  if (hdr & 0x80u8) != 0u8 || (hdr & 0x1fu8) != H264_NAL_PPS {
+    fail VideoError.new("h264: NAL unit is not a PPS")
+  }
+  var r = BitReader.h264_rbsp(nal_bytes, offset + 1usize, offset + len)?
+  let pps_id = (inout r).read_ue()?
+  if pps_id > 255u32 { fail VideoError.new("h264: pps_id exceeds 255") }
+  let sps_id = (inout r).read_ue()?
+  if sps_id > 31u32 { fail VideoError.new("h264: PPS sps_id exceeds 31") }
+  let cabac = (inout r).read_bool()?
+  let bottom_poc = (inout r).read_bool()?
+  let num_sg_m1 = (inout r).read_ue()?
+  if num_sg_m1 > 7u32 { fail VideoError.new("h264: PPS num_slice_groups_minus1 exceeds 7") }
+  if num_sg_m1 > 0u32 {
+    let sg_type = (inout r).read_ue()?
+    if sg_type > 6u32 { fail VideoError.new("h264: PPS slice_group_map_type exceeds 6") }
+    if sg_type == 0u32 {
+      var gi: U32 = 0u32
+      while gi <= num_sg_m1 { let _ = (inout r).read_ue()?; gi += 1u32 }
+    } else if sg_type == 2u32 {
+      var gi: U32 = 0u32
+      while gi < num_sg_m1 {
+        let _ = (inout r).read_ue()?
+        let _ = (inout r).read_ue()?
+        gi += 1u32
+      }
+    } else if sg_type == 3u32 || sg_type == 4u32 || sg_type == 5u32 {
+      let _ = (inout r).read_bool()?
+      let _ = (inout r).read_ue()?
+    } else if sg_type == 6u32 {
+      let pic_sz_m1 = (inout r).read_ue()?
+      if pic_sz_m1 > 65535u32 { fail VideoError.new("h264: PPS pic_size_in_map_units exceeds limit") }
+      var bits_per: U32 = 1u32
+      var tmp = num_sg_m1 + 1u32
+      while tmp > (1u32 << bits_per) { bits_per += 1u32 }
+      (inout r).skip_bits(to_u64(pic_sz_m1 + 1u32) * to_u64(bits_per))?
+    }
+  }
+  let ref_l0 = (inout r).read_ue()?
+  let ref_l1 = (inout r).read_ue()?
+  if ref_l0 > 31u32 || ref_l1 > 31u32 { fail VideoError.new("h264: PPS num_ref_idx exceeds 31") }
+  let w_pred = (inout r).read_bool()?
+  let w_bipred = to_u8((inout r).read_u32(2u32)?)
+  let qp_m26 = (inout r).read_se()?
+  let qs_m26 = (inout r).read_se()?
+  let chroma_qp = (inout r).read_se()?
+  let deblock = (inout r).read_bool()?
+  let constrained_intra = (inout r).read_bool()?
+  let redundant = (inout r).read_bool()?
+  H264Pps(
+    pps_id: pps_id,
+    sps_id: sps_id,
+    entropy_coding_cabac: cabac,
+    bottom_field_pic_order_present: bottom_poc,
+    num_slice_groups_minus1: num_sg_m1,
+    num_ref_idx_l0_default_active: ref_l0 + 1u32,
+    num_ref_idx_l1_default_active: ref_l1 + 1u32,
+    weighted_pred: w_pred,
+    weighted_bipred_idc: w_bipred,
+    pic_init_qp_minus26: qp_m26,
+    pic_init_qs_minus26: qs_m26,
+    chroma_qp_index_offset: chroma_qp,
+    deblocking_filter_control_present: deblock,
+    constrained_intra_pred: constrained_intra,
+    redundant_pic_cnt_present: redundant
+  )
+}
+
+/* ---- AV1 OBU Parser (LEB128, OBU_SEQUENCE_HEADER, OBU_FRAME_HEADER/OBU_FRAME) ---- */
+
+pub const AV1_OBU_SEQUENCE_HEADER: U8 = 1u8
+pub const AV1_OBU_TEMPORAL_DELIMITER: U8 = 2u8
+pub const AV1_OBU_FRAME_HEADER: U8 = 3u8
+pub const AV1_OBU_TILE_GROUP: U8 = 4u8
+pub const AV1_OBU_METADATA: U8 = 5u8
+pub const AV1_OBU_FRAME: U8 = 6u8
+pub const AV1_OBU_REDUNDANT_FRAME_HEADER: U8 = 7u8
+pub const AV1_OBU_PADDING: U8 = 15u8
+
+pub const AV1_FRAME_KEY: U8 = 0u8
+pub const AV1_FRAME_INTER: U8 = 1u8
+pub const AV1_FRAME_INTRA_ONLY: U8 = 2u8
+pub const AV1_FRAME_SWITCH: U8 = 3u8
+
+@derive(Eq)
+pub struct Av1ObuSpan {
+  pub obu_type: U8
+  pub temporal_id: U8
+  pub spatial_id: U8
+  pub payload_offset: USize
+  pub payload_len: USize
+}
+
+pub struct Av1SequenceHeader {
+  pub seq_profile: U8
+  pub still_picture: Bool
+  pub reduced_still_picture_header: Bool
+  pub seq_level_idx: U8
+  pub seq_tier: U8
+  pub max_frame_width: U32
+  pub max_frame_height: U32
+  pub bit_depth: U8
+  pub mono_chrome: Bool
+  pub subsampling_x: U8
+  pub subsampling_y: U8
+  pub color_primaries: U8
+  pub transfer_characteristics: U8
+  pub matrix_coeffs: U8
+  pub color_matrix: ColorMatrix
+  pub color_range: ColorRange
+  pub film_grain_params_present: Bool
+  pub has_timing: Bool
+  pub fps: Rational
+}
+
+@derive(Eq)
+pub struct Av1FrameHeader {
+  pub show_existing_frame: Bool
+  pub frame_type: U8
+  pub show_frame: Bool
+  pub is_keyframe: Bool
+}
+
+/// Split an AV1 OBU stream into bounded, zero-copy OBU payload spans.
+pub fn av1_split_obus(ref data: Bytes) fails VideoError -> List[Av1ObuSpan] {
+  let n = data.len()
+  var out: List[Av1ObuSpan] = List.empty()
+  var pos: USize = 0usize
+  while pos < n {
+    if out.len() >= BITSTREAM_MAX_UNITS {
+      fail VideoError.new("av1: OBU count exceeds limit")
+    }
+    let hdr = data[pos]
+    pos += 1usize
+    if (hdr & 0x80u8) != 0u8 {
+      fail VideoError.new("av1: obu_forbidden_bit is set")
+    }
+    let obu_type = (hdr >> 3u8) & 0x0fu8
+    let has_ext = (hdr & 0x04u8) != 0u8
+    let has_size = (hdr & 0x02u8) != 0u8
+    var temporal_id: U8 = 0u8
+    var spatial_id: U8 = 0u8
+    if has_ext {
+      if pos >= n { fail VideoError.new("av1: truncated OBU extension header") }
+      let ext = data[pos]
+      pos += 1usize
+      temporal_id = (ext >> 5u8) & 7u8
+      spatial_id = (ext >> 3u8) & 3u8
+    }
+    var payload_len: USize = 0usize
+    if has_size {
+      var val: U64 = 0u64
+      var i: U32 = 0u32
+      var done = false
+      while i < 8u32 {
+        if pos >= n { fail VideoError.new("av1: truncated OBU LEB128 size") }
+        let b = data[pos]
+        pos += 1usize
+        val = val | (to_u64(b & 0x7fu8) << to_u64(i * 7u32))
+        if (b & 0x80u8) == 0u8 {
+          done = true
+          break
+        }
+        i += 1u32
+      }
+      if !done || val >= 4294967296u64 {
+        fail VideoError.new("av1: invalid OBU LEB128 size")
+      }
+      payload_len = to_usize(val)
+      if payload_len > n - pos {
+        fail VideoError.new("av1: truncated OBU payload")
+      }
+    } else {
+      payload_len = n - pos
+    }
+    (inout out).push(Av1ObuSpan(
+      obu_type: obu_type,
+      temporal_id: temporal_id,
+      spatial_id: spatial_id,
+      payload_offset: pos,
+      payload_len: payload_len
+    ))
+    pos += payload_len
+  }
+  out
+}
+
+fn av1_read_uvlc(inout r: BitReader) fails VideoError -> U32 {
+  var lz: U32 = 0u32
+  while lz < 32u32 {
+    if (inout r).read_bit()? != 0u32 { break }
+    lz += 1u32
+  }
+  if lz == 0u32 { return 0u32 }
+  if lz >= 32u32 { return 0xffffffffu32 }
+  let v = (inout r).read_bits(lz)?
+  let sum = v + ((1u64 << to_u64(lz)) - 1u64)
+  if sum > 0xffffffffu64 { fail VideoError.new("av1: uvlc overflow") }
+  to_u32(sum)
+}
+
+/// Parse an AV1 `OBU_SEQUENCE_HEADER` payload at `data[offset..offset+len]`.
+pub fn av1_parse_sequence_header(ref data: Bytes, offset: USize, len: USize) fails VideoError -> Av1SequenceHeader {
+  if len == 0usize || offset > data.len() || len > data.len() - offset {
+    fail VideoError.new("av1: sequence header span out of bounds")
+  }
+  var r = BitReader.slice(data, offset, offset + len)?
+  let seq_profile = to_u8((inout r).read_u32(3u32)?)
+  if seq_profile > 2u8 { fail VideoError.new("av1: unsupported seq_profile > 2") }
+  let still_picture = (inout r).read_bool()?
+  let reduced = (inout r).read_bool()?
+
+  var seq_level_idx: U8 = 0u8
+  var seq_tier: U8 = 0u8
+  var has_timing = false
+  var fps = Rational(num: 0, den: 1)
+
+  if reduced {
+    seq_level_idx = to_u8((inout r).read_u32(5u32)?)
+  } else {
+    let timing_present = (inout r).read_bool()?
+    var dec_model_present = false
+    var buf_delay_len_m1: U32 = 0u32
+    if timing_present {
+      let num_units = (inout r).read_u32(32u32)?
+      let time_scale = (inout r).read_u32(32u32)?
+      let equal_pic = (inout r).read_bool()?
+      var ticks_per_pic: U64 = 1u64
+      if equal_pic {
+        ticks_per_pic = to_u64(av1_read_uvlc(inout r)?) + 1u64
+      }
+      if num_units > 0u32 && time_scale > 0u32 && ticks_per_pic <= 1000000u64 {
+        let num_i = to_int(time_scale)
+        let den_i = to_int(to_u64(num_units) * ticks_per_pic)
+        if den_i > 0 {
+          let g = vid_gcd_int(num_i, den_i)
+          fps = Rational(num: num_i / g, den: den_i / g)
+          has_timing = true
+        }
+      }
+      dec_model_present = (inout r).read_bool()?
+      if dec_model_present {
+        buf_delay_len_m1 = (inout r).read_u32(5u32)?
+        let _num_dec = (inout r).read_u32(32u32)?
+        let _buf_rem = (inout r).read_u32(5u32)?
+        let _f_pres = (inout r).read_u32(5u32)?
+      }
+    }
+    let init_delay_present = (inout r).read_bool()?
+    let op_cnt_m1 = (inout r).read_u32(5u32)?
+    var i: U32 = 0u32
+    while i <= op_cnt_m1 {
+      let _op_idc = (inout r).read_u32(12u32)?
+      let lvl = to_u8((inout r).read_u32(5u32)?)
+      var tier = 0u8
+      if lvl > 7u8 { tier = to_u8((inout r).read_u32(1u32)?) }
+      if i == 0u32 {
+        seq_level_idx = lvl
+        seq_tier = tier
+      }
+      if dec_model_present {
+        if (inout r).read_bool()? {
+          let dlen = to_u64(buf_delay_len_m1 + 1u32)
+          (inout r).skip_bits(dlen * 2u64 + 1u64)?
+        }
+      }
+      if init_delay_present {
+        if (inout r).read_bool()? {
+          let _ = (inout r).read_u32(4u32)?
+        }
+      }
+      i += 1u32
+    }
+  }
+
+  let fw_bits = (inout r).read_u32(4u32)? + 1u32
+  let fh_bits = (inout r).read_u32(4u32)? + 1u32
+  let max_w = (inout r).read_u32(fw_bits)? + 1u32
+  let max_h = (inout r).read_u32(fh_bits)? + 1u32
+  if max_w == 0u32 || max_h == 0u32 || max_w > VIDEO_MAX_DIM || max_h > VIDEO_MAX_DIM {
+    fail VideoError.new("av1: max_frame dimensions exceed VIDEO_MAX_DIM")
+  }
+
+  if !reduced {
+    if (inout r).read_bool()? {
+      let _ = (inout r).read_u32(4u32)?
+      let _ = (inout r).read_u32(3u32)?
+    }
+  }
+  let _sb128 = (inout r).read_bool()?
+  let _filter_intra = (inout r).read_bool()?
+  let _intra_edge = (inout r).read_bool()?
+  if !reduced {
+    let _ = (inout r).read_u32(4u32)? // interintra, masked_compound, warped_motion, dual_filter
+    let enable_order_hint = (inout r).read_bool()?
+    if enable_order_hint {
+      let _ = (inout r).read_u32(2u32)? // jnt_comp, ref_frame_mvs
+    }
+    let choose_sct = (inout r).read_bool()?
+    let force_sct = if choose_sct { 2u32 } else { (inout r).read_u32(1u32)? }
+    if force_sct > 0u32 {
+      let choose_imv = (inout r).read_bool()?
+      if !choose_imv { let _ = (inout r).read_u32(1u32)? }
+    }
+    if enable_order_hint { let _ = (inout r).read_u32(3u32)? }
+  }
+  let _superres = (inout r).read_bool()?
+  let _cdef = (inout r).read_bool()?
+  let _restoration = (inout r).read_bool()?
+
+  // color_config() (AV1 §5.5.2)
+  let high_bd = (inout r).read_bool()?
+  var bit_depth: U8 = 8u8
+  if seq_profile == 2u8 && high_bd {
+    bit_depth = if (inout r).read_bool()? { 12u8 } else { 10u8 }
+  } else {
+    bit_depth = if high_bd { 10u8 } else { 8u8 }
+  }
+  let mono_chrome = if seq_profile == 1u8 { false } else { (inout r).read_bool()? }
+  var cp: U8 = 2u8
+  var tc: U8 = 2u8
+  var mc: U8 = 2u8
+  if (inout r).read_bool()? {
+    cp = to_u8((inout r).read_u32(8u32)?)
+    tc = to_u8((inout r).read_u32(8u32)?)
+    mc = to_u8((inout r).read_u32(8u32)?)
+  }
+  var color_range = ColorRange.Limited
+  var sub_x: U8 = 1u8
+  var sub_y: U8 = 1u8
+  if mono_chrome {
+    color_range = if (inout r).read_bool()? { ColorRange.Full } else { ColorRange.Limited }
+    sub_x = 1u8
+    sub_y = 1u8
+  } else if cp == 1u8 && tc == 13u8 && mc == 0u8 {
+    color_range = ColorRange.Full
+    sub_x = 0u8
+    sub_y = 0u8
+  } else {
+    color_range = if (inout r).read_bool()? { ColorRange.Full } else { ColorRange.Limited }
+    if seq_profile == 0u8 {
+      sub_x = 1u8; sub_y = 1u8
+    } else if seq_profile == 1u8 {
+      sub_x = 0u8; sub_y = 0u8
+    } else {
+      if bit_depth == 12u8 {
+        sub_x = to_u8((inout r).read_u32(1u32)?)
+        sub_y = if sub_x == 1u8 { to_u8((inout r).read_u32(1u32)?) } else { 0u8 }
+      } else {
+        sub_x = 1u8; sub_y = 0u8
+      }
+    }
+    if sub_x == 1u8 && sub_y == 1u8 {
+      let _csp = (inout r).read_u32(2u32)?
+    }
+  }
+  if !mono_chrome {
+    let _sep_uv = (inout r).read_bool()?
+  }
+  let film_grain = if r.has_more_data() { (inout r).read_bool()? } else { false }
+  let cm = if mc != 2u8 { vid_color_matrix_from_iso(mc) } else if max_h >= 720u32 { ColorMatrix.Bt709 } else { ColorMatrix.Bt601 }
+
+  Av1SequenceHeader(
+    seq_profile: seq_profile,
+    still_picture: still_picture,
+    reduced_still_picture_header: reduced,
+    seq_level_idx: seq_level_idx,
+    seq_tier: seq_tier,
+    max_frame_width: max_w,
+    max_frame_height: max_h,
+    bit_depth: bit_depth,
+    mono_chrome: mono_chrome,
+    subsampling_x: sub_x,
+    subsampling_y: sub_y,
+    color_primaries: cp,
+    transfer_characteristics: tc,
+    matrix_coeffs: mc,
+    color_matrix: cm,
+    color_range: color_range,
+    film_grain_params_present: film_grain,
+    has_timing: has_timing,
+    fps: fps
+  )
+}
+
+/// Parse keyframe/type flags from an AV1 `OBU_FRAME_HEADER` or `OBU_FRAME` payload.
+pub fn av1_parse_frame_header(ref data: Bytes, offset: USize, len: USize, reduced_still_picture_header: Bool) fails VideoError -> Av1FrameHeader {
+  if len == 0usize || offset > data.len() || len > data.len() - offset {
+    fail VideoError.new("av1: frame header span out of bounds")
+  }
+  if reduced_still_picture_header {
+    return Av1FrameHeader(show_existing_frame: false, frame_type: AV1_FRAME_KEY, show_frame: true, is_keyframe: true)
+  }
+  var r = BitReader.slice(data, offset, offset + len)?
+  let show_existing = (inout r).read_bool()?
+  if show_existing {
+    return Av1FrameHeader(show_existing_frame: true, frame_type: AV1_FRAME_INTER, show_frame: true, is_keyframe: false)
+  }
+  let ftype = to_u8((inout r).read_u32(2u32)?)
+  let show_frame = (inout r).read_bool()?
+  Av1FrameHeader(
+    show_existing_frame: false,
+    frame_type: ftype,
+    show_frame: show_frame,
+    is_keyframe: ftype == AV1_FRAME_KEY
+  )
+}
+
+/* ---- VP9 Uncompressed Header Parser (sync 0x49 0x83 0x42, profiles 0..3) ---- */
+
+pub struct Vp9FrameHeader {
+  pub profile: U8
+  pub show_existing_frame: Bool
+  pub is_keyframe: Bool
+  pub intra_only: Bool
+  pub show_frame: Bool
+  pub error_resilient: Bool
+  pub bit_depth: U8
+  pub color_space_code: U8
+  pub color_matrix: ColorMatrix
+  pub color_range: ColorRange
+  pub subsampling_x: U8
+  pub subsampling_y: U8
+  pub has_frame_size: Bool
+  pub width: U32
+  pub height: U32
+  pub render_width: U32
+  pub render_height: U32
+}
+
+fn vp9_color_matrix(cs: U8) -> ColorMatrix {
+  if cs == 1u8 || cs == 3u8 { return ColorMatrix.Bt601 }
+  if cs == 5u8 { return ColorMatrix.Bt2020 }
+  ColorMatrix.Bt709
+}
+
+fn vp9_read_color_config(inout r: BitReader, profile: U8) fails VideoError -> (U8, U8, ColorMatrix, ColorRange, U8, U8) {
+  var bd: U8 = 8u8
+  if profile >= 2u8 {
+    bd = if (inout r).read_bool()? { 12u8 } else { 10u8 }
+  }
+  let cs = to_u8((inout r).read_u32(3u32)?)
+  var rng = ColorRange.Limited
+  var sub_x: U8 = 1u8
+  var sub_y: U8 = 1u8
+  if cs != 7u8 {
+    rng = if (inout r).read_bool()? { ColorRange.Full } else { ColorRange.Limited }
+    if profile == 1u8 || profile == 3u8 {
+      sub_x = to_u8((inout r).read_u32(1u32)?)
+      sub_y = to_u8((inout r).read_u32(1u32)?)
+      if (inout r).read_u32(1u32)? != 0u32 {
+        fail VideoError.new("vp9: non-zero reserved bit in color_config")
+      }
+    }
+  } else {
+    rng = ColorRange.Full
+    if profile == 1u8 || profile == 3u8 {
+      sub_x = 0u8
+      sub_y = 0u8
+      if (inout r).read_u32(1u32)? != 0u32 {
+        fail VideoError.new("vp9: non-zero reserved bit in RGB color_config")
+      }
+    } else {
+      fail VideoError.new("vp9: RGB color space requires profile 1 or 3")
+    }
+  }
+  (bd, cs, vp9_color_matrix(cs), rng, sub_x, sub_y)
+}
+
+/// Parse a VP9 uncompressed frame header (VP9 spec §6.2).
+pub fn vp9_parse_frame_header(ref data: Bytes) fails VideoError -> Vp9FrameHeader {
+  if data.len() == 0usize { fail VideoError.new("vp9: empty frame") }
+  var r = BitReader.new(data)
+  let marker = (inout r).read_u32(2u32)?
+  if marker != 2u32 { fail VideoError.new("vp9: invalid frame_marker (expected 0b10)") }
+  let p_lo = (inout r).read_u32(1u32)?
+  let p_hi = (inout r).read_u32(1u32)?
+  let profile = to_u8((p_hi << 1u32) | p_lo)
+  if profile == 3u8 {
+    if (inout r).read_u32(1u32)? != 0u32 {
+      fail VideoError.new("vp9: non-zero reserved bit for profile 3")
+    }
+  }
+  let show_existing = (inout r).read_bool()?
+  if show_existing {
+    let _idx = (inout r).read_u32(3u32)?
+    return Vp9FrameHeader(
+      profile: profile,
+      show_existing_frame: true,
+      is_keyframe: false,
+      intra_only: false,
+      show_frame: true,
+      error_resilient: false,
+      bit_depth: if profile >= 2u8 { 10u8 } else { 8u8 },
+      color_space_code: 0u8,
+      color_matrix: ColorMatrix.Bt709,
+      color_range: ColorRange.Limited,
+      subsampling_x: 1u8,
+      subsampling_y: 1u8,
+      has_frame_size: false,
+      width: 0u32,
+      height: 0u32,
+      render_width: 0u32,
+      render_height: 0u32
+    )
+  }
+  let frame_type = (inout r).read_u32(1u32)?
+  let is_kf = frame_type == 0u32
+  let show_frame = (inout r).read_bool()?
+  let err_res = (inout r).read_bool()?
+
+  var intra_only = false
+  var bd: U8 = if profile >= 2u8 { 10u8 } else { 8u8 }
+  var cs: U8 = 0u8
+  var cm = ColorMatrix.Bt709
+  var rng = ColorRange.Limited
+  var sub_x: U8 = 1u8
+  var sub_y: U8 = 1u8
+  var has_size = false
+  var w: U32 = 0u32
+  var h: U32 = 0u32
+  var rw: U32 = 0u32
+  var rh: U32 = 0u32
+
+  if is_kf {
+    let s0 = (inout r).read_u32(8u32)?
+    let s1 = (inout r).read_u32(8u32)?
+    let s2 = (inout r).read_u32(8u32)?
+    if s0 != 0x49u32 || s1 != 0x83u32 || s2 != 0x42u32 {
+      fail VideoError.new("vp9: invalid keyframe sync code (expected 0x49 0x83 0x42)")
+    }
+    let cc = vp9_read_color_config(inout r, profile)?
+    bd = cc.0; cs = cc.1; cm = cc.2; rng = cc.3; sub_x = cc.4; sub_y = cc.5
+    w = (inout r).read_u32(16u32)? + 1u32
+    h = (inout r).read_u32(16u32)? + 1u32
+    if w > VIDEO_MAX_DIM || h > VIDEO_MAX_DIM {
+      fail VideoError.new("vp9: frame dimensions exceed VIDEO_MAX_DIM")
+    }
+    rw = w; rh = h
+    if r.has_more_data() && (inout r).read_bool()? {
+      rw = (inout r).read_u32(16u32)? + 1u32
+      rh = (inout r).read_u32(16u32)? + 1u32
+    }
+    has_size = true
+  } else {
+    if !show_frame { intra_only = (inout r).read_bool()? }
+    if !err_res { let _ = (inout r).read_u32(2u32)? }
+    if intra_only {
+      let s0 = (inout r).read_u32(8u32)?
+      let s1 = (inout r).read_u32(8u32)?
+      let s2 = (inout r).read_u32(8u32)?
+      if s0 != 0x49u32 || s1 != 0x83u32 || s2 != 0x42u32 {
+        fail VideoError.new("vp9: invalid intra-only sync code")
+      }
+      if profile > 0u8 {
+        let cc = vp9_read_color_config(inout r, profile)?
+        bd = cc.0; cs = cc.1; cm = cc.2; rng = cc.3; sub_x = cc.4; sub_y = cc.5
+      }
+      let _refresh = (inout r).read_u32(8u32)?
+      w = (inout r).read_u32(16u32)? + 1u32
+      h = (inout r).read_u32(16u32)? + 1u32
+      if w > VIDEO_MAX_DIM || h > VIDEO_MAX_DIM {
+        fail VideoError.new("vp9: intra-only frame dimensions exceed VIDEO_MAX_DIM")
+      }
+      rw = w; rh = h
+      if r.has_more_data() && (inout r).read_bool()? {
+        rw = (inout r).read_u32(16u32)? + 1u32
+        rh = (inout r).read_u32(16u32)? + 1u32
+      }
+      has_size = true
+    }
+  }
+
+  Vp9FrameHeader(
+    profile: profile,
+    show_existing_frame: false,
+    is_keyframe: is_kf,
+    intra_only: intra_only,
+    show_frame: show_frame,
+    error_resilient: err_res,
+    bit_depth: bd,
+    color_space_code: cs,
+    color_matrix: cm,
+    color_range: rng,
+    subsampling_x: sub_x,
+    subsampling_y: sub_y,
+    has_frame_size: has_size,
+    width: w,
+    height: h,
+    render_width: rw,
+    render_height: rh
+  )
+}
+
+/* ---- Unified Pure-Sweat Video Bitstream Probe (Zero ffprobe!) ---- */
+
+@derive(Eq)
+pub enum VideoCodec {
+  H264AnnexB
+  H264Avcc
+  Av1
+  Vp9
+}
+
+pub struct VideoStreamInfo {
+  pub codec: VideoCodec
+  pub width: U32
+  pub height: U32
+  pub bit_depth: U8
+  pub chroma_subsampling: String
+  pub profile: U8
+  pub level: U8
+  pub matrix: ColorMatrix
+  pub range: ColorRange
+  pub fps: Rational
+  pub keyframe: Bool
+  pub has_sequence_header: Bool
+}
+
+fn vid_chroma_label(sub_x: U8, sub_y: U8, mono: Bool) -> String {
+  if mono { return "4:0:0" }
+  if sub_x == 1u8 && sub_y == 1u8 { return "4:2:0" }
+  if sub_x == 1u8 && sub_y == 0u8 { return "4:2:2" }
+  "4:4:4"
+}
+
+fn vid_h264_chroma_label(idc: U8) -> String {
+  if idc == 0u8 { return "4:0:0" }
+  if idc == 1u8 { return "4:2:0" }
+  if idc == 2u8 { return "4:2:2" }
+  "4:4:4"
+}
+
+/// Probe raw compressed video bytes without spawning `ffprobe` or any external tool.
+pub fn probe_video_bytes(codec: VideoCodec, ref data: Bytes) fails VideoError -> VideoStreamInfo {
+  if data.len() == 0usize { fail VideoError.new("video probe: empty bitstream packet") }
+  match codec {
+    .H264AnnexB {
+      let nals = h264_split_annexb(data)
+      if nals.len() == 0usize { fail VideoError.new("video probe: no H.264 Annex-B NAL units found") }
+      var has_sps = false
+      var is_idr = false
+      var info = VideoStreamInfo(
+        codec: VideoCodec.H264AnnexB, width: 0u32, height: 0u32, bit_depth: 8u8,
+        chroma_subsampling: "4:2:0", profile: 0u8, level: 0u8,
+        matrix: ColorMatrix.Bt709, range: ColorRange.Limited,
+        fps: Rational(num: 0, den: 1), keyframe: false, has_sequence_header: false
+      )
+      var i: USize = 0usize
+      while i < nals.len() {
+        let span = nals[i]
+        if span.is_idr { is_idr = true }
+        if span.nal_unit_type == H264_NAL_SPS && !has_sps {
+          let sps = h264_parse_sps(data, span.offset, span.len)?
+          info.width = sps.width
+          info.height = sps.height
+          info.bit_depth = sps.bit_depth_luma
+          info.chroma_subsampling = vid_h264_chroma_label(sps.chroma_format_idc)
+          info.profile = sps.profile_idc
+          info.level = sps.level_idc
+          info.matrix = sps.color_matrix
+          info.range = sps.color_range
+          info.fps = sps.fps
+          info.has_sequence_header = true
+          has_sps = true
+        } else if span.nal_unit_type == H264_NAL_PPS {
+          let _ = h264_parse_pps(data, span.offset, span.len)?
+        }
+        i += 1usize
+      }
+      info.keyframe = is_idr
+      info
+    }
+    .H264Avcc {
+      let nals = h264_split_avcc(data, 4u8)?
+      if nals.len() == 0usize { fail VideoError.new("video probe: no H.264 AVCC NAL units found") }
+      var has_sps = false
+      var is_idr = false
+      var info = VideoStreamInfo(
+        codec: VideoCodec.H264Avcc, width: 0u32, height: 0u32, bit_depth: 8u8,
+        chroma_subsampling: "4:2:0", profile: 0u8, level: 0u8,
+        matrix: ColorMatrix.Bt709, range: ColorRange.Limited,
+        fps: Rational(num: 0, den: 1), keyframe: false, has_sequence_header: false
+      )
+      var i: USize = 0usize
+      while i < nals.len() {
+        let span = nals[i]
+        if span.is_idr { is_idr = true }
+        if span.nal_unit_type == H264_NAL_SPS && !has_sps {
+          let sps = h264_parse_sps(data, span.offset, span.len)?
+          info.width = sps.width
+          info.height = sps.height
+          info.bit_depth = sps.bit_depth_luma
+          info.chroma_subsampling = vid_h264_chroma_label(sps.chroma_format_idc)
+          info.profile = sps.profile_idc
+          info.level = sps.level_idc
+          info.matrix = sps.color_matrix
+          info.range = sps.color_range
+          info.fps = sps.fps
+          info.has_sequence_header = true
+          has_sps = true
+        } else if span.nal_unit_type == H264_NAL_PPS {
+          let _ = h264_parse_pps(data, span.offset, span.len)?
+        }
+        i += 1usize
+      }
+      info.keyframe = is_idr
+      info
+    }
+    .Av1 {
+      let obus = av1_split_obus(data)?
+      if obus.len() == 0usize { fail VideoError.new("video probe: no AV1 OBUs found") }
+      var has_seq = false
+      var reduced = false
+      var is_kf = false
+      var info = VideoStreamInfo(
+        codec: VideoCodec.Av1, width: 0u32, height: 0u32, bit_depth: 8u8,
+        chroma_subsampling: "4:2:0", profile: 0u8, level: 0u8,
+        matrix: ColorMatrix.Bt709, range: ColorRange.Limited,
+        fps: Rational(num: 0, den: 1), keyframe: false, has_sequence_header: false
+      )
+      var i: USize = 0usize
+      while i < obus.len() {
+        let obu = obus[i]
+        if obu.obu_type == AV1_OBU_SEQUENCE_HEADER && !has_seq {
+          let sh = av1_parse_sequence_header(data, obu.payload_offset, obu.payload_len)?
+          info.width = sh.max_frame_width
+          info.height = sh.max_frame_height
+          info.bit_depth = sh.bit_depth
+          info.chroma_subsampling = vid_chroma_label(sh.subsampling_x, sh.subsampling_y, sh.mono_chrome)
+          info.profile = sh.seq_profile
+          info.level = sh.seq_level_idx
+          info.matrix = sh.color_matrix
+          info.range = sh.color_range
+          info.fps = sh.fps
+          info.has_sequence_header = true
+          reduced = sh.reduced_still_picture_header
+          has_seq = true
+        } else if obu.obu_type == AV1_OBU_FRAME_HEADER || obu.obu_type == AV1_OBU_FRAME {
+          let fh = av1_parse_frame_header(data, obu.payload_offset, obu.payload_len, reduced)?
+          if fh.is_keyframe { is_kf = true }
+        }
+        i += 1usize
+      }
+      info.keyframe = is_kf
+      info
+    }
+    .Vp9 {
+      let hdr = vp9_parse_frame_header(data)?
+      VideoStreamInfo(
+        codec: VideoCodec.Vp9,
+        width: hdr.width,
+        height: hdr.height,
+        bit_depth: hdr.bit_depth,
+        chroma_subsampling: vid_chroma_label(hdr.subsampling_x, hdr.subsampling_y, false),
+        profile: hdr.profile,
+        level: 0u8,
+        matrix: hdr.color_matrix,
+        range: hdr.color_range,
+        fps: Rational(num: 0, den: 1),
+        keyframe: hdr.is_keyframe,
+        has_sequence_header: hdr.has_frame_size
+      )
+    }
+  }
+}
+
+/// Probe a compressed `Packet` in pure Sweat (zero `ffprobe`).
+pub fn probe_video_packet(codec: VideoCodec, ref pkt: Packet) fails VideoError -> VideoStreamInfo {
+  probe_video_bytes(codec, pkt.data)?
+}
+"###)
+}
+
+fn append_video_6(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* =========================================================================
+   8. Zero-Copy DmaBufFrame (Move-Only Resource) & Reusable VideoPipeline
+   ========================================================================= */
+
+@cfg(target_os = "linux")
+fn vid_close_raw_fd(fd: I32) io -> Unit {
+  if fd >= 0i32 {
+    let _ = unsafe { syscall(3, fd) }
+  }
+}
+
+@cfg(not(target_os = "linux"))
+fn vid_close_raw_fd(fd: I32) io -> Unit {
+  let _ = fd
+}
+
+@cfg(target_os = "linux")
+pub fn dmabuf_fd_is_open(fd: I32) io -> Bool {
+  if fd < 0i32 { return false }
+  // fcntl(fd, F_GETFD = 1) returns >= 0 when open, -EBADF (-9) when closed.
+  let r = unsafe { syscall(72, fd, 1, 0) }
+  r >= 0
+}
+
+@cfg(not(target_os = "linux"))
+pub fn dmabuf_fd_is_open(fd: I32) io -> Bool {
+  let _ = fd
+  false
+}
+
+@cfg(target_os = "linux")
+fn vid_create_memfd_with_bytes(ref data: Bytes) io fails VideoError -> I32 {
+  let sz = data.len()
+  let nbuf = unsafe { heap_alloc(20usize) }
+  let nm = "sweat-dmabuf-sim"
+  let np = str_ptr(nm)
+  let nl = str_len(nm)
+  unsafe {
+    var i: USize = 0usize
+    while i < nl {
+      store_u8(nbuf, i, load_u8(np, i))
+      i += 1usize
+    }
+    store_u8(nbuf, nl, 0u8)
+  }
+  let fd = unsafe { syscall(319, nbuf, 1) } // memfd_create(..., MFD_CLOEXEC)
+  unsafe { heap_free(nbuf) }
+  if fd < 0 {
+    fail VideoError.new("dmabuf: memfd_create failed")
+  }
+  let tr = unsafe { syscall(77, fd, sz) } // ftruncate
+  if tr < 0 {
+    vid_close_raw_fd(to_i32(fd))
+    fail VideoError.new("dmabuf: ftruncate failed")
+  }
+  if sz > 0usize {
+    var written: USize = 0usize
+    while written < sz {
+      let n = unsafe { syscall(1, fd, addr_of(data[written]), sz - written) }
+      if n == -4 { continue }
+      if n <= 0 {
+        vid_close_raw_fd(to_i32(fd))
+        fail VideoError.new("dmabuf: write to memfd failed")
+      }
+      written += to_usize(n)
+    }
+  }
+  to_i32(fd)
+}
+
+@cfg(not(target_os = "linux"))
+fn vid_create_memfd_with_bytes(ref data: Bytes) io fails VideoError -> I32 {
+  let _ = data.len()
+  fail VideoError.new("dmabuf: memfd simulation requires Linux")
+}
+
+/// One plane of a zero-copy Linux DMA-BUF video frame.
+@derive(Eq)
+pub struct DmaBufPlane {
+  pub fd: I32
+  pub offset: U32
+  pub stride: U32
+  pub modifier: U64
+}
+
+impl DmaBufPlane {
+  pub fn empty() -> DmaBufPlane {
+    DmaBufPlane(fd: -1i32, offset: 0u32, stride: 0u32, modifier: 0u64)
+  }
+}
+
+/// Move-only (`resource struct`) zero-copy DMA-BUF video frame.
+/// Automatically closes every unique owned plane FD exactly once on `Drop`.
+/// Plane descriptors and count are encapsulated so safe code cannot forge or
+/// alias raw FDs across ownership boundaries.
+pub resource struct DmaBufFrame {
+  pub width: U32
+  pub height: U32
+  pub format: PixelFormat
+  pub matrix: ColorMatrix
+  pub range: ColorRange
+  pub pts: Int
+  pub duration: Int
+  pub time_base: Rational
+  pub keyframe: Bool
+  planes: [DmaBufPlane; 4]
+  plane_count: U8
+  owned_fds: [Bool; 4]
+}
+
+impl Drop for DmaBufFrame {
+  fn drop(inout self) io -> Unit {
+    (inout self).close()
+  }
+}
+
+impl DmaBufFrame {
+  /// Construct an owned `DmaBufFrame` from up to 4 planes; `Drop` closes every unique
+  /// plane FD (`>= 0`) exactly once (shared FDs across multi-planar YUV/NV12 are deduplicated).
+  pub fn new_owned(
+    width: U32,
+    height: U32,
+    format: PixelFormat,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    planes: [DmaBufPlane; 4],
+    plane_count: U8
+  ) fails VideoError -> DmaBufFrame {
+    if width == 0u32 || height == 0u32 || width > VIDEO_MAX_DIM || height > VIDEO_MAX_DIM {
+      fail VideoError.new("dmabuf: invalid dimensions")
+    }
+    if plane_count == 0u8 || plane_count > 4u8 {
+      fail VideoError.new("dmabuf: plane_count must be in 1..=4")
+    }
+    var owned: [Bool; 4] = [false, false, false, false]
+    var i: USize = 0usize
+    while i < to_usize(plane_count) {
+      if planes[i].fd < 0i32 || planes[i].stride == 0u32 {
+        fail VideoError.new("dmabuf: plane has invalid fd or zero stride")
+      }
+      owned[i] = true
+      i += 1usize
+    }
+    DmaBufFrame(
+      width: width,
+      height: height,
+      format: format,
+      matrix: matrix,
+      range: range,
+      pts: 0,
+      duration: 0,
+      time_base: Rational.timebase_ms(),
+      keyframe: false,
+      planes: planes,
+      plane_count: plane_count,
+      owned_fds: owned
+    )
+  }
+
+  /// Construct a `DmaBufFrame` from a single-plane owned FD.
+  pub fn from_single_fd(
+    fd: I32,
+    width: U32,
+    height: U32,
+    stride: U32,
+    format: PixelFormat,
+    modifier: U64
+  ) fails VideoError -> DmaBufFrame {
+    var ps: [DmaBufPlane; 4] = [
+      DmaBufPlane(fd: fd, offset: 0u32, stride: stride, modifier: modifier),
+      DmaBufPlane.empty(),
+      DmaBufPlane.empty(),
+      DmaBufPlane.empty()
+    ]
+    DmaBufFrame.new_owned(width, height, format, ColorMatrix.Bt709, ColorRange.Limited, ps, 1u8)?
+  }
+
+  /// Construct a borrowed (non-owning) `DmaBufFrame` whose plane FDs are NOT closed on `Drop`.
+  pub fn from_borrowed(
+    width: U32,
+    height: U32,
+    format: PixelFormat,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    planes: [DmaBufPlane; 4],
+    plane_count: U8
+  ) fails VideoError -> DmaBufFrame {
+    if width == 0u32 || height == 0u32 || width > VIDEO_MAX_DIM || height > VIDEO_MAX_DIM {
+      fail VideoError.new("dmabuf: invalid dimensions")
+    }
+    if plane_count == 0u8 || plane_count > 4u8 {
+      fail VideoError.new("dmabuf: plane_count must be in 1..=4")
+    }
+    var i: USize = 0usize
+    while i < to_usize(plane_count) {
+      if planes[i].fd < 0i32 || planes[i].stride == 0u32 {
+        fail VideoError.new("dmabuf: borrowed plane has invalid fd or zero stride")
+      }
+      i += 1usize
+    }
+    DmaBufFrame(
+      width: width,
+      height: height,
+      format: format,
+      matrix: matrix,
+      range: range,
+      pts: 0,
+      duration: 0,
+      time_base: Rational.timebase_ms(),
+      keyframe: false,
+      planes: planes,
+      plane_count: plane_count,
+      owned_fds: [false, false, false, false]
+    )
+  }
+
+  /// Read-only number of valid planes (`1..=4`).
+  pub fn plane_count(ref self) -> U8 { self.plane_count }
+
+  /// Read-only copy of plane `idx`'s descriptor (`0 <= idx < plane_count()`).
+  pub fn plane(ref self, idx: USize) fails VideoError -> DmaBufPlane {
+    if idx >= to_usize(self.plane_count) || idx >= 4usize {
+      fail VideoError.new("dmabuf: plane index out of bounds")
+    }
+    self.planes[idx]
+  }
+
+  /// Convenience read-only FD accessor for plane `idx` (`-1` if out of bounds or closed).
+  pub fn plane_fd(ref self, idx: USize) -> I32 {
+    if idx >= to_usize(self.plane_count) || idx >= 4usize { return -1i32 }
+    self.planes[idx].fd
+  }
+
+  /// Whether this `DmaBufFrame` owns (and will close on `Drop`) plane `idx`'s FD.
+  pub fn is_fd_owned(ref self, idx: USize) -> Bool {
+    if idx >= to_usize(self.plane_count) || idx >= 4usize { return false }
+    self.owned_fds[idx]
+  }
+
+  /// Materialize a `VideoFrame` into a Linux memfd-backed owned `DmaBufFrame` (preserving all planes).
+  pub fn from_video_frame_memfd(ref frame: VideoFrame) io fails VideoError -> DmaBufFrame {
+    if !vid_frame_valid(frame) { fail VideoError.new("dmabuf: invalid source VideoFrame") }
+    let pc = to_usize(frame.plane_count)
+    if pc == 0usize || pc > 4usize { fail VideoError.new("dmabuf: invalid VideoFrame plane_count") }
+    var vi: USize = 0usize
+    while vi < pc {
+      if frame.planes[vi].offset > 0xffffffffusize || frame.planes[vi].stride == 0usize || frame.planes[vi].stride > 0xffffffffusize {
+        fail VideoError.new("dmabuf: VideoFrame plane offset/stride exceeds U32 DMA-BUF ABI")
+      }
+      vi += 1usize
+    }
+    let fd = vid_create_memfd_with_bytes(frame.data)?
+    var ps: [DmaBufPlane; 4] = [
+      DmaBufPlane.empty(), DmaBufPlane.empty(), DmaBufPlane.empty(), DmaBufPlane.empty()
+    ]
+    var i: USize = 0usize
+    while i < pc {
+      ps[i] = DmaBufPlane(
+        fd: fd,
+        offset: to_u32(frame.planes[i].offset),
+        stride: to_u32(frame.planes[i].stride),
+        modifier: 0u64
+      )
+      i += 1usize
+    }
+    var out = match DmaBufFrame.new_owned(frame.width, frame.height, frame.format, frame.matrix, frame.range, ps, frame.plane_count) {
+      .ok(f) { f }
+      .err(e) {
+        vid_close_raw_fd(fd)
+        fail e
+      }
+    }
+    out.pts = frame.pts
+    out.duration = frame.duration
+    out.time_base = frame.time_base
+    out.keyframe = frame.keyframe
+    out
+  }
+
+  /// Transfer ownership of plane `idx`'s FD out to the caller (clearing ownership on all
+  /// planes sharing that FD so `Drop` will not close it).
+  pub fn take_fd(inout self, idx: USize) fails VideoError -> I32 {
+    if idx >= to_usize(self.plane_count) || idx >= 4usize {
+      fail VideoError.new("dmabuf: plane index out of bounds")
+    }
+    let fd = self.planes[idx].fd
+    if fd < 0i32 || !self.owned_fds[idx] {
+      fail VideoError.new("dmabuf: plane fd already closed or not owned")
+    }
+    var j: USize = 0usize
+    while j < 4usize {
+      if self.planes[j].fd == fd {
+        self.owned_fds[j] = false
+        self.planes[j].fd = -1i32
+      }
+      j += 1usize
+    }
+    fd
+  }
+
+  /// Explicitly close all unique owned plane FDs immediately (idempotent with `Drop`).
+  pub fn close(inout self) io -> Unit {
+    var i: USize = 0usize
+    while i < 4usize {
+      let fd = self.planes[i].fd
+      let owned = self.owned_fds[i]
+      if fd >= 0i32 && owned {
+        vid_close_raw_fd(fd)
+        var j = i
+        while j < 4usize {
+          if self.planes[j].fd == fd {
+            self.planes[j].fd = -1i32
+            self.owned_fds[j] = false
+          }
+          j += 1usize
+        }
+      } else {
+        self.owned_fds[i] = false
+      }
+      i += 1usize
+    }
+  }
+}
+
+/* ---- Reusable Multi-Stage Zero-Alloc-Per-Frame VideoPipeline ---- */
+
+@derive(Eq)
+pub enum ScaleMode {
+  None
+  Nearest
+  Bilinear
+  Letterbox(bg_rgba: U32)
+}
+
+pub struct VideoPipelineConfig {
+  pub in_width: U32
+  pub in_height: U32
+  pub in_format: PixelFormat
+  pub out_width: U32
+  pub out_height: U32
+  pub out_format: PixelFormat
+  pub out_matrix: ColorMatrix
+  pub out_range: ColorRange
+  pub scale_mode: ScaleMode
+  pub pool_capacity: USize
+}
+
+impl VideoPipelineConfig {
+  pub fn new(
+    in_w: U32, in_h: U32, in_fmt: PixelFormat,
+    out_w: U32, out_h: U32, out_fmt: PixelFormat,
+    scale_mode: ScaleMode,
+    pool_capacity: USize
+  ) -> VideoPipelineConfig {
+    VideoPipelineConfig(
+      in_width: in_w,
+      in_height: in_h,
+      in_format: in_fmt,
+      out_width: out_w,
+      out_height: out_h,
+      out_format: out_fmt,
+      out_matrix: ColorMatrix.Bt709,
+      out_range: ColorRange.Limited,
+      scale_mode: scale_mode,
+      pool_capacity: pool_capacity
+    )
+  }
+}
+
+/// Reusable multi-stage video pipeline connecting pre-allocated `FramePool`s ->
+/// pixel conversion -> scale/letterbox -> RGBA overlay -> sink with ZERO heap allocations/frame.
+pub struct VideoPipeline {
+  pub config: VideoPipelineConfig
+  pub input_pool: FramePool
+  pub output_pool: FramePool
+  stage_mid: VideoFrame
+  has_mid: Bool
+  has_overlay: Bool
+  overlay_img: Image
+  overlay_x: I32
+  overlay_y: I32
+  overlay_opacity: U8
+  pub frames_processed: U64
+}
+
+impl VideoPipeline {
+  pub fn new(cfg: VideoPipelineConfig) fails VideoError -> VideoPipeline {
+    let cap = if cfg.pool_capacity == 0usize { 2usize } else { cfg.pool_capacity }
+    let in_pool = FramePool.new(cap, cfg.in_width, cfg.in_height, cfg.in_format)?
+    let out_pool = FramePool.new(cap, cfg.out_width, cfg.out_height, cfg.out_format)?
+    let need_conv = cfg.in_format != cfg.out_format
+    let need_scale = cfg.in_width != cfg.out_width || cfg.in_height != cfg.out_height || cfg.scale_mode != ScaleMode.None
+    let has_mid = need_conv && need_scale
+    let mid_w = if has_mid { cfg.in_width } else { 2u32 }
+    let mid_h = if has_mid { cfg.in_height } else { 2u32 }
+    let stage_mid = VideoFrame.alloc_with_color(mid_w, mid_h, cfg.out_format, cfg.out_matrix, cfg.out_range)?
+    VideoPipeline(
+      config: cfg,
+      input_pool: in_pool,
+      output_pool: out_pool,
+      stage_mid: stage_mid,
+      has_mid: has_mid,
+      has_overlay: false,
+      overlay_img: Image(width: 0u32, height: 0u32, pixels: Bytes.empty()),
+      overlay_x: 0i32,
+      overlay_y: 0i32,
+      overlay_opacity: 0u8,
+      frames_processed: 0u64
+    )
+  }
+
+  pub fn set_overlay(inout self, overlay: Image, dx: I32, dy: I32, opacity: U8) -> Unit {
+    self.overlay_img = overlay
+    self.overlay_x = dx
+    self.overlay_y = dy
+    self.overlay_opacity = opacity
+    self.has_overlay = opacity > 0u8 && overlay.width > 0u32 && overlay.height > 0u32
+  }
+
+  pub fn clear_overlay(inout self) -> Unit {
+    self.has_overlay = false
+    self.overlay_opacity = 0u8
+  }
+
+  pub fn acquire_input(inout self) -> Option[VideoFrame] { (inout self.input_pool).acquire() }
+  pub fn release_input(inout self, frame: VideoFrame) -> Bool { (inout self.input_pool).release(frame) }
+  pub fn acquire_output(inout self) -> Option[VideoFrame] { (inout self.output_pool).acquire() }
+  pub fn release_output(inout self, frame: VideoFrame) -> Bool { (inout self.output_pool).release(frame) }
+
+  fn apply_scale_stage(ref self, ref src: VideoFrame, inout dst: VideoFrame) fails VideoError -> Unit {
+    match self.config.scale_mode {
+      .None {
+        if src.width == dst.width && src.height == dst.height {
+          convert_into(src, inout dst)?
+        } else {
+          scale_bilinear_into(src, inout dst)?
+        }
+      }
+      .Nearest { scale_nearest_into(src, inout dst)? }
+      .Bilinear { scale_bilinear_into(src, inout dst)? }
+      .Letterbox(bg_rgba: bg) { letterbox_into(src, inout dst, bg)? }
+    }
+  }
+
+  /// Process `src` into pre-allocated `dst` through convert -> scale/letterbox -> overlay
+  /// with ZERO heap allocations per frame.
+  pub fn process_into(inout self, ref src: VideoFrame, inout dst: VideoFrame) fails VideoError -> Unit {
+    if src.width != self.config.in_width || src.height != self.config.in_height || src.format != self.config.in_format {
+      fail VideoError.new("pipeline: source VideoFrame does not match configured input geometry/format")
+    }
+    if dst.width != self.config.out_width || dst.height != self.config.out_height || dst.format != self.config.out_format {
+      fail VideoError.new("pipeline: destination VideoFrame does not match configured output geometry/format")
+    }
+    dst.matrix = self.config.out_matrix
+    dst.range = self.config.out_range
+    if self.has_mid {
+      convert_into(src, inout self.stage_mid)?
+      self.apply_scale_stage(self.stage_mid, inout dst)?
+    } else if src.format != dst.format {
+      convert_into(src, inout dst)?
+    } else {
+      self.apply_scale_stage(src, inout dst)?
+    }
+    if self.has_overlay {
+      overlay_rgba_into(inout dst, self.overlay_img, self.overlay_x, self.overlay_y, self.overlay_opacity)
+    }
+    self.frames_processed += 1u64
+  }
+
+  /// Pull an output buffer from `output_pool`, run all pipeline stages, invoke `sink`,
+  /// and recycle the output buffer back to `output_pool` with ZERO steady-state allocations.
+  pub fn process_to_sink(inout self, ref src: VideoFrame, sink: fn(VideoFrame) -> Unit) fails VideoError -> Bool {
+    var out = (inout self.output_pool).acquire() else { return false }
+    match (inout self).process_into(src, inout out) {
+      .ok(_) {
+        sink(out)
+        let _ = (inout self.output_pool).release(out)
+        true
+      }
+      .err(e) {
+        let _ = (inout self.output_pool).release(out)
+        fail e
+      }
+    }
+  }
+
+  /// Acquire an output frame, process `src` into it, recycle `src` back to `input_pool`,
+  /// and return the processed output frame to the caller (who later calls `release_output`).
+  pub fn process_pooled(inout self, src: VideoFrame) fails VideoError -> Option[VideoFrame] {
+    var out = (inout self.output_pool).acquire() else {
+      let _ = (inout self.input_pool).release(src)
+      return Option.none
+    }
+    match (inout self).process_into(src, inout out) {
+      .ok(_) {
+        let _ = (inout self.input_pool).release(src)
+        Option.some(out)
+      }
+      .err(e) {
+        let _ = (inout self.input_pool).release(src)
+        let _ = (inout self.output_pool).release(out)
+        fail e
+      }
+    }
+  }
+}
+"###)
+}
+
+pub fn stdlib_video_src(inout a: Arena) unsafe -> Str {
+  var b = bbuf_new(inout a, 65536usize)
+  append_video_0(inout a, inout b)
+  append_video_1(inout a, inout b)
+  append_video_2(inout a, inout b)
+  append_video_3(inout a, inout b)
+  append_video_4(inout a, inout b)
+  append_video_5(inout a, inout b)
+  append_video_6(inout a, inout b)
+  bbuf_as_cstr(inout a, inout b)
+}

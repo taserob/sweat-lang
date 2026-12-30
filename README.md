@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.2 · 1.2.9.** [Build your first program](#quick-start) ·
+**Alpha 1.3 · 1.3.0.** [Build your first program](#quick-start) ·
 [Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -43,7 +43,7 @@ includes a configuration example and a check you can run without a client.
 
 ### One input, several operations
 
-In Sweat 1.2.9, `dispatch` selects one operation by integer key. This example
+In Sweat 1.3.0, `dispatch` selects one operation by integer key. This example
 counts rising readings, finds the position of the first maximum, or totals
 the readings. Save it as `readings.swt` and run `sweat run readings.swt`.
 
@@ -132,7 +132,7 @@ fn main() async io {
 ## Build from source
 
 Each full SDK includes the source tree, offline reference, examples, tests
-and 33 offline packages. The [public repository](https://github.com/taserob/sweat-lang/releases)
+and 42 offline packages. The [public repository](https://github.com/taserob/sweat-lang/releases)
 has one source snapshot per signed release.
 
 From a trusted source checkout on x86-64 Linux, install GNU Make,
@@ -160,7 +160,7 @@ follow the [archive guide](docs/PREVIEW.md). See the [local release checklist
 and roadmap](docs/RELEASE.md) for prerequisites and verification.
 
 Linux preview archives contain a reversible `bin/sweat-install` command
-and [33 packages for offline use](packages/README.md). Linux ARM64 is
+and [42 packages for offline use](packages/README.md). Linux ARM64 is
 experimental. CI runs the SDK on native ARM64 and checks the compiler
 rebuild under QEMU. See [release readiness](docs/READINESS.md)
 for the limits of the current validation.
@@ -393,8 +393,8 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [1.2.9 library reference](docs/agent/llms-full.txt) covers 65 modules and
-5,922 symbols, including compiler intrinsics in `std.rt`, explicit allocators
+The [1.3.0 library reference](docs/agent/llms-full.txt) covers 78 modules and
+8,087 symbols, including compiler intrinsics in `std.rt`, explicit allocators
 and composable effect-based dependency injection in [`std.alloc` and `std.caps`](docs/ALLOCATORS_AND_DI.md). Use `std.mem.replace`
 to take ownership of a field or list element while keeping the slot initialized
 (alongside `std.mem.swap`, alignment helpers, and fast CoW-safe byte slice helpers).
@@ -495,7 +495,7 @@ The [agent dictionary](docs/agent/dictionary.json) includes compiler-extracted s
 
 - **Files:** [AGENTS.md](AGENTS.md) · [docs/agent/llms.txt](docs/agent/llms.txt) · [docs/agent/llms-full.txt](docs/agent/llms-full.txt) · [docs/agent/dictionary.json](docs/agent/dictionary.json) · [docs/agent/mcp.json](docs/agent/mcp.json)
 - **Hosted online:** `https://sweat.sh/docs/` · `https://sweat.sh/llms.txt` · `https://sweat.sh/llms-full.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
-- [Standalone MCP server](tools/sweat-mcp/README.md) with five resources and 66 tools. Start with `sweat_onboarding {}` or `build/sweat-mcp --call sweat_onboarding` to check installation and policy. Use `sweat_gate` for a combined report and `sweat_verify` to check several build targets in one call. Check `stages.test.executed` in the report: by default the server only lists tests.
+- [Standalone MCP server](tools/sweat-mcp/README.md) with five resources and 69 tools. Start with `sweat_onboarding {}` or `build/sweat-mcp --call sweat_onboarding` to check installation and policy. Use `sweat_gate` for a combined report and `sweat_verify` to check several build targets in one call. Check `stages.test.executed` in the report: by default the server only lists tests.
 - Pass `verify_contracts=true` to `sweat_check` or `sweat_gate` to see which clauses the compiler proved, refuted or kept as runtime checks.
 - Run `sweat query impact compiler str_eq` to list affected callers and tests. A qualified name such as `sweatc.mem.str_eq` selects a single module. The same filter works with `callers`, `callees`, `effect_set` and `failure_points`.
 - The built-in `sweat mcp` server is deprecated. Use `sweat-mcp` for MCP clients or `sweat query` for command-line queries.

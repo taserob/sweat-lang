@@ -1,0 +1,609 @@
+module sweat_web.motion
+
+@forbid(unsafe)
+
+use std.math (abs)
+use std.rt (f64_bits, f64_from_bits, to_f64, to_u8, to_u64)
+use sweat_web.swop (SwopError, is_safe_swop_target, read_uleb128, write_uleb128)
+
+/// Binary motion frame wire magic byte 0 (`'S'`).
+pub const MOTION_MAGIC_0: U8 = 0x53u8
+/// Binary motion frame wire magic byte 1 (`'W'`).
+pub const MOTION_MAGIC_1: U8 = 0x57u8
+/// Binary motion frame wire magic byte 2 (`'A'`).
+pub const MOTION_MAGIC_2: U8 = 0x41u8
+/// Binary motion frame protocol version (`1`).
+pub const MOTION_VERSION: U8 = 0x01u8
+
+/// Motion opcode: update numeric CSSOM `opacity`.
+pub const MOP_OPACITY: U8 = 1u8
+/// Motion opcode: update numeric CSSOM `translate3d(x, y, 0)`.
+pub const MOP_TRANSLATE_XY: U8 = 2u8
+/// Motion opcode: update numeric CSSOM `scale(s)`.
+pub const MOP_SCALE: U8 = 3u8
+/// Motion opcode: update numeric CSSOM `rotate(deg)`.
+pub const MOP_ROTATE_DEG: U8 = 4u8
+/// Motion opcode: toggle `hidden` attribute on element.
+pub const MOP_HIDDEN: U8 = 5u8
+
+/// Maximum decoded motion packet bytes (256 KiB).
+pub const MAX_MOTION_BYTES: USize = 262144usize
+/// Maximum operations in one motion frame packet.
+pub const MAX_MOTION_OPS: USize = 4096usize
+
+/// Physical parameters for a damped harmonic spring oscillator (`F = -k*(x - target) - c*v`).
+pub struct SpringConfig {
+  pub stiffness: F64
+  pub damping: F64
+  pub mass: F64
+  pub precision: F64
+  pub velocity_precision: F64
+}
+
+impl SpringConfig {
+  /// Soft, natural spring for large cards and drawers.
+  pub fn gentle() -> SpringConfig {
+    SpringConfig(stiffness: 120.0, damping: 18.0, mass: 1.0, precision: 0.001, velocity_precision: 0.005)
+  }
+
+  /// Fast, responsive spring for buttons, tabs, and popovers.
+  pub fn snappy() -> SpringConfig {
+    SpringConfig(stiffness: 320.0, damping: 28.0, mass: 1.0, precision: 0.001, velocity_precision: 0.005)
+  }
+
+  /// Playful underdamped spring with slight overshoot.
+  pub fn bouncy() -> SpringConfig {
+    SpringConfig(stiffness: 260.0, damping: 14.0, mass: 1.0, precision: 0.001, velocity_precision: 0.005)
+  }
+
+  /// Critically-damped high-stiffness spring with zero overshoot.
+  pub fn stiff() -> SpringConfig {
+    SpringConfig(stiffness: 450.0, damping: 42.4, mass: 1.0, precision: 0.001, velocity_precision: 0.005)
+  }
+
+  /// Derives spring physics from Sweat design-system `MotionTokens.normal_ms`.
+  /// When `normal_ms <= 0` (e.g. `high-contrast` reduced-motion preset), returns an instant-snap profile.
+  pub fn from_duration_ms(normal_ms: Int) -> SpringConfig {
+    if normal_ms <= 0 {
+      return SpringConfig(stiffness: 10000.0, damping: 1000.0, mass: 1.0, precision: 0.01, velocity_precision: 0.05)
+    }
+    let dur = to_f64(normal_ms) / 1000.0
+    let clamped = if dur < 0.05 { 0.05 } else if dur > 1.0 { 1.0 } else { dur }
+    let omega = 4.5 / clamped
+    let k = omega * omega
+    let c = 1.9 * omega
+    SpringConfig(stiffness: k, damping: c, mass: 1.0, precision: 0.001, velocity_precision: 0.005)
+  }
+}
+
+/// 1D dirty-tracked damped harmonic spring.
+/// Stays completely asleep (`dirty == false`, 0% CPU / 0 RAF frames) once settled at `target`.
+pub struct Spring {
+  pub value: F64
+  pub target: F64
+  pub velocity: F64
+  pub config: SpringConfig
+  pub dirty: Bool
+  pub settled: Bool
+}
+
+impl Spring {
+  /// Creates a spring resting at `initial`.
+  pub fn new(initial: F64, config: SpringConfig) -> Spring {
+    Spring(
+      value: initial,
+      target: initial,
+      velocity: 0.0,
+      config: config,
+      dirty: false,
+      settled: true
+    )
+  }
+
+  /// Updates the spring target and marks it dirty only if displaced from rest.
+  pub fn set_target(inout self, target: F64) -> Unit {
+    if target != target { return }
+    self.target = target
+    if abs(self.value - target) > self.config.precision || abs(self.velocity) > self.config.velocity_precision {
+      self.dirty = true
+      self.settled = false
+    } else {
+      self.value = target
+      self.velocity = 0.0
+      self.dirty = false
+      self.settled = true
+    }
+  }
+
+  /// Immediately snaps the spring to `v` with zero velocity and marks settled.
+  pub fn snap(inout self, v: F64) -> Unit {
+    if v != v { return }
+    self.value = v
+    self.target = v
+    self.velocity = 0.0
+    self.dirty = false
+    self.settled = true
+  }
+
+  /// Applies an instantaneous velocity impulse (e.g. gesture release fling).
+  pub fn impulse(inout self, dv: F64) -> Unit {
+    if dv != dv || dv == 0.0 { return }
+    self.velocity = self.velocity + dv
+    self.dirty = true
+    self.settled = false
+  }
+
+  /// Advances physics by `dt_sec` using sub-stepped semi-implicit Euler (`<= 1/120s` per substep)
+  /// for unconditional numerical stability. When `reduced_motion` is true, snaps instantly in 1 step.
+  /// Returns `true` if `value` changed during this tick.
+  pub fn step(inout self, dt_sec: F64, reduced_motion: Bool) -> Bool {
+    if !self.dirty && self.settled { return false }
+    if reduced_motion {
+      let changed = self.value != self.target
+      self.value = self.target
+      self.velocity = 0.0
+      self.dirty = false
+      self.settled = true
+      return changed
+    }
+    if dt_sec <= 0.0 || dt_sec != dt_sec { return false }
+    // Clamp large background-tab frame jumps to 50 ms max
+    let total_dt = if dt_sec > 0.05 { 0.05 } else { dt_sec }
+    let max_sub = 0.008333333333333333
+    let steps = if total_dt <= max_sub {
+      1
+    } else {
+      var s = 2
+      while to_f64(s) * max_sub < total_dt && s < 16 { s += 1 }
+      s
+    }
+    let h = total_dt / to_f64(steps)
+    let mass = if self.config.mass > 0.001 { self.config.mass } else { 1.0 }
+    let k = self.config.stiffness
+    let c = self.config.damping
+    let prev_val = self.value
+
+    for _i in 0..steps {
+      let disp = self.value - self.target
+      let force = (0.0 - k * disp) - (c * self.velocity)
+      let accel = force / mass
+      self.velocity = self.velocity + accel * h
+      self.value = self.value + self.velocity * h
+    }
+
+    if abs(self.value - self.target) <= self.config.precision &&
+      abs(self.velocity) <= self.config.velocity_precision {
+      self.value = self.target
+      self.velocity = 0.0
+      self.dirty = false
+      self.settled = true
+    } else {
+      self.dirty = true
+      self.settled = false
+    }
+    self.value != prev_val || self.settled
+  }
+}
+
+/// 2D dirty-tracked spring pair (pointer tracking, drag-and-release, card translation).
+pub struct Spring2D {
+  pub x: Spring
+  pub y: Spring
+}
+
+impl Spring2D {
+  pub fn new(x0: F64, y0: F64, config: SpringConfig) -> Spring2D {
+    Spring2D(x: Spring.new(x0, config), y: Spring.new(y0, config))
+  }
+
+  pub fn set_target(inout self, tx: F64, ty: F64) -> Unit {
+    (inout self.x).set_target(tx)
+    (inout self.y).set_target(ty)
+  }
+
+  pub fn is_dirty(ref self) -> Bool {
+    self.x.dirty || self.y.dirty
+  }
+
+  pub fn step(inout self, dt_sec: F64, reduced_motion: Bool) -> Bool {
+    let cx = (inout self.x).step(dt_sec, reduced_motion)
+    let cy = (inout self.y).step(dt_sec, reduced_motion)
+    cx || cy
+  }
+}
+
+/// Chained follower springs (`follow` primitive): node `0` tracks the leader target and each
+/// subsequent node `i` dynamically follows node `i - 1`'s live position.
+pub struct FollowChain {
+  pub nodes: List[Spring]
+}
+
+impl FollowChain {
+  pub fn new(count: USize, initial: F64, config: SpringConfig) -> FollowChain {
+    var xs: List[Spring] = List.with_capacity(count)
+    for _i in 0usize..count {
+      (inout xs).push(Spring.new(initial, config))
+    }
+    FollowChain(nodes: xs)
+  }
+
+  /// Sets the leader target (`nodes[0]`).
+  pub fn follow(inout self, leader_target: F64) -> Unit {
+    if self.nodes.is_empty() { return }
+    var head = self.nodes[0usize]
+    (inout head).set_target(leader_target)
+    self.nodes[0usize] = head
+  }
+
+  /// Returns true if any follower node is still in motion.
+  pub fn is_dirty(ref self) -> Bool {
+    for n in self.nodes {
+      if n.dirty || !n.settled { return true }
+    }
+    false
+  }
+
+  /// Advances the entire follower chain by `dt_sec`.
+  pub fn step(inout self, dt_sec: F64, reduced_motion: Bool) -> Bool {
+    let cnt = self.nodes.len()
+    if cnt == 0usize { return false }
+    var any_changed = false
+    for i in 0usize..cnt {
+      var cur = self.nodes[i]
+      if i > 0usize {
+        let prev_val = self.nodes[i - 1usize].value
+        (inout cur).set_target(prev_val)
+      }
+      if (inout cur).step(dt_sec, reduced_motion) {
+        any_changed = true
+      }
+      self.nodes[i] = cur
+    }
+    any_changed
+  }
+
+  /// Reads the current value of follower `idx`.
+  pub fn value_at(ref self, idx: USize) -> F64 {
+    if idx < self.nodes.len() { self.nodes[idx].value } else { 0.0 }
+  }
+}
+
+/// Lifecycle phase for enter/exit animated `Presence`.
+pub enum PresencePhase {
+  unmounted
+  entering
+  mounted
+  exiting
+}
+
+/// Enter/exit animated `Presence` controller (`presence` primitive).
+/// Keeps a DOM node mounted while its exit spring runs (`should_render() == true`),
+/// supports smooth mid-exit interruption, and unmounts automatically once settled.
+pub struct Presence {
+  pub phase: PresencePhase
+  pub opacity: Spring
+  pub scale: Spring
+  pub offset_y: Spring
+  pub hidden_scale: F64
+  pub hidden_offset_y: F64
+}
+
+impl Presence {
+  /// Creates a `Presence` controller starting either `mounted` (`visible=true`) or `unmounted`.
+  pub fn new(visible: Bool, config: SpringConfig) -> Presence {
+    let op0 = if visible { 1.0 } else { 0.0 }
+    let sc0 = if visible { 1.0 } else { 0.94 }
+    let oy0 = if visible { 0.0 } else { 10.0 }
+    Presence(
+      phase: if visible { PresencePhase.mounted } else { PresencePhase.unmounted },
+      opacity: Spring.new(op0, config),
+      scale: Spring.new(sc0, config),
+      offset_y: Spring.new(oy0, config),
+      hidden_scale: 0.94,
+      hidden_offset_y: 10.0
+    )
+  }
+
+  /// Returns true while the node should remain present in the DOM (entering, mounted, or exiting).
+  pub fn should_render(ref self) -> Bool {
+    match self.phase {
+      .unmounted { false }
+      _ { true }
+    }
+  }
+
+  /// Returns true if any enter/exit spring is still active and needs another animation frame.
+  pub fn is_dirty(ref self) -> Bool {
+    self.opacity.dirty || self.scale.dirty || self.offset_y.dirty
+  }
+
+  /// Requests visibility change: starts enter or exit spring cleanly (interruptible mid-flight).
+  pub fn set_visible(inout self, visible: Bool) -> Unit {
+    if visible {
+      match self.phase {
+        .mounted {}
+        .entering {}
+        _ {
+          self.phase = PresencePhase.entering
+          (inout self.opacity).set_target(1.0)
+          (inout self.scale).set_target(1.0)
+          (inout self.offset_y).set_target(0.0)
+        }
+      }
+    } else {
+      match self.phase {
+        .unmounted {}
+        .exiting {}
+        _ {
+          self.phase = PresencePhase.exiting
+          (inout self.opacity).set_target(0.0)
+          (inout self.scale).set_target(self.hidden_scale)
+          (inout self.offset_y).set_target(self.hidden_offset_y)
+        }
+      }
+    }
+  }
+
+  /// Advances enter/exit springs by `dt_sec` and updates `phase` when settled.
+  pub fn step(inout self, dt_sec: F64, reduced_motion: Bool) -> Bool {
+    let c1 = (inout self.opacity).step(dt_sec, reduced_motion)
+    let c2 = (inout self.scale).step(dt_sec, reduced_motion)
+    let c3 = (inout self.offset_y).step(dt_sec, reduced_motion)
+    let settled = self.opacity.settled && self.scale.settled && self.offset_y.settled
+    if settled {
+      match self.phase {
+        .entering { self.phase = PresencePhase.mounted }
+        .exiting { self.phase = PresencePhase.unmounted }
+        _ {}
+      }
+    }
+    c1 || c2 || c3
+  }
+}
+
+/// Decoded motion patch op emitted to the browser host runtime.
+pub enum MotionOp {
+  opacity(target: String, value: F64)
+  translate_xy(target: String, x: F64, y: F64)
+  scale(target: String, value: F64)
+  rotate_deg(target: String, deg: F64)
+  hidden(target: String, is_hidden: Bool)
+}
+
+/// Decoded motion frame packet.
+pub struct MotionPacket {
+  pub version: U8
+  pub ops: List[MotionOp]
+}
+
+fn push_f64_le(inout out: Bytes, v: F64) -> Unit {
+  let bits = f64_bits(v)
+  (inout out).push(to_u8(bits & 0xffu64))
+  (inout out).push(to_u8((bits >> 8u64) & 0xffu64))
+  (inout out).push(to_u8((bits >> 16u64) & 0xffu64))
+  (inout out).push(to_u8((bits >> 24u64) & 0xffu64))
+  (inout out).push(to_u8((bits >> 32u64) & 0xffu64))
+  (inout out).push(to_u8((bits >> 40u64) & 0xffu64))
+  (inout out).push(to_u8((bits >> 48u64) & 0xffu64))
+  (inout out).push(to_u8((bits >> 56u64) & 0xffu64))
+}
+
+fn read_f64_le(ref data: Bytes, inout pos: USize) fails SwopError -> F64 {
+  if data.len() - pos < 8usize { fail SwopError.new("truncated f64 in motion packet") }
+  let bits = to_u64(data[pos]) |
+    (to_u64(data[pos + 1usize]) << 8u64) |
+    (to_u64(data[pos + 2usize]) << 16u64) |
+    (to_u64(data[pos + 3usize]) << 24u64) |
+    (to_u64(data[pos + 4usize]) << 32u64) |
+    (to_u64(data[pos + 5usize]) << 40u64) |
+    (to_u64(data[pos + 6usize]) << 48u64) |
+    (to_u64(data[pos + 7usize]) << 56u64)
+  pos += 8usize
+  f64_from_bits(bits)
+}
+
+/// Binary motion frame encoder (`SWA\x01`) for dirty-spring CSSOM updates.
+pub struct MotionPatchWriter {
+  ops: Bytes
+  count: USize
+}
+
+impl MotionPatchWriter {
+  pub fn new() -> MotionPatchWriter {
+    MotionPatchWriter(ops: Bytes.with_capacity(96usize), count: 0usize)
+  }
+
+  pub fn len(ref self) -> USize {
+    self.count
+  }
+
+  fn push_target(inout self, target: String) -> Unit {
+    write_uleb128(inout self.ops, target.len())
+    (inout self.ops).extend(target)
+  }
+
+  pub fn opacity(inout self, target: String, value: F64) -> Unit {
+    if !is_safe_swop_target(target) { return }
+    (inout self.ops).push(MOP_OPACITY)
+    (inout self).push_target(target)
+    push_f64_le(inout self.ops, value)
+    self.count += 1usize
+  }
+
+  pub fn translate_xy(inout self, target: String, x: F64, y: F64) -> Unit {
+    if !is_safe_swop_target(target) { return }
+    (inout self.ops).push(MOP_TRANSLATE_XY)
+    (inout self).push_target(target)
+    push_f64_le(inout self.ops, x)
+    push_f64_le(inout self.ops, y)
+    self.count += 1usize
+  }
+
+  pub fn scale(inout self, target: String, value: F64) -> Unit {
+    if !is_safe_swop_target(target) { return }
+    (inout self.ops).push(MOP_SCALE)
+    (inout self).push_target(target)
+    push_f64_le(inout self.ops, value)
+    self.count += 1usize
+  }
+
+  pub fn rotate_deg(inout self, target: String, deg: F64) -> Unit {
+    if !is_safe_swop_target(target) { return }
+    (inout self.ops).push(MOP_ROTATE_DEG)
+    (inout self).push_target(target)
+    push_f64_le(inout self.ops, deg)
+    self.count += 1usize
+  }
+
+  pub fn hidden(inout self, target: String, is_hidden: Bool) -> Unit {
+    if !is_safe_swop_target(target) { return }
+    (inout self.ops).push(MOP_HIDDEN)
+    (inout self).push_target(target)
+    (inout self.ops).push(if is_hidden { 1u8 } else { 0u8 })
+    self.count += 1usize
+  }
+
+  /// Convenience helper: emits opacity, translateY, scale, and hidden state for a `Presence`.
+  pub fn emit_presence(inout self, target: String, ref p: Presence) -> Unit {
+    (inout self).hidden(target, !p.should_render())
+    if p.should_render() {
+      (inout self).opacity(target, p.opacity.value)
+      (inout self).translate_xy(target, 0.0, p.offset_y.value)
+      (inout self).scale(target, p.scale.value)
+    }
+  }
+
+  pub fn finish(ref self) -> Bytes {
+    var out = Bytes.with_capacity(self.ops.len() + 8usize)
+    (inout out).push(MOTION_MAGIC_0)
+    (inout out).push(MOTION_MAGIC_1)
+    (inout out).push(MOTION_MAGIC_2)
+    (inout out).push(MOTION_VERSION)
+    write_uleb128(inout out, self.count)
+    (inout out).extend(self.ops)
+    out
+  }
+}
+
+/// Decodes and validates a `SWA\x01` motion patch packet.
+pub fn decode_motion_patch(ref data: Bytes) fails SwopError -> MotionPacket {
+  if data.len() < 5usize || data.len() > MAX_MOTION_BYTES {
+    fail SwopError.new("invalid motion packet length")
+  }
+  if data[0usize] != MOTION_MAGIC_0 || data[1usize] != MOTION_MAGIC_1 || data[2usize] != MOTION_MAGIC_2 {
+    fail SwopError.new("invalid motion packet magic")
+  }
+  let ver = data[3usize]
+  if ver != MOTION_VERSION { fail SwopError.new("unsupported motion packet version") }
+  var pos: USize = 4usize
+  let oc = read_uleb128(data, inout pos)?
+  if oc > MAX_MOTION_OPS { fail SwopError.new("motion op count exceeds limit") }
+  var ops: List[MotionOp] = List.with_capacity(oc)
+  for _i in 0usize..oc {
+    if pos >= data.len() { fail SwopError.new("truncated motion opcode") }
+    let op = data[pos]
+    pos += 1usize
+    let tlen = read_uleb128(data, inout pos)?
+    if tlen > data.len() - pos { fail SwopError.new("truncated motion target") }
+    let target = String.from_bytes_range(data, pos, tlen)
+    pos += tlen
+    if !is_safe_swop_target(target) { fail SwopError.new("unsafe motion target") }
+    if op == MOP_OPACITY {
+      let v = read_f64_le(data, inout pos)?
+      (inout ops).push(MotionOp.opacity(target: target, value: v))
+    } else if op == MOP_TRANSLATE_XY {
+      let x = read_f64_le(data, inout pos)?
+      let y = read_f64_le(data, inout pos)?
+      (inout ops).push(MotionOp.translate_xy(target: target, x: x, y: y))
+    } else if op == MOP_SCALE {
+      let v = read_f64_le(data, inout pos)?
+      (inout ops).push(MotionOp.scale(target: target, value: v))
+    } else if op == MOP_ROTATE_DEG {
+      let d = read_f64_le(data, inout pos)?
+      (inout ops).push(MotionOp.rotate_deg(target: target, deg: d))
+    } else if op == MOP_HIDDEN {
+      if pos >= data.len() { fail SwopError.new("truncated motion hidden byte") }
+      let b = data[pos]
+      pos += 1usize
+      if b > 1u8 { fail SwopError.new("invalid motion hidden byte") }
+      (inout ops).push(MotionOp.hidden(target: target, is_hidden: b != 0u8))
+    } else {
+      fail SwopError.new("unknown motion opcode")
+    }
+  }
+  if pos != data.len() { fail SwopError.new("trailing bytes after motion packet") }
+  MotionPacket(version: ver, ops: ops)
+}
+
+test "dirty-spring solver converges cleanly, sleeps at rest, and honors reduced_motion" {
+  var sp = Spring.new(0.0, SpringConfig.snappy())
+  assert !sp.dirty && sp.settled
+  (inout sp).set_target(100.0)
+  assert sp.dirty && !sp.settled
+
+  var ticks = 0
+  while sp.dirty && ticks < 240 {
+    let _ = (inout sp).step(0.0166666667, false)
+    ticks += 1
+  }
+  assert sp.settled && !sp.dirty
+  assert sp.value == 100.0 && sp.velocity == 0.0
+  assert ticks > 5 && ticks < 180
+
+  // Once settled, further ticks report false (0% idle CPU)
+  assert !(inout sp).step(0.0166666667, false)
+
+  // Reduced motion snaps instantaneously in 1 tick
+  (inout sp).set_target(250.0)
+  assert (inout sp).step(0.0166666667, true)
+  assert sp.settled && sp.value == 250.0
+}
+
+test "FollowChain and Presence enter/exit lifecycle with mid-exit interruption and binary wire" {
+  var chain = FollowChain.new(3usize, 0.0, SpringConfig.snappy())
+  (inout chain).follow(50.0)
+  for _t in 0..10 {
+    let _ = (inout chain).step(0.0166666667, false)
+  }
+  // Leader leads followers during motion
+  assert chain.value_at(0usize) > chain.value_at(1usize)
+  assert chain.value_at(1usize) > chain.value_at(2usize)
+  for _t in 0..240 {
+    if !chain.is_dirty() { break }
+    let _ = (inout chain).step(0.0166666667, false)
+  }
+  assert !chain.is_dirty()
+  assert chain.value_at(2usize) == 50.0
+
+  // Presence lifecycle: unmounted -> entering -> mounted -> exiting -> unmounted
+  var pres = Presence.new(false, SpringConfig.snappy())
+  assert !pres.should_render()
+  (inout pres).set_visible(true)
+  assert pres.should_render()
+  for _t in 0..200 {
+    if !pres.is_dirty() { break }
+    let _ = (inout pres).step(0.0166666667, false)
+  }
+  match pres.phase {
+    .mounted {}
+    _ { assert false }
+  }
+
+  // Trigger exit, step partway -> STILL mounted while animating out!
+  (inout pres).set_visible(false)
+  let _ = (inout pres).step(0.0166666667, false)
+  assert pres.should_render()
+  // Finish exit -> unmounts automatically!
+  for _t in 0..200 {
+    if !pres.is_dirty() { break }
+    let _ = (inout pres).step(0.0166666667, false)
+  }
+  assert !pres.should_render()
+
+  var mw = MotionPatchWriter.new()
+  (inout mw).emit_presence("drawer", pres)
+  (inout mw).translate_xy("card", 12.5, -4.25)
+  let wire = mw.finish()
+  let pkt = decode_motion_patch(wire) else { assert false; return }
+  assert pkt.ops.len() == 2usize
+}

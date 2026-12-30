@@ -52,6 +52,7 @@ HIDDEN_READ_ONLY_TOOLS = [
     "sweat_test", "sweat_simulate", "sweat_gate", "sweat_run", "sweat_bench",
     "sweat_tree", "sweat_expand", "sweat_bloat", "sweat_asm",
     "sweat_api_check", "sweat_safety_audit", "sweat_doc", "sweat_edit",
+    "sweat_generate_schema", "sweat_sim", "sweat_optimize",
     "sweat_spack_inspect", "sweat_spack_pack", "sweat_spack_build",
     "sweat_motion_probe", "sweat_motion_inspect", "sweat_motion_beats",
     "sweat_motion_preview",
@@ -557,6 +558,55 @@ fn main() { let _ = positive(1) }
     for tool in ("sweat_check", "sweat_gate"):
         check(f"mcp {tool} rejects mistyped verify_contracts",
               mcp_tool(proc, tool, path=path.name, verify_contracts="false")["isError"])
+        check(f"mcp {tool} rejects mistyped verify_traps",
+              mcp_tool(proc, tool, path=path.name, verify_traps="false")["isError"])
+
+    traps_ok_src = """module trap_ok
+fn safe_div(x: Int, d: Int) -> Int {
+  requires d > 0
+  x / d
+}
+fn open_add(x: Int) -> Int { x + 1 }
+fn main() {
+  let _ = safe_div(10, 2)
+  let _ = open_add(1)
+}
+"""
+    traps_inline = tool_json(proc, "sweat_check", source=traps_ok_src, verify_traps=True)
+    traps_obj = traps_inline.get("traps", {})
+    check("mcp sweat_check verify_traps returns per-function open-traps scorecard",
+          traps_inline["ok"] and traps_inline["diagnostics"] == []
+          and traps_obj.get("proved") == 1 and traps_obj.get("refuted") == 0
+          and traps_obj.get("residual") == 1 and traps_obj.get("total") == 2
+          and any(f["name"] == "safe_div" and f["proved"] == 1 for f in traps_obj.get("functions", []))
+          and any(o["fn"] == "open_add" and o["kind"] == "overflow" and o["status"] == "residual"
+                  for o in traps_obj.get("open", [])),
+          str(traps_inline))
+
+    trap_path = root / "trap_gate.swt"
+    trap_path.write_text(traps_ok_src)
+    trap_gate = tool_json(proc, "sweat_gate", path=trap_path.name, verify_traps=True)
+    check("mcp sweat_gate summarizes traps scorecard without executing code",
+          trap_gate["ok"] and not trap_gate["execEnabled"]
+          and trap_gate["stages"]["check"].get("traps") == {"proved": 1, "refuted": 0, "residual": 1, "total": 2},
+          str(trap_gate))
+
+    trap_path.write_text("module trap_bad\nfn boom(x: Int) -> Int { x / 0 }\nfn main() {}\n")
+    bad_chk = mcp_tool(proc, "sweat_check", path=trap_path.name, verify_traps=True)
+    bad_body = json.loads(bad_chk["content"][0]["text"])
+    check("mcp sweat_check verify_traps fails on E1911 refuted trap",
+          bad_chk["isError"] and not bad_body["ok"]
+          and bad_body.get("traps", {}).get("refuted") == 1
+          and any(d.get("code") == "E1911" for d in bad_body.get("diagnostics", [])),
+          str(bad_body))
+    bad_gate = tool_json(proc, "sweat_gate", path=trap_path.name, verify_traps=True)
+    bad_stage = bad_gate["stages"]["check"]
+    check("mcp sweat_gate stops on refuted E1911 trap",
+          not bad_gate["ok"] and not bad_stage["ok"]
+          and bad_stage.get("traps", {}).get("refuted") == 1
+          and "E1911" in bad_stage.get("diagnostics", "")
+          and set(bad_gate["stages"]) == {"check"},
+          str(bad_gate))
 
 
 def check_edit_scope(proc: subprocess.Popen, root: Path) -> None:
@@ -861,7 +911,7 @@ def check_oneshot(base_env: dict[str, str]) -> None:
         rc, onboard_out, _ = call(["--call", "sweat_onboarding"])
         onboard = json.loads(onboard_out)
         check("oneshot onboarding defaults to {} and exits 0 without stderr",
-              rc == 0 and onboard["ok"] is True and onboard["server"]["visibleTools"] == 66)
+              rc == 0 and onboard["ok"] is True and onboard["server"]["visibleTools"] == 69)
         check("oneshot --call=TOOL form and explicit {} match the default",
               call(["--call=sweat_onboarding"])[1] == onboard_out
               and call(["--call", "sweat_onboarding", "{}"])[1] == onboard_out)
@@ -1112,9 +1162,11 @@ def check_onboarding(base_env: dict[str, str]) -> None:
                   and {"sweat_check", "sweat_doctor", "sweat_inspect", "sweat_outline", "sweat_skills"}
                   <= set(wf["compiler"]["tools"])
                   and set(wf["build"]["tools"]) == {"sweat_build", "sweat_verify", "sweat_bit_audit"}
-                  and set(wf["writes"]["tools"]) == {"sweat_init", "sweat_fix", "sweat_format", "sweat_edit"}
+                  and set(wf["writes"]["tools"]) == {"sweat_init", "sweat_fix", "sweat_format", "sweat_edit",
+                                                     "sweat_generate_schema"}
                   and set(wf["execution"]["tools"]) ==
-                  {"sweat_run", "sweat_bench", "sweat_test", "sweat_simulate", "sweat_gate"}
+                  {"sweat_run", "sweat_bench", "sweat_test", "sweat_simulate", "sweat_gate",
+                   "sweat_sim", "sweat_optimize"}
                   and set(wf["sdk"]["tools"]) == {"sweat_tools", "sweat_tool_help", "sweat_spack_inspect",
                                                   "sweat_spack_pack", "sweat_spack_build", "sweat_motion_probe",
                                                   "sweat_motion_inspect", "sweat_motion_beats", "sweat_motion_preview",
@@ -1279,8 +1331,8 @@ def check_onboarding(base_env: dict[str, str]) -> None:
             check("mcp read-only catalog is exactly the 36 inspection tools in order",
                   list(tools) == READ_ONLY_TOOLS and len(tools) == 36
                   and data["server"]["visibleTools"] == 36
-                  and len(HIDDEN_READ_ONLY_TOOLS) == 30
-                  and len(READ_ONLY_TOOLS) + len(HIDDEN_READ_ONLY_TOOLS) == 66
+                  and len(HIDDEN_READ_ONLY_TOOLS) == 33
+                  and len(READ_ONLY_TOOLS) + len(HIDDEN_READ_ONLY_TOOLS) == 69
                   and not (set(READ_ONLY_TOOLS) & set(HIDDEN_READ_ONLY_TOOLS))
                   and data["workflows"]["source"]["tools"] == ["sweat_read"])
             hidden_failures = []
@@ -1731,9 +1783,11 @@ def check_workflows(env: dict[str, str]) -> None:
             check("mcp structured lint without strict_security ignores L2220-L2222",
                   sec_off == {"ok": True, "diagnostics": []})
             sec_on = tool_json(proc, "sweat_lint", path=sec.name, structured=True, strict_security=True)
-            check("mcp structured strict-security lint warns L2220-L2222 with no fixes",
+            check("mcp structured strict-security lint warns L2220-L2222 (with L2222 atomic_write fix)",
                   sec_on["ok"] and {d["code"] for d in sec_on["diagnostics"]} == {"L2220", "L2221", "L2222"}
-                  and all(d["severity"] == "warning" and d["fixes"] == [] for d in sec_on["diagnostics"]))
+                  and all(d["severity"] == "warning" for d in sec_on["diagnostics"])
+                  and all((d["fixes"] == [] if d["code"] in ("L2220", "L2221") else len(d["fixes"]) >= 1)
+                          for d in sec_on["diagnostics"]))
             sec_denied = mcp_tool(proc, "sweat_lint", path=sec.name, structured=True,
                                     strict_security=True, deny_warnings=True)
             sec_body = json.loads(sec_denied["content"][0]["text"])
@@ -1998,8 +2052,9 @@ def main() -> int:
         r_tools = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
         tnames = {t["name"] for t in r_tools["result"]["tools"]}
         tools = r_tools["result"]["tools"]
-        check("mcp advertises 66 distinct tools", len(tnames) == len(tools) == 66
+        check("mcp advertises 69 distinct tools", len(tnames) == len(tools) == 69
               and "sweat_read" in tnames and "sweat_edit" in tnames
+              and "sweat_generate_schema" in tnames and "sweat_sim" in tnames and "sweat_optimize" in tnames
               and "sweat_sgit_worktree_create" in tnames and "sweat_gpu_reflect" in tnames
               and "sweat_eval_run" in tnames)
         check("all manifest tools advertised exactly once", tnames == set(manifest["tools"]) and
@@ -2039,8 +2094,10 @@ def main() -> int:
               and properties["sweat_gate"]["structured"]["type"] == "boolean")
         properties = {t["name"]: t["inputSchema"]["properties"] for t in r_tools["result"]["tools"]}
         check("mcp advertises stripped assembly", properties["sweat_asm"]["strip"]["type"] == "boolean")
-        check("mcp exposes contract verification on check and gate",
-              all(properties[tool]["verify_contracts"]["type"] == "boolean" for tool in ("sweat_check", "sweat_gate")))
+        check("mcp exposes contract and trap verification on check and gate",
+              all(properties[tool]["verify_contracts"]["type"] == "boolean"
+                  and properties[tool]["verify_traps"]["type"] == "boolean"
+                  for tool in ("sweat_check", "sweat_gate")))
         check("mcp exposes the native per-test allocation range on test and gate",
               all((field["type"], field["minimum"], field["maximum"]) == ("integer", 0, 2**63 - 1)
                   for field in (properties["sweat_test"]["max_allocs"], properties["sweat_gate"]["max_allocs"])))

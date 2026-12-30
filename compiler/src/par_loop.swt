@@ -1,18 +1,15 @@
 module sweatc.par_loop
 
-/* Real parallel lowering for `par for` / `par simd for` (Sweat 1.1.7).
+/* Real parallel lowering for `par for` / `par simd for` (Sweat 1.1.7+).
 
    Sema (`sweatc.loop_indep`) has already proved annotated loops
    independent (E0661 otherwise); this module consumes that proof plus
    its own pattern check — the shared `sweatc.masked_simd` analysis and
    the single shared kernel emitter (`emit_masked_kernel_mode`: scalar
-   / SSE2 / AVX2) — and dispatches disjoint chunks to OS threads on
-   x86-64 Linux. The caller runs chunk 0 using a stack descriptor;
-   workers run the same thunk over heap copies (RC=1, null destructor word) spawned through
-   the existing sized thread runtime, whose env-drop semantics free the
-   descriptor on both child exit and spawn failure. Spawn failure runs
-   that chunk on the caller inline. Every other target/mode/shape
-   emits nothing and the ordinary scalar loop runs unchanged.
+   / SSE2 / AVX2) — and dispatches disjoint chunks through a demand-emitted
+   lazy persistent worker pool backed by Linux futex park/wake (0 bytes of
+   .text/.bss when unused, 0 heap allocations, 0 thread spawn/exit churn
+   after initial warm-up).
 
    Bounds: a variable bound is runtime-guarded against the proven
    minimum array length before dispatch; literal bounds were already
@@ -31,21 +28,48 @@ use sweatc.masked_simd (
   emit_masked_kernel_mode, MK_WHILE_HEAD
 )
 use sweatc.x64 (
-  X64Asm, X64Bound, RAX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11,
-  CC_B, CC_A, CC_AE, CC_E, CC_NE, CC_LE,
-  x64_new_label, x64_bind_label, x64_raw_byte, x64_call, x64_jmp, x64_jcc,
-  x64_mov_ri32, x64_mov_rr, x64_mov_mr64, x64_mov_rm64,
+  X64Asm, X64Bound, RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11, R12, R13, R14, R15,
+  CC_B, CC_A, CC_AE, CC_E, CC_NE, CC_L, CC_LE,
+  x64_new_label, x64_bind_label, x64_raw_byte, x64_call, x64_call_r, x64_jmp, x64_jcc,
+  x64_mov_ri32, x64_mov_ri64, x64_mov_rr, x64_mov32_rr, x64_mov_mr64, x64_mov_rm64,
   x64_mov_mr32, x64_movzx_rm8_sib, x64_mov_rm32, x64_mov_mi64,
-  x64_mov_rm64_sib, x64_mov_mr64_sib, x64_lea_sib,
+  x64_lea_sib, x64_lea_bss,
   x64_movq_xr, x64_movsd_xm, x64_movsd_mx,
   x64_vbroadcastss_yx, x64_vzeroupper, x64_lea_rm, x64_lea_label,
-  x64_add_ri, x64_add_rr, x64_sub_ri, x64_sub_rr, x64_cmp_ri, x64_cmp_rr, x64_test_rr,
-  x64_xor32_rr, x64_and_ri, x64_shr_ri, x64_imul_rr, x64_div_r, x64_dec_r,
+  x64_add_ri, x64_add_rr, x64_sub_ri, x64_sub_rr, x64_cmp_ri, x64_cmp_rr,
+  x64_cmp32_ri, x64_cmp32_rr, x64_cmp32_mi, x64_test_rr, x64_test32_rr,
+  x64_xor32_rr, x64_and_ri, x64_shl_r_cl, x64_shr_r_cl, x64_shr_ri,
+  x64_imul_rr, x64_imul64_rri, x64_div_r, x64_dec_r,
   x64_cmovcc_rr, x64_cmp_rm64,
-  x64_push, x64_leave, x64_ret, x64_syscall
+  x64_xchg32_mr, x64_xchg64_mr, x64_lock_cmpxchg64_mr, x64_lock_xadd32_mr, x64_pause,
+  x64_push, x64_pop, x64_leave, x64_ret, x64_syscall
 )
 
 pub const PAR_WORKERS: U32 = 16u32
+/* Pool BSS layout (64-byte aligned, 1024 bytes total):
+   +0  : lock (u32: 0=free, 1=locked)
+   +4  : cpus_cached (u32: 0=unprobed, 1..16=affinity count)
+   +8  : spawned (u32: 0..15 persistent worker threads live)
+   +12 : gen (u32: monotonic job generation)
+   +16 : active_w (u32: active worker count W for current job)
+   +20 : remaining (u32: workers not yet done with current gen)
+   +24 : thunk_ptr (u64: current loop thunk address)
+   +32 : lock_waiters (u32: callers waiting on lock)
+   +40 : owner_pid (u64: PID owning current worker threads, -1 while resetting after fork)
+   +64 : descs[0..15] (16 * 48 B = 768 B; each: +0=0, +8=src, +16=dst, +24=len, +32..47=invs[0..3]) */
+pub const PAR_POOL_BSS_BYTES: USize = 1024usize
+
+const POOL_LOCK: I32 = 0i32
+const POOL_CPUS: I32 = 4i32
+const POOL_SPAWNED: I32 = 8i32
+const POOL_GEN: I32 = 12i32
+const POOL_ACTIVE_W: I32 = 16i32
+const POOL_REMAINING: I32 = 20i32
+const POOL_THUNK: I32 = 24i32
+const POOL_WAITERS: I32 = 32i32
+const POOL_PID: I32 = 40i32
+const POOL_DESCS: I32 = 64i32
+
 // Simple maps need more elements to amortize a thread than a kernel
 // with a per-element loop. The caller counts toward the worker limit.
 fn grain_shift(ref pl: MaskedPlan, simd: Bool) -> U8 {
@@ -55,25 +79,18 @@ fn grain_shift(ref pl: MaskedPlan, simd: Bool) -> U8 {
   if simd { 18u8 } else { 16u8 }
 }
 
-/* Frame carved below RSP by the hook (multiple of 16 preserves the
-   call-site alignment the surrounding frame already maintains):
-   0..64 xmm8-15 save, 64..112 caller descriptor (its unused destructor
-   word holds N), 112..128 chunk width and current chunk number. After
-   sched_getaffinity returns, reuse its mask for W and W-1 handles.
-   256..272 holds the caller's R8/R9. */
-const SCRATCH_BYTES: U32 = 272u32
-// Include the caller's thunk return address and saved RBP, plus the
-// nested CPU feature probe's return address and four saved registers.
-pub const PAR_FRAME_BYTES: U32 = SCRATCH_BYTES + 56u32
-const OFF_R8: I32 = 256i32
-const OFF_R9: I32 = 264i32
-const OFF_N: I32 = 64i32
-const OFF_DESC: I32 = 64i32
-const OFF_CHUNK: I32 = 112i32
-const OFF_K: I32 = 120i32
-const OFF_WORKERS: I32 = 128i32
-const OFF_HANDLES: I32 = 128i32
-const OFF_MASK: I32 = 128i32
+/* Frame carved below RSP at the `par for` call site (multiple of 16):
+   0..64   : xmm8-15 save
+   64..112 : JobSpec (48 B: +0=thunk_ptr, +8=src_base, +16=dst_base, +24=N, +32..47=invs[0..3])
+   112..120: saved R8
+   120..128: saved R9
+   128..144: saved N & padding */
+const SCRATCH_BYTES: U32 = 144u32
+pub const PAR_FRAME_BYTES: U32 = SCRATCH_BYTES + 256u32
+const OFF_SPEC: I32 = 64i32
+const OFF_R8: I32 = 112i32
+const OFF_R9: I32 = 120i32
+const OFF_N: I32 = 128i32
 
 fn pk_pshufd0(inout a: Arena, inout x: X64Asm, reg: U32) unsafe {
   x64_raw_byte(inout a, inout x, 0x66u8)
@@ -92,7 +109,7 @@ fn pk_broadcast_wide(inout a: Arena, inout x: X64Asm, reg: U32, wide: Bool) unsa
   }
 }
 
-/* Load an invariant's F32 bits into RAX (descriptor fill). */
+/* Load an invariant's F32 bits into RAX (JobSpec fill). */
 fn load_inv_to_rax(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, sid: U32) unsafe {
   let slot = load_u8(regs, to_usize(sid))
   if opt_is_fpr_slot(slot) {
@@ -129,71 +146,6 @@ fn restore_leaf_regs(inout a: Arena, inout x: X64Asm) unsafe {
   x64_mov_rm64(inout a, inout x, R9, RSP, OFF_R9)
 }
 
-// Only the heap copy is transferred to the runtime. If spawn returns
-// zero it has already released that copy; our stack descriptor is intact.
-fn emit_spawn(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, alloc_lbl: USize, spawn_lbl: USize, thunk_lbl: USize) unsafe {
-  x64_mov_ri32(inout a, inout x, RDI, 48u32)
-  x64_call(inout a, inout x, alloc_lbl)
-  x64_mov_rr(inout a, inout x, RSI, RAX)
-  x64_mov_mi64(inout a, inout x, RSI, 0i32, 0i32)
-  x64_mov_ri32(inout a, inout x, RCX, 1u32)
-  x64_mov_mr32(inout a, inout x, RSI, -16i32, RCX)
-  for i in 1u32..4u32 {
-    let off = to_i32(i * 8u32)
-    x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_DESC + off)
-    x64_mov_mr64(inout a, inout x, RSI, off, RAX)
-  }
-  for i in 0u32..pl.ninv {
-    let off = 32i32 + to_i32(i * 4u32)
-    x64_mov_rm32(inout a, inout x, RAX, RSP, OFF_DESC + off)
-    x64_mov_mr32(inout a, inout x, RSI, off, RAX)
-  }
-  x64_lea_label(inout a, inout x, RDI, thunk_lbl)
-  x64_mov_ri32(inout a, inout x, RDX, 262144u32)
-  x64_call(inout a, inout x, spawn_lbl)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_K)
-  x64_lea_rm(inout a, inout x, RDX, RSP, OFF_HANDLES)
-  x64_mov_mr64_sib(inout a, inout x, RDX, RCX, 3u32, RAX)
-}
-
-/* Leaves the sched_getaffinity CPU count in RCX (0 on failure). */
-fn emit_cpu_probe(inout a: Arena, inout x: X64Asm) unsafe {
-  let byte_loop = x64_new_label(inout a, inout x)
-  let bit_loop = x64_new_label(inout a, inout x)
-  let next_byte = x64_new_label(inout a, inout x)
-  let done = x64_new_label(inout a, inout x)
-  let fail_lbl = x64_new_label(inout a, inout x)
-  x64_mov_ri32(inout a, inout x, RAX, 204u32)
-  x64_xor32_rr(inout a, inout x, RDI, RDI)
-  x64_mov_ri32(inout a, inout x, RSI, 128u32)
-  x64_lea_rm(inout a, inout x, RDX, RSP, OFF_MASK)
-  x64_syscall(inout a, inout x)
-  x64_cmp_ri(inout a, inout x, RAX, 0i32)
-  x64_jcc(inout a, inout x, CC_LE, fail_lbl)
-  x64_mov_rr(inout a, inout x, R8, RAX)
-  x64_xor32_rr(inout a, inout x, RCX, RCX)
-  x64_xor32_rr(inout a, inout x, R10, R10)
-  x64_bind_label(inout x, byte_loop)
-  x64_cmp_rr(inout a, inout x, R10, R8)
-  x64_jcc(inout a, inout x, CC_AE, done)
-  x64_lea_rm(inout a, inout x, RAX, RSP, OFF_MASK)
-  x64_movzx_rm8_sib(inout a, inout x, R11, RAX, R10)
-  x64_test_rr(inout a, inout x, R11, R11)
-  x64_jcc(inout a, inout x, CC_E, next_byte)
-  x64_bind_label(inout x, bit_loop)
-  x64_mov_rr(inout a, inout x, RAX, R11)
-  x64_and_ri(inout a, inout x, RAX, 1i32)
-  x64_add_rr(inout a, inout x, RCX, RAX)
-  x64_shr_ri(inout a, inout x, R11, 1u8)
-  x64_jcc(inout a, inout x, CC_NE, bit_loop)
-  x64_bind_label(inout x, next_byte)
-  x64_add_ri(inout a, inout x, R10, 1i32)
-  x64_jmp(inout a, inout x, byte_loop)
-  x64_bind_label(inout x, fail_lbl)
-  x64_xor32_rr(inout a, inout x, RCX, RCX)
-  x64_bind_label(inout x, done)
-}
-
 fn emit_thunk(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, thunk_lbl: USize, features: USize, simd: Bool) unsafe {
   x64_bind_label(inout x, thunk_lbl)
   x64_push(inout a, inout x, RBP)
@@ -226,91 +178,426 @@ fn emit_thunk(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, thunk_lbl: US
   x64_ret(inout a, inout x)
 }
 
-// W = min(affinity, worker cap, floor(N/grain)), with a minimum of one.
-// Below two grains the caller uses the same kernel without a syscall.
-fn emit_partition(inout a: Arena, inout x: X64Asm, shift: U8) unsafe {
-  let single = x64_new_label(inout a, inout x)
-  let ready = x64_new_label(inout a, inout x)
-  x64_cmp_ri(inout a, inout x, RAX, 2i32 << to_u32(shift))
-  x64_jcc(inout a, inout x, CC_B, single)
-  emit_cpu_probe(inout a, inout x)
-  x64_cmp_ri(inout a, inout x, RCX, 2i32)
-  x64_jcc(inout a, inout x, CC_B, single)
+/* Demand-emitted lazy persistent futex worker pool runtime:
+   `_SW_par_pool_dispatch(RDI = &JobSpec, ESI = shift)`
+   Spawns up to PAR_WORKERS - 1 persistent Linux threads via mmap+clone on
+   demand (0 heap allocs), parks them on POOL_GEN with FUTEX_WAIT_PRIVATE,
+   and wakes them on subsequent `par for` dispatches with ~2-5 us latency. */
+@cold
+@inline(never)
+pub fn emit_par_pool_runtime(inout a: Arena, inout x: X64Asm, dispatch_lbl: USize, pool_bss: USize) unsafe -> Unit {
+  let single_unlocked = x64_new_label(inout a, inout x)
+  let single_locked = x64_new_label(inout a, inout x)
+  let pid_check = x64_new_label(inout a, inout x)
+  let pid_try_claim = x64_new_label(inout a, inout x)
+  let lock_retry = x64_new_label(inout a, inout x)
+  let lock_acquired = x64_new_label(inout a, inout x)
+  let have_cpus = x64_new_label(inout a, inout x)
+  let cpu_byte_loop = x64_new_label(inout a, inout x)
+  let cpu_bit_loop = x64_new_label(inout a, inout x)
+  let cpu_next_byte = x64_new_label(inout a, inout x)
+  let cpu_done = x64_new_label(inout a, inout x)
+  let fill_loop = x64_new_label(inout a, inout x)
+  let fill_not_last = x64_new_label(inout a, inout x)
+  let fill_done = x64_new_label(inout a, inout x)
+  let spawn_loop = x64_new_label(inout a, inout x)
+  let spawn_clone_fail = x64_new_label(inout a, inout x)
+  let spawn_done = x64_new_label(inout a, inout x)
+  let no_wake = x64_new_label(inout a, inout x)
+  let inline_loop = x64_new_label(inout a, inout x)
+  let inline_done = x64_new_label(inout a, inout x)
+  let spin_loop = x64_new_label(inout a, inout x)
+  let wait_loop = x64_new_label(inout a, inout x)
+  let wait_done = x64_new_label(inout a, inout x)
+  let unlock_done = x64_new_label(inout a, inout x)
+  let single_unlock_done = x64_new_label(inout a, inout x)
+  let epilogue = x64_new_label(inout a, inout x)
+  let worker_entry = x64_new_label(inout a, inout x)
+  let worker_loop = x64_new_label(inout a, inout x)
+  let worker_work = x64_new_label(inout a, inout x)
+  let worker_done_one = x64_new_label(inout a, inout x)
+
+  // Dispatch local stack frame (RSP % 16 == 0):
+  //   0..128 : sched_getaffinity cpu mask buffer
+  //   128..136: chunk width (U64)
+  //   136..144: spawn attempts remaining (U64)
+  //   144..152: current PID (U64, fork detection)
+  let d_frame: I32 = 152i32
+  let off_chunk: I32 = 128i32
+  let off_attempts: I32 = 136i32
+  let off_pid: I32 = 144i32
+
+  x64_bind_label(inout x, dispatch_lbl)
+  x64_push(inout a, inout x, RBP)
+  x64_mov_rr(inout a, inout x, RBP, RSP)
+  x64_push(inout a, inout x, RBX)
+  x64_push(inout a, inout x, R12)
+  x64_push(inout a, inout x, R13)
+  x64_push(inout a, inout x, R14)
+  x64_push(inout a, inout x, R15)
+  x64_sub_ri(inout a, inout x, RSP, d_frame)
+
+  x64_mov_rr(inout a, inout x, R12, RDI)       // R12 = &JobSpec
+  x64_mov32_rr(inout a, inout x, RBX, RSI)     // RBX = shift
+  x64_lea_bss(inout a, inout x, R14, pool_bss) // R14 = &pool
+
+  // Fast path: below 2 grains, run thunk directly on caller without locking or syscalls.
+  x64_mov_ri32(inout a, inout x, RAX, 2u32)
+  x64_mov32_rr(inout a, inout x, RCX, RBX)
+  x64_shl_r_cl(inout a, inout x, RAX)
+  x64_cmp_rm64(inout a, inout x, RAX, R12, 24i32) // cmp (2<<shift), N
+  x64_jcc(inout a, inout x, CC_A, single_unlocked)
+
+  // Fork safety: detect inherited parent pool state in a forked child and reset it before locking.
+  x64_mov_ri32(inout a, inout x, RAX, 39u32) // SYS_getpid
+  x64_syscall(inout a, inout x)
+  x64_mov_mr64(inout a, inout x, RSP, off_pid, RAX)
+
+  x64_bind_label(inout x, pid_check)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, off_pid)
+  x64_mov_rm64(inout a, inout x, RAX, R14, POOL_PID)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, lock_retry)
+  x64_cmp_rr(inout a, inout x, RAX, RCX)
+  x64_jcc(inout a, inout x, CC_E, lock_retry)
+  x64_cmp_ri(inout a, inout x, RAX, -1i32)
+  x64_jcc(inout a, inout x, CC_NE, pid_try_claim)
+  x64_pause(inout a, inout x)
+  x64_jmp(inout a, inout x, pid_check)
+
+  x64_bind_label(inout x, pid_try_claim)
+  x64_mov_ri64(inout a, inout x, RDX, 0xffffffffffffffffu64)
+  x64_lock_cmpxchg64_mr(inout a, inout x, R14, POOL_PID, RDX)
+  x64_jcc(inout a, inout x, CC_NE, pid_check)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_mov_mr32(inout a, inout x, R14, POOL_LOCK, RAX)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_CPUS, RAX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_SPAWNED, RAX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_GEN, RAX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_ACTIVE_W, RAX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_REMAINING, RAX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_WAITERS, RAX)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, off_pid)
+  x64_xchg64_mr(inout a, inout x, R14, POOL_PID, RCX)
+  x64_jmp(inout a, inout x, lock_acquired)
+
+  // Acquire POOL_LOCK (futex mutex, 0 syscalls when uncontended).
+  x64_bind_label(inout x, lock_retry)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_xchg32_mr(inout a, inout x, R14, POOL_LOCK, RAX)
+  x64_test32_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, lock_acquired)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_lock_xadd32_mr(inout a, inout x, R14, POOL_WAITERS, RAX)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32) // SYS_futex
+  x64_mov_rr(inout a, inout x, RDI, R14)
+  x64_mov_ri32(inout a, inout x, RSI, 128u32) // FUTEX_WAIT_PRIVATE
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_syscall(inout a, inout x)
+  x64_mov_ri32(inout a, inout x, RAX, 0xffffffffu32)
+  x64_lock_xadd32_mr(inout a, inout x, R14, POOL_WAITERS, RAX)
+  x64_jmp(inout a, inout x, lock_retry)
+
+  x64_bind_label(inout x, lock_acquired)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, off_pid)
+  x64_mov_mr64(inout a, inout x, R14, POOL_PID, RAX)
+
+  // Cached CPU affinity probe (1 syscall per process lifetime).
+  x64_mov_rm32(inout a, inout x, RCX, R14, POOL_CPUS)
+  x64_test32_rr(inout a, inout x, RCX, RCX)
+  x64_jcc(inout a, inout x, CC_NE, have_cpus)
+
+  x64_mov_ri32(inout a, inout x, RAX, 204u32) // SYS_sched_getaffinity
+  x64_xor32_rr(inout a, inout x, RDI, RDI)
+  x64_mov_ri32(inout a, inout x, RSI, 128u32)
+  x64_mov_rr(inout a, inout x, RDX, RSP)
+  x64_syscall(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RAX, 0i32)
+  x64_jcc(inout a, inout x, CC_LE, single_locked)
+  x64_mov_rr(inout a, inout x, R8, RAX)
+  x64_xor32_rr(inout a, inout x, RCX, RCX)
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_bind_label(inout x, cpu_byte_loop)
+  x64_cmp_rr(inout a, inout x, R10, R8)
+  x64_jcc(inout a, inout x, CC_AE, cpu_done)
+  x64_movzx_rm8_sib(inout a, inout x, R11, RSP, R10)
+  x64_test_rr(inout a, inout x, R11, R11)
+  x64_jcc(inout a, inout x, CC_E, cpu_next_byte)
+  x64_bind_label(inout x, cpu_bit_loop)
+  x64_mov_rr(inout a, inout x, RAX, R11)
+  x64_and_ri(inout a, inout x, RAX, 1i32)
+  x64_add_rr(inout a, inout x, RCX, RAX)
+  x64_shr_ri(inout a, inout x, R11, 1u8)
+  x64_jcc(inout a, inout x, CC_NE, cpu_bit_loop)
+  x64_bind_label(inout x, cpu_next_byte)
+  x64_add_ri(inout a, inout x, R10, 1i32)
+  x64_jmp(inout a, inout x, cpu_byte_loop)
+  x64_bind_label(inout x, cpu_done)
+  x64_cmp_ri(inout a, inout x, RCX, 1i32)
+  x64_jcc(inout a, inout x, CC_B, single_locked)
   x64_mov_ri32(inout a, inout x, RDX, PAR_WORKERS)
   x64_cmp_rr(inout a, inout x, RCX, RDX)
   x64_cmovcc_rr(inout a, inout x, CC_A, RCX, RDX)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
-  x64_mov_rr(inout a, inout x, RDX, RAX)
-  x64_shr_ri(inout a, inout x, RDX, shift)
-  x64_cmp_rr(inout a, inout x, RCX, RDX)
-  x64_cmovcc_rr(inout a, inout x, CC_A, RCX, RDX)
+  x64_mov_mr32(inout a, inout x, R14, POOL_CPUS, RCX)
+
+  // Compute W = min(cpus, N >> shift) in R13.
+  x64_bind_label(inout x, have_cpus)
+  x64_mov_rr(inout a, inout x, R13, RCX)
+  x64_mov_rm64(inout a, inout x, RDX, R12, 24i32) // N
+  x64_mov32_rr(inout a, inout x, RCX, RBX)        // shift
+  x64_shr_r_cl(inout a, inout x, RDX)
+  x64_cmp_rr(inout a, inout x, R13, RDX)
+  x64_cmovcc_rr(inout a, inout x, CC_A, R13, RDX)
+  x64_cmp_ri(inout a, inout x, R13, 2i32)
+  x64_jcc(inout a, inout x, CC_B, single_locked)
+
+  // chunk = (N / W) & ~7
+  x64_mov_rm64(inout a, inout x, RAX, R12, 24i32)
   x64_xor32_rr(inout a, inout x, RDX, RDX)
-  x64_div_r(inout a, inout x, RCX)
-  // Floor the width to a whole number of eight-lane batches. The last
-  // chunk owns all remaining elements, including the only partial batch.
+  x64_div_r(inout a, inout x, R13)
   x64_and_ri(inout a, inout x, RAX, -8i32)
-  x64_jmp(inout a, inout x, ready)
-  x64_bind_label(inout x, single)
-  x64_mov_ri32(inout a, inout x, RCX, 1u32)
-  x64_xor32_rr(inout a, inout x, RAX, RAX)
-  x64_bind_label(inout x, ready)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_WORKERS, RCX)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_CHUNK, RAX)
-  x64_dec_r(inout a, inout x, RCX)
-  x64_imul_rr(inout a, inout x, RAX, RCX)
-  x64_mov_rm64(inout a, inout x, RDX, RSP, OFF_N)
-  x64_sub_rr(inout a, inout x, RDX, RAX)
-}
+  x64_mov_mr64(inout a, inout x, RSP, off_chunk, RAX)
 
-// Enter with RCX=W-1, RAX=first element of that chunk, RDX=its length.
-// Descending launch order leaves chunk zero for the caller. Every k>0
-// gets a handle slot, including a null handle on a synchronous fallback.
-fn emit_chunks(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, src_off: I32, dst_off: I32,
-               alloc_lbl: USize, spawn_lbl: USize, thunk_lbl: USize, join_lbl: USize) unsafe {
-  let launch = x64_new_label(inout a, inout x)
-  let local = x64_new_label(inout a, inout x)
-  let next = x64_new_label(inout a, inout x)
-  let join = x64_new_label(inout a, inout x)
-  let check = x64_new_label(inout a, inout x)
-  x64_bind_label(inout x, launch)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_K, RCX)
-  x64_lea_rm(inout a, inout x, RSI, RBP, src_off)
-  x64_lea_sib(inout a, inout x, RSI, RSI, RAX, 2u32)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC + 8i32, RSI)
-  x64_lea_rm(inout a, inout x, RDI, RBP, dst_off)
-  x64_lea_sib(inout a, inout x, RDI, RDI, RAX, 2u32)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC + 16i32, RDI)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC + 24i32, RDX)
-  x64_test_rr(inout a, inout x, RCX, RCX)
-  x64_jcc(inout a, inout x, CC_E, local)
-  emit_spawn(inout a, inout x, pl, alloc_lbl, spawn_lbl, thunk_lbl)
-  x64_test_rr(inout a, inout x, RAX, RAX)
-  x64_jcc(inout a, inout x, CC_NE, next)
-  x64_bind_label(inout x, local)
-  x64_lea_rm(inout a, inout x, RDI, RSP, OFF_DESC)
-  x64_call(inout a, inout x, thunk_lbl)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_K)
-  x64_test_rr(inout a, inout x, RCX, RCX)
-  x64_jcc(inout a, inout x, CC_E, check)
-  x64_bind_label(inout x, next)
-  x64_dec_r(inout a, inout x, RCX)
-  x64_mov_rm64(inout a, inout x, RDX, RSP, OFF_CHUNK)
-  x64_mov_rr(inout a, inout x, RAX, RDX)
-  x64_imul_rr(inout a, inout x, RAX, RCX)
-  x64_jmp(inout a, inout x, launch)
+  // Store thunk_ptr in pool and populate POOL_DESCS[0..W-1].
+  x64_mov_rm64(inout a, inout x, RAX, R12, 0i32)
+  x64_mov_mr64(inout a, inout x, R14, POOL_THUNK, RAX)
 
-  x64_bind_label(inout x, join)
-  x64_lea_rm(inout a, inout x, RDX, RSP, OFF_HANDLES)
-  x64_mov_rm64_sib(inout a, inout x, RDI, RDX, RCX, 3u32)
-  x64_test_rr(inout a, inout x, RDI, RDI)
-  x64_jcc(inout a, inout x, CC_E, check)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_K, RCX)
-  x64_call(inout a, inout x, join_lbl)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_K)
-  x64_bind_label(inout x, check)
+  x64_xor32_rr(inout a, inout x, RCX, RCX) // k = 0..W-1
+  x64_bind_label(inout x, fill_loop)
+  x64_cmp_rr(inout a, inout x, RCX, R13)
+  x64_jcc(inout a, inout x, CC_AE, fill_done)
+  x64_mov_rm64(inout a, inout x, R8, RSP, off_chunk)
+  x64_mov_rr(inout a, inout x, RDX, R8)
+  x64_imul_rr(inout a, inout x, RDX, RCX)          // start = k * chunk
+  x64_lea_rm(inout a, inout x, RAX, RCX, 1i32)
+  x64_cmp_rr(inout a, inout x, RAX, R13)
+  x64_jcc(inout a, inout x, CC_B, fill_not_last)
+  x64_mov_rm64(inout a, inout x, R8, R12, 24i32)   // last chunk len = N - start
+  x64_sub_rr(inout a, inout x, R8, RDX)
+  x64_bind_label(inout x, fill_not_last)
+  x64_imul64_rri(inout a, inout x, R9, RCX, 48i32)
+  x64_lea_rm(inout a, inout x, R10, R14, POOL_DESCS)
+  x64_add_rr(inout a, inout x, R10, R9)            // R10 = &POOL_DESCS[k]
+  x64_mov_mi64(inout a, inout x, R10, 0i32, 0i32)
+  x64_mov_rm64(inout a, inout x, RSI, R12, 8i32)
+  x64_lea_sib(inout a, inout x, RSI, RSI, RDX, 2u32)
+  x64_mov_mr64(inout a, inout x, R10, 8i32, RSI)
+  x64_mov_rm64(inout a, inout x, RDI, R12, 16i32)
+  x64_lea_sib(inout a, inout x, RDI, RDI, RDX, 2u32)
+  x64_mov_mr64(inout a, inout x, R10, 16i32, RDI)
+  x64_mov_mr64(inout a, inout x, R10, 24i32, R8)
+  x64_mov_rm64(inout a, inout x, RAX, R12, 32i32)
+  x64_mov_mr64(inout a, inout x, R10, 32i32, RAX)
+  x64_mov_rm64(inout a, inout x, RAX, R12, 40i32)
+  x64_mov_mr64(inout a, inout x, R10, 40i32, RAX)
   x64_add_ri(inout a, inout x, RCX, 1i32)
-  x64_cmp_rm64(inout a, inout x, RCX, RSP, OFF_WORKERS)
-  x64_jcc(inout a, inout x, CC_B, join)
+  x64_jmp(inout a, inout x, fill_loop)
+  x64_bind_label(inout x, fill_done)
+
+  // Lazily grow persistent worker pool to W - 1 threads (0 allocs, 0 syscalls when warm).
+  x64_mov_rm32(inout a, inout x, RAX, R14, POOL_SPAWNED)
+  x64_lea_rm(inout a, inout x, RDX, R13, -1i32)    // need = W - 1
+  x64_cmp_rr(inout a, inout x, RAX, RDX)
+  x64_jcc(inout a, inout x, CC_AE, spawn_done)
+  x64_sub_rr(inout a, inout x, RDX, RAX)           // attempts = need - spawned
+  x64_mov_mr64(inout a, inout x, RSP, off_attempts, RDX)
+
+  x64_bind_label(inout x, spawn_loop)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, off_attempts)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, spawn_done)
+  x64_dec_r(inout a, inout x, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, off_attempts, RAX)
+
+  // mmap(NULL, 262144, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+  x64_mov_ri32(inout a, inout x, RAX, 9u32)
+  x64_xor32_rr(inout a, inout x, RDI, RDI)
+  x64_mov_ri32(inout a, inout x, RSI, 262144u32)
+  x64_mov_ri32(inout a, inout x, RDX, 3u32)
+  x64_mov_ri32(inout a, inout x, R10, 0x22u32)
+  x64_mov_ri64(inout a, inout x, R8, 0xffffffffffffffffu64)
+  x64_xor32_rr(inout a, inout x, R9, R9)
+  x64_syscall(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RAX, -4095i32)
+  x64_jcc(inout a, inout x, CC_AE, spawn_loop)
+  x64_mov_rr(inout a, inout x, R15, RAX)           // R15 = stack_base
+
+  // child_sp = stack_base + 262144 - 16; store (tid, cur_gen) on child stack.
+  x64_lea_rm(inout a, inout x, RSI, R15, 262128i32)
+  x64_mov_rm32(inout a, inout x, RAX, R14, POOL_SPAWNED)
+  x64_add_ri(inout a, inout x, RAX, 1i32)          // tid = spawned + 1
+  x64_mov_mr64(inout a, inout x, RSI, 0i32, RAX)
+  x64_mov_rm32(inout a, inout x, RAX, R14, POOL_GEN)
+  x64_mov_mr64(inout a, inout x, RSI, 8i32, RAX)   // my_gen = current gen
+
+  // clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM, child_sp, 0, 0, 0)
+  x64_mov_ri32(inout a, inout x, RAX, 56u32)
+  x64_mov_ri32(inout a, inout x, RDI, 0x00050f00u32)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_xor32_rr(inout a, inout x, R8, R8)
+  x64_syscall(inout a, inout x)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, worker_entry)
+  x64_cmp_ri(inout a, inout x, RAX, 0i32)
+  x64_jcc(inout a, inout x, CC_L, spawn_clone_fail)
+  x64_mov_rm32(inout a, inout x, RAX, R14, POOL_SPAWNED)
+  x64_add_ri(inout a, inout x, RAX, 1i32)
+  x64_mov_mr32(inout a, inout x, R14, POOL_SPAWNED, RAX)
+  x64_jmp(inout a, inout x, spawn_loop)
+
+  x64_bind_label(inout x, spawn_clone_fail)
+  x64_mov_ri32(inout a, inout x, RAX, 11u32)       // SYS_munmap
+  x64_mov_rr(inout a, inout x, RDI, R15)
+  x64_mov_ri32(inout a, inout x, RSI, 262144u32)
+  x64_syscall(inout a, inout x)
+  x64_jmp(inout a, inout x, spawn_loop)
+
+  x64_bind_label(inout x, spawn_done)
+
+  // active_w = min(W, spawned + 1) in R15.
+  x64_mov_rm32(inout a, inout x, RAX, R14, POOL_SPAWNED)
+  x64_lea_rm(inout a, inout x, R15, RAX, 1i32)
+  x64_cmp_rr(inout a, inout x, R15, R13)
+  x64_cmovcc_rr(inout a, inout x, CC_A, R15, R13)
+
+  // Publish job & wake all spawned workers (full barrier via POOL_REMAINING = spawned).
+  x64_test32_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, no_wake)
+  x64_mov_mr32(inout a, inout x, R14, POOL_ACTIVE_W, R15)
+  x64_mov_mr32(inout a, inout x, R14, POOL_REMAINING, RAX)
+  x64_mov_rr(inout a, inout x, RDX, RAX)           // wake count = spawned
+  x64_mov_ri32(inout a, inout x, RCX, 1u32)
+  x64_lock_xadd32_mr(inout a, inout x, R14, POOL_GEN, RCX)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32)      // SYS_futex
+  x64_lea_rm(inout a, inout x, RDI, R14, POOL_GEN)
+  x64_mov_ri32(inout a, inout x, RSI, 129u32)      // FUTEX_WAKE_PRIVATE
+  x64_syscall(inout a, inout x)
+  x64_bind_label(inout x, no_wake)
+
+  // Caller executes chunk 0 while workers run chunks 1..active_w-1 in parallel.
+  x64_lea_rm(inout a, inout x, RDI, R14, POOL_DESCS)
+  x64_mov_rm64(inout a, inout x, RAX, R14, POOL_THUNK)
+  x64_call_r(inout a, inout x, RAX)
+
+  // If clone failures left active_w < W, run remaining chunks inline on caller.
+  x64_bind_label(inout x, inline_loop)
+  x64_cmp_rr(inout a, inout x, R15, R13)
+  x64_jcc(inout a, inout x, CC_AE, inline_done)
+  x64_imul64_rri(inout a, inout x, RDI, R15, 48i32)
+  x64_add_rr(inout a, inout x, RDI, R14)
+  x64_add_ri(inout a, inout x, RDI, POOL_DESCS)
+  x64_mov_rm64(inout a, inout x, RAX, R14, POOL_THUNK)
+  x64_call_r(inout a, inout x, RAX)
+  x64_add_ri(inout a, inout x, R15, 1i32)
+  x64_jmp(inout a, inout x, inline_loop)
+  x64_bind_label(inout x, inline_done)
+
+  // Wait for barrier POOL_REMAINING == 0: brief pause-spin, then FUTEX_WAIT_PRIVATE.
+  x64_mov_ri32(inout a, inout x, RCX, 64u32)
+  x64_bind_label(inout x, spin_loop)
+  x64_cmp32_mi(inout a, inout x, R14, POOL_REMAINING, 0u32)
+  x64_jcc(inout a, inout x, CC_E, wait_done)
+  x64_pause(inout a, inout x)
+  x64_dec_r(inout a, inout x, RCX)
+  x64_jcc(inout a, inout x, CC_NE, spin_loop)
+
+  x64_bind_label(inout x, wait_loop)
+  x64_mov_rm32(inout a, inout x, RDX, R14, POOL_REMAINING)
+  x64_test32_rr(inout a, inout x, RDX, RDX)
+  x64_jcc(inout a, inout x, CC_E, wait_done)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32)
+  x64_lea_rm(inout a, inout x, RDI, R14, POOL_REMAINING)
+  x64_mov_ri32(inout a, inout x, RSI, 128u32)      // FUTEX_WAIT_PRIVATE
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_syscall(inout a, inout x)
+  x64_jmp(inout a, inout x, wait_loop)
+  x64_bind_label(inout x, wait_done)
+
+  // Release POOL_LOCK (0 syscalls when uncontended).
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_xchg32_mr(inout a, inout x, R14, POOL_LOCK, RAX)
+  x64_cmp32_mi(inout a, inout x, R14, POOL_WAITERS, 0u32)
+  x64_jcc(inout a, inout x, CC_E, unlock_done)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32)
+  x64_mov_rr(inout a, inout x, RDI, R14)
+  x64_mov_ri32(inout a, inout x, RSI, 129u32)      // FUTEX_WAKE_PRIVATE
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_syscall(inout a, inout x)
+  x64_bind_label(inout x, unlock_done)
+  x64_jmp(inout a, inout x, epilogue)
+
+  // Single-threaded fallback after acquiring lock (cpus < 2 or W < 2).
+  x64_bind_label(inout x, single_locked)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_xchg32_mr(inout a, inout x, R14, POOL_LOCK, RAX)
+  x64_cmp32_mi(inout a, inout x, R14, POOL_WAITERS, 0u32)
+  x64_jcc(inout a, inout x, CC_E, single_unlock_done)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32)
+  x64_mov_rr(inout a, inout x, RDI, R14)
+  x64_mov_ri32(inout a, inout x, RSI, 129u32)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_syscall(inout a, inout x)
+  x64_bind_label(inout x, single_unlock_done)
+
+  x64_bind_label(inout x, single_unlocked)
+  x64_mov_rr(inout a, inout x, RDI, R12)
+  x64_mov_rm64(inout a, inout x, RAX, R12, 0i32)
+  x64_call_r(inout a, inout x, RAX)
+
+  x64_bind_label(inout x, epilogue)
+  x64_add_ri(inout a, inout x, RSP, d_frame)
+  x64_pop(inout a, inout x, R15)
+  x64_pop(inout a, inout x, R14)
+  x64_pop(inout a, inout x, R13)
+  x64_pop(inout a, inout x, R12)
+  x64_pop(inout a, inout x, RBX)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+
+  // Persistent worker thread entry (child of clone):
+  //   [RSP+0] = tid (1..15), [RSP+8] = initial gen
+  x64_bind_label(inout x, worker_entry)
+  x64_pop(inout a, inout x, R12)                   // R12 = tid
+  x64_pop(inout a, inout x, R13)                   // R13 = my_gen
+  x64_lea_bss(inout a, inout x, R14, pool_bss)     // R14 = &pool
+
+  x64_bind_label(inout x, worker_loop)
+  x64_mov_rm32(inout a, inout x, RAX, R14, POOL_GEN)
+  x64_cmp32_rr(inout a, inout x, RAX, R13)
+  x64_jcc(inout a, inout x, CC_NE, worker_work)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32)      // SYS_futex
+  x64_lea_rm(inout a, inout x, RDI, R14, POOL_GEN)
+  x64_mov_ri32(inout a, inout x, RSI, 128u32)      // FUTEX_WAIT_PRIVATE
+  x64_mov32_rr(inout a, inout x, RDX, R13)
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_syscall(inout a, inout x)
+  x64_jmp(inout a, inout x, worker_loop)
+
+  x64_bind_label(inout x, worker_work)
+  x64_mov32_rr(inout a, inout x, R13, RAX)         // my_gen = new_gen
+  x64_mov_rm32(inout a, inout x, RCX, R14, POOL_ACTIVE_W)
+  x64_cmp32_rr(inout a, inout x, R12, RCX)
+  x64_jcc(inout a, inout x, CC_AE, worker_done_one)
+  x64_imul64_rri(inout a, inout x, RDI, R12, 48i32)
+  x64_add_rr(inout a, inout x, RDI, R14)
+  x64_add_ri(inout a, inout x, RDI, POOL_DESCS)
+  x64_mov_rm64(inout a, inout x, RAX, R14, POOL_THUNK)
+  x64_call_r(inout a, inout x, RAX)
+
+  x64_bind_label(inout x, worker_done_one)
+  x64_mov_ri32(inout a, inout x, RAX, 0xffffffffu32)
+  x64_lock_xadd32_mr(inout a, inout x, R14, POOL_REMAINING, RAX)
+  x64_cmp32_ri(inout a, inout x, RAX, 1i32)
+  x64_jcc(inout a, inout x, CC_NE, worker_loop)
+  x64_mov_ri32(inout a, inout x, RAX, 202u32)
+  x64_lea_rm(inout a, inout x, RDI, R14, POOL_REMAINING)
+  x64_mov_ri32(inout a, inout x, RSI, 129u32)      // FUTEX_WAKE_PRIVATE
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_syscall(inout a, inout x)
+  x64_jmp(inout a, inout x, worker_loop)
 }
 
 fn save_restore_xmm(inout a: Arena, inout x: X64Asm, save: Bool) unsafe {
@@ -333,6 +620,8 @@ fn direct_array_off(ref p: Program, sid: U32) unsafe -> I32 {
   sym_get_stack_off(p, sid)
 }
 
+@cold
+@inline(never)
 pub fn emit_par_loop_ex(
   inout a: Arena,
   inout x: X64Asm,
@@ -344,9 +633,7 @@ pub fn emit_par_loop_ex(
   cur_slot: I32,
   ref bound: X64Bound,
   features: USize,
-  alloc_lbl: USize,
-  spawn_sized_lbl: USize,
-  join_lbl: USize,
+  inout pool_dispatch_lbl: USize,
   simd_enabled: Bool,
   inout out_reason: Str,
   inout out_steps: U32
@@ -383,11 +670,14 @@ pub fn emit_par_loop_ex(
     out_reason = str_lit("below_parallel_grain")
     return false
   }
+  if pool_dispatch_lbl == 0usize {
+    pool_dispatch_lbl = x64_new_label(inout a, inout x)
+  }
   let cleanup_lbl = x64_new_label(inout a, inout x)
   let thunk_lbl = x64_new_label(inout a, inout x)
   x64_sub_ri(inout a, inout x, RSP, to_i32(SCRATCH_BYTES))
   // The register allocator sees the original call-free loop. Preserve
-  // live caller-saved slots across the CPU probe and runtime calls.
+  // live caller-saved slots across the pool dispatch call.
   x64_mov_mr64(inout a, inout x, RSP, OFF_R8, R8)
   x64_mov_mr64(inout a, inout x, RSP, OFF_R9, R9)
   save_restore_xmm(inout a, inout x, true)
@@ -397,13 +687,21 @@ pub fn emit_par_loop_ex(
   x64_jcc(inout a, inout x, CC_A, cleanup_lbl)
   x64_test_rr(inout a, inout x, RAX, RAX)
   x64_jcc(inout a, inout x, CC_E, cleanup_lbl)
+  // Fill stack JobSpec (+0=thunk, +8=src, +16=dst, +24=N, +32..47=invs).
+  x64_lea_label(inout a, inout x, RCX, thunk_lbl)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_SPEC + 0i32, RCX)
+  x64_lea_rm(inout a, inout x, RCX, RBP, src_off)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_SPEC + 8i32, RCX)
+  x64_lea_rm(inout a, inout x, RCX, RBP, dst_off)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_SPEC + 16i32, RCX)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_SPEC + 24i32, RAX)
   for i in 0u32..pl.ninv {
     load_inv_to_rax(inout a, inout x, p, regs, pl.inv_syms[to_usize(i)])
-    x64_mov_mr32(inout a, inout x, RSP, OFF_DESC + 32i32 + to_i32(i * 4u32), RAX)
+    x64_mov_mr32(inout a, inout x, RSP, OFF_SPEC + 32i32 + to_i32(i * 4u32), RAX)
   }
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
-  emit_partition(inout a, inout x, shift)
-  emit_chunks(inout a, inout x, pl, src_off, dst_off, alloc_lbl, spawn_sized_lbl, thunk_lbl, join_lbl)
+  x64_lea_rm(inout a, inout x, RDI, RSP, OFF_SPEC)
+  x64_mov_ri32(inout a, inout x, RSI, to_u32(shift))
+  x64_call(inout a, inout x, pool_dispatch_lbl)
   restore_leaf_regs(inout a, inout x)
   x64_mov_rm64(inout a, inout x, R10, RSP, OFF_N)
   if opt_is_gpr_slot(load_u8(regs, to_usize(idx))) {

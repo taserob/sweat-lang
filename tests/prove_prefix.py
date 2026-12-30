@@ -166,10 +166,13 @@ def guard_source():
     _ordered(nested, [
         "n.kind != NK_EX_FOR || n.flags != 0u32",
         "rg.kind != NK_EX_RANGE || rg.c != 0u32 || rg.flags != 0u32",
-        "if ast_list_len(ast, sequence) == 1usize",
+        "let slen0 = ast_list_len(ast, sequence) if slen0 == 1usize",
         "assignment.kind != NK_ST_ASSIGN || assignment.flags != ASN_MAX",
         "rhs.kind != NK_EX_BLOCK || rhs.b != 0u32",
-        "if ast_list_len(ast, sequence) != 3usize { return Option.none }",
+        "if slen == 3usize { return opt_prefix_scan_skip_3stmt(it, ast, p, nid, ref rg, j_sym, sequence, update) }",
+    ], "opt.swt opt_prefix_scan_skip")
+    nested_3 = _slice(opt_src, "fn opt_prefix_scan_skip_3stmt", "pub fn opt_prefix_scan_skip")
+    _ordered(nested_3, [
         "if plan.receiver != plan.receiver2 { return Option.none }",
         "if !k_ok { return Option.none }",
         "if tail.kind != NK_ST_EXPR || tail.flags != 0u32 { return Option.none }",
@@ -177,7 +180,7 @@ def guard_source():
         "if best_sym == j_sym || best_sym == k_sym || best_sym == plan.receiver",
         "if bs.kind != SK_LOCAL && !(bs.kind == SK_PARAM && sym_pmode(bs) == PMODE_OWNED)",
         "if (rs.flags & SF_MUTATED) != 0u32 { return Option.none }",
-    ], "opt.swt opt_prefix_scan_skip")
+    ], "opt.swt opt_prefix_scan_skip_3stmt")
     bounded = _slice(codegen, "fn emit_bounded_prefix_max", "fn emit_prefix_scan_skip_preheader")
     _ordered(bounded, [
         "!plan.signed || cg.no_simd || !x64_plain_native(p, cg)",

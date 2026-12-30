@@ -1,0 +1,958 @@
+@forbid(unsafe)
+module kv.store
+
+use std.collections (BTreeMap)
+use std.fs (Directory)
+use std.mem (replace)
+use std.rt (to_u64, to_usize)
+use std.thread (AtomicInt)
+use std.time (now_unix_ms)
+use kv.codec (
+  KvError, KvKey, KvOptions, KvRecord, KvStats, MemEntry,
+  add_expires_ms, bytes_cmp, bytes_starts_with, prefix_upper_bound,
+  sst_filename, wal_filename
+)
+use kv.fs_safe (validate_and_open_db_dir)
+use kv.manifest (Manifest, ManifestSstEntry)
+use kv.sstable (SstReader, write_sstable)
+use kv.wal (WAL_OP_DELETE, WAL_OP_PUT, WalOp, WalWriter, wal_replay_and_repair)
+
+struct BatchItem {
+  op_type: U8
+  key: Bytes
+  value: Bytes
+  ttl_ms: U64
+  has_ttl: Bool
+}
+
+/// Atomic multi-operation write batch committed as a single BLAKE3-checksummed WAL record.
+pub struct WriteBatch {
+  items: List[BatchItem]
+}
+
+impl WriteBatch {
+  pub fn new() -> WriteBatch {
+    WriteBatch(items: List.empty())
+  }
+
+  pub fn put(inout self, key: Bytes, value: Bytes) -> Unit {
+    (inout self.items).push(BatchItem(
+      op_type: WAL_OP_PUT,
+      key: key,
+      value: value,
+      ttl_ms: 0u64,
+      has_ttl: false,
+    ))
+  }
+
+  pub fn put_with_ttl_ms(inout self, key: Bytes, value: Bytes, ttl_ms: U64) -> Unit {
+    (inout self.items).push(BatchItem(
+      op_type: WAL_OP_PUT,
+      key: key,
+      value: value,
+      ttl_ms: ttl_ms,
+      has_ttl: true,
+    ))
+  }
+
+  pub fn delete(inout self, key: Bytes) -> Unit {
+    (inout self.items).push(BatchItem(
+      op_type: WAL_OP_DELETE,
+      key: key,
+      value: Bytes.empty(),
+      ttl_ms: 0u64,
+      has_ttl: false,
+    ))
+  }
+
+  pub fn len(ref self) -> USize { self.items.len() }
+  pub fn is_empty(ref self) -> Bool { self.items.is_empty() }
+  pub fn clear(inout self) -> Unit { (inout self.items).truncate(0usize) }
+}
+
+/// Consistent, isolated point-in-time read snapshot.
+/// Holds a CoW clone of the MemTable plus independent read-only descriptors to the
+/// immutable SSTables live at snapshot creation time, so concurrent writes, flushes,
+/// and compactions cannot mutate or invalidate snapshot reads.
+pub struct Snapshot {
+  snap_seq: U64
+  mem: BTreeMap[KvKey, MemEntry]
+  ssts: List[SstReader]
+  closed: Bool
+}
+
+impl Drop for Snapshot {
+  fn drop(inout self) io -> Unit {
+    (inout self).close()
+  }
+}
+
+impl Snapshot {
+  pub fn seq(ref self) -> U64 { self.snap_seq }
+
+  pub fn get(ref self, key: Bytes) io fails KvError -> Option[Bytes] {
+    if self.closed { fail KvError.closed }
+    let now_ms = now_unix_ms()
+    self.get_at(key, now_ms)?
+  }
+
+  pub fn get_at(ref self, key: Bytes, now_ms: U64) io fails KvError -> Option[Bytes] {
+    if self.closed { fail KvError.closed }
+    let k = KvKey.new(key)
+    match self.mem.get(k) {
+      .some(e) {
+        if e.is_tombstone || e.is_expired(now_ms) { return Option.none }
+        return Option.some(e.value)
+      }
+      .none {}
+    }
+    for sst in self.ssts {
+      if !sst.bloom_may_contain(key) { continue }
+      if !sst.in_key_bounds(key) { continue }
+      let (hit, _disk) = sst.lookup(key)?
+      match hit {
+        .some(rec) {
+          if rec.is_tombstone || rec.is_expired(now_ms) { return Option.none }
+          return Option.some(rec.value)
+        }
+        .none {}
+      }
+    }
+    Option.none
+  }
+
+  pub fn exists(ref self, key: Bytes) io fails KvError -> Bool {
+    self.get(key)?.is_some()
+  }
+
+  pub fn scan_range(ref self, start: Bytes, end: Bytes) io fails KvError -> List[(Bytes, Bytes)] {
+    if self.closed { fail KvError.closed }
+    let now_ms = now_unix_ms()
+    merge_scan(self.mem, self.ssts, start, end, now_ms)?
+  }
+
+  pub fn scan_prefix(ref self, prefix: Bytes) io fails KvError -> List[(Bytes, Bytes)] {
+    if self.closed { fail KvError.closed }
+    let now_ms = now_unix_ms()
+    let upper = prefix_upper_bound(prefix)
+    let end_b = match upper {
+      .some(u) { u }
+      .none { Bytes.empty() }
+    }
+    let raw = merge_scan(self.mem, self.ssts, prefix, end_b, now_ms)?
+    var out: List[(Bytes, Bytes)] = List.empty()
+    for pair in raw {
+      if bytes_starts_with(pair.0, prefix) {
+        (inout out).push(pair)
+      }
+    }
+    out
+  }
+
+  pub fn close(inout self) io -> Unit {
+    if self.closed { return }
+    var i: USize = 0usize
+    while i < self.ssts.len() {
+      var r = self.ssts[i]
+      (inout r).close()
+      self.ssts[i] = r
+      i += 1usize
+    }
+    (inout self.ssts).truncate(0usize)
+    (inout self.mem).clear()
+    self.closed = true
+  }
+}
+
+fn merge_scan(
+  ref mem: BTreeMap[KvKey, MemEntry],
+  ref ssts: List[SstReader],
+  ref start: Bytes,
+  ref end: Bytes,
+  now_ms: U64,
+) io fails KvError -> List[(Bytes, Bytes)] {
+  let has_start = !start.is_empty()
+  let has_end = !end.is_empty()
+  if has_start && has_end && bytes_cmp(start, end) >= 0 {
+    return List.empty()
+  }
+
+  var merged: BTreeMap[KvKey, MemEntry] = BTreeMap.empty()
+
+  // Apply SSTables from oldest to newest so higher seq wins deterministically.
+  var si = ssts.len()
+  while si > 0usize {
+    si -= 1usize
+    var recs: List[KvRecord] = List.empty()
+    ssts[si].scan_range_into(start, end, inout recs)?
+    for rec in recs {
+      let kk = KvKey.new(rec.key)
+      let take = match merged.get(kk) {
+        .some(prev) { rec.seq >= prev.seq }
+        .none { true }
+      }
+      if take {
+        let _ = (inout merged).insert(kk, MemEntry(
+          value: rec.value,
+          seq: rec.seq,
+          expires_at_ms: rec.expires_at_ms,
+          is_tombstone: rec.is_tombstone,
+        ))
+      }
+    }
+  }
+
+  // Overlay matching MemTable entries.
+  let mem_entries = mem.entries()
+  for pair in mem_entries {
+    let kk = pair.0
+    let me = pair.1
+    if has_start && bytes_cmp(kk.bytes, start) < 0 { continue }
+    if has_end && bytes_cmp(kk.bytes, end) >= 0 { break }
+    let take = match merged.get(kk) {
+      .some(prev) { me.seq >= prev.seq }
+      .none { true }
+    }
+    if take {
+      let _ = (inout merged).insert(kk, me)
+    }
+  }
+
+  var out: List[(Bytes, Bytes)] = List.empty()
+  let all_sorted = merged.entries()
+  for pair in all_sorted {
+    let kk = pair.0
+    let me = pair.1
+    if !me.is_tombstone && !me.is_expired(now_ms) {
+      (inout out).push((kk.bytes, me.value))
+    }
+  }
+  out
+}
+
+/// Zero-libc, BLAKE3-checksummed, crash-safe embedded WAL + LSM-Tree KV & Time-Series Store.
+pub struct KvStore {
+  dir: Directory
+  db_dir_norm: String
+  opts: KvOptions
+  manifest: Manifest
+  wal: WalWriter
+  mem: BTreeMap[KvKey, MemEntry]
+  mem_bytes: USize
+  mem_live_count: USize
+  ssts: List[SstReader]
+  next_seq: U64
+  bloom_hits: AtomicInt
+  bloom_fps: AtomicInt
+  block_reads: AtomicInt
+  wal_truncations: U64
+  closed: Bool
+}
+
+impl Drop for KvStore {
+  fn drop(inout self) io -> Unit {
+    (inout self).close()
+  }
+}
+
+fn close_sst_list(inout list: List[SstReader]) io -> Unit {
+  var i: USize = 0usize
+  while i < list.len() {
+    var r = list[i]
+    (inout r).close()
+    list[i] = r
+    i += 1usize
+  }
+  (inout list).truncate(0usize)
+}
+
+impl KvStore {
+  /// Open or create a KV database at `path` with default options (`SyncMode.Always`).
+  pub fn open(path: String) io fails KvError -> KvStore {
+    KvStore.open_with_options(path, KvOptions.defaults())?
+  }
+
+  /// Open or create a KV database at `path` with custom options.
+  /// Enforces strict symlink refusal, verifies every live SSTable's BLAKE3 checksum,
+  /// and replays the active WAL with automatic torn-tail truncation and mid-file corruption rejection.
+  pub fn open_with_options(path: String, opts: KvOptions) io fails KvError -> KvStore {
+    if opts.memtable_max_bytes < 1024usize {
+      fail KvError.invalid_arg(message: "memtable_max_bytes must be >= 1024")
+    }
+    if opts.l0_compaction_trigger == 0usize {
+      fail KvError.invalid_arg(message: "l0_compaction_trigger must be >= 1")
+    }
+    if opts.max_key_bytes == 0usize || opts.max_value_bytes == 0usize {
+      fail KvError.invalid_arg(message: "max_key_bytes and max_value_bytes must be >= 1")
+    }
+    let (dir, db_dir_norm) = validate_and_open_db_dir(path)?
+    var manifest = Manifest.load_or_create(dir)?
+
+    // Open and cryptographically verify every live SSTable recorded in MANIFEST.
+    var ssts: List[SstReader] = List.with_capacity(manifest.sstables.len())
+    var max_sst_seq: U64 = 0u64
+    for entry in manifest.sstables {
+      let fname = sst_filename(entry.sst_id)
+      match SstReader.open(dir, db_dir_norm, entry.sst_id, entry.level, fname, entry.file_blake3) {
+        .ok(reader) {
+          if reader.max_seq > max_sst_seq { max_sst_seq = reader.max_seq }
+          (inout ssts).push(reader)
+        }
+        .err(e) {
+          close_sst_list(inout ssts)
+          fail e
+        }
+      }
+    }
+
+    // Replay WAL with torn-tail recovery and mid-file corruption detection.
+    let wname = wal_filename(manifest.wal_id)
+    let replay = match wal_replay_and_repair(dir, wname, max_sst_seq) {
+      .ok(r) { r }
+      .err(e) {
+        close_sst_list(inout ssts)
+        fail e
+      }
+    }
+
+    var mem: BTreeMap[KvKey, MemEntry] = BTreeMap.empty()
+    var mem_bytes: USize = 0usize
+    var mem_live_count: USize = 0usize
+    for op in replay.ops {
+      let kk = KvKey.new(op.key)
+      let is_tomb = op.op_type == WAL_OP_DELETE
+      let prev = (inout mem).insert(kk, MemEntry(
+        value: op.value,
+        seq: op.seq,
+        expires_at_ms: op.expires_at_ms,
+        is_tombstone: is_tomb,
+      ))
+      match prev {
+        .some(old) {
+          if !old.is_tombstone && is_tomb && mem_live_count > 0usize { mem_live_count -= 1usize }
+          else if old.is_tombstone && !is_tomb { mem_live_count += 1usize }
+          let old_sz = op.key.len() + old.value.len() + 32usize
+          if mem_bytes >= old_sz { mem_bytes -= old_sz } else { mem_bytes = 0usize }
+        }
+        .none {
+          if !is_tomb { mem_live_count += 1usize }
+        }
+      }
+      mem_bytes += op.key.len() + op.value.len() + 32usize
+    }
+
+    if replay.max_seq == 0xffffffffffffffffu64 || max_sst_seq == 0xffffffffffffffffu64 {
+      close_sst_list(inout ssts)
+      fail KvError.corrupt(message: "sequence counter exhausted")
+    }
+    var next_seq = manifest.next_seq
+    if replay.max_seq >= next_seq {
+      next_seq = replay.max_seq + 1u64
+    }
+    if max_sst_seq >= next_seq {
+      next_seq = max_sst_seq + 1u64
+    }
+    manifest.next_seq = next_seq
+
+    let wal = match WalWriter.open_existing(dir, wname, replay.valid_bytes, opts.sync_mode) {
+      .ok(w) { w }
+      .err(e) {
+        close_sst_list(inout ssts)
+        fail e
+      }
+    }
+
+    KvStore(
+      dir: dir,
+      db_dir_norm: db_dir_norm,
+      opts: opts,
+      manifest: manifest,
+      wal: wal,
+      mem: mem,
+      mem_bytes: mem_bytes,
+      mem_live_count: mem_live_count,
+      ssts: ssts,
+      next_seq: next_seq,
+      bloom_hits: AtomicInt.new(0),
+      bloom_fps: AtomicInt.new(0),
+      block_reads: AtomicInt.new(0),
+      wal_truncations: if replay.truncated_tail { 1u64 } else { 0u64 },
+      closed: false,
+    )
+  }
+
+  fn validate_kv(ref self, ref key: Bytes, ref val: Bytes) fails KvError -> Unit {
+    if self.closed { fail KvError.closed }
+    if self.next_seq == 0xffffffffffffffffu64 {
+      fail KvError.invalid_arg(message: "sequence counter exhausted")
+    }
+    if key.len() > self.opts.max_key_bytes {
+      fail KvError.invalid_arg(message: "key exceeds max_key_bytes")
+    }
+    if val.len() > self.opts.max_value_bytes {
+      fail KvError.invalid_arg(message: "value exceeds max_value_bytes")
+    }
+  }
+
+  fn apply_mem(inout self, key: Bytes, val: Bytes, seq: U64, expires_at_ms: U64, is_tomb: Bool) -> Unit {
+    let klen = key.len()
+    let vlen = val.len()
+    let prev = (inout self.mem).insert(KvKey.new(key), MemEntry(
+      value: val,
+      seq: seq,
+      expires_at_ms: expires_at_ms,
+      is_tombstone: is_tomb,
+    ))
+    match prev {
+      .some(old) {
+        if !old.is_tombstone && is_tomb && self.mem_live_count > 0usize {
+          self.mem_live_count -= 1usize
+        } else if old.is_tombstone && !is_tomb {
+          self.mem_live_count += 1usize
+        }
+        let old_sz = klen + old.value.len() + 32usize
+        if self.mem_bytes >= old_sz { self.mem_bytes -= old_sz } else { self.mem_bytes = 0usize }
+      }
+      .none {
+        if !is_tomb { self.mem_live_count += 1usize }
+      }
+    }
+    self.mem_bytes += klen + vlen + 32usize
+  }
+
+  /// Insert or overwrite `key` with `val` (no TTL).
+  pub fn put(inout self, key: Bytes, val: Bytes) io fails KvError -> Unit {
+    self.validate_kv(key, val)?
+    let seq = self.next_seq
+    var ops: List[WalOp] = List.with_capacity(1usize)
+    (inout ops).push(WalOp(op_type: WAL_OP_PUT, expires_at_ms: 0u64, key: key, value: val))
+    (inout self.wal).append_ops(seq, ops, false)?
+    self.next_seq = seq + 1u64
+    (inout self).apply_mem(key, val, seq, 0u64, false)
+    if self.mem_bytes >= self.opts.memtable_max_bytes {
+      (inout self).flush()?
+    }
+  }
+
+  /// Insert or overwrite `key` with `val` and a relative time-to-live in milliseconds.
+  pub fn put_with_ttl_ms(inout self, key: Bytes, val: Bytes, ttl_ms: U64) io fails KvError -> Unit {
+    self.validate_kv(key, val)?
+    let now_ms = now_unix_ms()
+    let expires_at = add_expires_ms(now_ms, ttl_ms)
+    let seq = self.next_seq
+    var ops: List[WalOp] = List.with_capacity(1usize)
+    (inout ops).push(WalOp(op_type: WAL_OP_PUT, expires_at_ms: expires_at, key: key, value: val))
+    (inout self.wal).append_ops(seq, ops, false)?
+    self.next_seq = seq + 1u64
+    (inout self).apply_mem(key, val, seq, expires_at, false)
+    if self.mem_bytes >= self.opts.memtable_max_bytes {
+      (inout self).flush()?
+    }
+  }
+
+  /// Delete `key` by appending a durable tombstone record.
+  pub fn delete(inout self, key: Bytes) io fails KvError -> Unit {
+    let empty_v = Bytes.empty()
+    self.validate_kv(key, empty_v)?
+    let seq = self.next_seq
+    var ops: List[WalOp] = List.with_capacity(1usize)
+    (inout ops).push(WalOp(op_type: WAL_OP_DELETE, expires_at_ms: 0u64, key: key, value: empty_v))
+    (inout self.wal).append_ops(seq, ops, false)?
+    self.next_seq = seq + 1u64
+    (inout self).apply_mem(key, empty_v, seq, 0u64, true)
+    if self.mem_bytes >= self.opts.memtable_max_bytes {
+      (inout self).flush()?
+    }
+  }
+
+  /// Commit an entire `WriteBatch` atomically as ONE BLAKE3-checksummed WAL group.
+  pub fn write_batch(inout self, ref batch: WriteBatch) io fails KvError -> Unit {
+    if self.closed { fail KvError.closed }
+    if batch.items.is_empty() { return }
+    let now_ms = now_unix_ms()
+    var wal_ops: List[WalOp] = List.with_capacity(batch.items.len())
+    for item in batch.items {
+      self.validate_kv(item.key, item.value)?
+      let exp = if item.has_ttl { add_expires_ms(now_ms, item.ttl_ms) } else { 0u64 }
+      (inout wal_ops).push(WalOp(
+        op_type: item.op_type,
+        expires_at_ms: exp,
+        key: item.key,
+        value: item.value,
+      ))
+    }
+    let first_seq = self.next_seq
+    if to_u64(wal_ops.len()) > 0xffffffffffffffffu64 - first_seq {
+      fail KvError.invalid_arg(message: "WriteBatch would overflow sequence counter")
+    }
+    (inout self.wal).append_ops(first_seq, wal_ops, true)?
+    var cur_seq = first_seq
+    for op in wal_ops {
+      let is_tomb = op.op_type == WAL_OP_DELETE
+      (inout self).apply_mem(op.key, op.value, cur_seq, op.expires_at_ms, is_tomb)
+      cur_seq += 1u64
+    }
+    self.next_seq = cur_seq
+    if self.mem_bytes >= self.opts.memtable_max_bytes {
+      (inout self).flush()?
+    }
+  }
+
+  /// Look up the latest live, non-expired value for `key`.
+  pub fn get(ref self, key: Bytes) io fails KvError -> Option[Bytes] {
+    if self.closed { fail KvError.closed }
+    let now_ms = now_unix_ms()
+    self.get_at(key, now_ms)?
+  }
+
+  /// Look up `key` evaluated at explicit epoch timestamp `now_ms`.
+  pub fn get_at(ref self, key: Bytes, now_ms: U64) io fails KvError -> Option[Bytes] {
+    if self.closed { fail KvError.closed }
+    let kk = KvKey.new(key)
+    match self.mem.get(kk) {
+      .some(e) {
+        if e.is_tombstone || e.is_expired(now_ms) { return Option.none }
+        return Option.some(e.value)
+      }
+      .none {}
+    }
+    for sst in self.ssts {
+      if !sst.bloom_may_contain(key) {
+        let _ = self.bloom_hits.fetch_add(1)
+        continue
+      }
+      if !sst.in_key_bounds(key) {
+        let _ = self.bloom_fps.fetch_add(1)
+        continue
+      }
+      let (hit, did_read) = sst.lookup(key)?
+      if did_read {
+        let _ = self.block_reads.fetch_add(1)
+      }
+      match hit {
+        .some(rec) {
+          if rec.is_tombstone || rec.is_expired(now_ms) { return Option.none }
+          return Option.some(rec.value)
+        }
+        .none {
+          let _ = self.bloom_fps.fetch_add(1)
+        }
+      }
+    }
+    Option.none
+  }
+
+  /// Return true iff `key` currently exists and is not deleted or expired.
+  pub fn exists(ref self, key: Bytes) io fails KvError -> Bool {
+    self.get(key)?.is_some()
+  }
+
+  /// Scan all live entries in half-open lexicographic range `[start, end)`.
+  /// Empty `start` scans from the beginning; empty `end` scans through the end.
+  pub fn scan_range(ref self, start: Bytes, end: Bytes) io fails KvError -> List[(Bytes, Bytes)] {
+    if self.closed { fail KvError.closed }
+    let now_ms = now_unix_ms()
+    merge_scan(self.mem, self.ssts, start, end, now_ms)?
+  }
+
+  /// Scan all live entries whose key starts with `prefix` in ascending byte order.
+  pub fn scan_prefix(ref self, prefix: Bytes) io fails KvError -> List[(Bytes, Bytes)] {
+    if self.closed { fail KvError.closed }
+    let now_ms = now_unix_ms()
+    let upper = prefix_upper_bound(prefix)
+    let end_b = match upper {
+      .some(u) { u }
+      .none { Bytes.empty() }
+    }
+    let raw = merge_scan(self.mem, self.ssts, prefix, end_b, now_ms)?
+    var out: List[(Bytes, Bytes)] = List.empty()
+    for pair in raw {
+      if bytes_starts_with(pair.0, prefix) {
+        (inout out).push(pair)
+      }
+    }
+    out
+  }
+
+  /// Create an isolated, consistent point-in-time read Snapshot.
+  pub fn snapshot(ref self) io fails KvError -> Snapshot {
+    if self.closed { fail KvError.closed }
+    var snap_ssts: List[SstReader] = List.with_capacity(self.ssts.len())
+    for sst in self.ssts {
+      match sst.clone_for_snapshot(self.dir) {
+        .ok(dup) { (inout snap_ssts).push(dup) }
+        .err(e) {
+          close_sst_list(inout snap_ssts)
+          fail e
+        }
+      }
+    }
+    let cur_seq = if self.next_seq > 1u64 { self.next_seq - 1u64 } else { 0u64 }
+    Snapshot(
+      snap_seq: cur_seq,
+      mem: self.mem,
+      ssts: snap_ssts,
+      closed: false,
+    )
+  }
+
+  /// Explicitly fsync the active WAL file.
+  pub fn sync(ref self) io fails KvError -> Unit {
+    if self.closed { fail KvError.closed }
+    self.wal.sync()?
+  }
+
+  /// Flush the active MemTable into an immutable L0 SSTable, rotate the WAL,
+  /// publish MANIFEST atomically, and trigger L0->L1 compaction if threshold is reached.
+  pub fn flush(inout self) io fails KvError -> Unit {
+    if self.closed { fail KvError.closed }
+    if self.mem.is_empty() {
+      self.wal.sync()?
+      return
+    }
+    let entries = self.mem.entries()
+    var recs: List[KvRecord] = List.with_capacity(entries.len())
+    for pair in entries {
+      let kk = pair.0
+      let me = pair.1
+      (inout recs).push(KvRecord(
+        key: kk.bytes,
+        value: me.value,
+        seq: me.seq,
+        expires_at_ms: me.expires_at_ms,
+        is_tombstone: me.is_tombstone,
+      ))
+    }
+
+    if self.manifest.next_sst_id == 0xffffffffffffffffu64 || self.manifest.wal_id == 0xffffffffffffffffu64 {
+      fail KvError.invalid_arg(message: "manifest counter exhausted")
+    }
+    let new_sst_id = self.manifest.next_sst_id
+    let new_sst_name = sst_filename(new_sst_id)
+    let meta = write_sstable(
+      self.dir,
+      new_sst_id,
+      0u32,
+      new_sst_name,
+      recs,
+      self.opts.block_size,
+      self.opts.bloom_bits_per_key,
+    )?
+    let reader = SstReader.open(self.dir, self.db_dir_norm, new_sst_id, 0u32, new_sst_name, meta.file_blake3)?
+
+    let old_wal_name = self.wal.filename
+    let new_wal_id = self.manifest.wal_id + 1u64
+    let new_wal_name = wal_filename(new_wal_id)
+    let new_wal = match WalWriter.create_fresh(self.dir, new_wal_name, self.opts.sync_mode) {
+      .ok(w) { w }
+      .err(e) {
+        var r_drop = reader
+        (inout r_drop).close()
+        fail e
+      }
+    }
+
+    // Build updated manifest (newest L0 SSTable first) and publish atomically.
+    var new_entries: List[ManifestSstEntry] = List.with_capacity(self.manifest.sstables.len() + 1usize)
+    (inout new_entries).push(ManifestSstEntry(
+      sst_id: meta.sst_id,
+      level: 0u32,
+      min_seq: meta.min_seq,
+      max_seq: meta.max_seq,
+      entry_count: meta.entry_count,
+      live_count: meta.live_count,
+      file_size: meta.file_size,
+      file_blake3: meta.file_blake3,
+    ))
+    for e in self.manifest.sstables {
+      (inout new_entries).push(e)
+    }
+    let next_manifest = Manifest(
+      next_sst_id: new_sst_id + 1u64,
+      next_seq: self.next_seq,
+      wal_id: new_wal_id,
+      compaction_count: self.manifest.compaction_count,
+      sstables: new_entries,
+    )
+    match next_manifest.save(self.dir) {
+      .ok(_) {}
+      .err(e) {
+        var r_drop = reader
+        (inout r_drop).close()
+        var w_drop = new_wal
+        (inout w_drop).close()
+        fail e
+      }
+    }
+
+    // Commit in-memory state and retire obsolete WAL file.
+    self.manifest = next_manifest
+    var old_wal = replace(inout self.wal, new_wal)
+    (inout old_wal).close()
+    let _ = self.dir.unlink(old_wal_name)
+    let _ = self.dir.sync_all()
+
+    var new_ssts: List[SstReader] = List.with_capacity(self.ssts.len() + 1usize)
+    (inout new_ssts).push(reader)
+    for s in self.ssts { (inout new_ssts).push(s) }
+    self.ssts = new_ssts
+    (inout self.mem).clear()
+    self.mem_bytes = 0usize
+    self.mem_live_count = 0usize
+
+    // Trigger automatic leveled L0 -> L1 compaction when L0 reaches threshold.
+    var l0_count: USize = 0usize
+    for s in self.ssts {
+      if s.level == 0u32 { l0_count += 1usize }
+    }
+    if l0_count >= self.opts.l0_compaction_trigger {
+      (inout self).compact_sstables_now(now_unix_ms())?
+    }
+  }
+
+  /// Compact all data (MemTable + L0 + L1) into clean bottom-level L1 SSTable(s),
+  /// dropping tombstones and expired TTL entries and publishing MANIFEST atomically.
+  pub fn compact(inout self) io fails KvError -> Unit {
+    if self.closed { fail KvError.closed }
+    if !self.mem.is_empty() {
+      // Flush MemTable first without double-compacting, then run full compaction once.
+      (inout self).flush_no_autocompact()?
+    }
+    (inout self).compact_sstables_now(now_unix_ms())?
+  }
+
+  fn flush_no_autocompact(inout self) io fails KvError -> Unit {
+    if self.mem.is_empty() { return }
+    let entries = self.mem.entries()
+    var recs: List[KvRecord] = List.with_capacity(entries.len())
+    for pair in entries {
+      let kk = pair.0
+      let me = pair.1
+      (inout recs).push(KvRecord(
+        key: kk.bytes,
+        value: me.value,
+        seq: me.seq,
+        expires_at_ms: me.expires_at_ms,
+        is_tombstone: me.is_tombstone,
+      ))
+    }
+    if self.manifest.next_sst_id == 0xffffffffffffffffu64 || self.manifest.wal_id == 0xffffffffffffffffu64 {
+      fail KvError.invalid_arg(message: "manifest counter exhausted")
+    }
+    let new_sst_id = self.manifest.next_sst_id
+    let new_sst_name = sst_filename(new_sst_id)
+    let meta = write_sstable(
+      self.dir,
+      new_sst_id,
+      0u32,
+      new_sst_name,
+      recs,
+      self.opts.block_size,
+      self.opts.bloom_bits_per_key,
+    )?
+    let reader = SstReader.open(self.dir, self.db_dir_norm, new_sst_id, 0u32, new_sst_name, meta.file_blake3)?
+    let old_wal_name = self.wal.filename
+    let new_wal_id = self.manifest.wal_id + 1u64
+    let new_wal_name = wal_filename(new_wal_id)
+    let new_wal = WalWriter.create_fresh(self.dir, new_wal_name, self.opts.sync_mode)?
+    var new_entries: List[ManifestSstEntry] = List.with_capacity(self.manifest.sstables.len() + 1usize)
+    (inout new_entries).push(ManifestSstEntry(
+      sst_id: meta.sst_id,
+      level: 0u32,
+      min_seq: meta.min_seq,
+      max_seq: meta.max_seq,
+      entry_count: meta.entry_count,
+      live_count: meta.live_count,
+      file_size: meta.file_size,
+      file_blake3: meta.file_blake3,
+    ))
+    for e in self.manifest.sstables { (inout new_entries).push(e) }
+    let next_manifest = Manifest(
+      next_sst_id: new_sst_id + 1u64,
+      next_seq: self.next_seq,
+      wal_id: new_wal_id,
+      compaction_count: self.manifest.compaction_count,
+      sstables: new_entries,
+    )
+    next_manifest.save(self.dir)?
+    self.manifest = next_manifest
+    var old_wal = replace(inout self.wal, new_wal)
+    (inout old_wal).close()
+    let _ = self.dir.unlink(old_wal_name)
+    let _ = self.dir.sync_all()
+    var new_ssts: List[SstReader] = List.with_capacity(self.ssts.len() + 1usize)
+    (inout new_ssts).push(reader)
+    for s in self.ssts { (inout new_ssts).push(s) }
+    self.ssts = new_ssts
+    (inout self.mem).clear()
+    self.mem_bytes = 0usize
+    self.mem_live_count = 0usize
+  }
+
+  fn compact_sstables_now(inout self, now_ms: U64) io fails KvError -> Unit {
+    if self.ssts.is_empty() { return }
+    var merged: BTreeMap[KvKey, MemEntry] = BTreeMap.empty()
+
+    // Merge oldest-to-newest so newest sequence number wins.
+    var si = self.ssts.len()
+    while si > 0usize {
+      si -= 1usize
+      let recs = self.ssts[si].read_all_records()?
+      for rec in recs {
+        let kk = KvKey.new(rec.key)
+        let take = match merged.get(kk) {
+          .some(prev) { rec.seq >= prev.seq }
+          .none { true }
+        }
+        if take {
+          let _ = (inout merged).insert(kk, MemEntry(
+            value: rec.value,
+            seq: rec.seq,
+            expires_at_ms: rec.expires_at_ms,
+            is_tombstone: rec.is_tombstone,
+          ))
+        }
+      }
+    }
+
+    // Drop ALL tombstones and ALL expired TTL entries at bottommost level (L1).
+    let sorted = merged.entries()
+    var live_recs: List[KvRecord] = List.with_capacity(sorted.len())
+    for pair in sorted {
+      let kk = pair.0
+      let me = pair.1
+      if !me.is_tombstone && !me.is_expired(now_ms) {
+        (inout live_recs).push(KvRecord(
+          key: kk.bytes,
+          value: me.value,
+          seq: me.seq,
+          expires_at_ms: me.expires_at_ms,
+          is_tombstone: false,
+        ))
+      }
+    }
+
+    if self.manifest.next_sst_id == 0xffffffffffffffffu64 || self.manifest.compaction_count == 0xffffffffffffffffu64 {
+      fail KvError.invalid_arg(message: "manifest counter exhausted")
+    }
+    var new_ssts: List[SstReader] = List.empty()
+    var new_manifest_entries: List[ManifestSstEntry] = List.empty()
+    var next_id = self.manifest.next_sst_id
+
+    if !live_recs.is_empty() {
+      let out_id = next_id
+      next_id += 1u64
+      let out_name = sst_filename(out_id)
+      let meta = write_sstable(
+        self.dir,
+        out_id,
+        1u32,
+        out_name,
+        live_recs,
+        self.opts.block_size,
+        self.opts.bloom_bits_per_key,
+      )?
+      let reader = SstReader.open(self.dir, self.db_dir_norm, out_id, 1u32, out_name, meta.file_blake3)?
+      (inout new_ssts).push(reader)
+      (inout new_manifest_entries).push(ManifestSstEntry(
+        sst_id: meta.sst_id,
+        level: 1u32,
+        min_seq: meta.min_seq,
+        max_seq: meta.max_seq,
+        entry_count: meta.entry_count,
+        live_count: meta.live_count,
+        file_size: meta.file_size,
+        file_blake3: meta.file_blake3,
+      ))
+    }
+
+    let next_manifest = Manifest(
+      next_sst_id: next_id,
+      next_seq: self.next_seq,
+      wal_id: self.manifest.wal_id,
+      compaction_count: self.manifest.compaction_count + 1u64,
+      sstables: new_manifest_entries,
+    )
+    match next_manifest.save(self.dir) {
+      .ok(_) {}
+      .err(e) {
+        close_sst_list(inout new_ssts)
+        fail e
+      }
+    }
+
+    // Collect obsolete SSTable names, close old readers, swap in new list, and unlink old files.
+    var old_names: List[String] = List.with_capacity(self.ssts.len())
+    for s in self.ssts { (inout old_names).push(s.filename) }
+    close_sst_list(inout self.ssts)
+    self.ssts = new_ssts
+    self.manifest = next_manifest
+    for nm in old_names {
+      let _ = self.dir.unlink(nm)
+    }
+    let _ = self.dir.sync_all()
+  }
+
+  /// Re-verify every live SSTable's full on-disk BLAKE3-256 integrity.
+  pub fn verify_integrity(ref self) io fails KvError -> Unit {
+    if self.closed { fail KvError.closed }
+    for sst in self.ssts {
+      sst.verify_disk_blake3()?
+    }
+  }
+
+  /// Exact count of distinct live, non-expired keys across MemTable and all SSTables.
+  pub fn count_live_keys(ref self) io fails KvError -> USize {
+    if self.closed { fail KvError.closed }
+    let empty_b = Bytes.empty()
+    let all = self.scan_range(empty_b, empty_b)?
+    all.len()
+  }
+
+  /// Lightweight operational telemetry snapshot.
+  pub fn stats(ref self) -> KvStats {
+    var sst_live: USize = 0usize
+    var l0: USize = 0usize
+    var l1: USize = 0usize
+    var mmap_cnt: U64 = 0u64
+    for e in self.manifest.sstables {
+      sst_live += to_usize(e.live_count)
+      if e.level == 0u32 { l0 += 1usize } else { l1 += 1usize }
+    }
+    for s in self.ssts {
+      if s.mmap_verified { mmap_cnt += 1u64 }
+    }
+    let mem_tombs = if self.mem.len() >= self.mem_live_count { self.mem.len() - self.mem_live_count } else { 0usize }
+    let raw_keys = sst_live + self.mem_live_count
+    let est_keys = if raw_keys >= mem_tombs { raw_keys - mem_tombs } else { 0usize }
+    let cur_seq = if self.next_seq > 1u64 { self.next_seq - 1u64 } else { 0u64 }
+    KvStats(
+      keys: est_keys,
+      memtable_entries: self.mem.len(),
+      memtable_bytes: self.mem_bytes,
+      live_sstables: self.ssts.len(),
+      l0_sstables: l0,
+      l1_sstables: l1,
+      wal_bytes: self.wal.bytes_written,
+      bloom_hits: to_u64(self.bloom_hits.load()),
+      bloom_false_positives: to_u64(self.bloom_fps.load()),
+      block_reads: to_u64(self.block_reads.load()),
+      compaction_count: self.manifest.compaction_count,
+      wal_truncations: self.wal_truncations,
+      mmap_verified_sstables: mmap_cnt,
+      sequence: cur_seq,
+    )
+  }
+
+  /// Flush pending file handles and close all descriptors cleanly (idempotent).
+  pub fn close(inout self) io -> Unit {
+    if self.closed { return }
+    close_sst_list(inout self.ssts)
+    (inout self.wal).close()
+    (inout self.dir).close()
+    (inout self.mem).clear()
+    self.mem_bytes = 0usize
+    self.mem_live_count = 0usize
+    self.closed = true
+  }
+}

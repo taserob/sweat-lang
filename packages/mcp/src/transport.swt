@@ -1,0 +1,1063 @@
+module mcp.transport
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use mcp.client (ExchangeReply, McpClient)
+use mcp.jsonrpc (
+  DEFAULT_MAX_FRAME_BYTES, IdCorrelator, RpcError, RpcNotification, RpcRequest,
+  json_is_object, json_quote, parse_json_safe, parse_rpc_frame
+)
+use mcp.oauth (OAuthBearer, format_bearer_header)
+use mcp.protocol (
+  ClientCapabilities, ImplementationInfo, InitializeParams, InitializeResult,
+  MCP_PROTOCOL_VERSION, ToolCallResult
+)
+use mcp.server (McpServer)
+use std.base64 (encode_url_nopad)
+use std.http (
+  HttpClientConfig, HttpRequest, HttpResponse, http_request_headers,
+  http_response_json, http_response_text, http_status_text
+)
+use std.io (BufReader, BufWriter)
+use std.pqc (ct_eq_str, random_bytes)
+use std.strings (Builder)
+use std.unicode (is_valid_utf8)
+
+/// Canonical lowercase HTTP header name for MCP Streamable HTTP session IDs.
+pub const MCP_SESSION_HEADER: String = "mcp-session-id"
+/// Canonical lowercase HTTP header name for negotiated MCP protocol version.
+pub const MCP_PROTOCOL_HEADER: String = "mcp-protocol-version"
+/// Maximum concurrent active sessions tracked by a `StreamableHttpServer`.
+pub const MAX_HTTP_SESSIONS: USize = 1024usize
+const MAX_STDIO_READ_CAP: USize = 1073741824usize
+
+/// Structured transport-layer error.
+@derive(Debug, Eq)
+pub enum TransportError {
+  frame_too_large(limit: USize)
+  invalid_frame(message: String)
+  invalid_session(message: String)
+  unauthorized(status: Int, www_authenticate: String, message: String)
+  http_status(status: Int, message: String)
+  io_failed(message: String)
+}
+
+// ============================================================================
+// 1. StdioTransport (newline-delimited JSON per MCP stdio spec)
+// ============================================================================
+
+/// Stateless & streaming newline-delimited JSON framing helpers for MCP stdio.
+pub struct StdioTransport {
+  pub max_frame_bytes: USize
+}
+
+impl StdioTransport {
+  /// Create a `StdioTransport` with the default 4 MiB line limit.
+  pub fn new() -> StdioTransport {
+    StdioTransport(max_frame_bytes: DEFAULT_MAX_FRAME_BYTES)
+  }
+
+  /// Create a `StdioTransport` with a custom maximum frame size in bytes.
+  pub fn with_limit(max_frame_bytes: USize) -> StdioTransport {
+    StdioTransport(max_frame_bytes: max_frame_bytes)
+  }
+
+  /// Encode a compact JSON-RPC payload as one newline-delimited JSON frame (`<json>\n`),
+  /// rejecting embedded newlines (`\r`, `\n`), NUL bytes, or oversized frames.
+  pub fn encode_line(ref self, ref payload: String) fails TransportError -> String {
+    if payload.is_empty() {
+      fail TransportError.invalid_frame(message: "empty stdio payload")
+    }
+    if payload.len() > self.max_frame_bytes {
+      fail TransportError.frame_too_large(limit: self.max_frame_bytes)
+    }
+    for i in 0usize..payload.len() {
+      let b = payload.byte_at(i)
+      if b == 10u8 || b == 13u8 || b == 0u8 {
+        fail TransportError.invalid_frame(message: "stdio NDJSON message must not contain CR, LF, or NUL")
+      }
+    }
+    payload + "\n"
+  }
+
+  /// Decode one newline-delimited JSON frame (stripping at most one trailing `\r\n` or `\n`)
+  /// and rejecting any remaining embedded CR, LF, or NUL bytes.
+  pub fn decode_line(ref self, ref line: String) fails TransportError -> String {
+    var end = line.len()
+    if end > 0usize && line.byte_at(end - 1usize) == 10u8 { end -= 1usize }
+    if end > 0usize && line.byte_at(end - 1usize) == 13u8 { end -= 1usize }
+    if end > self.max_frame_bytes {
+      fail TransportError.frame_too_large(limit: self.max_frame_bytes)
+    }
+    let slice = line.slice(0usize, end)
+    for i in 0usize..slice.len() {
+      let b = slice.byte_at(i)
+      if b == 10u8 || b == 13u8 || b == 0u8 {
+        fail TransportError.invalid_frame(message: "stdio NDJSON line must not contain embedded CR, LF, or NUL")
+      }
+    }
+    let body = slice.trim()
+    if body.is_empty() {
+      fail TransportError.invalid_frame(message: "blank stdio NDJSON line")
+    }
+    body
+  }
+
+  /// Read the next non-empty NDJSON message from a `std.io.BufReader`; returns `Option.none` at EOF.
+  pub fn read_message(ref self, inout reader: BufReader) io fails TransportError -> Option[String] {
+    let clamped = if self.max_frame_bytes > MAX_STDIO_READ_CAP { MAX_STDIO_READ_CAP } else { self.max_frame_bytes }
+    let read_cap = clamped + 2usize
+    loop {
+      let opt_line = match reader.read_line_bounded(read_cap) {
+        .ok(v) { v }
+        .err(e) {
+          if e.code == 27 {
+            fail TransportError.frame_too_large(limit: self.max_frame_bytes)
+          }
+          fail TransportError.io_failed(message: e.message)
+        }
+      }
+      let raw = opt_line else { return Option.none }
+      let trimmed = raw.trim()
+      if trimmed.is_empty() { continue }
+      let msg = self.decode_line(raw)?
+      return Option.some(msg)
+    }
+  }
+
+  /// Write and flush one NDJSON message to a `std.io.BufWriter`.
+  pub fn write_message(ref self, inout writer: BufWriter, ref payload: String) io fails TransportError -> Unit {
+    let framed = self.encode_line(payload)?
+    match writer.write(framed) {
+      .ok(_) {}
+      .err(e) { fail TransportError.io_failed(message: e.message) }
+    }
+    match writer.flush() {
+      .ok(_) {}
+      .err(e) { fail TransportError.io_failed(message: e.message) }
+    }
+  }
+
+  /// Run an `McpServer` over stdin/stdout-style `BufReader` and `BufWriter` until EOF.
+  /// Returns the number of requests/frames processed.
+  pub fn serve_stdio(ref self, ref server: McpServer, inout reader: BufReader, inout writer: BufWriter) io fails TransportError -> USize {
+    var processed: USize = 0usize
+    loop {
+      let next = self.read_message(inout reader)?
+      let raw = next else { break }
+      processed += 1usize
+      let reply = server.handle_raw(raw)
+      let notifs = server.drain_notifications()
+      for i in 0usize..notifs.len() {
+        let nj = notifs[i].to_json()
+        self.write_message(inout writer, nj)?
+      }
+      match reply {
+        .some(resp_json) { self.write_message(inout writer, resp_json)? }
+        .none {}
+      }
+    }
+    processed
+  }
+}
+
+// ============================================================================
+// 2. Server-Sent Events (SSE) Framing & Parser
+// ============================================================================
+
+/// One Server-Sent Events (SSE) frame used by MCP Streamable HTTP.
+@derive(Eq)
+pub struct SseEvent {
+  pub event: String
+  pub data: String
+  pub id: String
+  pub retry_ms: Option[Int]
+}
+
+fn sanitize_sse_field(ref raw: String) -> String {
+  var b = Builder.with_capacity(raw.len())
+  for i in 0usize..raw.len() {
+    let c = raw.byte_at(i)
+    if c == 13u8 || c == 10u8 || c == 0u8 { continue }
+    let ch = raw.slice(i, i + 1usize)
+    b.push_str(ch)
+  }
+  b.as_string()
+}
+
+impl SseEvent {
+  /// Create a standard MCP `"message"` SSE event carrying a JSON payload and optional event ID.
+  pub fn message(data: String, id: String) -> SseEvent {
+    SseEvent(event: "message", data: data, id: id, retry_ms: Option.none)
+  }
+
+  /// Format this SSE event per WHATWG EventStream grammar, stripping CR/LF/NUL
+  /// from `event`/`id`, skipping negative `retry_ms`, and splitting `data` on
+  /// `\r\n`, `\n`, and bare `\r` to prevent SSE frame injection.
+  pub fn format(ref self) -> String {
+    var b = Builder.with_capacity(self.data.len() + 64usize)
+    let nl = "\n"
+    let clean_id = sanitize_sse_field(self.id)
+    if !clean_id.is_empty() {
+      let p = "id: "
+      b.push_str(p)
+      b.push_str(clean_id)
+      b.push_str(nl)
+    }
+    let clean_event = sanitize_sse_field(self.event)
+    if !clean_event.is_empty() {
+      let p = "event: "
+      b.push_str(p)
+      b.push_str(clean_event)
+      b.push_str(nl)
+    }
+    match self.retry_ms {
+      .some(ms) {
+        if ms >= 0 {
+          let p = "retry: "
+          b.push_str(p)
+          b.append_int(ms)
+          b.push_str(nl)
+        }
+      }
+      .none {}
+    }
+    // Split self.data on '\r\n', '\n', and bare '\r' so every line has a `data: ` prefix
+    var start: USize = 0usize
+    let n = self.data.len()
+    let dp = "data: "
+    if n == 0usize {
+      b.push_str(dp)
+      b.push_str(nl)
+    } else {
+      var i: USize = 0usize
+      while i <= n {
+        if i == n {
+          b.push_str(dp)
+          let seg = self.data.slice(start, i)
+          b.push_str(seg)
+          b.push_str(nl)
+          break
+        }
+        let c = self.data.byte_at(i)
+        if c == 10u8 || c == 13u8 {
+          b.push_str(dp)
+          let seg = self.data.slice(start, i)
+          b.push_str(seg)
+          b.push_str(nl)
+          if c == 13u8 && i + 1usize < n && self.data.byte_at(i + 1usize) == 10u8 {
+            i += 2usize
+          } else {
+            i += 1usize
+          }
+          start = i
+          continue
+        }
+        i += 1usize
+      }
+    }
+    b.push_str(nl)
+    b.as_string()
+  }
+}
+
+/// Parse a complete Server-Sent Events (`text/event-stream`) body into `List[SseEvent]`,
+/// recognizing `\r\n`, `\n`, and bare `\r` as WHATWG EventStream line endings.
+pub fn parse_sse_stream(ref raw: String) -> List[SseEvent] {
+  var events: List[SseEvent] = List.empty()
+  var cur_event = ""
+  var cur_id = ""
+  var cur_retry: Option[Int] = Option.none
+  var data_lines: List[String] = List.empty()
+  var has_data = false
+
+  let n = raw.len()
+  var pos: USize = 0usize
+  while pos <= n {
+    var line_end = pos
+    while line_end < n && raw.byte_at(line_end) != 10u8 && raw.byte_at(line_end) != 13u8 {
+      line_end += 1usize
+    }
+    let line = raw.slice(pos, line_end)
+    let at_eof = line_end >= n
+
+    if line.is_empty() {
+      if has_data {
+        let ev_name = if cur_event.is_empty() { "message" } else { cur_event }
+        events.push(SseEvent(
+          event: ev_name,
+          data: data_lines.join("\n"),
+          id: cur_id,
+          retry_ms: cur_retry
+        ))
+        cur_event = ""
+        cur_retry = Option.none
+        data_lines = List.empty()
+        has_data = false
+      }
+    } else if line.byte_at(0usize) == 58u8 {
+      // SSE comment line (`: ...`)
+    } else {
+      var field = line
+      var value = ""
+      match line.index_of(":") {
+        .some(colon) {
+          field = line.slice(0usize, colon)
+          var vstart = colon + 1usize
+          if vstart < line.len() && line.byte_at(vstart) == 32u8 {
+            vstart += 1usize
+          }
+          value = line.slice(vstart, line.len())
+        }
+        .none {}
+      }
+      if field == "event" {
+        cur_event = value
+      } else if field == "data" {
+        data_lines.push(value)
+        has_data = true
+      } else if field == "id" && value.find_byte(0u8, 0usize).is_none() {
+        cur_id = value
+      } else if field == "retry" {
+        match value.parse_int() {
+          .some(ms) { if ms >= 0 { cur_retry = Option.some(ms) } }
+          .none {}
+        }
+      }
+    }
+    if at_eof { break }
+    if raw.byte_at(line_end) == 13u8 && line_end + 1usize < n && raw.byte_at(line_end + 1usize) == 10u8 {
+      pos = line_end + 2usize
+    } else {
+      pos = line_end + 1usize
+    }
+  }
+  if has_data {
+    let ev_name = if cur_event.is_empty() { "message" } else { cur_event }
+    events.push(SseEvent(
+      event: ev_name,
+      data: data_lines.join("\n"),
+      id: cur_id,
+      retry_ms: cur_retry
+    ))
+  }
+  events
+}
+
+// ============================================================================
+// 3. StreamableHttpTransport (HTTP POST + SSE + Session ID + OAuth Bearer)
+// ============================================================================
+
+/// Validate an MCP `Mcp-Session-Id` header value (visible ASCII `0x21..=0x7E`, 16..=128 bytes).
+pub fn is_valid_session_id(ref sid: String) -> Bool {
+  if sid.len() < 16usize || sid.len() > 128usize { return false }
+  for i in 0usize..sid.len() {
+    let b = sid.byte_at(i)
+    if b < 33u8 || b > 126u8 { return false }
+  }
+  true
+}
+
+/// Generate a high-entropy CSPRNG MCP session ID (24 random bytes -> 32-char URL-safe base64).
+pub fn generate_session_id() io fails TransportError -> String {
+  let bs = random_bytes(24usize) else {
+    fail TransportError.io_failed(message: "CSPRNG failure generating session id")
+  }
+  encode_url_nopad(bs)
+}
+
+fn header_lookup_ci(ref headers: Map[String, String], lower_name: String) -> Option[String] {
+  match headers.get(lower_name) {
+    .some(v) { return Option.some(v) }
+    .none {}
+  }
+  let ks = headers.keys()
+  for i in 0usize..ks.len() {
+    let k = ks[i]
+    if k.to_lower() == lower_name {
+      return headers.get(k)
+    }
+  }
+  Option.none
+}
+
+fn header_lookup_ci_all(ref headers: Map[String, String], lower_name: String) -> List[String] {
+  var vals: List[String] = List.empty()
+  let ks = headers.keys()
+  for i in 0usize..ks.len() {
+    let k = ks[i]
+    if k.to_lower() == lower_name {
+      match headers.get(k) {
+        .some(v) { vals.push(v) }
+        .none {}
+      }
+    }
+  }
+  vals
+}
+
+fn response_is_rpc_ok(ref resp_json: String) -> Bool {
+  match parse_rpc_frame(resp_json) {
+    .ok(frame) {
+      match frame {
+        .single(msg) {
+          match msg {
+            .response(r) { r.error.is_none() && r.result_json.is_some() }
+            _ { false }
+          }
+        }
+        .batch(msgs) {
+          if msgs.len() == 1usize {
+            match msgs[0usize] {
+              .response(r) { r.error.is_none() && r.result_json.is_some() }
+              _ { false }
+            }
+          } else { false }
+        }
+      }
+    }
+    .err(_) { false }
+  }
+}
+
+fn request_is_initialize(ref body: String) -> Bool {
+  match parse_rpc_frame(body) {
+    .ok(frame) {
+      match frame {
+        .single(msg) {
+          match msg {
+            .request(req) { req.method == "initialize" }
+            _ { false }
+          }
+        }
+        .batch(msgs) {
+          if msgs.len() == 1usize {
+            match msgs[0usize] {
+              .request(req) { req.method == "initialize" }
+              _ { false }
+            }
+          } else { false }
+        }
+      }
+    }
+    .err(_) { false }
+  }
+}
+
+struct StreamableHttpState {
+  endpoint_path: String
+  prefer_sse: Bool
+  allowed_origin: String
+  oauth: Option[OAuthBearer]
+  required_scopes: List[String]
+  sessions: List[String]
+  next_event_id: Int
+  seed_counter: U64
+}
+
+/// MCP Streamable HTTP transport server wrapping an `McpServer`.
+///
+/// Enforces:
+/// - `POST <endpoint>` with `Content-Type: application/json`,
+/// - `Mcp-Session-Id` minting on `initialize` and constant-time validation on every
+///   subsequent request,
+/// - `DELETE <endpoint>` session termination,
+/// - Optional `Origin` allow-listing (DNS-rebinding defense),
+/// - Optional `OAuthBearer` token & scope authorization (`401`/`403` + `WWW-Authenticate`),
+/// - Both JSON (`application/json`) and SSE (`text/event-stream`) responses carrying
+///   queued server `notifications/progress` events ahead of the JSON-RPC reply.
+pub struct StreamableHttpServer {
+  pub server: McpServer
+  state: Box[StreamableHttpState]
+}
+
+impl StreamableHttpServer {
+  /// Create a `StreamableHttpServer` mounted at `endpoint_path` (e.g. `"/mcp"`).
+  pub fn new(server: McpServer, endpoint_path: String, prefer_sse: Bool) -> StreamableHttpServer {
+    StreamableHttpServer(
+      server: server,
+      state: Box.new(StreamableHttpState(
+        endpoint_path: endpoint_path,
+        prefer_sse: prefer_sse,
+        allowed_origin: "",
+        oauth: Option.none,
+        required_scopes: List.empty(),
+        sessions: List.empty(),
+        next_event_id: 1,
+        seed_counter: 1u64
+      ))
+    )
+  }
+
+  /// Restrict incoming requests to a specific `Origin` header when present.
+  pub fn set_allowed_origin(ref self, origin: String) -> Unit {
+    var st = self.state.get()
+    st.allowed_origin = origin
+    self.state.set(st)
+  }
+
+  /// Attach an `OAuthBearer` validator and required scopes to every HTTP request.
+  pub fn set_oauth(ref self, validator: OAuthBearer, required_scopes: List[String]) -> Unit {
+    var st = self.state.get()
+    st.oauth = Option.some(validator)
+    st.required_scopes = required_scopes
+    self.state.set(st)
+  }
+
+  /// Number of currently active sessions.
+  pub fn active_session_count(ref self) -> USize { self.state.get().sessions.len() }
+
+  /// Check whether `sid` matches an active session using constant-time equality.
+  pub fn has_session(ref self, ref sid: String) -> Bool {
+    if !is_valid_session_id(sid) { return false }
+    let st = self.state.get()
+    var found = false
+    for i in 0usize..st.sessions.len() {
+      if ct_eq_str(st.sessions[i], sid) { found = true }
+    }
+    found
+  }
+
+  fn mint_session(ref self, explicit_sid: Option[String], require_explicit: Bool) -> Result[String, String] {
+    var st = self.state.get()
+    if st.sessions.len() >= MAX_HTTP_SESSIONS {
+      return Result.err("session capacity limit reached")
+    }
+    let sid = match explicit_sid {
+      .some(s) {
+        if !is_valid_session_id(s) { return Result.err("invalid generated session id") }
+        s
+      }
+      .none {
+        if require_explicit {
+          return Result.err("CSPRNG session id generation failed")
+        }
+        let c = st.seed_counter
+        st.seed_counter += 1u64
+        "mcp-session-deterministic-{c}"
+      }
+    }
+    st.sessions.push(sid)
+    self.state.set(st)
+    Result.ok(sid)
+  }
+
+  fn remove_session(ref self, ref sid: String) -> Bool {
+    var st = self.state.get()
+    var kept: List[String] = List.empty()
+    var removed = false
+    for i in 0usize..st.sessions.len() {
+      if ct_eq_str(st.sessions[i], sid) {
+        removed = true
+      } else {
+        kept.push(st.sessions[i])
+      }
+    }
+    st.sessions = kept
+    self.state.set(st)
+    removed
+  }
+
+  fn next_sse_id(ref self) -> String {
+    var st = self.state.get()
+    let id = st.next_event_id
+    st.next_event_id += 1
+    self.state.set(st)
+    String.from_int(id)
+  }
+
+  /// Pure deterministic HTTP request handler (`now_ms` used for OAuth expiry checks,
+  /// `new_session_id` optionally supplies a CSPRNG session ID for `initialize`).
+  pub fn handle_request_with(
+    ref self,
+    ref req: HttpRequest,
+    now_ms: U64,
+    new_session_id: Option[String]
+  ) -> HttpResponse {
+    self.handle_request_internal(req, now_ms, new_session_id, false)
+  }
+
+  fn handle_request_internal(
+    ref self,
+    ref req: HttpRequest,
+    now_ms: U64,
+    new_session_id: Option[String],
+    require_explicit_sid: Bool
+  ) -> HttpResponse {
+    let st = self.state.get()
+    // Strip query string from request path
+    let path = match req.path.index_of("?") {
+      .some(q) { req.path.slice(0usize, q) }
+      .none { req.path }
+    }
+    if path != st.endpoint_path {
+      return http_response_text(404, "not found")
+    }
+
+    // Origin guard (DNS rebinding protection; case-insensitive scan of all keys)
+    if !st.allowed_origin.is_empty() {
+      let origins = header_lookup_ci_all(req.headers, "origin")
+      if origins.len() > 1usize {
+        return http_response_text(403, "ambiguous Origin headers")
+      }
+      if origins.len() == 1usize && origins[0usize] != st.allowed_origin {
+        return http_response_text(403, "origin not allowed")
+      }
+    }
+
+    // OAuth 2.1 Bearer token & scope check
+    match st.oauth {
+      .some(validator) {
+        let auth_vals = header_lookup_ci_all(req.headers, "authorization")
+        let auth = if auth_vals.len() == 1usize { auth_vals[0usize] } else { "" }
+        match validator.authorize(auth, st.required_scopes, now_ms) {
+          .ok(_) {}
+          .err(err) {
+            var hdrs: Map[String, String] = Map.empty()
+            hdrs.set("Content-Type", "application/json")
+            hdrs.set("WWW-Authenticate", validator.challenge_header(err, st.required_scopes))
+            let body = "{\"error\":" + json_quote(err.oauth_code) + ",\"error_description\":" + json_quote(err.message) + "}"
+            return HttpResponse(
+              status: err.http_status,
+              status_text: http_status_text(err.http_status),
+              headers: hdrs,
+              body: body
+            )
+          }
+        }
+      }
+      .none {}
+    }
+
+    // DELETE terminates an active session
+    if req.method == "DELETE" {
+      let sids = header_lookup_ci_all(req.headers, MCP_SESSION_HEADER)
+      if sids.len() != 1usize {
+        return http_response_text(400, "missing or duplicate Mcp-Session-Id header")
+      }
+      if !self.remove_session(sids[0usize]) {
+        return http_response_text(404, "unknown session")
+      }
+      return http_response_text(200, "session closed")
+    }
+
+    if req.method != "POST" {
+      return http_response_text(405, "method not allowed")
+    }
+
+    // Enforce JSON content type and frame size limit
+    let ct = header_lookup_ci(req.headers, "content-type").unwrap_or("").to_lower()
+    if !ct.starts_with("application/json") {
+      return http_response_text(415, "Content-Type must be application/json")
+    }
+    if req.body.len() > DEFAULT_MAX_FRAME_BYTES || !is_valid_utf8(req.body.as_bytes()) {
+      return http_response_text(413, "payload too large or invalid UTF-8")
+    }
+
+    let is_init = request_is_initialize(req.body)
+    var active_sid = ""
+    if !is_init {
+      let sids = header_lookup_ci_all(req.headers, MCP_SESSION_HEADER)
+      if sids.len() != 1usize {
+        return http_response_text(400, "missing or duplicate Mcp-Session-Id header")
+      }
+      let sid = sids[0usize]
+      if !self.has_session(sid) {
+        return http_response_text(404, "invalid or expired Mcp-Session-Id")
+      }
+      active_sid = sid
+    }
+
+    let reply_opt = self.server.handle_raw(req.body)
+    let queued_notifs = self.server.drain_notifications()
+
+    if is_init {
+      match reply_opt {
+        .some(rj) {
+          if response_is_rpc_ok(rj) {
+            match self.mint_session(new_session_id, require_explicit_sid) {
+              .ok(minted) { active_sid = minted }
+              .err(msg) {
+                let code = if msg.contains("capacity") { 503 } else { 500 }
+                return http_response_text(code, msg)
+              }
+            }
+          }
+        }
+        .none {}
+      }
+    }
+
+    // Notifications without a response body return 202 Accepted
+    match reply_opt {
+      .none {
+        var hdrs: Map[String, String] = Map.empty()
+        if !active_sid.is_empty() { hdrs.set("Mcp-Session-Id", active_sid) }
+        hdrs.set("MCP-Protocol-Version", self.server.negotiated_version())
+        return HttpResponse(status: 202, status_text: "Accepted", headers: hdrs, body: "")
+      }
+      .some(resp_json) {
+        let accept = header_lookup_ci(req.headers, "accept").unwrap_or("").to_lower()
+        let wants_sse = accept.contains("text/event-stream") && (st.prefer_sse || queued_notifs.len() > 0usize)
+        if wants_sse {
+          var sse_body = Builder.with_capacity(resp_json.len() + queued_notifs.len() * 128usize + 64usize)
+          for i in 0usize..queued_notifs.len() {
+            let ev = SseEvent.message(queued_notifs[i].to_json(), self.next_sse_id())
+            let formatted = ev.format()
+            sse_body.push_str(formatted)
+          }
+          let final_ev = SseEvent.message(resp_json, self.next_sse_id())
+          let formatted_final = final_ev.format()
+          sse_body.push_str(formatted_final)
+
+          var hdrs: Map[String, String] = Map.empty()
+          hdrs.set("Content-Type", "text/event-stream; charset=utf-8")
+          hdrs.set("Cache-Control", "no-cache")
+          if !active_sid.is_empty() { hdrs.set("Mcp-Session-Id", active_sid) }
+          hdrs.set("MCP-Protocol-Version", self.server.negotiated_version())
+          return HttpResponse(status: 200, status_text: "OK", headers: hdrs, body: sse_body.as_string())
+        }
+        var resp = http_response_json(200, resp_json)
+        if !active_sid.is_empty() { resp.headers.set("Mcp-Session-Id", active_sid) }
+        resp.headers.set("MCP-Protocol-Version", self.server.negotiated_version())
+        return resp
+      }
+    }
+  }
+
+  /// I/O-backed handler using CSPRNG `generate_session_id()` and wall-clock `now_ms`.
+  /// Fails closed with HTTP `500` if CSPRNG session generation fails during `initialize`.
+  /// Pass into `std.http.HttpServer.serve_concurrent` (recommended with `cfg.workers = 1usize`
+  /// so multi-segment TCP POST bodies are fully reassembled).
+  pub fn handle_http_request(ref self, ref req: HttpRequest, now_ms: U64) io -> HttpResponse {
+    let sid_opt: Option[String] = match generate_session_id() {
+      .ok(s) { Option.some(s) }
+      .err(_) { Option.none }
+    }
+    self.handle_request_internal(req, now_ms, sid_opt, true)
+  }
+}
+
+struct StreamableHttpClientState {
+  url: String
+  endpoint_path: String
+  session_id: Option[String]
+  protocol_version: String
+  bearer_token: Option[String]
+  accept_sse: Bool
+}
+
+/// MCP Streamable HTTP client transport supporting both live HTTP/1.1 (`std.http`)
+/// and deterministic in-memory HTTP+SSE loopback against `StreamableHttpServer`.
+pub struct StreamableHttpClient {
+  state: Box[StreamableHttpClientState]
+}
+
+impl StreamableHttpClient {
+  /// Create a `StreamableHttpClient` targeting `url` (e.g. `"http://127.0.0.1:8080/mcp"`)
+  /// and path `endpoint_path` (e.g. `"/mcp"`).
+  pub fn new(url: String, endpoint_path: String) -> StreamableHttpClient {
+    StreamableHttpClient(state: Box.new(StreamableHttpClientState(
+      url: url,
+      endpoint_path: endpoint_path,
+      session_id: Option.none,
+      protocol_version: MCP_PROTOCOL_VERSION,
+      bearer_token: Option.none,
+      accept_sse: true
+    )))
+  }
+
+  /// Configure an OAuth 2.1 Bearer access token attached as `Authorization: Bearer ...`.
+  pub fn set_bearer_token(ref self, token: String) -> Unit {
+    var st = self.state.get()
+    st.bearer_token = Option.some(token)
+    self.state.set(st)
+  }
+
+  /// Return the negotiated `Mcp-Session-Id` captured from the server's `initialize` response.
+  pub fn session_id(ref self) -> Option[String] { self.state.get().session_id }
+
+  /// Build an `HttpRequest` carrying MCP headers (`Content-Type`, `Accept`, `Mcp-Session-Id`,
+  /// `MCP-Protocol-Version`, and optional `Authorization`).
+  pub fn build_post_request(ref self, payload: String) -> HttpRequest {
+    let st = self.state.get()
+    var hdrs: Map[String, String] = Map.empty()
+    hdrs.set("Content-Type", "application/json")
+    hdrs.set("Accept", if st.accept_sse { "application/json, text/event-stream" } else { "application/json" })
+    hdrs.set("MCP-Protocol-Version", st.protocol_version)
+    match st.session_id {
+      .some(sid) { hdrs.set("Mcp-Session-Id", sid) }
+      .none {}
+    }
+    match st.bearer_token {
+      .some(tok) { hdrs.set("Authorization", format_bearer_header(tok)) }
+      .none {}
+    }
+    HttpRequest(method: "POST", path: st.endpoint_path, headers: hdrs, body: payload)
+  }
+
+  /// Build an HTTP `DELETE` request to close the current MCP session.
+  pub fn build_delete_request(ref self) -> HttpRequest {
+    let st = self.state.get()
+    var hdrs: Map[String, String] = Map.empty()
+    match st.session_id {
+      .some(sid) { hdrs.set("Mcp-Session-Id", sid) }
+      .none {}
+    }
+    match st.bearer_token {
+      .some(tok) { hdrs.set("Authorization", format_bearer_header(tok)) }
+      .none {}
+    }
+    HttpRequest(method: "DELETE", path: st.endpoint_path, headers: hdrs, body: "")
+  }
+
+  /// Decode an `HttpResponse` (JSON, SSE `text/event-stream`, or `202 Accepted`) into
+  /// an `ExchangeReply`, capturing `Mcp-Session-Id` and any SSE server notifications.
+  pub fn decode_response(ref self, ref resp: HttpResponse) fails RpcError -> ExchangeReply {
+    // Capture updated session ID from server if present
+    match header_lookup_ci(resp.headers, MCP_SESSION_HEADER) {
+      .some(sid) {
+        if !is_valid_session_id(sid) {
+          fail RpcError.internal("server returned invalid Mcp-Session-Id header")
+        }
+        var st = self.state.get()
+        st.session_id = Option.some(sid)
+        self.state.set(st)
+      }
+      .none {}
+    }
+    if resp.status == 202 {
+      return ExchangeReply.empty()
+    }
+    if resp.status < 200 || resp.status >= 300 {
+      fail RpcError.internal("HTTP {resp.status}: {resp.body}")
+    }
+    let ct = header_lookup_ci(resp.headers, "content-type").unwrap_or("").to_lower()
+    if ct.starts_with("text/event-stream") {
+      let events = parse_sse_stream(resp.body)
+      var notifs: List[RpcNotification] = List.empty()
+      var final_resp: Option[String] = Option.none
+      for i in 0usize..events.len() {
+        let data = events[i].data.trim()
+        if data.is_empty() { continue }
+        let frame = parse_rpc_frame(data)?
+        match frame {
+          .single(msg) {
+            match msg {
+              .notification(n) { notifs.push(n) }
+              .response(_) { final_resp = Option.some(data) }
+              .request(_) {}
+            }
+          }
+          .batch(_) { final_resp = Option.some(data) }
+        }
+      }
+      return ExchangeReply.with_notifications(final_resp, notifs)
+    }
+    if resp.body.trim().is_empty() {
+      return ExchangeReply.empty()
+    }
+    ExchangeReply.response_only(resp.body)
+  }
+
+  /// Perform one live HTTP POST exchange via `std.http.http_request_headers`.
+  pub fn exchange_live(ref self, payload: String) io fails RpcError -> ExchangeReply {
+    let req = self.build_post_request(payload)
+    let st = self.state.get()
+    let cfg = HttpClientConfig.defaults()
+    let resp = match http_request_headers("POST", st.url, req.headers, req.body, Option.none, cfg) {
+      .ok(r) { r }
+      .err(e) { fail RpcError.internal("HTTP transport I/O error: {e.message}") }
+    }
+    self.decode_response(resp)?
+  }
+
+  /// Send a live HTTP `DELETE` to terminate the active MCP session on the remote server.
+  pub fn close_session_live(ref self) io fails RpcError -> Unit {
+    let req = self.build_delete_request()
+    let st = self.state.get()
+    let cfg = HttpClientConfig.defaults()
+    let resp = match http_request_headers("DELETE", st.url, req.headers, "", Option.none, cfg) {
+      .ok(r) { r }
+      .err(e) { fail RpcError.internal("HTTP DELETE I/O error: {e.message}") }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+      fail RpcError.internal("HTTP DELETE {resp.status}: {resp.body}")
+    }
+    var st2 = self.state.get()
+    st2.session_id = Option.none
+    self.state.set(st2)
+  }
+
+  /// Perform one correlated live JSON-RPC request over HTTP POST/SSE.
+  pub fn call_raw_live(ref self, inout corr: IdCorrelator, method: String, params_json: Option[String]) io fails RpcError -> (String, List[RpcNotification]) {
+    let id = corr.allocate(method)
+    let req = RpcRequest.new(id, method, params_json)
+    let reply = self.exchange_live(req.to_json())?
+    let raw_resp = reply.response_json else {
+      fail RpcError.internal("missing HTTP response body for {method}")
+    }
+    let frame = parse_rpc_frame(raw_resp)?
+    let resp = match frame {
+      .single(msg) {
+        match msg {
+          .response(r) { r }
+          _ { fail RpcError.invalid_request("expected JSON-RPC response") }
+        }
+      }
+      .batch(_) { fail RpcError.invalid_request("unexpected batch reply") }
+    }
+    let _ = corr.complete(resp.id)?
+    match resp.error {
+      .some(e) { fail e }
+      .none { (resp.result_json.unwrap_or("null"), reply.notifications) }
+    }
+  }
+
+  /// Perform a live MCP `initialize` + `notifications/initialized` handshake over HTTP/SSE.
+  pub fn initialize_live(ref self, inout corr: IdCorrelator, client_name: String, client_version: String) io fails RpcError -> InitializeResult {
+    let params = InitializeParams(
+      protocol_version: MCP_PROTOCOL_VERSION,
+      capabilities: ClientCapabilities.empty(),
+      client_info: ImplementationInfo.new(client_name, client_version)
+    )
+    let (raw, _) = self.call_raw_live(inout corr, "initialize", Option.some(params.to_json()))?
+    let res = InitializeResult.from_json(raw)?
+    let init_notif = RpcNotification.new("notifications/initialized", Option.none)
+    let _ = self.exchange_live(init_notif.to_json())?
+    res
+  }
+
+  /// Invoke a tool over live Streamable HTTP/SSE, returning `(ToolCallResult, server_notifications)`.
+  pub fn call_tool_live(ref self, inout corr: IdCorrelator, name: String, arguments_json: String) io fails RpcError -> (ToolCallResult, List[RpcNotification]) {
+    let arg_doc = parse_json_safe(arguments_json)?
+    if !json_is_object(arg_doc, arg_doc.root) {
+      fail RpcError.invalid_params("tool arguments must be a JSON object")
+    }
+    let params = "{\"name\":" + json_quote(name) + ",\"arguments\":" + arguments_json + "}"
+    let (raw, notifs) = self.call_raw_live(inout corr, "tools/call", Option.some(params))?
+    let res = ToolCallResult.from_json(raw)?
+    (res, notifs)
+  }
+
+  /// Perform one deterministic in-memory HTTP+SSE loopback exchange against a `StreamableHttpServer`.
+  pub fn exchange_in_memory(ref self, ref server: StreamableHttpServer, payload: String, now_ms: U64) fails RpcError -> ExchangeReply {
+    let req = self.build_post_request(payload)
+    let resp = server.handle_request_with(req, now_ms, Option.none)
+    self.decode_response(resp)?
+  }
+}
+
+// ============================================================================
+// 4. TestTransport (Deterministic In-Memory Client <-> Server Loopback)
+// ============================================================================
+
+struct TestTransportState {
+  client_to_server: List[String]
+  server_to_client: List[String]
+  override_next_response: Option[String]
+}
+
+/// Deterministic in-memory loopback transport connecting an `McpClient` directly to
+/// an `McpServer` (or via `StreamableHttpServer`) while recording the complete wire
+/// transcript and supporting fault injection for correlation tests.
+pub struct TestTransport {
+  pub server: McpServer
+  state: Box[TestTransportState]
+}
+
+impl TestTransport {
+  /// Create a deterministic loopback `TestTransport` attached to `server`.
+  pub fn new(server: McpServer) -> TestTransport {
+    TestTransport(
+      server: server,
+      state: Box.new(TestTransportState(
+        client_to_server: List.empty(),
+        server_to_client: List.empty(),
+        override_next_response: Option.none
+      ))
+    )
+  }
+
+  /// Inject a raw override response for the very next exchange (e.g. to test `IdCorrelator` rejection).
+  pub fn inject_next_response(ref self, raw_json: String) -> Unit {
+    var st = self.state.get()
+    st.override_next_response = Option.some(raw_json)
+    self.state.set(st)
+  }
+
+  /// All raw wire frames sent from client to server in order.
+  pub fn client_frames(ref self) -> List[String] { self.state.get().client_to_server }
+
+  /// All raw wire frames returned from server to client in order.
+  pub fn server_frames(ref self) -> List[String] { self.state.get().server_to_client }
+
+  /// Total wire frames exchanged across both directions.
+  pub fn total_frames(ref self) -> USize {
+    let st = self.state.get()
+    st.client_to_server.len() + st.server_to_client.len()
+  }
+
+  /// Deliver one NDJSON-validated wire payload through the loopback `McpServer`.
+  pub fn exchange(ref self, payload: String) fails RpcError -> ExchangeReply {
+    let stdio = StdioTransport.new()
+    let framed = match stdio.encode_line(payload) {
+      .ok(s) { s }
+      .err(_) { fail RpcError.invalid_request("payload failed stdio NDJSON framing validation") }
+    }
+    let decoded = match stdio.decode_line(framed) {
+      .ok(s) { s }
+      .err(_) { fail RpcError.invalid_request("payload failed stdio NDJSON decode") }
+    }
+
+    var st = self.state.get()
+    st.client_to_server.push(decoded)
+    let injected = st.override_next_response
+    if injected.is_some() {
+      st.override_next_response = Option.none
+      self.state.set(st)
+      let bad = injected.unwrap_or("")
+      var st2 = self.state.get()
+      st2.server_to_client.push(bad)
+      self.state.set(st2)
+      return ExchangeReply.response_only(bad)
+    }
+    self.state.set(st)
+
+    let resp_opt = self.server.handle_raw(decoded)
+    let notifs = self.server.drain_notifications()
+    var st3 = self.state.get()
+    for i in 0usize..notifs.len() {
+      st3.server_to_client.push(notifs[i].to_json())
+    }
+    match resp_opt {
+      .some(r) { st3.server_to_client.push(r) }
+      .none {}
+    }
+    self.state.set(st3)
+    ExchangeReply.with_notifications(resp_opt, notifs)
+  }
+
+  /// Create a ready-to-use `McpClient` wired directly to this `TestTransport`.
+  pub fn client(ref self) -> McpClient {
+    let tt = TestTransport(server: self.server, state: self.state)
+    McpClient.new(fn(payload: String) fails RpcError -> ExchangeReply {
+      tt.exchange(payload)?
+    })
+  }
+}
+
+/// Create a ready-to-use `McpClient` connected over deterministic in-memory
+/// Streamable HTTP + SSE to `http_server` using `http_client`.
+pub fn connect_http_loopback(
+  ref http_client: StreamableHttpClient,
+  ref http_server: StreamableHttpServer,
+  now_ms: U64
+) -> McpClient {
+  let hc = StreamableHttpClient(state: http_client.state)
+  let hs = StreamableHttpServer(server: http_server.server, state: http_server.state)
+  McpClient.new(fn(payload: String) fails RpcError -> ExchangeReply {
+    hc.exchange_in_memory(hs, payload, now_ms)?
+  })
+}

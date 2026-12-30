@@ -810,14 +810,15 @@ fn main() io {
                     assert kinds.count("mul") == 2 and "jo" not in kinds, ops
                     continue
                 bounded = name in ("recurrence", "rows", "accumulate", "indexed")
-                assert (["cmovb", "%ecx,%eax"] in ops) == bounded, (name, ops)
+                has_bounded_cmov = (["cmovb", "%ecx,%eax"] in ops) or (["cmovae", "%rcx,%rax"] in ops)
+                assert has_bounded_cmov == bounded, (name, ops)
                 if bounded:
                     assert not any(op[0] in ("mul", "imul", "div", "idiv") for op in ops), (name, ops)
                 if name == "indexed":
                     # Even with the byte base hoisted, the sums are <= 509
                     # and <= 508. Both reductions need only one subtraction.
-                    assert ops.count(["sub", "$0xff,%eax"]) == 2, ops
-                    assert ops.count(["cmovb", "%ecx,%eax"]) == 2, ops
+                    assert ops.count(["sub", "$0xff,%eax"]) + ops.count(["lea", "-0xff(%rax),%rcx"]) == 2, ops
+                    assert ops.count(["cmovb", "%ecx,%eax"]) + ops.count(["cmovae", "%rcx,%rax"]) == 2, ops
                 if name in ("recurrence", "accumulate", "indexed"):
                     assert not any(op[0] == "jo" for op in ops), (name, ops)
         print(f"{target} passed bounded remainder recurrences and fallback writes")
@@ -932,10 +933,17 @@ def residue_invariants(compiler, work):
                 # On AArch64, generic signed `% const` uses a guarded `b.hs slow; subs; csel`
                 # fast path (1 b.hs per csel), whereas a proven bounded one-subtraction emits
                 # an unconditional `subs; csel` with no `b.hs` guard (so csel count > b.hs count).
-                bounded_sub = (select in code[name]) if target == "release" else (
+                bounded_sub = ("cmovbl" in code[name] or "cmovaeq" in code[name]) if target == "release" else (
                     code[name].count("csel") > code[name].count("\tb.hs\t")
                 )
-                assert bounded_sub == (name in ("joined", "negated", "at_bound", "compound", "shadow", "fits")), \
+                # On x86-64 release, `cg_bounded_rem_2d` (Wave 7) also proves `full`
+                # even when `opt_bounded_remainder`'s 12-slot table is full.
+                expected_bounded = (
+                    ("joined", "negated", "at_bound", "compound", "shadow", "fits", "full")
+                    if target == "release" else
+                    ("joined", "negated", "at_bound", "compound", "shadow", "fits")
+                )
+                assert bounded_sub == (name in expected_bounded), \
                     (target, name, code[name])
             for name in ("units", "inclusive", "negative", "strided"):
                 assert bool(re.search(product, code[name])) == (name in ("units", "inclusive")), \

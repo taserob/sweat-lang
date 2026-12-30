@@ -147,6 +147,8 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E1046 | `Enter` token used outside `with` |
 | E1048 | Second live borrow conflicts with `inout` |
 | E1049 | Missing `inout` on an argument or receiver. Machine-applicable |
+| E1051 | Unconsumed or discarded `linear` value (`linear struct`/`linear enum`) |
+| E1052 | `linear` type cannot implement `Drop` or derive `ZeroizeOnDrop` |
 | E1201 | Spawn outside `scope` |
 | E1202 | `spawn` operand is not a call or a short closure |
 | E1204 | Value is not `Send`, or a node in the transferred graph is still aliased by the parent and is not frozen |
@@ -160,11 +162,22 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E1601 | Construct is outside the Stage 0 subset |
 | E1703 | Borrow of a potentially unaligned packed field, including implicit borrows by `#expr` or indexed iteration. Copy the field to an aligned local first |
 | E1901 | `@realtime` function may allocate, free, block, perform `io`/`async`/user effects, or call an `extern` fn not marked `@realtime_assume`. The message names the root, the operation, and the call chain (for example, via cb -> f -> g); a note points at the offending site. Fix (not machine-applicable): mark an audited callee or `extern` fn `@realtime_assume`, or take an owned heap parameter by `ref` |
+| E1910 | Contract (`requires` / `ensures`) refuted statically |
+| E1911 | Runtime trap (div-by-zero, overflow, shift, or out-of-bounds) proved reachable statically under `--verify-traps` |
 | L2201 | `fails` function whose success type is `Result` |
 | L2204 | Public function with no doc comment |
 | L2210 | `scope` that spawns nothing |
 | L2211 | Binding is never read |
 | L2212 | Bare pattern binding uses a variant's name. Machine-applicable: insert `.` |
+| L2220 | Unbounded file read (`read_to_string` / `read_file`) |
+| L2221 | Unbounded / duplicate-key JSON parse (`std.json.parse`) |
+| L2222 | Non-atomic file write (`write_string` / `write_bytes`) |
+| L2223 | Non-literal SQL string passed to `std.sqlite` |
+| L2224 | Constant array index out of bounds |
+| L2225 | Potential path traversal: tainted path passed to `std.fs` (use `SafePath`) |
+| L2226 | Potential command injection: tainted input passed to `std.proc` |
+| L2227 | Potential XSS: tainted string passed to HTML response sink (use `SafeHtml`) |
+| L2228 | Potential SSRF: tainted URL or host passed to outbound HTTP/TCP request (use `SafeUrl`) |
 
 Codes not listed here are unallocated. Unallocated codes inside a range may be assigned by later drafts. A code, once shipped in a compiler, is not recycled.
 

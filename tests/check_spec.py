@@ -638,6 +638,19 @@ GRAMMAR_CASES = [
     ("divides call", "f n = x:=n divides(x)\n", True),
     ("divides variable", "f divides = x:=1 divides-1\n", True),
     ("divides then named assignment", "f n = var max if 2 divides n max=n max\n", True),
+    ("is pattern chain", "fn f(e: E) -> Bool { if e is .post(u, b) && parse_cmd(b) is .join(r) { true } else { false } }\n", True),
+    ("is pattern standalone", "fn f(e: E) -> Bool { let ok = e is .post(_, _); !(e is .login(_)) && ok }\n", True),
+    ("is contextual identifier", "fn is(x: Int) -> Int { let is = x + 1; is }\n", True),
+    ("is call in short body", "f n = x:=n is(x)\n", True),
+    ("is field in short body", "f is = x:=1 is.a\n", True),
+    ("is sub in short body", "f is = x:=1 is-1\n", True),
+    ("is tuple in short body", "f(p: (Int, Int)) -> Bool = p is (1, 2)\n", True),
+    ("is neg int in short body", "f(x: Int) -> Bool = x is -9\n", True),
+    ("is chaining rejected", "fn f(e: E) -> Bool { e is .post(_, _) == true }\n", False),
+    ("list comprehension single line", "fn f(xs: List[Int]) -> List[Int] { [x * 2 for x in xs if x > 0] }\n", True),
+    ("list comprehension multiline is chain", "fn f(events: List[E]) -> List[String] {\n  [\n    \"{u} -> #{r}\"\n    for e in events\n    if e is .post(u, b)\n    && parse_cmd(b) is .join(r)\n  ]\n}\n", True),
+    ("list comprehension indexed step", "fn f(xs: List[Int]) -> List[Int] { [i + x for i, x = xs for j in 0..10 by 2 if j > 0] }\n", True),
+    ("list comprehension if before for rejected", "fn f(xs: List[Int]) -> List[Int] { [x if x > 0 for x in xs] }\n", False),
     ("steps parallel body", "f n = var a b:=1 steps i while i<n:a, b=b, a+b\n", True),
     ("reduction subscript", "f n = var t[8] t[(sum i=n:i)]\n", True),
     ("wrong division mode", "f n = steps fuzzy divisions(7) of n\n", False),
@@ -1283,7 +1296,7 @@ def each_lookahead(tokens):
         if j >= len(tokens):
             return True
         t = tokens[j]
-        return t.type in STREAM_EXPR_END or t.value in ("and", "or", "when", "to", "divides")
+        return t.type in STREAM_EXPR_END or t.value in ("and", "or", "when", "to", "divides", "is")
 
     def stream_term_at(j):
         if not in_stream or j <= 0 or j >= len(tokens):
@@ -1297,7 +1310,7 @@ def each_lookahead(tokens):
             return is_update_pair(j)
         if t.type != "IDENT":
             return t.type in ("BANG", "HASH", "TRUE", "FALSE", "IN", "STRING", "BYTES") or t.type in CMP_TYPES
-        if t.value in ("by", "to", "and", "or", "divides", "when"):
+        if t.value in ("by", "to", "and", "or", "divides", "when", "is"):
             return False
         if j + 1 < len(tokens) and (tokens[j + 1].type in ASSIGN_TYPES or tokens[j + 1].type == "WHILE" or is_minmax_assign(j + 1)):
             return False
@@ -1453,7 +1466,7 @@ def each_lookahead(tokens):
                         depth_e += 1
                         k += 1
                         continue
-                    if t.value in ("and", "or", "to", "divides", "when"):
+                    if t.value in ("and", "or", "to", "divides", "when", "is"):
                         prev_val = False
                         k += 1
                         continue
@@ -1599,7 +1612,7 @@ def each_lookahead(tokens):
             return False
         if nt.type in CMP_TYPES or nt.type in ("IN", "DOTDOT", "DOTDOTEQ"):
             return True
-        if nt.type == "IDENT" and (nt.value in ("and", "or", "to", "when", "divides") or is_minmax_assign(j + 1)):
+        if nt.type == "IDENT" and (nt.value in ("and", "or", "to", "when", "divides", "is") or is_minmax_assign(j + 1)):
             return False
         return nt.type in ("IDENT", "INT", "FLOAT", "STRING", "CHAR", "BYTES", "TRUE", "FALSE", "BANG", "NOT", "HASH", "SELF")
 
@@ -1615,7 +1628,7 @@ def each_lookahead(tokens):
             return False
         if nt.type in ASSIGN_TYPES or nt.type in ("SEMI", "TYPESEMI", "RPAR", "RSQB", "RBRACE", "COMMA", "COLON", "PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "PERCENTPERCENT", "QMARK") or nt.type in CMP_TYPES:
             return False
-        if nt.type == "IDENT" and (nt.value in ("and", "or", "to", "when", "divides") or is_minmax_assign(j + 1)):
+        if nt.type == "IDENT" and (nt.value in ("and", "or", "to", "when", "divides", "is") or is_minmax_assign(j + 1)):
             return False
         return nt.type in ("IDENT", "INT", "FLOAT", "LPAR", "BANG", "HASH", "SELF")
 
@@ -1676,6 +1689,27 @@ def each_lookahead(tokens):
         if i in when_toks:
             yield Token.new_borrow_pos("WHEN", token.value, token)
             continue
+        if token.type == "IDENT" and token.value == "is" and i > 0 and i + 1 < len(tokens):
+            pt = tokens[i - 1]
+            nt = tokens[i + 1]
+            is_val_end = (
+                pt.type in ("IDENT", "INT", "FLOAT", "STRING", "CHAR", "BYTES", "TRUE", "FALSE",
+                            "RPAR", "RSQB", "SELF", "RESULT", "QMARK", "TUPLE_INDEX")
+                or (pt.type == "RBRACE" and pt.line == token.line)
+            )
+            is_pat_start = (
+                (nt.type == "DOT" and not adj(i, i + 1) and i + 2 < len(tokens)
+                 and tokens[i + 2].type in ("IDENT", "SCOPE", "DYN", "PKG", "EFFECT"))
+                or nt.type in ("INT", "FLOAT", "STRING", "CHAR", "BYTES", "TRUE", "FALSE")
+                or (nt.type == "MINUS" and not adj(i, i + 1) and i + 2 < len(tokens) and tokens[i + 2].type == "INT" and adj(i + 1, i + 2))
+                or (nt.type == "LPAR" and not adj(i, i + 1) and i + 2 < len(tokens) and tokens[i + 2].type != "RPAR")
+                or (nt.type in ("IDENT", "SCOPE", "DYN", "PKG", "EFFECT")
+                    and not (i + 2 < len(tokens) and tokens[i + 2].type in ASSIGN_TYPES)
+                    and not is_minmax_assign(i + 1))
+            )
+            if is_val_end and is_pat_start:
+                yield Token.new_borrow_pos("IS", token.value, token)
+                continue
 
         # Update dispatch header tracking.
         if token.type == "RBRACE":

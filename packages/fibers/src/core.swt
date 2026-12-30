@@ -1,0 +1,2650 @@
+module fibers.core
+
+@forbid(unsafe)
+
+use fibers.raw (
+  CHUNK_MASK, CHUNK_SHIFT,
+  OFF_EVENTS, OFF_OWNER_TASK,
+  OFF_STOPPED, OFF_TIMER_ID, OFF_WAIT_GEN, OFF_WAIT_STATE,
+  SlotCell, SlotChunk,
+  fiber_any_ready, fiber_task_id, fiber_yield,
+  raw_epoll_add, raw_epoll_del, raw_eventfd_drain, raw_eventfd_signal,
+  raw_timerfd_set_ms
+)
+use fibers.wheel (TimerWheel)
+use std.os (Epoll, EventFd, TimerFd, EPOLLIN, EPOLLONESHOT, EPOLLOUT)
+use std.rt (to_i32, to_int, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul)
+use std.thread (AtomicInt, SyncMutex, TaskPool, Thread, cpu_count, current_thread_id)
+use std.time (monotonic_ms)
+use std.uring (CancelSource, CancelToken, IoUring, POLLIN, POLLOUT)
+
+// Packed wait state in OFF_WAIT_STATE: (wait_gen << 4) | state
+pub(pkg) const WS_IDLE: Int = 0
+pub(pkg) const WS_ARMED: Int = 1
+pub(pkg) const WAKE_WAKER: Int = 2
+pub(pkg) const WAKE_IO: Int = 3
+pub(pkg) const WAKE_TIMER: Int = 4
+pub(pkg) const WAKE_CANCEL: Int = 5
+
+const TAG_WAKE_EFD: U64 = 0xffffffffffffff01u64
+const TAG_TIMER_FD: U64 = 0xffffffffffffff02u64
+const TAG_CANCEL_IGNORE: U64 = 0xffffffffffffff03u64
+
+const TIMER_OP_ADD: U8 = 1u8
+const TIMER_OP_CANCEL: U8 = 2u8
+
+const IO_OP_POLL: U8 = 1u8
+const IO_OP_CANCEL_UD: U8 = 2u8
+const U64_MAX: U64 = 0xffffffffffffffffu64
+
+fn sat_add_u64(a: U64, b: U64) -> U64 {
+  if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+/// I/O multiplexing backend selected for multi-core runtime worker threads.
+pub enum IoBackend {
+  auto
+  io_uring
+  epoll
+}
+
+/// Configuration options for constructing a multi-core or deterministic `Runtime`.
+pub struct RuntimeConfig {
+  pub workers: USize
+  pub backend: IoBackend
+  pub ring_entries: USize
+  pub max_idle_fibers: USize
+  pub blocking_threads: USize
+  pub deterministic: Bool
+  pub seed: U64
+}
+
+impl RuntimeConfig {
+  pub fn default() -> RuntimeConfig {
+    RuntimeConfig(
+      workers: 0usize,
+      backend: IoBackend.auto,
+      ring_entries: 2048usize,
+      max_idle_fibers: 256usize,
+      blocking_threads: 0usize,
+      deterministic: false,
+      seed: 0u64
+    )
+  }
+
+  pub fn with_workers(workers: USize) -> RuntimeConfig {
+    var cfg = RuntimeConfig.default()
+    cfg.workers = workers
+    cfg
+  }
+
+  pub fn with_backend(workers: USize, backend: IoBackend) -> RuntimeConfig {
+    var cfg = RuntimeConfig.default()
+    cfg.workers = workers
+    cfg.backend = backend
+    cfg
+  }
+
+  pub fn deterministic_with_seed(seed: U64) -> RuntimeConfig {
+    RuntimeConfig(
+      workers: 1usize,
+      backend: IoBackend.epoll,
+      ring_entries: 256usize,
+      max_idle_fibers: 64usize,
+      blocking_threads: 1usize,
+      deterministic: true,
+      seed: seed
+    )
+  }
+}
+
+/// Snapshot of multi-core runtime counters, active backend, and deterministic replay metadata.
+pub struct RuntimeStats {
+  pub workers: USize
+  pub backend: IoBackend
+  pub active_tasks: USize
+  pub tasks_spawned: U64
+  pub tasks_completed: U64
+  pub steals: U64
+  pub virtual_now_ms: U64
+  pub schedule_trace_hash: U64
+}
+
+pub(pkg) struct WakeItem {
+  pub slot_idx: USize
+  pub wait_gen: U64
+}
+
+pub(pkg) struct TimerReq {
+  pub op: U8
+  pub deadline_ms: U64
+  pub slot_idx: USize
+  pub wait_gen: U64
+  pub handle: U64
+}
+
+pub(pkg) struct IoSubmitReq {
+  pub op: U8
+  pub fd: I32
+  pub mask: U32
+  pub slot_idx: USize
+  pub wait_gen: U64
+}
+
+pub(pkg) struct ChildCancelEntry {
+  pub id: U64
+  pub src: CancelSource
+}
+
+fn child_cancel_remove(inout cs: List[ChildCancelEntry], target_id: U64) -> Unit {
+  var i: USize = 0usize
+  while i < cs.len() {
+    if cs[i].id == target_id {
+      let last = cs.len() - 1usize
+      if i != last { cs[i] = cs[last] }
+      let _ = (inout cs).pop()
+      return
+    }
+    i += 1usize
+  }
+}
+
+pub(pkg) struct TaskAbortSlot {
+  pub cell: SlotCell
+  pub slot_idx: USize
+  pub target: WorkerWakeTarget
+}
+
+pub(pkg) struct TaskAbortHandle {
+  pub aborted: AtomicInt
+  pub bound: SyncMutex[Option[TaskAbortSlot]]
+  pub children: SyncMutex[List[ChildCancelEntry]]
+  pub next_child_id: AtomicInt
+}
+
+impl TaskAbortHandle {
+  pub(pkg) fn new() -> TaskAbortHandle {
+    let none_s: Option[TaskAbortSlot] = Option.none
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    TaskAbortHandle(
+      aborted: AtomicInt.new(0),
+      bound: SyncMutex.new(none_s),
+      children: SyncMutex.new(empty_c),
+      next_child_id: AtomicInt.new(1)
+    )
+  }
+
+  pub(pkg) fn bind(ref self, cell: SlotCell, slot_idx: USize, target: WorkerWakeTarget) -> Unit {
+    self.bound.lock()
+    self.bound.set(Option.some(TaskAbortSlot(cell: cell, slot_idx: slot_idx, target: target)))
+    if self.aborted.load() != 0 {
+      cell.store_atomic(OFF_STOPPED, 1)
+    }
+    self.bound.unlock()
+  }
+
+  pub(pkg) fn unbind(ref self) -> Unit {
+    let none_s: Option[TaskAbortSlot] = Option.none
+    self.bound.lock()
+    self.bound.set(none_s)
+    self.bound.unlock()
+  }
+
+  pub(pkg) fn attach_child(ref self, src: CancelSource) io -> U64 {
+    if self.aborted.load() != 0 {
+      src.cancel()
+      return 0u64
+    }
+    let cid = to_u64(self.next_child_id.fetch_add(1))
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    self.children.lock()
+    var cs = self.children.get()
+    self.children.set(empty_c)
+    (inout cs).push(ChildCancelEntry(id: cid, src: src))
+    self.children.set(cs)
+    self.children.unlock()
+    if self.aborted.load() != 0 {
+      self.detach_child(cid)
+      src.cancel()
+      return 0u64
+    }
+    cid
+  }
+
+  pub(pkg) fn detach_child(ref self, cid: U64) -> Unit {
+    if cid == 0u64 { return }
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    self.children.lock()
+    var cs = self.children.get()
+    self.children.set(empty_c)
+    child_cancel_remove(inout cs, cid)
+    self.children.set(cs)
+    self.children.unlock()
+  }
+
+  pub(pkg) fn abort(ref self) io -> Unit {
+    self.aborted.store(1)
+    // Hold bound.lock() across slot mutation and wake so a recycled slot can NEVER be hit (zero ABA).
+    self.bound.lock()
+    let b = self.bound.get()
+    if let s = b {
+      s.cell.store_atomic(OFF_STOPPED, 1)
+      let ws = s.cell.load_atomic(OFF_WAIT_STATE)
+      if (ws & 15) == WS_ARMED {
+        let w = Waker.new(s.cell, s.slot_idx, to_u64(ws >> 4), s.target)
+        let _ = w.wake_with_reason(WAKE_CANCEL)
+      }
+    }
+    self.bound.unlock()
+    // Cancel any active child combinator scopes (select2/race/join2/try_join2).
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    self.children.lock()
+    let cs = self.children.get()
+    self.children.set(empty_c)
+    self.children.unlock()
+    var i: USize = 0usize
+    while i < cs.len() {
+      cs[i].src.cancel()
+      i += 1usize
+    }
+  }
+}
+
+pub(pkg) struct SpawnReq {
+  pub task_id: USize
+  pub abort_h: Option[TaskAbortHandle]
+  pub body: fn(Fiber) drops(io) async io -> Unit
+}
+
+pub(pkg) struct TaskSlab {
+  pub chunks: List[SlotChunk]
+  pub free_slots: List[USize]
+  pub next_new: USize
+}
+
+impl TaskSlab {
+  pub(pkg) fn new() -> TaskSlab {
+    TaskSlab(chunks: List.empty(), free_slots: List.empty(), next_new: 0usize)
+  }
+
+  pub(pkg) fn alloc_slot(inout self) -> (USize, SlotCell) {
+    var idx: USize = 0usize
+    if self.free_slots.len() > 0usize {
+      match (inout self.free_slots).pop() {
+        .some(s) { idx = s }
+        .none { idx = self.next_new; self.next_new += 1usize }
+      }
+    } else {
+      idx = self.next_new
+      self.next_new += 1usize
+    }
+    let chunk_i = idx >> CHUNK_SHIFT
+    while self.chunks.len() <= chunk_i {
+      (inout self.chunks).push(SlotChunk.alloc())
+    }
+    let cell = self.chunks[chunk_i].cell(idx & CHUNK_MASK)
+    cell.reset_slot(1, 0usize)
+    (idx, cell)
+  }
+
+  pub(pkg) fn free_slot(inout self, idx: USize) -> Unit {
+    (inout self.free_slots).push(idx)
+  }
+}
+
+pub(pkg) struct WorkerWakeTarget {
+  pub worker_tid: AtomicInt
+  pub wake_fd: AtomicInt
+  pub wake_fd_lock: SyncMutex[I32]
+  pub sleeping: AtomicInt
+  pub wake_signaled: AtomicInt
+  pub pending_wakes: AtomicInt
+  pub remote_wakes: SyncMutex[List[WakeItem]]
+}
+
+impl WorkerWakeTarget {
+  pub(pkg) fn new() -> WorkerWakeTarget {
+    let empty_wakes: List[WakeItem] = List.empty()
+    WorkerWakeTarget(
+      worker_tid: AtomicInt.new(0),
+      wake_fd: AtomicInt.new(-1),
+      wake_fd_lock: SyncMutex.new(-1i32),
+      sleeping: AtomicInt.new(0),
+      wake_signaled: AtomicInt.new(0),
+      pending_wakes: AtomicInt.new(0),
+      remote_wakes: SyncMutex.new(empty_wakes)
+    )
+  }
+
+  pub(pkg) fn set_wake_fd(ref self, fd: I32) -> Unit {
+    self.wake_fd_lock.lock()
+    self.wake_fd_lock.set(fd)
+    self.wake_fd.store(to_int(fd))
+    self.wake_fd_lock.unlock()
+  }
+
+  pub(pkg) fn notify_wake(ref self) io -> Unit {
+    if self.wake_fd.load() < 0 { return }
+    if self.sleeping.load() != 0 {
+      if self.wake_signaled.compare_exchange(0, 1) {
+        self.wake_fd_lock.lock()
+        let wfd = self.wake_fd_lock.get()
+        if wfd >= 0i32 {
+          raw_eventfd_signal(wfd)
+        }
+        self.wake_fd_lock.unlock()
+      }
+    }
+  }
+
+  pub(pkg) fn force_wake(ref self) io -> Unit {
+    if self.wake_fd.load() < 0 { return }
+    self.wake_signaled.store(1)
+    self.wake_fd_lock.lock()
+    let wfd = self.wake_fd_lock.get()
+    if wfd >= 0i32 {
+      raw_eventfd_signal(wfd)
+    }
+    self.wake_fd_lock.unlock()
+  }
+
+  pub(pkg) fn push_remote_wake(ref self, slot_idx: USize, wait_gen: U64) io -> Unit {
+    self.remote_wakes.lock()
+    var q = self.remote_wakes.get()
+    let empty: List[WakeItem] = List.empty()
+    self.remote_wakes.set(empty)
+    (inout q).push(WakeItem(slot_idx: slot_idx, wait_gen: wait_gen))
+    self.remote_wakes.set(q)
+    let _ = self.pending_wakes.fetch_add(1)
+    self.remote_wakes.unlock()
+  }
+
+  pub(pkg) fn drain_remote_wakes(ref self) -> List[WakeItem] {
+    if self.pending_wakes.load() == 0 { return List.empty() }
+    self.remote_wakes.lock()
+    let batch = self.remote_wakes.get()
+    let empty: List[WakeItem] = List.empty()
+    self.remote_wakes.set(empty)
+    self.remote_wakes.unlock()
+    if batch.len() > 0usize {
+      let _ = self.pending_wakes.fetch_add(0 - to_int(batch.len()))
+    }
+    batch
+  }
+}
+
+pub(pkg) struct WorkerShared {
+  pub worker_id: USize
+  pub wake: WorkerWakeTarget
+  pub worker_tid: AtomicInt
+  pub wake_fd: AtomicInt
+  pub epfd: AtomicInt
+  pub use_uring: AtomicInt
+  pub deterministic: Bool
+  pub sim_now_ms: AtomicInt
+  pub trace_hash: AtomicInt
+  pub prng_state: AtomicInt
+  pub sleeping: AtomicInt
+  pub wake_signaled: AtomicInt
+  pub remote_wakes: SyncMutex[List[WakeItem]]
+  pub pending_timers: AtomicInt
+  pub timer_reqs: SyncMutex[List[TimerReq]]
+  pub pending_io: AtomicInt
+  pub io_submit_q: SyncMutex[List[IoSubmitReq]]
+  pub spawn_q: SyncMutex[List[SpawnReq]]
+  pub pending_spawns: AtomicInt
+  pub active_tasks: AtomicInt
+  pub tasks_spawned: AtomicInt
+  pub tasks_completed: AtomicInt
+  pub steals: AtomicInt
+  pub shutdown_flag: AtomicInt
+  pub cancel_all_epoch: AtomicInt
+  pub active_cancel_srcs: SyncMutex[List[ChildCancelEntry]]
+  pub next_cancel_src_id: AtomicInt
+  pub slab: SyncMutex[TaskSlab]
+  pub legacy_slots: List[SlotCell]
+  pub ready_flag: AtomicInt
+  pub init_err: AtomicInt
+  pub max_idle_fibers: USize
+  pub ring_entries: USize
+  pub want_backend: IoBackend
+  pub rt_link: SyncMutex[Option[RuntimeShared]]
+}
+
+impl WorkerShared {
+  pub(pkg) fn new(
+    worker_id: USize,
+    deterministic: Bool,
+    seed: U64,
+    max_idle_fibers: USize,
+    ring_entries: USize,
+    want_backend: IoBackend
+  ) io -> WorkerShared {
+    let wake = WorkerWakeTarget.new()
+    let empty_timers: List[TimerReq] = List.empty()
+    let empty_io: List[IoSubmitReq] = List.empty()
+    let empty_spawns: List[SpawnReq] = List.empty()
+    let no_rt: Option[RuntimeShared] = Option.none
+    let init_seed = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+    WorkerShared(
+      worker_id: worker_id,
+      wake: wake,
+      worker_tid: wake.worker_tid,
+      wake_fd: wake.wake_fd,
+      epfd: AtomicInt.new(-1),
+      use_uring: AtomicInt.new(0),
+      deterministic: deterministic,
+      sim_now_ms: AtomicInt.new(1000),
+      trace_hash: AtomicInt.new(to_int(0xcbf29ce484222325u64)),
+      prng_state: AtomicInt.new(to_int(init_seed)),
+      sleeping: wake.sleeping,
+      wake_signaled: wake.wake_signaled,
+      remote_wakes: wake.remote_wakes,
+      pending_timers: AtomicInt.new(0),
+      timer_reqs: SyncMutex.new(empty_timers),
+      pending_io: AtomicInt.new(0),
+      io_submit_q: SyncMutex.new(empty_io),
+      spawn_q: SyncMutex.new(empty_spawns),
+      pending_spawns: AtomicInt.new(0),
+      active_tasks: AtomicInt.new(0),
+      tasks_spawned: AtomicInt.new(0),
+      tasks_completed: AtomicInt.new(0),
+      steals: AtomicInt.new(0),
+      shutdown_flag: AtomicInt.new(0),
+      cancel_all_epoch: AtomicInt.new(0),
+      active_cancel_srcs: SyncMutex.new(List.empty.[ChildCancelEntry]()),
+      next_cancel_src_id: AtomicInt.new(1),
+      slab: SyncMutex.new(TaskSlab.new()),
+      legacy_slots: List.empty(),
+      ready_flag: AtomicInt.new(0),
+      init_err: AtomicInt.new(0),
+      max_idle_fibers: max_idle_fibers,
+      ring_entries: ring_entries,
+      want_backend: want_backend,
+      rt_link: SyncMutex.new(no_rt)
+    )
+  }
+
+  pub(pkg) fn new_legacy(epfd: I32, slots: List[SlotCell], tid: Int) io -> WorkerShared {
+    var w = WorkerShared.new(0usize, false, 0u64, 0usize, 0usize, IoBackend.epoll)
+    w.worker_tid.store(tid)
+    w.epfd.store(to_int(epfd))
+    w.legacy_slots = slots
+    w
+  }
+
+  pub(pkg) fn register_active_cancel_src(ref self, src: CancelSource) io -> U64 {
+    if self.shutdown_flag.load() != 0 {
+      src.cancel()
+      return 0u64
+    }
+    let cid = to_u64(self.next_cancel_src_id.fetch_add(1))
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    self.active_cancel_srcs.lock()
+    var cs = self.active_cancel_srcs.get()
+    self.active_cancel_srcs.set(empty_c)
+    (inout cs).push(ChildCancelEntry(id: cid, src: src))
+    self.active_cancel_srcs.set(cs)
+    self.active_cancel_srcs.unlock()
+    if self.shutdown_flag.load() != 0 {
+      self.unregister_active_cancel_src(cid)
+      src.cancel()
+      return 0u64
+    }
+    cid
+  }
+
+  pub(pkg) fn unregister_active_cancel_src(ref self, cid: U64) -> Unit {
+    if cid == 0u64 { return }
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    self.active_cancel_srcs.lock()
+    var cs = self.active_cancel_srcs.get()
+    self.active_cancel_srcs.set(empty_c)
+    child_cancel_remove(inout cs, cid)
+    self.active_cancel_srcs.set(cs)
+    self.active_cancel_srcs.unlock()
+  }
+
+  pub(pkg) fn cancel_all_active_srcs(ref self) io -> Unit {
+    let empty_c: List[ChildCancelEntry] = List.empty()
+    self.active_cancel_srcs.lock()
+    let cs = self.active_cancel_srcs.get()
+    self.active_cancel_srcs.set(empty_c)
+    self.active_cancel_srcs.unlock()
+    var i: USize = 0usize
+    while i < cs.len() {
+      cs[i].src.cancel()
+      i += 1usize
+    }
+  }
+
+  pub(pkg) fn notify_wake(ref self) io -> Unit {
+    self.wake.notify_wake()
+  }
+
+  pub(pkg) fn force_wake(ref self) io -> Unit {
+    self.wake.force_wake()
+  }
+
+  pub(pkg) fn push_remote_wake(ref self, slot_idx: USize, wait_gen: U64) io -> Unit {
+    self.wake.push_remote_wake(slot_idx, wait_gen)
+  }
+
+  pub(pkg) fn drain_remote_wakes(ref self) -> List[WakeItem] {
+    self.wake.drain_remote_wakes()
+  }
+
+  pub(pkg) fn push_timer_req(ref self, req: TimerReq) -> Unit {
+    self.timer_reqs.lock()
+    var q = self.timer_reqs.get()
+    let empty: List[TimerReq] = List.empty()
+    self.timer_reqs.set(empty)
+    (inout q).push(req)
+    self.timer_reqs.set(q)
+    let _ = self.pending_timers.fetch_add(1)
+    self.timer_reqs.unlock()
+  }
+
+  pub(pkg) fn drain_timer_reqs(ref self) -> List[TimerReq] {
+    if self.pending_timers.load() == 0 { return List.empty() }
+    self.timer_reqs.lock()
+    let batch = self.timer_reqs.get()
+    let empty: List[TimerReq] = List.empty()
+    self.timer_reqs.set(empty)
+    self.timer_reqs.unlock()
+    if batch.len() > 0usize {
+      let _ = self.pending_timers.fetch_add(0 - to_int(batch.len()))
+    }
+    batch
+  }
+
+  pub(pkg) fn push_io_req(ref self, req: IoSubmitReq) -> Unit {
+    self.io_submit_q.lock()
+    var q = self.io_submit_q.get()
+    let empty: List[IoSubmitReq] = List.empty()
+    self.io_submit_q.set(empty)
+    (inout q).push(req)
+    self.io_submit_q.set(q)
+    let _ = self.pending_io.fetch_add(1)
+    self.io_submit_q.unlock()
+  }
+
+  pub(pkg) fn drain_io_reqs(ref self) -> List[IoSubmitReq] {
+    if self.pending_io.load() == 0 { return List.empty() }
+    self.io_submit_q.lock()
+    let batch = self.io_submit_q.get()
+    let empty: List[IoSubmitReq] = List.empty()
+    self.io_submit_q.set(empty)
+    self.io_submit_q.unlock()
+    if batch.len() > 0usize {
+      let _ = self.pending_io.fetch_add(0 - to_int(batch.len()))
+    }
+    batch
+  }
+
+  pub(pkg) fn enqueue_spawn(ref self, req: SpawnReq) io -> Unit {
+    self.spawn_q.lock()
+    var q = self.spawn_q.get()
+    let empty: List[SpawnReq] = List.empty()
+    self.spawn_q.set(empty)
+    (inout q).push(req)
+    self.spawn_q.set(q)
+    self.spawn_q.unlock()
+    let _ = self.pending_spawns.fetch_add(1)
+    self.notify_wake()
+  }
+
+  pub(pkg) fn drain_spawns(ref self) io -> List[SpawnReq] {
+    if self.pending_spawns.load() == 0 { return List.empty() }
+    self.spawn_q.lock()
+    let batch = self.spawn_q.get()
+    let empty: List[SpawnReq] = List.empty()
+    self.spawn_q.set(empty)
+    self.spawn_q.unlock()
+    if batch.len() > 0usize {
+      let _ = self.pending_spawns.fetch_add(0 - to_int(batch.len()))
+    }
+    batch
+  }
+
+  pub(pkg) fn try_steal_one(ref self) io -> Option[SpawnReq] {
+    if self.pending_spawns.load() <= 0 { return Option.none }
+    self.spawn_q.lock()
+    var q = self.spawn_q.get()
+    let empty: List[SpawnReq] = List.empty()
+    self.spawn_q.set(empty)
+    var stolen: Option[SpawnReq] = Option.none
+    if q.len() > 0usize {
+      stolen = (inout q).pop()
+    }
+    self.spawn_q.set(q)
+    self.spawn_q.unlock()
+    match stolen {
+      .some(_) {
+        let _ = self.pending_spawns.fetch_add(-1)
+      }
+      .none {}
+    }
+    stolen
+  }
+
+  pub(pkg) fn alloc_slot(ref self) -> (USize, SlotCell) {
+    self.slab.lock()
+    var s = self.slab.get()
+    self.slab.set(TaskSlab.new())
+    let pair = (inout s).alloc_slot()
+    self.slab.set(s)
+    self.slab.unlock()
+    pair
+  }
+
+  pub(pkg) fn free_slot(ref self, idx: USize) -> Unit {
+    self.slab.lock()
+    var s = self.slab.get()
+    self.slab.set(TaskSlab.new())
+    (inout s).free_slot(idx)
+    self.slab.set(s)
+    self.slab.unlock()
+  }
+
+  pub(pkg) fn sync_local_chunks(ref self, inout local_chunks: List[SlotChunk], needed_slot: USize) -> SlotCell {
+    let ci = needed_slot >> CHUNK_SHIFT
+    if ci >= local_chunks.len() {
+      self.slab.lock()
+      let s = self.slab.get()
+      var i = local_chunks.len()
+      while i < s.chunks.len() {
+        (inout local_chunks).push(s.chunks[i])
+        i += 1usize
+      }
+      self.slab.unlock()
+    }
+    if ci < local_chunks.len() {
+      local_chunks[ci].cell(needed_slot & CHUNK_MASK)
+    } else {
+      SlotCell.empty()
+    }
+  }
+
+  pub(pkg) fn prng_next(ref self) -> U64 {
+    // SplitMix64 step (deterministic on single-worker deterministic mode).
+    let prev = to_u64(self.prng_state.load())
+    let z0 = wrapping_add(prev, 0x9e3779b97f4a7c15u64)
+    self.prng_state.store(to_int(z0))
+    let z1 = wrapping_mul(z0 ^ (z0 >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2 = wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+  }
+
+  pub(pkg) fn record_trace(ref self, tag: U64, slot_idx: USize, t_ms: U64) -> Unit {
+    if !self.deterministic { return }
+    var h = to_u64(self.trace_hash.load())
+    h = wrapping_mul(h ^ tag, 0x100000001b3u64)
+    h = wrapping_mul(h ^ to_u64(slot_idx), 0x100000001b3u64)
+    h = wrapping_mul(h ^ t_ms, 0x100000001b3u64)
+    self.trace_hash.store(to_int(h))
+  }
+
+  pub(pkg) fn now_ms(ref self) io -> U64 {
+    if self.deterministic {
+      to_u64(self.sim_now_ms.load())
+    } else {
+      monotonic_ms()
+    }
+  }
+}
+
+/// Zero-FD, ABA-safe, pure-drop cross-core async fiber waker.
+pub struct Waker {
+  cell: SlotCell
+  slot_idx: USize
+  wait_gen: U64
+  target: WorkerWakeTarget
+}
+
+impl Waker {
+  pub(pkg) fn new(cell: SlotCell, slot_idx: USize, wait_gen: U64, target: WorkerWakeTarget) -> Waker {
+    Waker(cell: cell, slot_idx: slot_idx, wait_gen: wait_gen, target: target)
+  }
+
+  pub(pkg) fn wake_with_reason(ref self, reason: Int) io -> Bool {
+    if !self.cell.is_valid() { return false }
+    let expected = (to_int(self.wait_gen) << 4) | WS_ARMED
+    let desired = (to_int(self.wait_gen) << 4) | reason
+    if !self.cell.cas_atomic(OFF_WAIT_STATE, expected, desired) {
+      return false
+    }
+    self.target.push_remote_wake(self.slot_idx, self.wait_gen)
+    let cur_tid = to_int(current_thread_id())
+    if self.target.worker_tid.load() != cur_tid {
+      self.target.notify_wake()
+    }
+    true
+  }
+
+  /// Wake the parked fiber from any thread (including non-async OS threads).
+  /// Returns `true` if this call claimed the wakeup.
+  pub fn wake(ref self) io -> Bool {
+    self.wake_with_reason(WAKE_WAKER)
+  }
+
+  /// Fast-path wake from an async fiber: directly unparks on the same worker
+  /// with zero mutexes and zero syscalls, or enqueues cross-core remotely.
+  pub fn wake_async(ref self) async io -> Bool {
+    if !self.cell.is_valid() { return false }
+    let expected = (to_int(self.wait_gen) << 4) | WS_ARMED
+    let desired = (to_int(self.wait_gen) << 4) | WAKE_WAKER
+    if !self.cell.cas_atomic(OFF_WAIT_STATE, expected, desired) {
+      return false
+    }
+    let cur_tid = to_int(current_thread_id())
+    if self.target.worker_tid.load() == cur_tid {
+      let _ = self.cell.unpark()
+      return true
+    }
+    self.target.push_remote_wake(self.slot_idx, self.wait_gen)
+    self.target.notify_wake()
+    true
+  }
+}
+
+pub(pkg) struct RuntimeShared {
+  pub workers: List[WorkerShared]
+  pub next_rr: AtomicInt
+  pub next_task_id: AtomicInt
+  pub shutdown_flag: AtomicInt
+  pub root_cancel: CancelSource
+  pub blocking_threads: USize
+  pub blocking_pool: SyncMutex[Option[TaskPool]]
+  pub deterministic: Bool
+  pub active_backend: AtomicInt
+}
+
+impl RuntimeShared {
+  pub(pkg) fn new(workers: List[WorkerShared], blocking_threads: USize, deterministic: Bool) io -> RuntimeShared {
+    let no_pool: Option[TaskPool] = Option.none
+    RuntimeShared(
+      workers: workers,
+      next_rr: AtomicInt.new(0),
+      next_task_id: AtomicInt.new(1),
+      shutdown_flag: AtomicInt.new(0),
+      root_cancel: CancelSource.new(),
+      blocking_threads: blocking_threads,
+      blocking_pool: SyncMutex.new(no_pool),
+      deterministic: deterministic,
+      active_backend: AtomicInt.new(0)
+    )
+  }
+
+  pub(pkg) fn worker_count(ref self) -> USize { self.workers.len() }
+
+  pub(pkg) fn pick_worker(ref self) -> USize {
+    let n = self.workers.len()
+    if n <= 1usize { return 0usize }
+    let r = to_usize(self.next_rr.fetch_add(1))
+    if n <= 8usize {
+      var best = r % n
+      var best_load = self.workers[best].active_tasks.load() + self.workers[best].pending_spawns.load()
+      var i: USize = 1usize
+      while i < n {
+        let cand = (r + i) % n
+        let load = self.workers[cand].active_tasks.load() + self.workers[cand].pending_spawns.load()
+        if load < best_load {
+          best = cand
+          best_load = load
+        }
+        i += 1usize
+      }
+      return best
+    }
+    let a = r % n
+    var b = (r * 2654435761usize + 1usize) % n
+    if b == a { b = (a + 1usize) % n }
+    let la = self.workers[a].active_tasks.load() + self.workers[a].pending_spawns.load()
+    let lb = self.workers[b].active_tasks.load() + self.workers[b].pending_spawns.load()
+    if la <= lb { a } else { b }
+  }
+
+  pub(pkg) fn ensure_blocking_pool(ref self) io -> TaskPool {
+    self.blocking_pool.lock()
+    match self.blocking_pool.get() {
+      .some(p) {
+        self.blocking_pool.unlock()
+        return p
+      }
+      .none {
+        var nw = self.blocking_threads
+        if nw == 0usize {
+          nw = self.workers.len()
+          if nw < 2usize { nw = 2usize }
+          if nw > 8usize { nw = 8usize }
+        }
+        let p = TaskPool.new(nw)
+        self.blocking_pool.set(Option.some(p))
+        self.blocking_pool.unlock()
+        return p
+      }
+    }
+  }
+
+  pub(pkg) fn shutdown_blocking_pool(ref self) io -> Unit {
+    self.blocking_pool.lock()
+    let existing = self.blocking_pool.get()
+    let no_pool: Option[TaskPool] = Option.none
+    self.blocking_pool.set(no_pool)
+    self.blocking_pool.unlock()
+    if let p = existing {
+      p.shutdown()
+    }
+  }
+
+  pub(pkg) fn backend_enum(ref self) -> IoBackend {
+    if self.active_backend.load() == 1 { IoBackend.io_uring } else { IoBackend.epoll }
+  }
+
+  pub(pkg) fn stats(ref self) io -> RuntimeStats {
+    var active: USize = 0usize
+    var spawned: U64 = 0u64
+    var completed: U64 = 0u64
+    var steals: U64 = 0u64
+    var i: USize = 0usize
+    while i < self.workers.len() {
+      let a = self.workers[i].active_tasks.load()
+      if a > 0 { active += to_usize(a) }
+      spawned += to_u64(self.workers[i].tasks_spawned.load())
+      completed += to_u64(self.workers[i].tasks_completed.load())
+      steals += to_u64(self.workers[i].steals.load())
+      i += 1usize
+    }
+    let vnow = if self.deterministic && self.workers.len() > 0usize {
+      to_u64(self.workers[0usize].sim_now_ms.load())
+    } else {
+      0u64
+    }
+    let thash = if self.deterministic && self.workers.len() > 0usize {
+      to_u64(self.workers[0usize].trace_hash.load())
+    } else {
+      0u64
+    }
+    RuntimeStats(
+      workers: self.workers.len(),
+      backend: self.backend_enum(),
+      active_tasks: active,
+      tasks_spawned: spawned,
+      tasks_completed: completed,
+      steals: steals,
+      virtual_now_ms: vnow,
+      schedule_trace_hash: thash
+    )
+  }
+}
+
+pub(pkg) fn rt_spawn_task_on[T](
+  ref rt: RuntimeShared,
+  worker_idx: USize,
+  f: fn(Fiber) drops(io) async io fails IoError -> T
+) io -> JoinHandle[T] {
+  let tid = to_usize(rt.next_task_id.fetch_add(1))
+  let abort_h = TaskAbortHandle.new()
+  let state = JoinState.new.[T](abort_h)
+  let st_ref = state
+  let req = SpawnReq(
+    task_id: tid,
+    abort_h: Option.some(abort_h),
+    body: fn(fib: Fiber) async io -> Unit {
+      if fib.cancelled() {
+        st_ref.complete_cancelled()
+        return
+      }
+      match f(fib) {
+        .ok(v) { st_ref.complete_ok(v) }
+        .err(e) { st_ref.complete_err(e) }
+      }
+    }
+  )
+  let widx = if worker_idx < rt.workers.len() { worker_idx } else { 0usize }
+  if rt.shutdown_flag.load() != 0 {
+    state.complete_cancelled()
+    return JoinHandle.[T](state: state)
+  }
+  let _ = rt.workers[widx].tasks_spawned.fetch_add(1)
+  rt.workers[widx].enqueue_spawn(req)
+  JoinHandle.[T](state: state)
+}
+
+/// Zero-overhead fire-and-forget spawn onto `worker_idx` (no JoinState / TaskAbortHandle allocs).
+pub(pkg) fn rt_spawn_detached_on(
+  ref rt: RuntimeShared,
+  worker_idx: USize,
+  f: fn(Fiber) drops(io) async io -> Unit
+) io -> Unit {
+  if rt.shutdown_flag.load() != 0 { return }
+  let tid = to_usize(rt.next_task_id.fetch_add(1))
+  let no_abort: Option[TaskAbortHandle] = Option.none
+  let req = SpawnReq(task_id: tid, abort_h: no_abort, body: f)
+  let widx = if worker_idx < rt.workers.len() { worker_idx } else { 0usize }
+  let _ = rt.workers[widx].tasks_spawned.fetch_add(1)
+  rt.workers[widx].enqueue_spawn(req)
+}
+
+pub(pkg) fn rt_spawn_blocking_task[T](
+  ref rt: RuntimeShared,
+  f: fn() drops(io) io -> T
+) io -> JoinHandle[T] {
+  let abort_h = TaskAbortHandle.new()
+  let state = JoinState.new.[T](abort_h)
+  if rt.shutdown_flag.load() != 0 {
+    state.complete_cancelled()
+    return JoinHandle.[T](state: state)
+  }
+  let pool = rt.ensure_blocking_pool()
+  let st_ref = state
+  let accepted = pool.try_submit(fn() io -> Int {
+    if st_ref.abort_h.aborted.load() != 0 {
+      st_ref.complete_cancelled()
+      return 0
+    }
+    let v = f()
+    st_ref.complete_ok(v)
+    0
+  })
+  if !accepted {
+    state.complete_err(IoError(code: 11, message: "blocking pool unavailable"))
+  }
+  JoinHandle.[T](state: state)
+}
+
+/// Shared completion cell for `JoinHandle[T]`.
+pub(pkg) struct JoinState[T] {
+  pub done: AtomicInt
+  pub val: SyncMutex[Option[T]]
+  pub err: SyncMutex[Option[IoError]]
+  pub waiter: SyncMutex[Option[Waker]]
+  pub abort_h: TaskAbortHandle
+}
+
+impl[T] JoinState[T] {
+  pub(pkg) fn new(abort_h: TaskAbortHandle) -> JoinState[T] {
+    let no_val: Option[T] = Option.none
+    let no_err: Option[IoError] = Option.none
+    let no_w: Option[Waker] = Option.none
+    JoinState(
+      done: AtomicInt.new(0),
+      val: SyncMutex.new(no_val),
+      err: SyncMutex.new(no_err),
+      waiter: SyncMutex.new(no_w),
+      abort_h: abort_h
+    )
+  }
+
+  fn wake_waiter(ref self) io -> Unit {
+    self.done.futex_wake(2147483647)
+    self.waiter.lock()
+    let wopt = self.waiter.get()
+    let no_w: Option[Waker] = Option.none
+    self.waiter.set(no_w)
+    self.waiter.unlock()
+    if let w = wopt {
+      let _ = w.wake()
+    }
+  }
+
+  pub(pkg) fn complete_ok(ref self, value: T) io -> Unit {
+    self.val.lock()
+    self.val.set(Option.some(value))
+    self.val.unlock()
+    self.done.store(1)
+    self.wake_waiter()
+  }
+
+  pub(pkg) fn complete_err(ref self, e: IoError) io -> Unit {
+    self.err.lock()
+    self.err.set(Option.some(e))
+    self.err.unlock()
+    self.done.store(2)
+    self.wake_waiter()
+  }
+
+  pub(pkg) fn complete_cancelled(ref self) io -> Unit {
+    self.done.store(3)
+    self.wake_waiter()
+  }
+
+  fn take_completed(ref self) fails IoError -> T {
+    let st = self.done.load()
+    if st == 1 {
+      self.val.lock()
+      let vopt = self.val.get()
+      let no_val: Option[T] = Option.none
+      self.val.set(no_val)
+      self.val.unlock()
+      match vopt {
+        .some(v) { return v }
+        .none { fail IoError(code: 22, message: "JoinHandle already joined") }
+      }
+    }
+    if st == 2 {
+      self.err.lock()
+      let eopt = self.err.get()
+      let no_err: Option[IoError] = Option.none
+      self.err.set(no_err)
+      self.err.unlock()
+      match eopt {
+        .some(e) { fail e }
+        .none { fail IoError(code: 5, message: "task failed") }
+      }
+    }
+    fail IoError(code: 125, message: "task cancelled")
+  }
+}
+
+/// Handle to a dynamically spawned async or blocking task.
+pub struct JoinHandle[T] {
+  state: JoinState[T]
+}
+
+impl[T] JoinHandle[T] {
+  pub fn is_finished(ref self) -> Bool {
+    self.state.done.load() != 0
+  }
+
+  /// Request cooperative cancellation of the spawned task.
+  pub fn abort(ref self) io -> Unit {
+    self.state.abort_h.abort()
+  }
+
+  pub fn try_join(ref self) fails IoError -> Option[T] {
+    if self.state.done.load() == 0 { return Option.none }
+    Option.some(self.state.take_completed()?)
+  }
+
+  /// Asynchronously await task completion using zero FDs.
+  pub fn join(ref self, ref fiber: Fiber) async io fails IoError -> T {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      if self.state.done.load() != 0 {
+        return self.state.take_completed()?
+      }
+      fiber.check_cancelled_or_expired()?
+      let (wgen, waker) = fiber.begin_wait()
+      self.state.waiter.lock()
+      if self.state.done.load() != 0 {
+        self.state.waiter.unlock()
+        fiber.abort_wait()
+        return self.state.take_completed()?
+      }
+      self.state.waiter.set(Option.some(waker))
+      self.state.waiter.unlock()
+      match fiber.commit_wait(wgen) {
+        .ok(_) {}
+        .err(e) {
+          self.state.waiter.lock()
+          let no_w: Option[Waker] = Option.none
+          self.state.waiter.set(no_w)
+          self.state.waiter.unlock()
+          fail e
+        }
+      }
+    }
+  }
+
+  /// Block the calling OS thread on a futex until the task completes.
+  pub fn join_blocking(ref self) io fails IoError -> T {
+    while self.state.done.load() == 0 {
+      self.state.done.futex_wait(0)
+    }
+    self.state.take_completed()?
+  }
+}
+
+/// Execution handle passed to every async fiber task.
+pub struct Fiber {
+  pub(pkg) worker: WorkerShared
+  pub(pkg) cell: SlotCell
+  pub(pkg) slot_idx: USize
+  pub(pkg) task_id: USize
+  pub(pkg) owner: USize
+  pub(pkg) cancel_tok: Option[CancelToken]
+  pub(pkg) deadline_ms: U64
+  pub(pkg) abort_h: Option[TaskAbortHandle]
+}
+
+impl Fiber {
+  pub(pkg) fn new(
+    worker: WorkerShared,
+    cell: SlotCell,
+    slot_idx: USize,
+    task_id: USize,
+    owner: USize,
+    cancel_tok: Option[CancelToken],
+    deadline_ms: U64
+  ) -> Fiber {
+    let no_ah: Option[TaskAbortHandle] = Option.none
+    Fiber(
+      worker: worker,
+      cell: cell,
+      slot_idx: slot_idx,
+      task_id: task_id,
+      owner: owner,
+      cancel_tok: cancel_tok,
+      deadline_ms: deadline_ms,
+      abort_h: no_ah
+    )
+  }
+
+  pub(pkg) fn new_with_abort(
+    worker: WorkerShared,
+    cell: SlotCell,
+    slot_idx: USize,
+    task_id: USize,
+    owner: USize,
+    cancel_tok: Option[CancelToken],
+    deadline_ms: U64,
+    abort_h: Option[TaskAbortHandle]
+  ) -> Fiber {
+    Fiber(
+      worker: worker,
+      cell: cell,
+      slot_idx: slot_idx,
+      task_id: task_id,
+      owner: owner,
+      cancel_tok: cancel_tok,
+      deadline_ms: deadline_ms,
+      abort_h: abort_h
+    )
+  }
+
+  pub(pkg) fn register_child_cancel(ref self, src: CancelSource) io -> (U64, U64) {
+    if self.cancelled() {
+      src.cancel()
+      return (0u64, 0u64)
+    }
+    let wid = self.worker.register_active_cancel_src(src)
+    var aid: U64 = 0u64
+    if let ah = self.abort_h {
+      aid = ah.attach_child(src)
+    }
+    if self.cancelled() {
+      self.unregister_child_cancel(wid, aid)
+      src.cancel()
+      return (0u64, 0u64)
+    }
+    (wid, aid)
+  }
+
+  pub(pkg) fn unregister_child_cancel(ref self, wid: U64, aid: U64) -> Unit {
+    if wid != 0u64 { self.worker.unregister_active_cancel_src(wid) }
+    if aid != 0u64 {
+      if let ah = self.abort_h { ah.detach_child(aid) }
+    }
+  }
+
+  pub fn id(ref self) -> USize { self.task_id }
+  pub fn worker_id(ref self) -> USize { self.worker.worker_id }
+  pub fn is_deterministic(ref self) -> Bool { self.worker.deterministic }
+  pub fn now_ms(ref self) io -> U64 { self.worker.now_ms() }
+  pub fn cancel_token(ref self) -> Option[CancelToken] { self.cancel_tok }
+
+  /// Lock-free pure check whether this fiber has been cancelled.
+  pub fn cancelled(ref self) -> Bool {
+    if self.cell.load_atomic(OFF_STOPPED) != 0 { return true }
+    if self.worker.shutdown_flag.load() != 0 { return true }
+    if let tok = self.cancel_tok {
+      if tok.is_flag_cancelled() { return true }
+    }
+    false
+  }
+
+  pub(pkg) fn effective_deadline_ms(ref self) io -> U64 {
+    var dl = self.deadline_ms
+    if !self.worker.deterministic {
+      if let tok = self.cancel_tok {
+        let td_ns = tok.deadline_ns()
+        if td_ns != 0u64 {
+          let rem = tok.remaining_ms()
+          let now = self.now_ms()
+          let td_ms = if rem == 0u64 { now } else { sat_add_u64(now, rem) }
+          if dl == 0u64 || td_ms < dl { dl = td_ms }
+        }
+      }
+    }
+    dl
+  }
+
+  pub(pkg) fn check_cancelled_or_expired(ref self) io fails IoError -> Unit {
+    if self.cell.load_atomic(OFF_STOPPED) != 0 || self.worker.shutdown_flag.load() != 0 {
+      fail IoError(code: 125, message: "fiber cancelled")
+    }
+    if let tok = self.cancel_tok {
+      if tok.is_flag_cancelled() {
+        fail IoError(code: 125, message: "fiber cancelled")
+      }
+      if !self.worker.deterministic && tok.is_expired() {
+        fail IoError(code: 110, message: "deadline exceeded")
+      }
+    }
+    if self.deadline_ms != 0u64 && self.now_ms() >= self.deadline_ms {
+      fail IoError(code: 110, message: "operation timed out")
+    }
+  }
+
+  /// Verify that the caller is currently executing on this fiber's OS thread and task.
+  pub(pkg) fn current(ref self) async io -> Bool {
+    let tid = to_int(current_thread_id())
+    if tid <= 0 || tid != self.worker.worker_tid.load() { return false }
+    if self.owner == 0usize || self.cell.load_atomic(OFF_STOPPED) == 2 { return false }
+    fiber_task_id() == self.owner
+  }
+
+  /// Create a scoped view of this fiber that observes an additional `CancelToken`.
+  pub fn with_cancel(ref self, tok: CancelToken) -> Fiber {
+    Fiber(
+      worker: self.worker,
+      cell: self.cell,
+      slot_idx: self.slot_idx,
+      task_id: self.task_id,
+      owner: self.owner,
+      cancel_tok: Option.some(tok),
+      deadline_ms: self.deadline_ms,
+      abort_h: self.abort_h
+    )
+  }
+
+  /// Create a scoped view of this fiber with an absolute deadline in milliseconds
+  /// (tightened to any existing deadline on `self`).
+  pub fn with_deadline_ms(ref self, deadline_ms: U64) -> Fiber {
+    let eff = if self.deadline_ms == 0u64 {
+      deadline_ms
+    } else if deadline_ms == 0u64 {
+      self.deadline_ms
+    } else if deadline_ms < self.deadline_ms {
+      deadline_ms
+    } else {
+      self.deadline_ms
+    }
+    Fiber(
+      worker: self.worker,
+      cell: self.cell,
+      slot_idx: self.slot_idx,
+      task_id: self.task_id,
+      owner: self.owner,
+      cancel_tok: self.cancel_tok,
+      deadline_ms: eff,
+      abort_h: self.abort_h
+    )
+  }
+
+  /// Create a scoped view of this fiber bounded by `duration_ms` from now.
+  pub fn with_timeout_ms(ref self, duration_ms: U64) io -> Fiber {
+    let dl = sat_add_u64(self.now_ms(), duration_ms)
+    self.with_deadline_ms(dl)
+  }
+
+  /// Request cooperative cancellation of a sibling in a legacy `run`/`run_until` group.
+  pub fn cancel(ref self, index: USize) async io -> Bool {
+    let tid = to_int(current_thread_id())
+    if tid <= 0 || tid != self.worker.worker_tid.load() { return false }
+    if index >= self.worker.legacy_slots.len() { return false }
+    let slot = self.worker.legacy_slots[index]
+    if !slot.cas_atomic(OFF_STOPPED, 0, 1) { return false }
+    let ws = slot.load_atomic(OFF_WAIT_STATE)
+    if (ws & 15) == WS_ARMED {
+      let desired = (ws & (0 - 16)) | WAKE_CANCEL
+      let _ = slot.cas_atomic(OFF_WAIT_STATE, ws, desired)
+    }
+    let _ = slot.unpark()
+    true
+  }
+
+  /// Yield execution to every runnable peer on this worker. Returns false after cancellation.
+  pub fn yield_now(ref self) async io -> Bool {
+    if !self.current() || self.cancelled() { return false }
+    fiber_yield()
+    !self.cancelled()
+  }
+
+  /// Arm a new ABA-safe wait generation and return `(wait_gen, Waker)`.
+  pub(pkg) fn begin_wait(ref self) -> (U64, Waker) {
+    let wgen = self.cell.load_u64(OFF_WAIT_GEN) + 1u64
+    self.cell.store_u64(OFF_WAIT_GEN, wgen)
+    self.cell.store_u64(OFF_TIMER_ID, 0u64)
+    self.cell.store_atomic(OFF_EVENTS, 0)
+    let armed = (to_int(wgen) << 4) | WS_ARMED
+    self.cell.store_atomic(OFF_WAIT_STATE, armed)
+    let waker = Waker.new(self.cell, self.slot_idx, wgen, self.worker.wake)
+    (wgen, waker)
+  }
+
+  pub(pkg) fn abort_wait(ref self) -> Unit {
+    self.cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+  }
+
+  /// Park until woken by the armed `Waker`, `CancelToken`, or effective deadline.
+  /// Always unregisters cancel hooks and cancels pending wheel timers before returning.
+  pub(pkg) fn commit_wait(ref self, wgen: U64) async io fails IoError -> Int {
+    let armed = (to_int(wgen) << 4) | WS_ARMED
+    var hook_id: U64 = 0u64
+    if let tok = self.cancel_tok {
+      let w_for_cancel = Waker.new(self.cell, self.slot_idx, wgen, self.worker.wake)
+      hook_id = tok.register_wake_hook(fn() io -> Unit {
+        let _ = w_for_cancel.wake_with_reason(WAKE_CANCEL)
+      })
+    }
+    let eff_dl = self.effective_deadline_ms()
+    var armed_timer = false
+    if eff_dl != 0u64 && self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      let now = self.now_ms()
+      if now >= eff_dl {
+        if hook_id != 0u64 {
+          if let tok = self.cancel_tok { tok.unregister_wake_hook(hook_id) }
+        }
+        self.cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+        fail IoError(code: 110, message: "operation timed out")
+      }
+      self.worker.push_timer_req(TimerReq(
+        op: TIMER_OP_ADD,
+        deadline_ms: eff_dl,
+        slot_idx: self.slot_idx,
+        wait_gen: wgen,
+        handle: 0u64
+      ))
+      armed_timer = true
+    }
+    var resumed = true
+    if self.cancelled() {
+      let _ = self.cell.cas_atomic(OFF_WAIT_STATE, armed, (to_int(wgen) << 4) | WAKE_CANCEL)
+    }
+    if self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      resumed = self.cell.park()
+    }
+    if hook_id != 0u64 {
+      if let tok = self.cancel_tok { tok.unregister_wake_hook(hook_id) }
+    }
+    let final_ws = self.cell.load_atomic(OFF_WAIT_STATE)
+    let reason = final_ws & 15
+    if armed_timer && reason != WAKE_TIMER {
+      let th = self.cell.load_u64(OFF_TIMER_ID)
+      if th != 0u64 {
+        self.cell.store_u64(OFF_TIMER_ID, 0u64)
+        self.worker.push_timer_req(TimerReq(
+          op: TIMER_OP_CANCEL,
+          deadline_ms: 0u64,
+          slot_idx: self.slot_idx,
+          wait_gen: wgen,
+          handle: th
+        ))
+      }
+    }
+    self.cell.store_u64(OFF_TIMER_ID, 0u64)
+    self.cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+    if reason == WAKE_CANCEL || self.cancelled() {
+      if let tok = self.cancel_tok {
+        if !self.worker.deterministic && tok.is_expired() && !tok.is_flag_cancelled() {
+          fail IoError(code: 110, message: "deadline exceeded")
+        }
+      }
+      fail IoError(code: 125, message: "fiber cancelled")
+    }
+    if reason == WAKE_TIMER {
+      fail IoError(code: 110, message: "operation timed out")
+    }
+    if !resumed && reason == WS_ARMED {
+      fail IoError(code: 5, message: "fiber wait lost its driver")
+    }
+    reason
+  }
+
+  /// Uninterruptible park used internally while draining structured child scopes.
+  pub(pkg) fn commit_wait_uninterruptible(ref self, wgen: U64) async io -> Unit {
+    let armed = (to_int(wgen) << 4) | WS_ARMED
+    if self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      let _ = self.cell.park()
+    }
+    self.cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+  }
+
+  /// Zero-FD sleep backed by the worker's 4-level hierarchical timing wheel.
+  /// In deterministic mode, advances the virtual clock in O(1) without OS blocking.
+  pub fn sleep_ms(ref self, duration: U64) async io fails IoError -> Unit {
+    if !self.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    self.check_cancelled_or_expired()?
+    if duration == 0u64 {
+      if !self.yield_now() { fail IoError(code: 125, message: "fiber cancelled") }
+      return
+    }
+    let now = self.now_ms()
+    let target = sat_add_u64(now, duration)
+    let eff_dl = self.effective_deadline_ms()
+    let deadline_beats_sleep = eff_dl != 0u64 && eff_dl < target
+    let fire_at = if deadline_beats_sleep { eff_dl } else { target }
+    if fire_at <= now {
+      if deadline_beats_sleep { fail IoError(code: 110, message: "operation timed out") }
+      if !self.yield_now() { fail IoError(code: 125, message: "fiber cancelled") }
+      return
+    }
+    let (wgen, _) = self.begin_wait()
+    let armed = (to_int(wgen) << 4) | WS_ARMED
+    var hook_id: U64 = 0u64
+    if let tok = self.cancel_tok {
+      let w_for_cancel = Waker.new(self.cell, self.slot_idx, wgen, self.worker.wake)
+      hook_id = tok.register_wake_hook(fn() io -> Unit {
+        let _ = w_for_cancel.wake_with_reason(WAKE_CANCEL)
+      })
+    }
+    if self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      self.worker.push_timer_req(TimerReq(
+        op: TIMER_OP_ADD,
+        deadline_ms: fire_at,
+        slot_idx: self.slot_idx,
+        wait_gen: wgen,
+        handle: 0u64
+      ))
+    }
+    var resumed = true
+    if self.cancelled() {
+      let _ = self.cell.cas_atomic(OFF_WAIT_STATE, armed, (to_int(wgen) << 4) | WAKE_CANCEL)
+    }
+    if self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      resumed = self.cell.park()
+    }
+    if hook_id != 0u64 {
+      if let tok = self.cancel_tok { tok.unregister_wake_hook(hook_id) }
+    }
+    let final_ws = self.cell.load_atomic(OFF_WAIT_STATE)
+    let reason = final_ws & 15
+    if reason != WAKE_TIMER {
+      let th = self.cell.load_u64(OFF_TIMER_ID)
+      if th != 0u64 {
+        self.cell.store_u64(OFF_TIMER_ID, 0u64)
+        self.worker.push_timer_req(TimerReq(
+          op: TIMER_OP_CANCEL,
+          deadline_ms: 0u64,
+          slot_idx: self.slot_idx,
+          wait_gen: wgen,
+          handle: th
+        ))
+      }
+    }
+    self.cell.store_u64(OFF_TIMER_ID, 0u64)
+    self.cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+    if reason == WAKE_CANCEL || self.cancelled() {
+      if let tok = self.cancel_tok {
+        if !self.worker.deterministic && tok.is_expired() && !tok.is_flag_cancelled() {
+          fail IoError(code: 110, message: "deadline exceeded")
+        }
+      }
+      fail IoError(code: 125, message: "fiber cancelled")
+    }
+    if reason == WAKE_TIMER {
+      if deadline_beats_sleep {
+        fail IoError(code: 110, message: "operation timed out")
+      }
+      return
+    }
+    if !resumed {
+      fail IoError(code: 5, message: "fiber sleep lost its driver")
+    }
+  }
+
+  fn wait_io(ref self, fd: I32, interest: U32) async io fails IoError -> U32 {
+    if !self.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    self.check_cancelled_or_expired()?
+    let cur_ws = self.cell.load_atomic(OFF_WAIT_STATE)
+    if (cur_ws & 15) == WS_ARMED {
+      fail IoError(code: 16, message: "fiber already waiting")
+    }
+    let (wgen, _) = self.begin_wait()
+    let armed = (to_int(wgen) << 4) | WS_ARMED
+    let tag = (wgen << 24u64) | to_u64(self.slot_idx)
+    let use_uring = self.worker.use_uring.load() != 0
+
+    if use_uring {
+      var mask: U32 = 0u32
+      if (interest & EPOLLIN) != 0u32 { mask = mask | POLLIN }
+      if (interest & EPOLLOUT) != 0u32 { mask = mask | POLLOUT }
+      self.worker.push_io_req(IoSubmitReq(
+        op: IO_OP_POLL,
+        fd: fd,
+        mask: mask,
+        slot_idx: self.slot_idx,
+        wait_gen: wgen
+      ))
+      let r = self.commit_wait(wgen)
+      match r {
+        .ok(_) {
+          let ev = self.cell.load_atomic(OFF_EVENTS)
+          self.cell.store_atomic(OFF_EVENTS, 0)
+          if ev < 0 { fail IoError(code: 0 - ev, message: "io_uring poll failed") }
+          if ev == 0 { fail IoError(code: 5, message: "fiber wait lost its driver") }
+          return to_u32(ev)
+        }
+        .err(e) {
+          self.worker.push_io_req(IoSubmitReq(
+            op: IO_OP_CANCEL_UD,
+            fd: fd,
+            mask: 0u32,
+            slot_idx: self.slot_idx,
+            wait_gen: wgen
+          ))
+          fail e
+        }
+      }
+    }
+
+    // Epoll backend (used by epoll workers, deterministic mode, and legacy run/run_until).
+    let ep = to_i32(self.worker.epfd.load())
+    let add = raw_epoll_add(ep, fd, interest | EPOLLONESHOT, tag)
+    if add < 0 {
+      self.abort_wait()
+      fail IoError(code: 0 - add, message: "fiber registration failed")
+    }
+    var hook_id: U64 = 0u64
+    if let tok = self.cancel_tok {
+      let w_for_cancel = Waker.new(self.cell, self.slot_idx, wgen, self.worker.wake)
+      hook_id = tok.register_wake_hook(fn() io -> Unit {
+        let _ = w_for_cancel.wake_with_reason(WAKE_CANCEL)
+      })
+    }
+    let eff_dl = self.effective_deadline_ms()
+    var armed_timer = false
+    if eff_dl != 0u64 && self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      let now = self.now_ms()
+      if now >= eff_dl {
+        let _ = raw_epoll_del(ep, fd)
+        if hook_id != 0u64 {
+          if let tok = self.cancel_tok { tok.unregister_wake_hook(hook_id) }
+        }
+        self.abort_wait()
+        fail IoError(code: 110, message: "operation timed out")
+      }
+      self.worker.push_timer_req(TimerReq(
+        op: TIMER_OP_ADD,
+        deadline_ms: eff_dl,
+        slot_idx: self.slot_idx,
+        wait_gen: wgen,
+        handle: 0u64
+      ))
+      armed_timer = true
+    }
+    var resumed = true
+    if self.cancelled() {
+      let _ = self.cell.cas_atomic(OFF_WAIT_STATE, armed, (to_int(wgen) << 4) | WAKE_CANCEL)
+    }
+    if self.cell.load_atomic(OFF_WAIT_STATE) == armed {
+      resumed = self.cell.park()
+    }
+    let removed = raw_epoll_del(ep, fd)
+    if hook_id != 0u64 {
+      if let tok = self.cancel_tok { tok.unregister_wake_hook(hook_id) }
+    }
+    let final_ws = self.cell.load_atomic(OFF_WAIT_STATE)
+    let reason = final_ws & 15
+    if armed_timer && reason != WAKE_TIMER {
+      let th = self.cell.load_u64(OFF_TIMER_ID)
+      if th != 0u64 {
+        self.cell.store_u64(OFF_TIMER_ID, 0u64)
+        self.worker.push_timer_req(TimerReq(
+          op: TIMER_OP_CANCEL,
+          deadline_ms: 0u64,
+          slot_idx: self.slot_idx,
+          wait_gen: wgen,
+          handle: th
+        ))
+      }
+    }
+    let flags = self.cell.load_atomic(OFF_EVENTS)
+    self.cell.store_atomic(OFF_EVENTS, 0)
+    self.cell.store_u64(OFF_TIMER_ID, 0u64)
+    self.cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+    if reason == WAKE_CANCEL || self.cancelled() {
+      if let tok = self.cancel_tok {
+        if !self.worker.deterministic && tok.is_expired() && !tok.is_flag_cancelled() {
+          fail IoError(code: 110, message: "deadline exceeded")
+        }
+      }
+      fail IoError(code: 125, message: "fiber cancelled")
+    }
+    if reason == WAKE_TIMER {
+      fail IoError(code: 110, message: "operation timed out")
+    }
+    if removed < 0 {
+      fail IoError(code: 0 - removed, message: "fiber deregistration failed")
+    }
+    if !resumed || flags <= 0 {
+      fail IoError(code: 5, message: "fiber wait lost its driver")
+    }
+    to_u32(flags)
+  }
+
+  pub fn readable(ref self, fd: I32) async io fails IoError -> U32 {
+    self.wait_io(fd, EPOLLIN)?
+  }
+
+  pub fn writable(ref self, fd: I32) async io fails IoError -> U32 {
+    self.wait_io(fd, EPOLLOUT)?
+  }
+
+  pub(pkg) fn alloc_child_fiber(ref self, tok: CancelToken, deadline_ms: U64) -> Fiber {
+    let (idx, cell) = self.worker.alloc_slot()
+    let eff_dl = if self.deadline_ms == 0u64 {
+      deadline_ms
+    } else if deadline_ms == 0u64 {
+      self.deadline_ms
+    } else if deadline_ms < self.deadline_ms {
+      deadline_ms
+    } else {
+      self.deadline_ms
+    }
+    Fiber.new(self.worker, cell, idx, idx, 0usize, Option.some(tok), eff_dl)
+  }
+
+  pub(pkg) fn bind_current_task(inout self) async -> Unit {
+    let t = fiber_task_id()
+    self.owner = t
+    self.cell.store_u64(OFF_OWNER_TASK, to_u64(t))
+  }
+
+  pub(pkg) fn free_child_fiber(ref self, child: Fiber) io -> Unit {
+    child.cell.store_atomic(OFF_STOPPED, 2)
+    self.worker.free_slot(child.slot_idx)
+  }
+
+  pub(pkg) fn deterministic_coin_flip(ref self) -> Bool {
+    if !self.worker.deterministic { return false }
+    (self.worker.prng_next() & 1u64) != 0u64
+  }
+
+  pub(pkg) fn get_rt(ref self) io fails IoError -> RuntimeShared {
+    self.worker.rt_link.lock()
+    let opt = self.worker.rt_link.get()
+    self.worker.rt_link.unlock()
+    match opt {
+      .some(rt) { rt }
+      .none { fail IoError(code: 38, message: "fiber is not attached to a Runtime") }
+    }
+  }
+
+  /// Dynamically spawn an `Int`-returning task onto the Runtime from inside a fiber.
+  pub fn spawn_int(ref self, f: fn(Fiber) drops(io) async io -> Int) io fails IoError -> JoinHandle[Int] {
+    let rt = self.get_rt()?
+    let widx = rt.pick_worker()
+    rt_spawn_task_on.[Int](ref rt, widx, fn(fib: Fiber) async io fails IoError -> Int { f(fib) })
+  }
+
+  /// Dynamically spawn a `Unit`-returning task onto the Runtime from inside a fiber.
+  pub fn spawn_unit(ref self, f: fn(Fiber) drops(io) async io -> Unit) io fails IoError -> JoinHandle[Unit] {
+    let rt = self.get_rt()?
+    let widx = rt.pick_worker()
+    rt_spawn_task_on.[Unit](ref rt, widx, fn(fib: Fiber) async io fails IoError -> Unit { f(fib) })
+  }
+
+  /// Dynamically spawn an `Int`-returning task pinned to a specific worker core.
+  pub fn spawn_on_int(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Int) io fails IoError -> JoinHandle[Int] {
+    let rt = self.get_rt()?
+    rt_spawn_task_on.[Int](ref rt, worker_idx, fn(fib: Fiber) async io fails IoError -> Int { f(fib) })
+  }
+
+  /// Dynamically spawn a `Unit`-returning task pinned to a specific worker core.
+  pub fn spawn_on_unit(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Unit) io fails IoError -> JoinHandle[Unit] {
+    let rt = self.get_rt()?
+    rt_spawn_task_on.[Unit](ref rt, worker_idx, fn(fib: Fiber) async io fails IoError -> Unit { f(fib) })
+  }
+
+  /// Dynamically spawn a zero-overhead fire-and-forget task onto the Runtime.
+  pub fn spawn_detached(ref self, f: fn(Fiber) drops(io) async io -> Unit) io fails IoError -> Unit {
+    let rt = self.get_rt()?
+    let widx = rt.pick_worker()
+    rt_spawn_detached_on(ref rt, widx, f)
+  }
+
+  /// Dynamically spawn a zero-overhead fire-and-forget task pinned to `worker_idx`.
+  pub fn spawn_on_detached(ref self, worker_idx: USize, f: fn(Fiber) drops(io) async io -> Unit) io fails IoError -> Unit {
+    let rt = self.get_rt()?
+    rt_spawn_detached_on(ref rt, worker_idx, f)
+  }
+
+  /// Offload a blocking `Int`-returning job to the Runtime's integrated TaskPool.
+  pub fn spawn_blocking_int(ref self, f: fn() drops(io) io -> Int) io fails IoError -> JoinHandle[Int] {
+    let rt = self.get_rt()?
+    rt_spawn_blocking_task.[Int](ref rt, f)
+  }
+}
+
+/// Dynamically spawn a generic task from inside any running fiber on a `Runtime`.
+pub fn fiber_spawn[T](ref fiber: Fiber, f: fn(Fiber) drops(io) async io -> T) io fails IoError -> JoinHandle[T] {
+  let rt = fiber.get_rt()?
+  let widx = rt.pick_worker()
+  rt_spawn_task_on.[T](ref rt, widx, fn(fib: Fiber) async io fails IoError -> T { f(fib) })
+}
+
+/// Dynamically spawn a generic fallible task from inside any running fiber on a `Runtime`.
+pub fn fiber_spawn_fallible[T](ref fiber: Fiber, f: fn(Fiber) drops(io) async io fails IoError -> T) io fails IoError -> JoinHandle[T] {
+  let rt = fiber.get_rt()?
+  let widx = rt.pick_worker()
+  rt_spawn_task_on.[T](ref rt, widx, f)
+}
+
+/// Dynamically spawn a generic task pinned to `worker_idx` from inside a running fiber.
+pub fn fiber_spawn_on[T](ref fiber: Fiber, worker_idx: USize, f: fn(Fiber) drops(io) async io -> T) io fails IoError -> JoinHandle[T] {
+  let rt = fiber.get_rt()?
+  rt_spawn_task_on.[T](ref rt, worker_idx, fn(fib: Fiber) async io fails IoError -> T { f(fib) })
+}
+
+/// Offload generic blocking work to the Runtime's integrated TaskPool from inside a fiber.
+pub fn fiber_spawn_blocking[T](ref fiber: Fiber, f: fn() drops(io) io -> T) io fails IoError -> JoinHandle[T] {
+  let rt = fiber.get_rt()?
+  rt_spawn_blocking_task.[T](ref rt, f)
+}
+
+// ============================================================================
+// Worker Thread Driver (io_uring + automatic epoll fallback + deterministic)
+// ============================================================================
+
+struct FiberPoolState {
+  idle_slots: List[USize]
+  assigned: List[Option[SpawnReq]]
+  live_runners: USize
+}
+
+impl FiberPoolState {
+  fn new() -> FiberPoolState {
+    FiberPoolState(idle_slots: List.empty(), assigned: List.empty(), live_runners: 0usize)
+  }
+
+  fn set_assigned(inout self, slot_idx: USize, req: Option[SpawnReq]) io -> Unit {
+    while self.assigned.len() <= slot_idx {
+      let none_req: Option[SpawnReq] = Option.none
+      (inout self.assigned).push(none_req)
+    }
+    self.assigned[slot_idx] = req
+  }
+
+  fn take_assigned(inout self, slot_idx: USize) io -> Option[SpawnReq] {
+    if slot_idx >= self.assigned.len() { return Option.none }
+    let r = self.assigned[slot_idx]
+    let none_req: Option[SpawnReq] = Option.none
+    self.assigned[slot_idx] = none_req
+    r
+  }
+}
+
+fn pool_take_assigned(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize) io -> Option[SpawnReq] {
+  pool_m.lock()
+  var st = pool_m.get()
+  pool_m.set(FiberPoolState.new())
+  let r = (inout st).take_assigned(slot_idx)
+  pool_m.set(st)
+  pool_m.unlock()
+  r
+}
+
+fn pool_try_park_idle(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize, max_idle: USize, shutting_down: Bool) io -> Bool {
+  pool_m.lock()
+  var st = pool_m.get()
+  pool_m.set(FiberPoolState.new())
+  var keep = false
+  if !shutting_down && st.idle_slots.len() < max_idle {
+    (inout st.idle_slots).push(slot_idx)
+    keep = true
+  } else {
+    if st.live_runners > 0usize { st.live_runners -= 1usize }
+  }
+  pool_m.set(st)
+  pool_m.unlock()
+  keep
+}
+
+fn pool_dec_runner(ref pool_m: SyncMutex[FiberPoolState]) io -> Unit {
+  pool_m.lock()
+  var st = pool_m.get()
+  pool_m.set(FiberPoolState.new())
+  if st.live_runners > 0usize { st.live_runners -= 1usize }
+  pool_m.set(st)
+  pool_m.unlock()
+}
+
+fn pool_live_runners(ref pool_m: SyncMutex[FiberPoolState]) io -> USize {
+  pool_m.lock()
+  let n = pool_m.get().live_runners
+  pool_m.unlock()
+  n
+}
+
+fn pool_pop_idle(ref pool_m: SyncMutex[FiberPoolState], req: SpawnReq) io -> Option[USize] {
+  pool_m.lock()
+  var st = pool_m.get()
+  pool_m.set(FiberPoolState.new())
+  var out: Option[USize] = Option.none
+  if st.idle_slots.len() > 0usize {
+    if let sidx = (inout st.idle_slots).pop() {
+      (inout st).set_assigned(sidx, Option.some(req))
+      out = Option.some(sidx)
+    }
+  }
+  pool_m.set(st)
+  pool_m.unlock()
+  out
+}
+
+fn pool_register_new_runner(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize, req: SpawnReq) io -> Unit {
+  pool_m.lock()
+  var st = pool_m.get()
+  pool_m.set(FiberPoolState.new())
+  (inout st).set_assigned(slot_idx, Option.some(req))
+  st.live_runners += 1usize
+  pool_m.set(st)
+  pool_m.unlock()
+}
+
+fn pool_drain_idle_slots(ref pool_m: SyncMutex[FiberPoolState]) io -> List[USize] {
+  pool_m.lock()
+  var st = pool_m.get()
+  pool_m.set(FiberPoolState.new())
+  let drained = st.idle_slots
+  st.idle_slots = List.empty()
+  pool_m.set(st)
+  pool_m.unlock()
+  drained
+}
+
+fn fiber_runner(w: WorkerShared, pool_m: SyncMutex[FiberPoolState], slot_idx: USize, cell: SlotCell) async io -> Unit {
+  let task_ptr = fiber_task_id()
+  let no_tok: Option[CancelToken] = Option.none
+  loop {
+    match pool_take_assigned(ref pool_m, slot_idx) {
+      .some(req) {
+        cell.reset_slot(1, task_ptr)
+        if let ah = req.abort_h {
+          ah.bind(cell, slot_idx, w.wake)
+        }
+        let _ = w.active_tasks.fetch_add(1)
+        let fib = Fiber.new_with_abort(w, cell, slot_idx, req.task_id, task_ptr, no_tok, 0u64, req.abort_h)
+        (req.body)(fib)
+        if let ah = req.abort_h {
+          ah.unbind()
+        }
+        cell.store_atomic(OFF_STOPPED, 2)
+        let _ = w.active_tasks.fetch_add(-1)
+        let _ = w.tasks_completed.fetch_add(1)
+      }
+      .none {
+        if w.shutdown_flag.load() != 0 {
+          pool_dec_runner(ref pool_m)
+          break
+        }
+        // Defensively re-park directly without re-pushing into pool_m.idle_slots.
+        cell.store_atomic(OFF_STOPPED, 2)
+        cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+        let _ = cell.park()
+        continue
+      }
+    }
+    let shutting = w.shutdown_flag.load() != 0
+    if pool_try_park_idle(ref pool_m, slot_idx, w.max_idle_fibers, shutting) {
+      cell.store_atomic(OFF_STOPPED, 2)
+      cell.store_atomic(OFF_WAIT_STATE, WS_IDLE)
+      let _ = cell.park()
+    } else {
+      w.free_slot(slot_idx)
+      return
+    }
+  }
+  w.free_slot(slot_idx)
+}
+
+fn driver_process_timers(
+  ref w: WorkerShared,
+  inout wheel: TimerWheel,
+  inout local_chunks: List[SlotChunk],
+  now: U64,
+  inout exp_slots: List[USize],
+  inout exp_gens: List[U64]
+) async -> Unit {
+  let treqs = w.drain_timer_reqs()
+  var i: USize = 0usize
+  while i < treqs.len() {
+    let tr = treqs[i]
+    if tr.op == TIMER_OP_ADD {
+      let cell = w.sync_local_chunks(inout local_chunks, tr.slot_idx)
+      let armed = (to_int(tr.wait_gen) << 4) | WS_ARMED
+      if cell.is_valid() && cell.load_atomic(OFF_WAIT_STATE) == armed {
+        let h = (inout wheel).insert(tr.deadline_ms, tr.slot_idx, tr.wait_gen)
+        cell.store_u64(OFF_TIMER_ID, h)
+      }
+    } else if tr.op == TIMER_OP_CANCEL {
+      let _ = (inout wheel).cancel(tr.handle)
+    }
+    i += 1usize
+  }
+  exp_slots = List.empty()
+  exp_gens = List.empty()
+  (inout wheel).advance(now, inout exp_slots, inout exp_gens)
+  if w.deterministic && exp_slots.len() > 1usize {
+    // Seeded Fisher-Yates shuffle of simultaneously expiring timers.
+    var k = exp_slots.len() - 1usize
+    while k > 0usize {
+      let j = to_usize(w.prng_next() % to_u64(k + 1usize))
+      let ts = exp_slots[k]
+      exp_slots[k] = exp_slots[j]
+      exp_slots[j] = ts
+      let tg = exp_gens[k]
+      exp_gens[k] = exp_gens[j]
+      exp_gens[j] = tg
+      k -= 1usize
+    }
+  }
+  i = 0usize
+  while i < exp_slots.len() {
+    let sidx = exp_slots[i]
+    let wgen = exp_gens[i]
+    let cell = w.sync_local_chunks(inout local_chunks, sidx)
+    if cell.is_valid() {
+      let armed = (to_int(wgen) << 4) | WS_ARMED
+      let woken = (to_int(wgen) << 4) | WAKE_TIMER
+      if cell.cas_atomic(OFF_WAIT_STATE, armed, woken) {
+        cell.store_u64(OFF_TIMER_ID, 0u64)
+        w.record_trace(2u64, sidx, now)
+        let _ = cell.unpark()
+      }
+    }
+    i += 1usize
+  }
+}
+
+fn driver_process_remote_wakes(
+  ref w: WorkerShared,
+  inout local_chunks: List[SlotChunk],
+  now: U64
+) async -> Unit {
+  var batch = w.drain_remote_wakes()
+  if w.deterministic && batch.len() > 1usize {
+    var k = batch.len() - 1usize
+    while k > 0usize {
+      let j = to_usize(w.prng_next() % to_u64(k + 1usize))
+      let tmp = batch[k]
+      batch[k] = batch[j]
+      batch[j] = tmp
+      k -= 1usize
+    }
+  }
+  var i: USize = 0usize
+  while i < batch.len() {
+    let item = batch[i]
+    let cell = w.sync_local_chunks(inout local_chunks, item.slot_idx)
+    if cell.is_valid() {
+      let cur_ws = cell.load_atomic(OFF_WAIT_STATE)
+      let cur_gen = to_u64(cur_ws >> 4)
+      if cur_gen == item.wait_gen && (cur_ws & 15) >= 2 {
+        w.record_trace(3u64, item.slot_idx, now)
+        let _ = cell.unpark()
+      }
+    }
+    i += 1usize
+  }
+}
+
+fn driver_try_steal(ref w: WorkerShared) io -> Option[SpawnReq] {
+  if w.deterministic { return Option.none }
+  w.rt_link.lock()
+  let rt_opt = w.rt_link.get()
+  w.rt_link.unlock()
+  match rt_opt {
+    .none { Option.none }
+    .some(rt) {
+      let n = rt.workers.len()
+      if n <= 1usize { return Option.none }
+      var off: USize = 1usize
+      while off < n {
+        let victim = (w.worker_id + off) % n
+        if let req = rt.workers[victim].try_steal_one() {
+          let _ = w.steals.fetch_add(1)
+          return Option.some(req)
+        }
+        off += 1usize
+      }
+      Option.none
+    }
+  }
+}
+
+fn driver_cancel_all_active(ref w: WorkerShared, inout local_chunks: List[SlotChunk]) async io -> Unit {
+  w.cancel_all_active_srcs()
+  w.slab.lock()
+  let total_slots = w.slab.get().next_new
+  w.slab.unlock()
+  var s: USize = 0usize
+  while s < total_slots {
+    let cell = w.sync_local_chunks(inout local_chunks, s)
+    if cell.is_valid() {
+      let st = cell.load_atomic(OFF_STOPPED)
+      if st != 2 {
+        if st == 0 {
+          let _ = cell.cas_atomic(OFF_STOPPED, 0, 1)
+        }
+        let ws = cell.load_atomic(OFF_WAIT_STATE)
+        if (ws & 15) == WS_ARMED {
+          let desired = (ws & (0 - 16)) | WAKE_CANCEL
+          if cell.cas_atomic(OFF_WAIT_STATE, ws, desired) {
+            let _ = cell.unpark()
+          }
+        }
+      }
+    }
+    s += 1usize
+  }
+}
+
+fn driver_wake_all_idle(ref w: WorkerShared, ref pool_m: SyncMutex[FiberPoolState], inout local_chunks: List[SlotChunk]) async io -> Unit {
+  let idles = pool_drain_idle_slots(ref pool_m)
+  var i: USize = 0usize
+  while i < idles.len() {
+    let sidx = idles[i]
+    let cell = w.sync_local_chunks(inout local_chunks, sidx)
+    if cell.is_valid() {
+      let _ = cell.unpark()
+    }
+    i += 1usize
+  }
+  driver_cancel_all_active(ref w, inout local_chunks)
+}
+
+fn run_worker_epoll(w: WorkerShared, wake_efd: EventFd, ep: Epoll) async io -> Unit {
+  let wake_fd = wake_efd.as_raw_fd()
+  let ep_fd = ep.as_raw_fd()
+  w.wake.set_wake_fd(wake_fd)
+  w.epfd.store(to_int(ep_fd))
+  w.use_uring.store(0)
+
+  let add_r = raw_epoll_add(ep_fd, wake_fd, EPOLLIN, TAG_WAKE_EFD)
+  if add_r < 0 {
+    w.wake.set_wake_fd(-1i32)
+    w.init_err.store(0 - add_r)
+    w.ready_flag.store(-1)
+    w.ready_flag.futex_wake(2147483647)
+    return
+  }
+
+  w.ready_flag.store(1)
+  w.ready_flag.futex_wake(2147483647)
+
+  let pool_m = SyncMutex.new(FiberPoolState.new())
+  var local_chunks: List[SlotChunk] = List.empty()
+  var wheel = TimerWheel.new(w.now_ms())
+  var exp_slots: List[USize] = List.empty()
+  var exp_gens: List[U64] = List.empty()
+  var seen_cancel_epoch = w.cancel_all_epoch.load()
+
+  scope {
+    loop {
+      let cur_ce = w.cancel_all_epoch.load()
+      if cur_ce != seen_cancel_epoch {
+        seen_cancel_epoch = cur_ce
+        driver_cancel_all_active(ref w, inout local_chunks)
+      }
+      // 1. Launch incoming spawns (and steal if idle).
+      var spawns = w.drain_spawns()
+      if spawns.len() == 0usize && !fiber_any_ready() && w.shutdown_flag.load() == 0 {
+        if let stolen = driver_try_steal(ref w) {
+          (inout spawns).push(stolen)
+        }
+      }
+      if w.deterministic && spawns.len() > 1usize {
+        var k = spawns.len() - 1usize
+        while k > 0usize {
+          let j = to_usize(w.prng_next() % to_u64(k + 1usize))
+          let tmp = spawns[k]
+          spawns[k] = spawns[j]
+          spawns[j] = tmp
+          k -= 1usize
+        }
+      }
+      var si: USize = 0usize
+      while si < spawns.len() {
+        let req = spawns[si]
+        match pool_pop_idle(ref pool_m, req) {
+          .some(sidx) {
+            let cell = w.sync_local_chunks(inout local_chunks, sidx)
+            w.record_trace(1u64, sidx, w.now_ms())
+            let _ = cell.unpark()
+          }
+          .none {
+            let (sidx, cell) = w.alloc_slot()
+            let _ = w.sync_local_chunks(inout local_chunks, sidx)
+            pool_register_new_runner(ref pool_m, sidx, req)
+            w.record_trace(1u64, sidx, w.now_ms())
+            spawn fiber_runner(w, pool_m, sidx, cell)
+          }
+        }
+        si += 1usize
+      }
+
+      // 2. Drain remote wakes & advance timing wheel (skip clock syscall when idle).
+      if w.wake.pending_wakes.load() != 0 {
+        let now_w = if w.deterministic { w.now_ms() } else { 0u64 }
+        driver_process_remote_wakes(ref w, inout local_chunks, now_w)
+      }
+      if w.pending_timers.load() != 0 || wheel.active_count > 0usize {
+        let now_t = w.now_ms()
+        driver_process_timers(ref w, inout wheel, inout local_chunks, now_t, inout exp_slots, inout exp_gens)
+      }
+
+      // 3. Shutdown check.
+      if w.shutdown_flag.load() != 0 {
+        driver_wake_all_idle(ref w, ref pool_m, inout local_chunks)
+        if pool_live_runners(ref pool_m) == 0usize && w.pending_spawns.load() == 0 && !fiber_any_ready() {
+          break
+        }
+      }
+
+      // 4. Determine whether to poll non-blocking or sleep in epoll_wait.
+      let runnable = fiber_any_ready()
+      var timeout: I32 = 0i32
+      if !runnable {
+        // Deterministic virtual-clock fast-forward when timers exist!
+        if w.deterministic {
+          let ndl = wheel.next_deadline_ms()
+          if ndl != 0u64 && w.pending_spawns.load() == 0 && w.shutdown_flag.load() == 0 {
+            let cur = w.now_ms()
+            if ndl > cur {
+              w.sim_now_ms.store(to_int(ndl))
+            }
+            continue
+          }
+        }
+        // Dekker store-load before blocking.
+        w.sleeping.store(1)
+        if w.pending_spawns.load() != 0 || fiber_any_ready() || w.cancel_all_epoch.load() != seen_cancel_epoch {
+          w.sleeping.store(0)
+          continue
+        }
+        w.remote_wakes.lock()
+        let has_rw = w.remote_wakes.get().len() > 0usize
+        w.remote_wakes.unlock()
+        if has_rw {
+          w.sleeping.store(0)
+          continue
+        }
+        w.timer_reqs.lock()
+        let has_tr = w.timer_reqs.get().len() > 0usize
+        w.timer_reqs.unlock()
+        if has_tr {
+          w.sleeping.store(0)
+          continue
+        }
+        if w.shutdown_flag.load() != 0 {
+          w.sleeping.store(0)
+          driver_wake_all_idle(ref w, ref pool_m, inout local_chunks)
+          if pool_live_runners(ref pool_m) == 0usize { break }
+          fiber_yield()
+          continue
+        }
+        let ndl = wheel.next_deadline_ms()
+        if ndl == 0u64 {
+          timeout = -1i32
+        } else {
+          let cur = w.now_ms()
+          if ndl <= cur {
+            w.sleeping.store(0)
+            continue
+          }
+          let diff = ndl - cur
+          timeout = if diff > 2147483647u64 { 2147483647i32 } else { to_i32(diff) }
+        }
+      }
+
+      match ep.wait(256usize, timeout) {
+        .ok(events) {
+          if !runnable { w.sleeping.store(0) }
+          var ei: USize = 0usize
+          while ei < events.len() {
+            let ev = events[ei]
+            if ev.data == TAG_WAKE_EFD {
+              let _ = raw_eventfd_drain(wake_fd)
+              w.wake_signaled.store(0)
+            } else {
+              let sidx = to_usize(ev.data & 0xffffffu64)
+              let wgen = ev.data >> 24u64
+              let cell = w.sync_local_chunks(inout local_chunks, sidx)
+              if cell.is_valid() {
+                let armed = (to_int(wgen) << 4) | WS_ARMED
+                if cell.load_atomic(OFF_WAIT_STATE) == armed {
+                  cell.store_atomic(OFF_EVENTS, to_int(ev.events))
+                  let woken = (to_int(wgen) << 4) | WAKE_IO
+                  if cell.cas_atomic(OFF_WAIT_STATE, armed, woken) {
+                    let _ = cell.unpark()
+                  }
+                }
+              }
+            }
+            ei += 1usize
+          }
+        }
+        .err(_) {
+          if !runnable { w.sleeping.store(0) }
+        }
+      }
+
+      fiber_yield()
+    }
+  }
+  w.wake.set_wake_fd(-1i32)
+  w.epfd.store(-1)
+}
+
+fn run_worker_uring(w: WorkerShared, wake_efd: EventFd, timer_tfd: TimerFd, mut_ring: IoUring) async io -> Unit {
+  var ring = mut_ring
+  let wake_fd = wake_efd.as_raw_fd()
+  let timer_fd = timer_tfd.as_raw_fd()
+  w.wake.set_wake_fd(wake_fd)
+  w.epfd.store(-1)
+  w.use_uring.store(1)
+
+  w.ready_flag.store(1)
+  w.ready_flag.futex_wake(2147483647)
+
+  let pool_m = SyncMutex.new(FiberPoolState.new())
+  var local_chunks: List[SlotChunk] = List.empty()
+  var wheel = TimerWheel.new(w.now_ms())
+  var exp_slots: List[USize] = List.empty()
+  var exp_gens: List[U64] = List.empty()
+  var deferred_io: List[IoSubmitReq] = List.empty()
+  var wake_poll_armed = false
+  var timer_poll_armed = false
+  var armed_timer_dl: U64 = 0u64
+  var seen_cancel_epoch = w.cancel_all_epoch.load()
+
+  scope {
+    loop {
+      let cur_ce = w.cancel_all_epoch.load()
+      if cur_ce != seen_cancel_epoch {
+        seen_cancel_epoch = cur_ce
+        driver_cancel_all_active(ref w, inout local_chunks)
+      }
+      // 1. Launch incoming spawns (and steal if idle).
+      var spawns = w.drain_spawns()
+      if spawns.len() == 0usize && !fiber_any_ready() && w.shutdown_flag.load() == 0 {
+        if let stolen = driver_try_steal(ref w) {
+          (inout spawns).push(stolen)
+        }
+      }
+      var si: USize = 0usize
+      while si < spawns.len() {
+        let req = spawns[si]
+        match pool_pop_idle(ref pool_m, req) {
+          .some(sidx) {
+            let cell = w.sync_local_chunks(inout local_chunks, sidx)
+            let _ = cell.unpark()
+          }
+          .none {
+            let (sidx, cell) = w.alloc_slot()
+            let _ = w.sync_local_chunks(inout local_chunks, sidx)
+            pool_register_new_runner(ref pool_m, sidx, req)
+            spawn fiber_runner(w, pool_m, sidx, cell)
+          }
+        }
+        si += 1usize
+      }
+
+      // 2. Drain remote wakes & advance timing wheel (skip clock syscall when idle).
+      if w.wake.pending_wakes.load() != 0 {
+        let now_w = if w.deterministic { w.now_ms() } else { 0u64 }
+        driver_process_remote_wakes(ref w, inout local_chunks, now_w)
+      }
+      if w.pending_timers.load() != 0 || wheel.active_count > 0usize {
+        let now_t = w.now_ms()
+        driver_process_timers(ref w, inout wheel, inout local_chunks, now_t, inout exp_slots, inout exp_gens)
+      }
+
+      // 3. Submit pending io_uring poll/cancel requests (preserving capacity for wake+timer).
+      if !wake_poll_armed {
+        if ring.pending_sqes() >= ring.sq_entries() - 2usize {
+          let _ = (inout ring).submit()
+        }
+        match (inout ring).prep_poll_add(wake_fd, POLLIN, TAG_WAKE_EFD) {
+          .ok(_) { wake_poll_armed = true }
+          .err(_) {}
+        }
+      }
+      if !timer_poll_armed {
+        if ring.pending_sqes() >= ring.sq_entries() - 2usize {
+          let _ = (inout ring).submit()
+        }
+        match (inout ring).prep_poll_add(timer_fd, POLLIN, TAG_TIMER_FD) {
+          .ok(_) { timer_poll_armed = true }
+          .err(_) {}
+        }
+      }
+
+      let fresh_io = w.drain_io_reqs()
+      var fi: USize = 0usize
+      while fi < fresh_io.len() {
+        (inout deferred_io).push(fresh_io[fi])
+        fi += 1usize
+      }
+      if deferred_io.len() > 0usize {
+        // Reserve 2 CQ slots for wake_efd + timer_fd, and a 6-slot cancel runway
+        // (cap new POLL_ADD at cq_entries - 8, allow CANCEL_UD up to cq_entries - 2)
+        // so cancels ALWAYS make forward progress even under full ring saturation.
+        let poll_limit = if ring.cq_entries() > 8usize { ring.cq_entries() - 8usize } else { 2usize }
+        let cancel_limit = if ring.cq_entries() > 2usize { ring.cq_entries() - 2usize } else { 1usize }
+        var next_def: List[IoSubmitReq] = List.empty()
+        // Pass 1: Process ALL IO_OP_CANCEL_UD first to reclaim ring slots.
+        var di: USize = 0usize
+        while di < deferred_io.len() {
+          let req = deferred_io[di]
+          if req.op == IO_OP_CANCEL_UD {
+            if ring.pending_sqes() >= ring.sq_entries() - 2usize {
+              let _ = (inout ring).submit()
+            }
+            if ring.in_flight() >= cancel_limit {
+              (inout next_def).push(req)
+            } else {
+              let tag = (req.wait_gen << 24u64) | to_u64(req.slot_idx)
+              let _ = (inout ring).prep_cancel_user_data(tag, TAG_CANCEL_IGNORE)
+            }
+          }
+          di += 1usize
+        }
+        // Pass 2: Submit pending IO_OP_POLL requests (dropping stale timed-out/cancelled polls).
+        di = 0usize
+        while di < deferred_io.len() {
+          let req = deferred_io[di]
+          if req.op == IO_OP_POLL {
+            let cell = w.sync_local_chunks(inout local_chunks, req.slot_idx)
+            let armed = (to_int(req.wait_gen) << 4) | WS_ARMED
+            if cell.is_valid() && cell.load_atomic(OFF_WAIT_STATE) == armed {
+              if ring.pending_sqes() >= ring.sq_entries() - 4usize {
+                let _ = (inout ring).submit()
+              }
+              if ring.in_flight() >= poll_limit {
+                (inout next_def).push(req)
+              } else {
+                let tag = (req.wait_gen << 24u64) | to_u64(req.slot_idx)
+                match (inout ring).prep_poll_add(req.fd, req.mask, tag) {
+                  .ok(_) {}
+                  .err(e) {
+                    cell.store_atomic(OFF_EVENTS, 0 - e.code)
+                    let woken = (to_int(req.wait_gen) << 4) | WAKE_IO
+                    if cell.cas_atomic(OFF_WAIT_STATE, armed, woken) {
+                      let _ = cell.unpark()
+                    }
+                  }
+                }
+              }
+            }
+          }
+          di += 1usize
+        }
+        deferred_io = next_def
+      }
+
+      // 4. Shutdown check.
+      if w.shutdown_flag.load() != 0 {
+        driver_wake_all_idle(ref w, ref pool_m, inout local_chunks)
+        if pool_live_runners(ref pool_m) == 0usize && w.pending_spawns.load() == 0 && !fiber_any_ready() {
+          break
+        }
+      }
+
+      // 5. Submit / wait on io_uring.
+      let runnable = fiber_any_ready()
+      var need_wait = false
+      if !runnable {
+        let ndl = wheel.next_deadline_ms()
+        if ndl != 0u64 {
+          let cur = w.now_ms()
+          if ndl <= cur {
+            continue
+          }
+          if ndl != armed_timer_dl {
+            let _ = raw_timerfd_set_ms(timer_fd, ndl - cur)
+            armed_timer_dl = ndl
+          }
+        } else if armed_timer_dl != 0u64 {
+          let _ = raw_timerfd_set_ms(timer_fd, 0u64)
+          armed_timer_dl = 0u64
+        }
+
+        // Dekker store-load before blocking in io_uring_enter.
+        w.sleeping.store(1)
+        if w.pending_spawns.load() != 0 || fiber_any_ready() || w.cancel_all_epoch.load() != seen_cancel_epoch {
+          w.sleeping.store(0)
+          continue
+        }
+        w.remote_wakes.lock()
+        let has_rw = w.remote_wakes.get().len() > 0usize
+        w.remote_wakes.unlock()
+        if has_rw {
+          w.sleeping.store(0)
+          continue
+        }
+        w.timer_reqs.lock()
+        let has_tr = w.timer_reqs.get().len() > 0usize
+        w.timer_reqs.unlock()
+        if has_tr {
+          w.sleeping.store(0)
+          continue
+        }
+        w.io_submit_q.lock()
+        let has_io = w.io_submit_q.get().len() > 0usize
+        w.io_submit_q.unlock()
+        if has_io {
+          w.sleeping.store(0)
+          continue
+        }
+        if w.shutdown_flag.load() != 0 {
+          w.sleeping.store(0)
+          driver_wake_all_idle(ref w, ref pool_m, inout local_chunks)
+          if pool_live_runners(ref pool_m) == 0usize { break }
+          fiber_yield()
+          continue
+        }
+        need_wait = true
+      }
+
+      if need_wait {
+        let _ = (inout ring).submit_and_wait(1usize)
+        w.sleeping.store(0)
+      } else if ring.pending_sqes() > 0usize {
+        let _ = (inout ring).submit()
+      }
+
+      // Reap all completions in one lock-free batch.
+      let comps = (inout ring).reap_all()
+      var ci: USize = 0usize
+      while ci < comps.len() {
+        let c = comps[ci]
+        if c.user_data == TAG_WAKE_EFD {
+          wake_poll_armed = false
+          let _ = raw_eventfd_drain(wake_fd)
+          w.wake_signaled.store(0)
+        } else if c.user_data == TAG_TIMER_FD {
+          timer_poll_armed = false
+          let _ = raw_eventfd_drain(timer_fd)
+          armed_timer_dl = 0u64
+        } else if c.user_data != TAG_CANCEL_IGNORE {
+          let sidx = to_usize(c.user_data & 0xffffffu64)
+          let wgen = c.user_data >> 24u64
+          let cell = w.sync_local_chunks(inout local_chunks, sidx)
+          if cell.is_valid() {
+            let armed = (to_int(wgen) << 4) | WS_ARMED
+            if cell.load_atomic(OFF_WAIT_STATE) == armed {
+              cell.store_atomic(OFF_EVENTS, to_int(c.result))
+              let woken = (to_int(wgen) << 4) | WAKE_IO
+              if cell.cas_atomic(OFF_WAIT_STATE, armed, woken) {
+                let _ = cell.unpark()
+              }
+            }
+          }
+        }
+        ci += 1usize
+      }
+
+      fiber_yield()
+    }
+  }
+  w.wake.set_wake_fd(-1i32)
+  (inout ring).close()
+}
+
+pub(pkg) fn start_worker_thread(w: WorkerShared) io -> Thread {
+  Thread.start_async_io(fn() async io -> Int {
+    let tid = to_int(current_thread_id())
+    w.worker_tid.store(tid)
+    let wake_efd = match EventFd.new(0u32) {
+      .ok(e) { e }
+      .err(err) {
+        w.init_err.store(err.code)
+        w.ready_flag.store(-1)
+        w.ready_flag.futex_wake(2147483647)
+        return 0
+      }
+    }
+
+    var try_uring = false
+    var require_uring = false
+    if !w.deterministic {
+      match w.want_backend {
+        .io_uring { try_uring = true; require_uring = true }
+        .auto { try_uring = true }
+        .epoll { try_uring = false }
+      }
+    }
+
+    if try_uring {
+      var entries = w.ring_entries
+      if entries < 64usize { entries = 64usize }
+      if entries > 4096usize { entries = 4096usize }
+      match IoUring.new(entries) {
+        .ok(ring) {
+          match TimerFd.new() {
+            .ok(tfd) {
+              run_worker_uring(w, wake_efd, tfd, ring)
+              return 0
+            }
+            .err(err) {
+              if require_uring {
+                w.init_err.store(err.code)
+                w.ready_flag.store(-1)
+                w.ready_flag.futex_wake(2147483647)
+                return 0
+              }
+            }
+          }
+        }
+        .err(err) {
+          if require_uring {
+            w.init_err.store(err.code)
+            w.ready_flag.store(-1)
+            w.ready_flag.futex_wake(2147483647)
+            return 0
+          }
+        }
+      }
+    }
+
+    // Epoll backend (explicit or automatic seccomp/ENOSYS fallback).
+    match Epoll.new() {
+      .ok(ep) {
+        run_worker_epoll(w, wake_efd, ep)
+      }
+      .err(err) {
+        w.init_err.store(err.code)
+        w.ready_flag.store(-1)
+        w.ready_flag.futex_wake(2147483647)
+      }
+    }
+    0
+  })
+}
+
+pub(pkg) fn resolve_worker_count(requested: USize) io -> USize {
+  if requested > 0usize {
+    if requested > 256usize { 256usize } else { requested }
+  } else {
+    let n = cpu_count()
+    if n == 0usize { 1usize } else if n > 256usize { 256usize } else { n }
+  }
+}
+
+/// Legacy single-threaded driver loop used by `fibers.run` / `fibers.run_until`.
+/// Uses the zero-FD `TimerWheel` for `Fiber.sleep_ms` while keeping 1 thread and 1 epoll FD.
+pub(pkg) fn drive_legacy(
+  ref ep: Epoll,
+  ref w: WorkerShared,
+  ref remaining: AtomicInt,
+  deadline: U64
+) async io fails IoError -> Unit {
+  var local_chunks: List[SlotChunk] = List.empty()
+  w.slab.lock()
+  let s = w.slab.get()
+  var ci: USize = 0usize
+  while ci < s.chunks.len() {
+    (inout local_chunks).push(s.chunks[ci])
+    ci += 1usize
+  }
+  w.slab.unlock()
+
+  var wheel = TimerWheel.new(monotonic_ms())
+  var exp_slots: List[USize] = List.empty()
+  var exp_gens: List[U64] = List.empty()
+
+  while remaining.load() != 0 {
+    let now = monotonic_ms()
+    driver_process_remote_wakes(ref w, inout local_chunks, now)
+    driver_process_timers(ref w, inout wheel, inout local_chunks, now, inout exp_slots, inout exp_gens)
+
+    var timeout = -1i32
+    var next_wake: U64 = deadline
+    let wdl = wheel.next_deadline_ms()
+    if wdl != 0u64 && (next_wake == 0u64 || wdl < next_wake) {
+      next_wake = wdl
+    }
+    if deadline != 0u64 && now >= deadline {
+      fail IoError(code: 110, message: "fiber group timed out")
+    }
+    if next_wake != 0u64 {
+      if next_wake <= now {
+        timeout = 0i32
+      } else {
+        let diff = next_wake - now
+        timeout = if diff <= 2147483647u64 { to_i32(diff) } else { 2147483647i32 }
+      }
+    }
+    let runnable = fiber_any_ready()
+    if runnable { timeout = 0i32 }
+    let events = ep.wait(256usize, timeout)?
+    var ei: USize = 0usize
+    while ei < events.len() {
+      let ev = events[ei]
+      let sidx = to_usize(ev.data & 0xffffffu64)
+      let wgen = ev.data >> 24u64
+      if sidx >= w.legacy_slots.len() {
+        let cell = w.sync_local_chunks(inout local_chunks, sidx)
+        if !cell.is_valid() {
+          fail IoError(code: 5, message: "invalid fiber event")
+        }
+        let armed = (to_int(wgen) << 4) | WS_ARMED
+        if cell.load_atomic(OFF_WAIT_STATE) == armed {
+          cell.store_atomic(OFF_EVENTS, to_int(ev.events))
+          let woken = (to_int(wgen) << 4) | WAKE_IO
+          if cell.cas_atomic(OFF_WAIT_STATE, armed, woken) {
+            let _ = cell.unpark()
+          }
+        }
+      } else {
+        let cell = w.legacy_slots[sidx]
+        let armed = (to_int(wgen) << 4) | WS_ARMED
+        if cell.load_atomic(OFF_WAIT_STATE) == armed {
+          cell.store_atomic(OFF_EVENTS, to_int(ev.events))
+          let woken = (to_int(wgen) << 4) | WAKE_IO
+          if cell.cas_atomic(OFF_WAIT_STATE, armed, woken) {
+            let _ = cell.unpark()
+          }
+        }
+      }
+      ei += 1usize
+    }
+    fiber_yield()
+  }
+}

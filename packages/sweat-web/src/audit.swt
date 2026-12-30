@@ -1,0 +1,415 @@
+module sweat_web.audit
+
+@forbid(unsafe)
+
+use std.fs (exists, is_dir, is_file, is_symlink, read_bounded, read_dir_no_follow)
+use std.path (join)
+use std.strings (Builder)
+use sweat_web.design (detect_design_file, fmt_f64_2dp, load_design_file)
+use sweat_web.scaffold (GENERATED_HEADER)
+
+/// Single diagnostic reported by `sweat-web audit` with actionable fix guidance.
+pub struct AuditFinding {
+  pub code: String
+  pub severity: String
+  pub category: String
+  pub file: String
+  pub line: Int
+  pub message: String
+  pub fix: String
+}
+
+/// Aggregate result of auditing a local Sweat web app.
+pub struct AuditReport {
+  pub ok: Bool
+  pub app_dir: String
+  pub design_hash: String
+  pub files_scanned: Int
+  pub errors: Int
+  pub warnings: Int
+  pub findings: List[AuditFinding]
+}
+
+fn push_s(inout b: Builder, text: String) -> Unit {
+  (inout b).push_str(text)
+}
+
+fn is_hex_byte(b: U8) -> Bool {
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+fn is_ident_byte(b: U8) -> Bool {
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8 || b == 45u8
+}
+
+/// Detects a hardcoded CSS hex color literal (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) inside a quoted string on a line.
+fn find_hardcoded_color_in_line(line: String) -> Option[String] {
+  var in_quote = false
+  var escaped = false
+  let n = line.len()
+  var i: USize = 0usize
+  while i < n {
+    let b = line.byte_at(i)
+    if escaped {
+      escaped = false
+      i += 1usize
+      continue
+    }
+    if b == 92u8 && in_quote {
+      escaped = true
+      i += 1usize
+      continue
+    }
+    if b == 34u8 {
+      in_quote = !in_quote
+      i += 1usize
+      continue
+    }
+    if in_quote {
+      if b == 35u8 {
+        // Ignore HTML numeric entities like &#39;
+        let prev_amp = i > 0usize && line.byte_at(i - 1usize) == 38u8
+        if !prev_amp {
+          var j = i + 1usize
+          while j < n && is_hex_byte(line.byte_at(j)) { j += 1usize }
+          let digits = j - (i + 1usize)
+          let boundary_ok = j >= n || !is_ident_byte(line.byte_at(j))
+          if boundary_ok && (digits == 3usize || digits == 6usize || digits == 8usize) {
+            return Option.some(line.slice(i, j))
+          }
+        }
+      }
+    }
+    i += 1usize
+  }
+  let lower = line.to_lower()
+  if lower.contains("\"rgb(") || lower.contains("rgba(") || lower.contains("\"hsl(") || lower.contains("hsla(") {
+    return Option.some("rgb()/hsl() literal")
+  }
+  Option.none
+}
+
+fn find_raw_html_violation(line: String) -> Option[String] {
+  let lower = line.to_lower()
+  if lower.contains("safehtml.unchecked") { return Option.some("SafeHtml.unchecked bypass") }
+  if lower.contains("<script") { return Option.some("inline <script> tag") }
+  if lower.contains("javascript:") { return Option.some("javascript: URI") }
+  if lower.contains("onerror=") || lower.contains("onload=") || lower.contains("onclick=") {
+    return Option.some("inline DOM event handler attribute")
+  }
+  if lower.contains("innerhtml") { return Option.some("unsafe innerHTML sink") }
+  if lower.contains("\"<div") || lower.contains("\"<span") || lower.contains("\"<p>") ||
+    lower.contains("\"<h1") || lower.contains("\"<table") || lower.contains("\"<iframe") {
+    return Option.some("raw HTML tag string literal")
+  }
+  Option.none
+}
+
+fn collect_swt_files(dir: String, depth: Int, inout out: List[String]) io -> Unit {
+  if depth > 8 || out.len() >= 512usize { return }
+  let entries = read_dir_no_follow(dir) else { return }
+  for name in entries {
+    if name == ".git" || name == ".sweat" || name == "build" || name == "target" || name == "node_modules" {
+      continue
+    }
+    let full = join(dir, name)
+    if is_symlink(full) { continue }
+    if is_dir(full) {
+      collect_swt_files(full, depth + 1, inout out)
+    } else if is_file(full) && name.ends_with(".swt") {
+      (inout out).push(full)
+    }
+  }
+}
+
+fn extract_synced_hash(src: String) -> String {
+  let needle = "pub const DESIGN_HASH: String = \""
+  match src.index_of(needle) {
+    .none { "" }
+    .some(start) {
+      let after = start + needle.len()
+      match src.index_of_from("\"", after) {
+        .none { "" }
+        .some(end) { src.slice(after, end) }
+      }
+    }
+  }
+}
+
+fn push_finding(
+  inout findings: List[AuditFinding],
+  inout err_count: Int,
+  inout warn_count: Int,
+  code: String,
+  severity: String,
+  category: String,
+  file: String,
+  line: Int,
+  message: String,
+  fix: String
+) -> Unit {
+  if severity == "error" { err_count += 1 }
+  else { warn_count += 1 }
+  (inout findings).push(AuditFinding(
+    code: code,
+    severity: severity,
+    category: category,
+    file: file,
+    line: line,
+    message: message,
+    fix: fix
+  ))
+}
+
+/// Audits a local Sweat web app for design-flow compliance, WCAG contrast,
+/// token discipline, XSS safety, zero-unsafe guardrails, and design sync drift.
+pub fn audit_app(app_dir: String) io -> AuditReport {
+  var findings: List[AuditFinding] = List.empty()
+  var err_count = 0
+  var warn_count = 0
+  var design_hash = ""
+  var files_scanned = 0
+
+  // 1. Validate design.scfg or design.toml (SW001)
+  let detected = detect_design_file(app_dir)
+  let design_path = if detected.is_empty() { join(app_dir, "design.toml") } else { detected }
+  if !detected.is_empty() && exists(design_path) {
+    match load_design_file(design_path) {
+      .ok(ds) {
+        design_hash = ds.fingerprint()
+        let v = ds.validate()
+        for chk in v.checks {
+          if !chk.passes {
+            push_finding(
+              inout findings, inout err_count, inout warn_count,
+              "SW001", "error", "accessibility", design_path, 1,
+              "WCAG contrast failure [" + chk.mode + "] " + chk.pair + ": " +
+                chk.foreground + " on " + chk.background + " is " +
+                fmt_f64_2dp(chk.ratio) + ":1 (requires >= " + fmt_f64_2dp(chk.minimum) + ":1)",
+              "Adjust " + chk.pair + " in design.toml to achieve >= " + fmt_f64_2dp(chk.minimum) + ":1 contrast"
+            )
+          }
+        }
+      }
+      .err(err) {
+        push_finding(
+          inout findings, inout err_count, inout warn_count,
+          "SW001", "error", "design-token", design_path, 1,
+          "Invalid design.toml: " + err.message,
+          "Fix syntax/token error in design.toml and run `sweat-web validate --design design.toml`"
+        )
+      }
+    }
+  } else {
+    push_finding(
+      inout findings, inout err_count, inout warn_count,
+      "SW001", "error", "design-token", design_path, 1,
+      "Missing design.toml in app root",
+      "Run `sweat-web sync-design " + app_dir + " --design path/to/design.toml` or create design.toml"
+    )
+  }
+
+  // 2. Check sweat.json safety lints (SW004)
+  let manifest_path = join(app_dir, "sweat.json")
+  if exists(manifest_path) {
+    let manifest = read_bounded(manifest_path, 65536usize) else ""
+    let compact = manifest.replace(" ", "").replace("\n", "").replace("\t", "")
+    if !compact.contains("\"unsafe\":\"forbid\"") {
+      push_finding(
+        inout findings, inout err_count, inout warn_count,
+        "SW004", "error", "security", manifest_path, 1,
+        "sweat.json does not forbid unsafe code",
+        "Add \"lints\": { \"unsafe\": \"forbid\", \"unused_must_use\": \"deny\" } to sweat.json"
+      )
+    }
+  }
+
+  // 3. Check AI & design contracts (SW008)
+  if !exists(join(app_dir, "DESIGN_CONTRACT.md")) {
+    push_finding(
+      inout findings, inout err_count, inout warn_count,
+      "SW008", "warning", "design-flow", join(app_dir, "DESIGN_CONTRACT.md"), 1,
+      "Missing DESIGN_CONTRACT.md",
+      "Run `sweat-web sync-design " + app_dir + " --design " + design_path + "` to regenerate DESIGN_CONTRACT.md"
+    )
+  }
+  if !exists(join(app_dir, "AGENTS.md")) {
+    push_finding(
+      inout findings, inout err_count, inout warn_count,
+      "SW008", "warning", "design-flow", join(app_dir, "AGENTS.md"), 1,
+      "Missing AGENTS.md design guide",
+      "Run `sweat-web sync-design " + app_dir + " --design " + design_path + "` to regenerate AGENTS.md"
+    )
+  }
+
+  // 4. Scan src/**/*.swt
+  let src_dir = join(app_dir, "src")
+  var files: List[String] = List.empty()
+  if is_dir(src_dir) {
+    collect_swt_files(src_dir, 0, inout files)
+  }
+
+  var has_shell_landmark = false
+  var synced_hash = ""
+  for path in files {
+    let raw = read_bounded(path, 2097152usize) else { continue }
+    files_scanned += 1
+    if raw.starts_with(GENERATED_HEADER) {
+      let h = extract_synced_hash(raw)
+      if !h.is_empty() { synced_hash = h }
+      continue
+    }
+    if raw.contains("app_shell(") || raw.contains("render_design_showcase(") {
+      has_shell_landmark = true
+    }
+
+    var line_no = 0
+    var in_test_block = false
+    for line in raw.replace("\r", "").split("\n") {
+      line_no += 1
+      let trimmed = line.trim()
+      if trimmed.starts_with("test \"") {
+        in_test_block = true
+        continue
+      }
+      if in_test_block {
+        if trimmed == "}" { in_test_block = false }
+        continue
+      }
+      if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*") {
+        continue
+      }
+
+      // SW002: Hardcoded hex / rgb / hsl colors
+      match find_hardcoded_color_in_line(line) {
+        .some(col) {
+          push_finding(
+            inout findings, inout err_count, inout warn_count,
+            "SW002", "error", "design-token", path, line_no,
+            "Hardcoded color literal '" + col + "' found in app source",
+            "Move colors to design.toml and reference semantic --sw-* tokens via sweat_web.components"
+          )
+        }
+        .none {}
+      }
+
+      // SW003: Raw HTML / XSS vectors
+      match find_raw_html_violation(line) {
+        .some(kind) {
+          push_finding(
+            inout findings, inout err_count, inout warn_count,
+            "SW003", "error", "security", path, line_no,
+            "Unsafe raw HTML / XSS pattern detected (" + kind + ")",
+            "Build HTML exclusively through HtmlBuf and sweat_web.components so text and URLs are auto-escaped"
+          )
+        }
+        .none {}
+      }
+
+      // SW004: unsafe blocks/functions in source
+      if trimmed.starts_with("unsafe ") || line.contains("unsafe {") || line.contains("unsafe fn ") {
+        push_finding(
+          inout findings, inout err_count, inout warn_count,
+          "SW004", "error", "security", path, line_no,
+          "unsafe code block/function detected in web app",
+          "Remove unsafe code and rely on safe zero-libc std.* and sweat_web APIs"
+        )
+      }
+
+      // SW006: inline style attribute
+      let lower_line = line.to_lower()
+      if lower_line.contains("style=\\\"") || lower_line.contains("style='") || lower_line.contains("attr(\"style\"") {
+        push_finding(
+          inout findings, inout err_count, inout warn_count,
+          "SW006", "warning", "design-token", path, line_no,
+          "Inline style attribute breaks single-source design tokens and strict CSP",
+          "Use semantic CSS classes from sweat_web.components and customize tokens in design.toml"
+        )
+      }
+    }
+  }
+
+  // 5. SW005: Landmark shell check
+  if files_scanned > 0 && !has_shell_landmark {
+    push_finding(
+      inout findings, inout err_count, inout warn_count,
+      "SW005", "error", "accessibility", src_dir, 1,
+      "No AppShell landmark wrapper (`app_shell(...)`) found in src/",
+      "Wrap rendered pages with sweat_web.components.app_shell so skip-links, landmarks, and design CSS apply"
+    )
+  }
+
+  // 6. SW007: Design drift check between design.toml and src/design_tokens.swt
+  if !design_hash.is_empty() && !synced_hash.is_empty() && design_hash != synced_hash {
+    push_finding(
+      inout findings, inout err_count, inout warn_count,
+      "SW007", "warning", "design-flow", join(src_dir, "design_tokens.swt"), 1,
+      "Design drift: design.toml hash (" + design_hash + ") differs from synced src/design_tokens.swt (" + synced_hash + ")",
+      "Run `sweat-web sync-design " + app_dir + " --design " + design_path + "` to synchronize tokens and contracts"
+    )
+  }
+
+  AuditReport(
+    ok: err_count == 0,
+    app_dir: app_dir,
+    design_hash: design_hash,
+    files_scanned: files_scanned,
+    errors: err_count,
+    warnings: warn_count,
+    findings: findings
+  )
+}
+
+impl AuditReport {
+  pub fn to_json(ref self) -> String {
+    var b = Builder.with_capacity(1024usize)
+    push_s(inout b, "{")
+    push_s(inout b, "\"ok\":" + String.from_bool(self.ok) + ",")
+    push_s(inout b, "\"app_dir\":" + self.app_dir.json_quote() + ",")
+    push_s(inout b, "\"design_hash\":" + self.design_hash.json_quote() + ",")
+    push_s(inout b, "\"files_scanned\":" + String.from_int(self.files_scanned) + ",")
+    push_s(inout b, "\"errors\":" + String.from_int(self.errors) + ",")
+    push_s(inout b, "\"warnings\":" + String.from_int(self.warnings) + ",")
+    push_s(inout b, "\"findings\":[")
+    for i in 0usize..self.findings.len() {
+      if i > 0usize { push_s(inout b, ",") }
+      let f = self.findings[i]
+      push_s(inout b, "{")
+      push_s(inout b, "\"code\":" + f.code.json_quote() + ",")
+      push_s(inout b, "\"severity\":" + f.severity.json_quote() + ",")
+      push_s(inout b, "\"category\":" + f.category.json_quote() + ",")
+      push_s(inout b, "\"file\":" + f.file.json_quote() + ",")
+      push_s(inout b, "\"line\":" + String.from_int(f.line) + ",")
+      push_s(inout b, "\"message\":" + f.message.json_quote() + ",")
+      push_s(inout b, "\"fix\":" + f.fix.json_quote())
+      push_s(inout b, "}")
+    }
+    push_s(inout b, "]}")
+    b.as_string()
+  }
+
+  pub fn to_human(ref self) -> String {
+    var b = Builder.with_capacity(512usize)
+    let status = if self.ok { "PASS" } else { "FAIL" }
+    push_s(inout b, "sweat-web audit [" + status + "] " + self.app_dir + " (files=" +
+      String.from_int(self.files_scanned) + ", errors=" + String.from_int(self.errors) +
+      ", warnings=" + String.from_int(self.warnings) + ")\n")
+    for f in self.findings {
+      push_s(inout b, "  [" + f.severity + " " + f.code + "] " + f.file + ":" +
+        String.from_int(f.line) + " — " + f.message + "\n")
+      push_s(inout b, "    fix: " + f.fix + "\n")
+    }
+    b.as_string()
+  }
+}
+
+test "line scanners catch hardcoded colors and raw HTML without false positives on entities or anchors" {
+  assert find_hardcoded_color_in_line("let c = \"#ff00aa\"").is_some()
+  assert find_hardcoded_color_in_line("let c = \"#abc\"").is_some()
+  assert find_hardcoded_color_in_line("let c = \"rgba(255, 0, 0, 0.5)\"").is_some()
+  assert find_hardcoded_color_in_line("let href = \"#sw-main\"").is_none()
+  assert find_hardcoded_color_in_line("let esc = \"&#39;\"").is_none()
+  assert find_raw_html_violation("let s = \"<div class=x>\" + user").is_some()
+  assert find_raw_html_violation("let u = \"javascript:alert(1)\"").is_some()
+  assert find_raw_html_violation("let s = badge(\"ok\", \"success\")").is_none()
+}

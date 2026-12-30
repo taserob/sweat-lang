@@ -5,10 +5,11 @@ This directory holds the proposed standalone Sweat adapter for the
 study, plus its generic proof/validation tests and independent verification
 harness.
 
-This proposal uses the `dispatch` declarations in
-[Sweat 1.2.8](https://github.com/taserob/sweat-lang/releases/tag/v1.2.8).
-The [Edition 16 entry](https://github.com/ParkerrDev/language-index/issues/15)
-uses Sweat 1.2.7. Keep that entry intact until the edition is frozen.
+This proposal uses the `dispatch` declarations, stream scans, folds, and
+checked reductions in
+[Sweat 1.2.9](https://github.com/taserob/sweat-lang/releases/tag/v1.2.9).
+The [Edition 17 entry](https://github.com/ParkerrDev/language-index/pull/17)
+uses Sweat 1.2.8. Keep that entry intact until the edition is frozen.
 Only the Language Index's next full measurement can give the proposal an
 official rank or score.
 
@@ -30,7 +31,7 @@ official rank or score.
 
 - `sweat.py` — standalone catalogue adapter proposal (`kernels()`, `files()`,
   `build(folder, tools)`); the published upstream baseline it would replace
-  is the Sweat 1.2.7 community port. It uses only
+  is the Sweat 1.2.8 community port. It uses only
   upstream relative imports (`..cases`, `..emit`, `.step`). Its opening
   docstring explains its rewrites and the accounting of complete arm lines.
 - `test_sweat.py` — the generic
@@ -65,17 +66,17 @@ official rank or score.
   as original and rewritten short functions and as dispatch arms and
   checks all three against independent expected values and trap reasons
   in both `--release` and `--no-opt` builds.
-  It then locally replays the pinned Edition 16 base and
+  It then locally replays the pinned Edition 17 base and
   base+extra batches (288 launches, 33,940 answers), a zero-allocation
   replay of the same 288 launches with a positive control, and a
   differential edge suite against a locally built unmodified upstream
-  (published Sweat 1.2.7) baseline: 5,675 kernel inputs and 15 driver
+  (published Sweat 1.2.8) baseline: 5,675 kernel inputs and 15 driver
   cases (11,380 launches across both binaries; 304 candidate traps), plus
   3 multi-input buffered-panic checks recorded in the edge fingerprint.
   The verifier pins the upstream translator, oracle and extra-case files,
   the 48 C source trees, the emitted source and baseline source, and both
   complete sequences of inputs and expected answers. Passing it locally
-  is evidence for this proposal only; it is not an official Edition 16
+  is evidence for this proposal only; it is not an official Edition 17
   entry, timing run or score.
 - `compare.py` — local replay of the two timed sessions against Metal,
   Omega, BuildLang, H0, published Sweat, the C anchor and
@@ -88,15 +89,15 @@ official rank or score.
 ## Verify the compiler
 
 Use Linux x86-64 with OpenSSH 8.2 or later. Compare the release identity
-with a trusted copy of the [signing policy](https://github.com/taserob/sweat-lang/blob/v1.2.8/docs/RELEASE.md#release-signer-for-120).
+with a trusted copy of the [signing policy](https://github.com/taserob/sweat-lang/blob/v1.2.9/docs/RELEASE.md#release-signer-for-120).
 In an empty directory, verify the signer file and the archive signature
 before extracting the compiler:
 
 ```sh
 (
   set -eu
-  url=https://github.com/taserob/sweat-lang/releases/download/v1.2.8
-  sdk=sweat-1.2.8-linux-x86_64
+  url=https://github.com/taserob/sweat-lang/releases/download/v1.2.9
+  sdk=sweat-1.2.9-linux-x86_64
   signer=sweat-allowed-signers.txt
   for file in "$signer" "$sdk.tar.gz" "$sdk.tar.gz.sig"; do
     curl -fsSL --proto '=https' --proto-redir '=https' "$url/$file" -o "$file"
@@ -105,27 +106,27 @@ before extracting the compiler:
   ssh-keygen -Y verify -f "$signer" -I taserob -n sweat-release \
     -s "$sdk.tar.gz.sig" < "$sdk.tar.gz"
   tar -xzf "$sdk.tar.gz"
-  echo "7f3775ddd615eaaeb9b29e0e24a6f544be41f9491f3cc382223514c7f533f967  $sdk/bin/sweat" | sha256sum -c -
+  echo "4d5fa73a82c56ad562cbae336ff4104abe6e9275e03211952dc61b7d4e016c12  $sdk/bin/sweat" | sha256sum -c -
   "$sdk/bin/sweat" --version
 )
 ```
 
-The signed `v1.2.8` tag points to
-[`dc031f1e154ba7fefe9cf4004a5701e82bf6bc22`](https://github.com/taserob/sweat-lang/commit/dc031f1e154ba7fefe9cf4004a5701e82bf6bc22).
+The signed `v1.2.9` tag points to
+[`7461231a3e7617948254de28e2825d3395c57c92`](https://github.com/taserob/sweat-lang/commit/7461231a3e7617948254de28e2825d3395c57c92).
 Set `SWEAT_COMPILER` to the absolute path of the verified executable
 before changing directories:
 
 ```sh
-export SWEAT_COMPILER="$PWD/sweat-1.2.8-linux-x86_64/bin/sweat"
+export SWEAT_COMPILER="$PWD/sweat-1.2.9-linux-x86_64/bin/sweat"
 ```
 
 For a fresh copy of the harness, use the checkout that contains the
-published Edition 16 data and scorer:
+published Edition 17 data and scorer:
 
 ```sh
 git clone --no-checkout https://github.com/ParkerrDev/language-index.git language-index
 export LANGUAGE_INDEX="$PWD/language-index"
-git -C "$LANGUAGE_INDEX" checkout --detach f1d21eb503db18444c5b8205741a082271b0510b
+git -C "$LANGUAGE_INDEX" checkout --detach db622b8d79cb8557375ca3aa87dbea9e282f6bd0
 ```
 
 ## Run
@@ -797,7 +798,7 @@ of the full field.
 ## Installing the adapter
 
 The active `evaluation/matched/catalogue/sweat.py` is part of the measured
-Edition 16 protocol. Changing it early breaks archive validation and stops
+Edition 17 protocol. Changing it early breaks archive validation and stops
 `edition open`. Use the disposable checkout and verified compiler above.
 From the Sweat repository root, stage the proposal without changing the
 registry. The script behind `make try` accepts SDK paths containing spaces:
@@ -813,13 +814,13 @@ make check
 
 The normal run checks 15,360 answers. The extra run checks 18,580, including
 the normal inputs. Both should report zero failing launches. The generated
-`suite.swt` has 6,340 bytes and SHA-256
-`fefa27da8c9a34e462b281cbf1c0331f1562b1fdb55127b8ec2e929a77872937`.
-The executable has 24,160 bytes and SHA-256
-`fd52bdb70a7f0531cd4ff061da14dfec72eef1f8ae466f6926a3683e9c6c9410`.
+`suite.swt` has 4,491 bytes and SHA-256
+`62e7f232a63d1fc3c71d35040ed4fd2ae6db2c0e10b5ac2653d0df70bfb5dba0`.
+The executable has 22,376 bytes and SHA-256
+`d7d7bb9c231ad9fe650d4d83245ef1d9f5afab522833a2c9f2f5b1fa08d9de25`.
 
-For the next edition, the maintainer first freezes Edition 16 and lets the
-stock updater install Sweat 1.2.8. The updater changes only the release pins.
+For the next edition, the maintainer first freezes Edition 17 and lets the
+stock updater install Sweat 1.2.9. The updater changes only the release pins.
 In the harness checkout, move `sweat_next.py` over `sweat.py` **before**
 regenerating tokens and building the new entries. Keep these tests in
 Sweat's `tests/language_index/`.
