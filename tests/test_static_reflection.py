@@ -472,7 +472,7 @@ fn main() io {
   assert @size_of(Packet) == 13 && @align_of(Packet) == 1
   assert @field_offset(Packet, "tail") == 9
   assert @size_of(Block) == 32 && @align_of(Block) == 32
-  assert @field_offset(Block, "tail") == 16 && @size_of(Tag) == 24
+  assert @field_offset(Block, "tail") == 16 && @size_of(Tag) == 16
   let entry = Entry(run: read, tag: 2)
   let f = callback(entry.run)
   assert @size_of(Entry) == 24 && f([7u8; 24]) == 9

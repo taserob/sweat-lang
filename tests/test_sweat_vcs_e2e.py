@@ -111,7 +111,7 @@ def test_cli_and_hub():
             whoami = run([str(SGIT), "acl", "whoami"], cwd=cli_dir).stdout
             kv = dict(line.split(": ", 1) for line in whoami.strip().splitlines())
             ed_pk = kv["ed25519_pk"].strip()
-            pq_pk = kv["mldsa65_pk"].strip()
+            pq_pk = (kv.get("mldsa87_pk") or kv["mldsa65_pk"]).strip()
 
             # Grant client capability ACL restricted to refs/agents/cli-1/* and docs/
             run([str(SGIT), "acl", "grant", "cli-1", ed_pk, pq_pk, "refs/agents/cli-1/", "docs/", "8388608"], cwd=hub_dir)

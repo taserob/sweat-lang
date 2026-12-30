@@ -125,4 +125,6 @@ The test builds a consumer package depending on `sweat_ui` (library
 integration), runs it natively (`--no-opt` path via default build),
 rebuilds with `--release`, cross-builds `aarch64-linux` and runs it
 under `qemu-aarch64-static` when available, and asserts the snapshot,
-diff and audit JSON in a temporary directory.
+diff and audit JSON in a temporary directory. Snapshot bounds come from
+`Element.visible_bounds()`; negative or non-finite sizes are preserved
+there and reported by the audit.

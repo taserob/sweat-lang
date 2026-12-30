@@ -21,17 +21,22 @@ use std.rt (
   wrapping_add, wrapping_sub
 )
 use std.core (ptr_off, core_copy_string)
-use std.tls (QuicTlsClient, QuicTlsServer, QuicTlsExporter, QuicSessionTicket, QuicTicketKey, quic_parse_new_session_ticket, TlsConfig, TlsServerConfig, ClientIdentity)
+use std.tls (QuicTlsClient, QuicTlsServer, QuicTlsExporter, QuicSessionTicket, QuicTicketKey, quic_parse_new_session_ticket, TlsConfig, TlsServerConfig, ClientIdentity, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384)
 use std.net (NetOp, UdpSocket, parse_ipv6_bytes)
 use std.os (poll_fd, POLLIN)
 use std.time (monotonic_ms)
 use std.pqc (
   hkdf_sha256_extract, hkdf_sha256_expand,
+  hkdf_sha384_extract, hkdf_sha384_expand,
   aes128_encrypt_block, aes128_gcm_encrypt, aes128_gcm_decrypt,
+  aes256_encrypt_block, aes256_gcm_encrypt, aes256_gcm_decrypt,
   chacha20_xor, chacha20poly1305_encrypt, chacha20poly1305_decrypt,
   x25519_public_key, x25519_shared_secret_checked,
+  mlkem1024_keygen, mlkem1024_encaps, mlkem1024_decaps_checked, mlkem1024_validate_ek,
   random_bytes, bytes_from_hex, ct_eq, secure_zero
 )
+
+const QUIC_TLS_CHACHA20_POLY1305_SHA256: U32 = 0x1303u32
 
 /* =========================================================================
    std.quic — QUIC v1 packet codecs, certificate-authenticated handshake, and experimental loopback transport
@@ -319,7 +324,21 @@ fn append_quic_3(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   s
 }
 
+pub fn hkdf_expand_label_sha384(ref secret: Bytes, label: String, out_len: USize) -> Bytes {
+  let full_label = "tls13 " + label
+  let lbs = full_label.as_bytes()
+  var info = Bytes.empty()
+  q_push_u16_be(inout info, to_u32(out_len))
+  (inout info).push(to_u8(lbs.len()))
+  (inout info).extend(lbs)
+  (inout info).push(0u8)
+  hkdf_sha384_expand(secret, info, out_len)
+}
+
 pub fn hkdf_expand_label(ref secret: Bytes, label: String, out_len: USize) -> Bytes {
+  if secret.len() == 48usize {
+    return hkdf_expand_label_sha384(secret, label, out_len)
+  }
   let full_label = "tls13 " + label
   let lbs = full_label.as_bytes()
   var info = Bytes.empty()
@@ -331,11 +350,24 @@ pub fn hkdf_expand_label(ref secret: Bytes, label: String, out_len: USize) -> By
 }
 
 pub fn derive_packet_keys(ref secret: Bytes, is_chacha: Bool) -> QuicKeys {
-  let klen = if is_chacha { 32usize } else { 16usize }
+  let klen = if is_chacha || secret.len() == 48usize { 32usize } else { 16usize }
   let key = hkdf_expand_label(secret, "quic key", klen)
   let iv = hkdf_expand_label(secret, "quic iv", 12usize)
   let hp = hkdf_expand_label(secret, "quic hp", klen)
   QuicKeys(key: key, iv: iv, hp: hp, is_chacha: is_chacha)
+}
+
+pub fn derive_packet_keys_for_cipher(cipher: U32, ref secret: Bytes) -> QuicKeys {
+  if cipher == QUIC_TLS_CHACHA20_POLY1305_SHA256 {
+    return derive_packet_keys(secret, true)
+  }
+  if cipher == TLS_AES_256_GCM_SHA384 {
+    let key = hkdf_expand_label_sha384(secret, "quic key", 32usize)
+    let iv = hkdf_expand_label_sha384(secret, "quic iv", 12usize)
+    let hp = hkdf_expand_label_sha384(secret, "quic hp", 32usize)
+    return QuicKeys(key: key, iv: iv, hp: hp, is_chacha: false)
+  }
+  derive_packet_keys(secret, false)
 }
 
 pub fn derive_initial_secrets(ref dcid: Bytes) -> QuicInitialSecrets {
@@ -392,8 +424,25 @@ pub fn header_protect_mask(ref keys: QuicKeys, ref sample: Bytes) fails QuicErro
     let zeros = zeroed_bytes(5usize)
     return chacha20_xor(keys.hp, nonce12, ctr, zeros)
   }
+  if keys.hp.len() == 32usize {
+    var blk256 = if sample.len() == 16usize {
+      match aes256_encrypt_block(keys.hp, sample) {
+        .ok(b) { b }
+        .err(_) { fail QuicError(code: 5, message: "QUIC AES-256 HP encryption failed") }
+      }
+    } else {
+      let s16 = q_bytes_slice(sample, 0usize, 16usize)
+      match aes256_encrypt_block(keys.hp, s16) {
+        .ok(b) { b }
+        .err(_) { fail QuicError(code: 5, message: "QUIC AES-256 HP encryption failed") }
+      }
+    }
+    let mask256 = q_bytes_slice(blk256, 0usize, 5usize)
+    secure_zero(inout blk256)
+    return mask256
+  }
   if keys.hp.len() != 16usize {
-    fail QuicError(code: 5, message: "QUIC AES-128 HP key must be 16 bytes")
+    fail QuicError(code: 5, message: "QUIC AES HP key must be 16 or 32 bytes")
   }
   var blk = if sample.len() == 16usize {
     match aes128_encrypt_block(keys.hp, sample) {
@@ -436,8 +485,10 @@ fn q_validate_keys(ref keys: QuicKeys) fails QuicError -> Unit {
       fail QuicError(code: 6, message: "QUIC ChaCha20 keys must be 32 bytes")
     }
   } else {
-    if keys.key.len() != 16usize || keys.hp.len() != 16usize {
-      fail QuicError(code: 6, message: "QUIC AES-128 keys must be 16 bytes")
+    let ok128 = keys.key.len() == 16usize && keys.hp.len() == 16usize
+    let ok256 = keys.key.len() == 32usize && keys.hp.len() == 32usize
+    if !ok128 && !ok256 {
+      fail QuicError(code: 6, message: "QUIC AES keys must be 16 or 32 bytes")
     }
   }
 }
@@ -445,6 +496,9 @@ fn q_validate_keys(ref keys: QuicKeys) fails QuicError -> Unit {
 fn q_aead_encrypt(ref keys: QuicKeys, ref nonce: Bytes, ref aad: Bytes, ref pt: Bytes) -> Bytes {
   if keys.is_chacha {
     return chacha20poly1305_encrypt(keys.key, nonce, aad, pt)
+  }
+  if keys.key.len() == 32usize {
+    return aes256_gcm_encrypt(keys.key, nonce, aad, pt)
   }
 "###)
 }
@@ -456,6 +510,9 @@ fn append_quic_4(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
 fn q_aead_decrypt(ref keys: QuicKeys, ref nonce: Bytes, ref aad: Bytes, ref ct: Bytes) -> Option[Bytes] {
   if keys.is_chacha {
     return chacha20poly1305_decrypt(keys.key, nonce, aad, ct)
+  }
+  if keys.key.len() == 32usize {
+    return aes256_gcm_decrypt(keys.key, nonce, aad, ct)
   }
   aes128_gcm_decrypt(keys.key, nonce, aad, ct)
 }
@@ -1603,24 +1660,38 @@ impl QuicServer {
       .err(e) { (inout init_sec).zeroize_all(); fail e }
     }
     var c_pk = Bytes.empty()
+    var c_ek = Bytes.empty()
     var i: USize = 0usize
     while i < frames.len() {
-      if frames[i].frame_type == QUIC_FRAME_CRYPTO && frames[i].data.len() == 36usize {
-        /* "CHLO" + 32-byte X25519 pubkey */
+      if frames[i].frame_type == QUIC_FRAME_CRYPTO && frames[i].data.len() == 1604usize {
+        /* "CHLO" + 32-byte X25519 pubkey + 1568-byte ML-KEM-1024 encapsulation key */
         let fdata = frames[i].data
         if fdata[0usize] == 67u8 && fdata[1usize] == 72u8 && fdata[2usize] == 76u8 && fdata[3usize] == 79u8 {
           c_pk = q_bytes_slice(fdata, 4usize, 36usize)
+          c_ek = q_bytes_slice(fdata, 36usize, 1604usize)
           break
         }
       }
       i += 1usize
     }
-    if c_pk.len() != 32usize {
+    if c_pk.len() != 32usize || c_ek.len() != 1568usize {
       (inout init_sec).zeroize_all()
-      fail QuicError(code: 83, message: "QUIC Initial missing CHLO X25519 key")
+      fail QuicError(code: 83, message: "QUIC Initial missing hybrid X25519+ML-KEM-1024 CHLO key")
+    }
+    if !mlkem1024_validate_ek(c_ek) {
+      (inout init_sec).zeroize_all()
+      fail QuicError(code: 85, message: "QUIC Initial invalid ML-KEM-1024 encapsulation key")
     }
 
-    /* Generate server X25519 keypair + shared secret */
+    /* Encapsulate ML-KEM-1024 + generate server X25519 keypair + hybrid shared secret */
+    let enc = match mlkem1024_encaps(c_ek) {
+      .ok(e) { e }
+      .err(_) {
+        (inout init_sec).zeroize_all()
+        fail QuicError(code: 84, message: "ML-KEM-1024 encapsulation failure")
+      }
+    }
+    var kem_ss = enc.ss
     var s_sk = match random_bytes(32usize) {
       .ok(b) { b }
 "###)
@@ -1628,35 +1699,43 @@ impl QuicServer {
 
 fn append_quic_11(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   bbuf_lit(inout a, inout b, r###"      .err(_) {
+        secure_zero(inout kem_ss)
         (inout init_sec).zeroize_all()
         fail QuicError(code: 84, message: "RNG failure")
       }
     }
     let s_pk = x25519_public_key(s_sk)
-    var ss = match x25519_shared_secret_checked(s_sk, c_pk) {
+    var x_ss = match x25519_shared_secret_checked(s_sk, c_pk) {
       .some(v) { v }
       .none {
         secure_zero(inout s_sk)
+        secure_zero(inout kem_ss)
         (inout init_sec).zeroize_all()
         fail QuicError(code: 85, message: "X25519 low-order peer key rejected")
       }
     }
     secure_zero(inout s_sk)
+    var ss = Bytes.with_capacity(64usize)
+    (inout ss).extend(kem_ss)
+    (inout ss).extend(x_ss)
+    secure_zero(inout kem_ss)
+    secure_zero(inout x_ss)
 
-    /* Derive 1-RTT application keys */
-    var master = hkdf_sha256_extract(client_dcid, ss)
+    /* Derive CNSA 2.0 1-RTT application keys via HKDF-SHA384 + AES-256-GCM */
+    var master = hkdf_sha384_extract(client_dcid, ss)
     secure_zero(inout ss)
-    var c_ap = hkdf_expand_label(master, "c ap traffic", 32usize)
-    var s_ap = hkdf_expand_label(master, "s ap traffic", 32usize)
+    var c_ap = hkdf_expand_label_sha384(master, "c ap traffic", 48usize)
+    var s_ap = hkdf_expand_label_sha384(master, "s ap traffic", 48usize)
     secure_zero(inout master)
-    var rx_keys = derive_packet_keys(c_ap, true)
-    var tx_keys = derive_packet_keys(s_ap, true)
+    var rx_keys = derive_packet_keys_for_cipher(TLS_AES_256_GCM_SHA384, c_ap)
+    var tx_keys = derive_packet_keys_for_cipher(TLS_AES_256_GCM_SHA384, s_ap)
     secure_zero(inout c_ap)
     secure_zero(inout s_ap)
 
-    /* Send Server Initial with SHLO + s_pk + ACK */
+    /* Send Server Initial with SHLO + s_pk (32B) + ML-KEM-1024 ct (1568B) + ACK */
     var shlo = "SHLO".as_bytes()
     (inout shlo).extend(s_pk)
+    (inout shlo).extend(enc.ct)
     var spayload = Bytes.empty()
     let f_cr = QuicFrame.crypto(0u64, shlo)
     let f_ack = QuicFrame.ack(cpkt.pn, 0u64)
@@ -1946,7 +2025,7 @@ impl QuicClientHandshake {
     if hello.len() == 0usize || hello.len() > 65539usize { fail QuicError(code: 13, message: "QUIC ClientHello exceeds the TLS provider limit") }
     let (client_keys, server_keys) = q_client_initial_keys(dest)
     var early_sec = tls.early_traffic_secret()
-    let ekeys = derive_packet_keys(early_sec, false)
+    let ekeys = derive_packet_keys_for_cipher(tls.cipher_suite(), early_sec)
     secure_zero(inout early_sec)
     let no_keys = QuicKeys(key: Bytes.empty(), iv: Bytes.empty(), hp: Bytes.empty(), is_chacha: false)
     var hs = QuicClientHandshake(updates: QuicUpdateSecrets(exporter: QuicTlsExporter.empty(), client: Bytes.empty(), server: Bytes.empty(), resumption: Bytes.empty(), server_name: sname, early_data_accepted: false, early_frames: List.empty(), failed_auth: 0u64), tls: tls, original: dest, source: src, peer: Bytes.empty(), seen_peer: false, retry_source: Option.none, initial_keys: server_keys, early_keys: ekeys, has_early_keys: true, send_keys: no_keys, recv_keys: no_keys, initial_data: QuicCryptoBuffer.new(), handshake_data: QuicCryptoBuffer.new(), initial_pn: 0u64, handshake_pn: 0u64, early_pn: 0u64, phase: 0u8, next_initial_send: 0u64, next_handshake_send: 0u64, token: Bytes.empty(), final_payload: Bytes.empty(), initial_tx: client_keys, initial_parts: List.empty(), hello_offset: 0usize, probe_cursor: 0usize, hello_acked: 0usize, initial_ack: Option.none, initial_packet: Bytes.empty())
@@ -2160,8 +2239,8 @@ impl QuicClientHandshake {
         var cs = cs_raw
         var ss = ss_raw
         self.initial_parts = List.empty()
-        self.send_keys = derive_packet_keys(cs, false)
-        self.recv_keys = derive_packet_keys(ss, false)
+        self.send_keys = derive_packet_keys_for_cipher(self.tls.cipher_suite(), cs)
+        self.recv_keys = derive_packet_keys_for_cipher(self.tls.cipher_suite(), ss)
         secure_zero(inout cs)
         secure_zero(inout ss)
         self.phase = 1u8
@@ -2176,16 +2255,16 @@ impl QuicClientHandshake {
         encode_frame(inout out, QuicFrame.crypto(0u64, finished.client_finished))?
         self.final_payload = out
         let fp = (inout self).probe()?
-        let ck = derive_packet_keys(finished.client_secret, false)
-        let sk = derive_packet_keys(finished.server_secret, false)
+        let ck = derive_packet_keys_for_cipher(finished.cipher_suite, finished.client_secret)
+        let sk = derive_packet_keys_for_cipher(finished.cipher_suite, finished.server_secret)
         (inout self.initial_tx).zeroize_keys()
         (inout self.initial_keys).zeroize_keys()
         (inout self.early_keys).zeroize_keys()
         self.has_early_keys = false
         (inout self.recv_keys).zeroize_keys()
         self.updates.exporter = (inout finished.exporter).take()
-        self.updates.client = hkdf_expand_label(finished.client_secret, "quic ku", 32usize)
-        self.updates.server = hkdf_expand_label(finished.server_secret, "quic ku", 32usize)
+        self.updates.client = hkdf_expand_label(finished.client_secret, "quic ku", finished.client_secret.len())
+        self.updates.server = hkdf_expand_label(finished.server_secret, "quic ku", finished.server_secret.len())
         self.updates.resumption = finished.resumption_secret
         finished.resumption_secret = Bytes.empty()
         self.updates.early_data_accepted = finished.early_data_accepted
@@ -2417,11 +2496,11 @@ impl QuicServerHandshake {
     let server_initial = protect_long_packet(QUIC_PKT_INITIAL, QUIC_V1_VERSION, peer, local, Bytes.empty(), first.next_tx, out, first.keys.server_keys)?
     var responses: List[Bytes] = List.empty()
     (inout responses).push(server_initial)
-    var hs_keys = derive_packet_keys(tls.client_handshake_secret, false)
-    var send_keys = derive_packet_keys(tls.server_handshake_secret, false)
+    var hs_keys = derive_packet_keys_for_cipher(tls.cipher_suite, tls.client_handshake_secret)
+    var send_keys = derive_packet_keys_for_cipher(tls.cipher_suite, tls.server_handshake_secret)
     let no_keys = QuicKeys(key: Bytes.empty(), iv: Bytes.empty(), hp: Bytes.empty(), is_chacha: false)
-    let has_early = tls.early_data_accepted && tls.client_early_traffic_secret.len() == 32usize
-    var early_keys = if has_early { derive_packet_keys(tls.client_early_traffic_secret, false) } else { no_keys }
+    let has_early = tls.early_data_accepted && (tls.client_early_traffic_secret.len() == 32usize || tls.client_early_traffic_secret.len() == 48usize)
+    var early_keys = if has_early { derive_packet_keys_for_cipher(tls.cipher_suite, tls.client_early_traffic_secret) } else { no_keys }
     var offset = 0usize
     var sent = first.sent_bytes + to_u64(server_initial.len())
     while offset < tls.server_flight.len() {
@@ -2554,10 +2633,10 @@ impl QuicServerHandshake {
           }
           .err(e) { fail QuicError(code: e.code, message: e.message) }
         }
-        var ck = derive_packet_keys(client, false)
-        var sk = derive_packet_keys(server, false)
-        self.updates.client = hkdf_expand_label(client, "quic ku", 32usize)
-        self.updates.server = hkdf_expand_label(server, "quic ku", 32usize)
+        var ck = derive_packet_keys_for_cipher(self.tls.cipher_suite, client)
+        var sk = derive_packet_keys_for_cipher(self.tls.cipher_suite, server)
+        self.updates.client = hkdf_expand_label(client, "quic ku", client.len())
+        self.updates.server = hkdf_expand_label(server, "quic ku", server.len())
         secure_zero(inout client)
         secure_zero(inout server)
         var response = Bytes.empty()
@@ -2589,14 +2668,21 @@ impl QuicProbeTimer {
   }
 }
 
+fn q_valid_server_cfg(ref cfg: TlsServerConfig) -> Bool {
+  if cfg.cert_chain_der.len() == 0usize || cfg.alpn_protocols.len() == 0usize { return false }
+  if cfg.key_alg == "mldsa87" && cfg.private_key.len() == 4896usize { return true }
+  if cfg.key_alg == "mldsa65" && cfg.private_key.len() == 4032usize { return true }
+  cfg.key_alg == "ed25519" && cfg.private_key.len() == 32usize
+}
+
 /* Single-connection IPv4 / IPv6 dual-stack listener with a configured server identity. */
 pub struct QuicStreamListener { listener: QuicServer, config: TlsServerConfig }
 
 impl QuicStreamListener {
   pub fn bind_ipv4(a: U8, b: U8, c: U8, d: U8, port: U32, cfg: TlsServerConfig) io fails QuicError -> QuicStreamListener {
     if port > 65535u32 { fail QuicError(code: 22, message: "invalid QUIC listener port") }
-    if cfg.key_alg != "ed25519" || cfg.private_key.len() != 32usize || cfg.cert_chain_der.len() == 0usize || cfg.alpn_protocols.len() == 0usize {
-      fail QuicError(code: 22, message: "verified QUIC listener requires an Ed25519 identity and ALPN")
+    if !q_valid_server_cfg(cfg) {
+      fail QuicError(code: 22, message: "verified QUIC listener requires an ML-DSA-87, ML-DSA-65, or Ed25519 identity and ALPN")
     }
     let sock = match UdpSocket.bind_ipv4(a, b, c, d, port) { .ok(s) { s } .err(e) { fail QuicError(code: e.code, message: e.message) } }
     QuicStreamListener(listener: QuicServer(sock: sock, closed: false), config: cfg)
@@ -2605,8 +2691,8 @@ impl QuicStreamListener {
   /* Bind an IPv6 (or dual-stack when v6only == false and addr == "::") QUIC listener. */
   pub fn bind_ipv6(addr: String, port: U32, v6only: Bool, cfg: TlsServerConfig) io fails QuicError -> QuicStreamListener {
     if port > 65535u32 { fail QuicError(code: 22, message: "invalid QUIC listener port") }
-    if cfg.key_alg != "ed25519" || cfg.private_key.len() != 32usize || cfg.cert_chain_der.len() == 0usize || cfg.alpn_protocols.len() == 0usize {
-      fail QuicError(code: 22, message: "verified QUIC listener requires an Ed25519 identity and ALPN")
+    if !q_valid_server_cfg(cfg) {
+      fail QuicError(code: 22, message: "verified QUIC listener requires an ML-DSA-87, ML-DSA-65, or Ed25519 identity and ALPN")
     }
     let sock = match UdpSocket.bind_ipv6(addr, port, v6only) { .ok(s) { s } .err(e) { fail QuicError(code: e.code, message: e.message) } }
     QuicStreamListener(listener: QuicServer(sock: sock, closed: false), config: cfg)
@@ -2745,7 +2831,7 @@ struct QuicKeyChain { current: QuicKeys, next: QuicKeys, next_secret: Bytes, gen
 
 impl QuicKeyChain {
   fn derive(ref secret: Bytes, ref old: QuicKeys) -> QuicKeys {
-    let length = if old.is_chacha { 32usize } else { 16usize }
+    let length = if old.is_chacha || old.key.len() == 32usize { 32usize } else { 16usize }
     QuicKeys(key: hkdf_expand_label(secret, "quic key", length), iv: hkdf_expand_label(secret, "quic iv", 12usize), hp: old.hp, is_chacha: old.is_chacha)
   }
 
@@ -2754,7 +2840,8 @@ impl QuicKeyChain {
   }
 
   fn advance(inout self) -> Unit {
-    let following = hkdf_expand_label(self.next_secret, "quic ku", 32usize)
+    let slen = if self.next_secret.len() == 48usize { 48usize } else { 32usize }
+    let following = hkdf_expand_label(self.next_secret, "quic ku", slen)
     secure_zero(inout self.next_secret)
     (inout self.current).zeroize_keys()
     self.current = self.next
@@ -3543,7 +3630,7 @@ impl QuicStreamConnection {
         self.confirmed = true
       } else if f.frame_type == QUIC_FRAME_CRYPTO {
         /* Post-handshake CRYPTO (e.g. one or more TLS 1.3 NewSessionTicket type 4 messages) */
-        if self.client && self.resumption_secret.len() == 32usize {
+        if self.client && (self.resumption_secret.len() == 32usize || self.resumption_secret.len() == 48usize) {
           (inout self.post_hs_crypto).insert(f)?
           loop {
             match (inout self.post_hs_crypto).take_message(4u8)? {
@@ -4145,21 +4232,31 @@ impl QuicClient {
       }
     }
     let c_pk = x25519_public_key(c_sk)
+    var c_kem = match mlkem1024_keygen() {
+      .ok(k) { k }
+      .err(_) {
+        secure_zero(inout c_sk)
+        sock.close()
+        fail QuicError(code: 91, message: "ML-KEM-1024 keygen failure")
+      }
+    }
     var init_sec = derive_initial_secrets(dcid)
 
 "###)
 }
 
 fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
-  bbuf_lit(inout a, inout b, r###"    /* Build Client Initial with CHLO + c_pk */
+  bbuf_lit(inout a, inout b, r###"    /* Build Client Initial with CHLO + c_pk (32B) + ML-KEM-1024 ek (1568B) */
     var chlo = "CHLO".as_bytes()
     (inout chlo).extend(c_pk)
+    (inout chlo).extend(c_kem.ek)
     var payload = Bytes.empty()
     let f_cr = QuicFrame.crypto(0u64, chlo)
     match encode_frame(inout payload, f_cr) {
       .ok(_) {}
       .err(e) {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
         (inout init_sec).zeroize_all()
         sock.close()
         fail e
@@ -4172,6 +4269,7 @@ fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       .ok(p) { p }
       .err(e) {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
         (inout init_sec).zeroize_all()
         sock.close()
         fail e
@@ -4181,6 +4279,7 @@ fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       .ok(_) {}
       .err(e) {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
         (inout init_sec).zeroize_all()
         sock.close()
         fail e
@@ -4192,6 +4291,7 @@ fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       .ok(x) { x }
       .err(e) {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
         (inout init_sec).zeroize_all()
         sock.close()
         fail e
@@ -4199,6 +4299,7 @@ fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
     }
     if dg.ip_a != a || dg.ip_b != b || dg.ip_c != c || dg.ip_d != d || dg.port != port {
       secure_zero(inout c_sk)
+      secure_zero(inout c_kem.dk)
       (inout init_sec).zeroize_all()
       sock.close()
       fail QuicError(code: 94, message: "unexpected QUIC handshake peer address")
@@ -4207,6 +4308,7 @@ fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       .ok(p) { p }
       .err(e) {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
         (inout init_sec).zeroize_all()
         sock.close()
         fail e
@@ -4217,43 +4319,63 @@ fn append_quic_12(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       .ok(fs) { fs }
       .err(e) {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
         sock.close()
         fail e
       }
     }
     var s_pk = Bytes.empty()
+    var s_ct = Bytes.empty()
     var i: USize = 0usize
     while i < sframes.len() {
-      if sframes[i].frame_type == QUIC_FRAME_CRYPTO && sframes[i].data.len() == 36usize {
+      if sframes[i].frame_type == QUIC_FRAME_CRYPTO && sframes[i].data.len() == 1604usize {
         let fd = sframes[i].data
         if fd[0usize] == 83u8 && fd[1usize] == 72u8 && fd[2usize] == 76u8 && fd[3usize] == 79u8 {
           s_pk = q_bytes_slice(fd, 4usize, 36usize)
+          s_ct = q_bytes_slice(fd, 36usize, 1604usize)
           break
         }
       }
       i += 1usize
     }
-    if s_pk.len() != 32usize {
+    if s_pk.len() != 32usize || s_ct.len() != 1568usize {
       secure_zero(inout c_sk)
+      secure_zero(inout c_kem.dk)
       sock.close()
-      fail QuicError(code: 92, message: "Server Initial missing SHLO X25519 key")
+      fail QuicError(code: 92, message: "Server Initial missing hybrid X25519+ML-KEM-1024 SHLO key")
     }
-    var ss = match x25519_shared_secret_checked(c_sk, s_pk) {
+    var kem_ss = match mlkem1024_decaps_checked(c_kem.dk, s_ct) {
       .some(v) { v }
       .none {
         secure_zero(inout c_sk)
+        secure_zero(inout c_kem.dk)
+        sock.close()
+        fail QuicError(code: 93, message: "ML-KEM-1024 decapsulation failed")
+      }
+    }
+    secure_zero(inout c_kem.dk)
+    var x_ss = match x25519_shared_secret_checked(c_sk, s_pk) {
+      .some(v) { v }
+      .none {
+        secure_zero(inout c_sk)
+        secure_zero(inout kem_ss)
         sock.close()
         fail QuicError(code: 93, message: "X25519 low-order server key rejected")
       }
     }
     secure_zero(inout c_sk)
-    var master = hkdf_sha256_extract(dcid, ss)
+    var ss = Bytes.with_capacity(64usize)
+    (inout ss).extend(kem_ss)
+    (inout ss).extend(x_ss)
+    secure_zero(inout kem_ss)
+    secure_zero(inout x_ss)
+    var master = hkdf_sha384_extract(dcid, ss)
     secure_zero(inout ss)
-    var c_ap = hkdf_expand_label(master, "c ap traffic", 32usize)
-    var s_ap = hkdf_expand_label(master, "s ap traffic", 32usize)
+    var c_ap = hkdf_expand_label_sha384(master, "c ap traffic", 48usize)
+    var s_ap = hkdf_expand_label_sha384(master, "s ap traffic", 48usize)
     secure_zero(inout master)
-    let tx_keys = derive_packet_keys(c_ap, true)
-    let rx_keys = derive_packet_keys(s_ap, true)
+    let tx_keys = derive_packet_keys_for_cipher(TLS_AES_256_GCM_SHA384, c_ap)
+    let rx_keys = derive_packet_keys_for_cipher(TLS_AES_256_GCM_SHA384, s_ap)
     secure_zero(inout c_ap)
     secure_zero(inout s_ap)
 

@@ -258,12 +258,22 @@ def guard_source():
     ], "codegen.swt emit_byte_mismatch")
 
     # RA slots (opt_direct_gpr leaves, idx) must stay clear of emitter scratch.
+    # Slots 1..7 are the general RA pool (must be disjoint from scratch); leaf-overflow
+    # slots 8..11 (RSI/RDI/R11/R10) are explicitly excluded by used_si_di/used_r10/used_r11 guards.
     i = opt_src.index("pub fn opt_reg_x64")
     body = opt_src[i:opt_src.index("\n}\n", i)]
-    ra = set(re.findall(r"\b(RBX|R\d+)\b", body))
-    scratch = {"RAX", "RCX", "RDX", "RSI", "RDI", "R10"}
-    if ra != {"RBX", "R12", "R13", "R14", "R15", "R8", "R9"} or not ra.isdisjoint(scratch):
-        raise AssertionError(f"opt_reg_x64 slots {sorted(ra)} clash with emitter scratch {sorted(scratch)}")
+    core_body = body[:body.index("slot == 8u8")]
+    ra_core = set(re.findall(r"\b(RBX|R\d+|RSI|RDI)\b", core_body))
+    scratch = {"RAX", "RCX", "RDX", "RSI", "RDI", "R10", "R11"}
+    if ra_core != {"RBX", "R12", "R13", "R14", "R15", "R8", "R9"} or not ra_core.isdisjoint(scratch):
+        raise AssertionError(f"opt_reg_x64 core slots 1..7 {sorted(ra_core)} clash with emitter scratch {sorted(scratch)}")
+    pm = _slice(codegen, "fn emit_byte_prefix_match", "fn emit_prefix_scan_skip")
+    if "if cg.used_si_di || cg.used_r10 || cg.used_r11 { return false }" not in pm:
+        raise AssertionError("emit_byte_prefix_match missing used_si_di/used_r10/used_r11 guard")
+    if "if cg.used_si_di || cg.used_r10 || cg.used_r11 { return false }" not in bounded:
+        raise AssertionError("emit_bounded_prefix_max missing used_si_di/used_r10/used_r11 guard")
+    if "if cg.used_r10 || cg.used_r11 { return }" not in mismatch:
+        raise AssertionError("emit_byte_mismatch missing used_r10/used_r11 guard")
     print("guarded  source guard ordering (codegen + opt crossed pairing + RA disjointness)")
 
 

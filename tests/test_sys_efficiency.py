@@ -496,10 +496,11 @@ fn main() io -> Unit {
     r_h = run_cmd([compiler, "build", os.path.join(ROOT, "examples", "tase-httpd"), "--strip", "--no-cache", "-o", httpd_bin, "--human"])
     sz_h = os.path.getsize(httpd_bin) if r_h.returncode == 0 else -1
     check(
-        # 1bc9585 added RFC 9112/6455/8259 validation to std.http/std.ws/json_quote (+~39 KB of
-        # reachable code measured by symbol diff, 502,552 B -> 545,136 B); the budget still guards DCE.
-        r_h.returncode == 0 and sz_h < 550000,
-        f"examples/tase-httpd --strip shrunk substantially from 625,720 B -> {sz_h} B (budget 550,000 B)",
+        # 1bc9585 added RFC 9112/6455/8259 validation to std.http/std.ws/json_quote (502,552 B -> 545,136 B);
+        # Wave 9 CNSA 2.0 added ML-DSA-65/87 + ML-KEM-1024 + AES-256-GCM-SHA384 + ChaCha20-Poly1305 to
+        # std.tls server (545,136 B -> 592,680 B, 0 awslc/openssl symbols); the budget still guards DCE.
+        r_h.returncode == 0 and sz_h < 610000,
+        f"examples/tase-httpd --strip shrunk substantially from 625,720 B -> {sz_h} B (budget 610,000 B)",
         r_h.stderr.strip(),
     )
 

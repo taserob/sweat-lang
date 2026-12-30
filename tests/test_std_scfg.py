@@ -383,13 +383,29 @@ route "/users/:id" {
         f.write('@extends "../outside_secret.scfg"\nx 1\n')
     with open(os.path.join(cfg_dir, "ext_abs.scfg"), "w") as f:
         f.write(f'@extends "{outside_secret}"\nx 1\n')
+    # Nested subdirectories, canonical cycle, symlinked subdir, oversized & invalid UTF-8
+    os.makedirs(os.path.join(cfg_dir, "sub", "nested"), exist_ok=True)
+    os.makedirs(os.path.join(cfg_dir, "common"), exist_ok=True)
+    with open(os.path.join(cfg_dir, "common", "base.scfg"), "w") as f:
+        f.write('common_k "from_common"\nport 8081\n')
+    with open(os.path.join(cfg_dir, "sub", "nested", "leaf.scfg"), "w") as f:
+        f.write('@extends "common/base.scfg"\nport 9091\n')
+    with open(os.path.join(cfg_dir, "cycle_dot.scfg"), "w") as f:
+        f.write('@extends "./cycle_dot.scfg"\nx 1\n')
+    os.symlink(os.path.join(cfg_dir, "common"), os.path.join(cfg_dir, "link_dir"))
+    with open(os.path.join(cfg_dir, "bad_utf8.scfg"), "wb") as f:
+        f.write(b'k "\xff\xfe"\n')
+    with open(os.path.join(cfg_dir, "big_cap.scfg"), "w") as f:
+        f.write('k "' + ("a" * 200) + '"\n')
 
     src = r'''module scfg_graph
 use std.scfg (
   parse, parse_with_env, parse_with_env_fn, parse_with_layers,
   parse_with_layers_and_env, parse_file, parse_file_with_env,
+  parse_file_with_options,
   ScfgLimits, SCFG_ERR_CYCLE, SCFG_ERR_REF, SCFG_ERR_LIMIT,
-  SCFG_ERR_ENV, SCFG_ERR_CONSTRAINT, SCFG_ERR_SECURITY, SCFG_ERR_TYPE
+  SCFG_ERR_ENV, SCFG_ERR_CONSTRAINT, SCFG_ERR_SECURITY, SCFG_ERR_TYPE,
+  SCFG_ERR_SYNTAX
 )
 use std.io (println)
 
@@ -592,7 +608,32 @@ route "/users/:id" {
   if tf.get_block("service", "deprecated").is_some() { return fail_msg("fs block delete") }
   if (tf.get_duration_ms("route[\"/users/:id\"].timeout") else 0i64) != 10000i64 { return fail_msg("fs ref") }
 
-  // Security rejections: `..`, absolute, NUL, backslash, direct symlink, `@extends` symlink, `@extends ..`, `@extends /abs`
+  // Nested subdirectory + cross-subdir @extends + `./` and `//` canonicalization
+  let tn = match parse_file(base_dir, "sub/nested/leaf.scfg") { .ok(v) { v } .err(e) { return fail_msg("nested parse_file: " + e.to_string()) } }
+  if (tn.get_str("common_k") else "") != "from_common" { return fail_msg("nested extends common_k") }
+  if (tn.get_int("port") else 0) != 9091 { return fail_msg("nested extends port override") }
+  let tdot = match parse_file_with_env(base_dir, "./app.scfg", fenv) { .ok(v) { v } .err(e) { return fail_msg("./app.scfg: " + e.to_string()) } }
+  if (tdot.get_int("server.port") else 0) != 7070 { return fail_msg("./app.scfg port") }
+  let tdup = match parse_file(base_dir, "common//base.scfg") { .ok(v) { v } .err(e) { return fail_msg("common//base.scfg: " + e.to_string()) } }
+  if (tdup.get_int("port") else 0) != 8081 { return fail_msg("common//base.scfg port") }
+  match parse_file(base_dir, "cycle_dot.scfg") {
+    .ok(_) { return fail_msg("cycle_dot should fail") }
+    .err(e) { if e.code != SCFG_ERR_CYCLE { return fail_msg("cycle_dot code: " + e.to_string()) } }
+  }
+  // Regular-file size cap + invalid UTF-8 checks
+  var tiny_lim = ScfgLimits.default()
+  tiny_lim.max_bytes = 64usize
+  let empty_fenv: Map[String, String] = Map.empty()
+  match parse_file_with_options(base_dir, "big_cap.scfg", empty_fenv, tiny_lim) {
+    .ok(_) { return fail_msg("big_cap should exceed max_bytes") }
+    .err(e) { if e.code != SCFG_ERR_LIMIT { return fail_msg("big_cap code: " + e.to_string()) } }
+  }
+  match parse_file(base_dir, "bad_utf8.scfg") {
+    .ok(_) { return fail_msg("bad_utf8 should fail") }
+    .err(e) { if e.code != SCFG_ERR_SYNTAX { return fail_msg("bad_utf8 code: " + e.to_string()) } }
+  }
+
+  // Security rejections: `..`, absolute, NUL, backslash, colon/ADS, directory, symlinked dir/leaf, `@extends` escapes
   let evil_paths = [
     "../outside_secret.scfg",
     "/etc/passwd",
@@ -600,7 +641,13 @@ route "/users/:id" {
     "evil_link.scfg",
     "ext_symlink.scfg",
     "ext_dotdot.scfg",
-    "ext_abs.scfg"
+    "ext_abs.scfg",
+    "link_dir/base.scfg",
+    "sub",
+    "sub/",
+    ".",
+    "C:evil.scfg",
+    "base.scfg:ads"
   ]
   var ei: USize = 0usize
   while ei < evil_paths.len() {
@@ -645,6 +692,24 @@ fn main() io -> Unit {
     test_env["AMBIENT_SECRET"] = "SHOULD_NOT_BE_READ"
     out, err = compile_and_run(sweat_bin, td, "scfg_graph", src, extra_args=["--forbid-unsafe", "--check-leaks"], env=test_env)
     check(out is not None and "GRAPH_AND_SECURITY_OK" in out, "graph (@extends/@ref/@env/where) & FS symlink/traversal security", err or (out or ""))
+
+    # Cross-OS compilation verification of parse_file_with_options across macOS ARM64, Windows x64, AArch64 Linux, and Wasm32
+    xtarget_src = '''module scfg_xtarget
+use std.scfg (parse_file_with_options, ScfgLimits)
+fn main() io -> Unit {
+  let env: Map[String, String] = Map.empty()
+  let lim = ScfgLimits.default()
+  let _ = parse_file_with_options(".", "api.scfg", env, lim)
+}
+'''
+    for tgt, flags in (
+        ("macos-aarch64", ["--desktop-runtime", "--target", "macos-aarch64", "--forbid-unsafe"]),
+        ("windows-x64", ["--desktop-runtime", "--target", "windows-x64", "--forbid-unsafe"]),
+        ("aarch64-linux", ["--target", "aarch64-linux", "--forbid-unsafe"]),
+        ("wasm32", ["--target", "wasm32", "--forbid-unsafe"]),
+    ):
+        bin_x, err_x = compile_sweat(sweat_bin, td, f"scfg_xt_{tgt.replace('-', '_')}", xtarget_src, extra_args=flags)
+        check(bin_x is not None, f"parse_file_with_options cross-compiles cleanly for {tgt}", err_x or "")
 
 
 # =========================================================================

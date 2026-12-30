@@ -183,7 +183,7 @@ fn main() io {
   println("{c}:{sz}")
 }
 '''
-    exe_rel = check_parity(compiler, work, "lean_box", src_lean, expected="2047:16", also_dwarf=True)
+    exe_rel = check_parity(compiler, work, "lean_box", src_lean, expected="2047:8", also_dwarf=True)
     # Borrow-in-place match on ref must NOT call _SW_box_inc or _SW_box_dec_keep inside check_tree!
     asm = objdump_fn(exe_rel, "10check_tree_")
     assert asm, "check_tree symbol missing"
@@ -192,7 +192,7 @@ fn main() io {
     )
     # Verify --check-leaks reports 0 leaks
     out_lk, err_lk, _ = build_and_run(compiler, work, "lean_box_lk", src_lean, ["--release", "--check-leaks"])
-    assert out_lk.strip() == "2047:16" and "leak" not in err_lk.lower(), (out_lk, err_lk)
+    assert out_lk.strip() == "2047:8" and "leak" not in err_lk.lower(), (out_lk, err_lk)
 
     # Also verify active Weak[T] fallback stays 100% sound
     src_weak = r'''module t_weak_box

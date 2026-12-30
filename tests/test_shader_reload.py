@@ -195,10 +195,21 @@ def main():
         flags = ["--forbid-unsafe", "--no-cache", "--human"]
         print(run(cc, "test", PKG, "--human").strip())
         run(cc, "build", PKG / "pack", *flags, "--release", "-o", tool)
-        key = run(tool, "keygen", seed).strip()
+        pqc_key_file = root / "pqc_key"
+        pqc_pub = run(tool, "keygen", pqc_key_file).strip()
+        assert (
+            len(bytes.fromhex(pqc_pub)) == 2592
+            and pqc_key_file.stat().st_size == 4896
+            and pqc_key_file.stat().st_mode & 0o777 == 0o600
+        )
+        pqc_secret = pqc_key_file.read_bytes()
+        run(tool, "keygen", pqc_key_file, reject=True)
+        assert pqc_key_file.read_bytes() == pqc_secret
+
+        key = run(tool, "keygen", "--legacy-ed25519", seed).strip()
         assert len(bytes.fromhex(key)) == 32 and seed.stat().st_mode & 0o777 == 0o600
         secret = seed.read_bytes()
-        run(tool, "keygen", seed, reject=True)
+        run(tool, "keygen", "--legacy-ed25519", seed, reject=True)
         assert seed.read_bytes() == secret
         if not Path("/usr/bin/spirv-val").exists():
             run(tool, "sign", seed, VS, FS, bundle, reject=True)
@@ -224,7 +235,12 @@ def main():
         run(tool, "sign", seed, VS, frag, other)
         second = other.read_bytes()
         assert first != second
-        wrong = run(tool, "keygen", root / "wrong").strip()
+        wrong = run(tool, "keygen", "--legacy-ed25519", root / "wrong").strip()
+        # Verify default ML-DSA-87 SWEAT-SHADERS-3\0 bundle format as well.
+        pqc_bundle = root / "pqc_bundle"
+        run(tool, "sign", pqc_key_file, VS, FS, pqc_bundle, "--revision", "8")
+        assert pqc_bundle.read_bytes()[:16] == b"SWEAT-SHADERS-3\0"
+        assert struct.unpack_from("<Q", pqc_bundle.read_bytes(), 20)[0] == 8
         v8, v9, conflict, high, v10 = [root / name for name in ("v8", "v9", "same", "high", "v10")]
         for dest, shader, revision in [(v8, FS, 8), (v9, frag, 9), (conflict, FS, 9),
                                        (high, FS, 2**64 - 1), (v10, FS, 10)]:

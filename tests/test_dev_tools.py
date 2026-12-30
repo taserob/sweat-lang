@@ -82,6 +82,12 @@ class DeveloperTools(unittest.TestCase):
                 # This is the millisecond data behind the published chart.
                 self.check_review_samples(ROOT / path)
                 continue
+            if path == Path("tools/build_awslc_static.py"):
+                # Optional reproducible static AWS-LC archive builder script (pure Python stdlib).
+                text = (ROOT / path).read_text()
+                self.assertIn("BORINGSSL_PREFIX", text)
+                self.assertIn("sweat_awslc", text)
+                continue
             if path in {
                 Path("tools/playground/.gitignore"),
                 Path("tools/playground/build.py"),

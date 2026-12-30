@@ -467,6 +467,37 @@ struct Pair {
   b: Int
 }
 
+struct Triple {
+  a: Int
+  b: Int
+  c: Int
+}
+
+@inline(never)
+fn make_triple(x: Int, y: Int, z: Int) -> Triple {
+  Triple(a: x, b: y, c: z)
+}
+
+@inline(never)
+fn sroa_triple_early_ret(ref seed: Triple, limit: Int) -> Triple {
+  var cur = make_triple(seed.a, seed.b, seed.c)
+  var p = 0
+  while p < 4 {
+    let nxt = make_triple(cur.a + 1, cur.b + limit, cur.c * 2 + p)
+    if nxt.b >= cur.b { return nxt }
+    cur = nxt
+    p += 1
+  }
+  cur
+}
+
+@inline(never)
+fn sroa_triple_fallible(k: Int) fails Int -> Triple {
+  let nxt = make_triple(k * 3, k * 5 + 1, k * 7 + 2)
+  if nxt.b > 10 { return nxt }
+  fail -1
+}
+
 @inline(never)
 fn leaf_poly(x: Int, y: Int) -> Int {
   var a = x + 3
@@ -525,11 +556,15 @@ fn main() io {
   let lp = leaf_poly(17, 29)
   let sv = sroa_vec2_iter(12, 1.5)
   let sp = sroa_pair_materialize(4)
+  let seed = Triple(a: 10, b: 20, c: 30)
+  let t1 = sroa_triple_early_ret(seed, 5)
+  let t2 = sroa_triple_early_ret(seed, -3)
+  let t3 = sroa_triple_fallible(4) else Triple(a: -1, b: -1, c: -1)
   var b: Bytes = []
   for i in 0usize..300usize { b.push(to_u8((i * 41usize + 7usize) % 256usize)) }
   let d4 = a64_nonneg_div4(b)
   let h = a64_u8_hist(b)
-  println("A64:{lp}:{sv}:{sp.a}:{sp.b}:{d4}:{h}")
+  println("A64:{lp}:{sv}:{sp.a}:{sp.b}:{t1.a},{t1.b},{t1.c}:{t2.a},{t2.b},{t2.c}:{t3.a},{t3.b},{t3.c}:{d4}:{h}")
 }
 '''
     td = tempfile.mkdtemp(prefix="sweat_a64p3_")

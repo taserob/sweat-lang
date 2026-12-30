@@ -197,9 +197,14 @@ def tests(tmp):
     check(["verify", "--alg", "HS256", "--secret-file", str(secret_path),
            "--now", "1700000000", token], b"")
 
+    # Default keygen produces CNSA 2.0 MLDSA87 keys.
+    pq_keys = json.loads(check(["keygen"], b"").stdout)
+    assert pq_keys["alg"] == "MLDSA87"
+    assert len(pq_keys["private_hex"]) == 4896 * 2 and len(pq_keys["public_hex"]) == 2592 * 2
+
     # EdDSA: keygen -> sign -> verify, cross-checked with pure-Python Ed25519.
-    keys1 = json.loads(check(["keygen"], b"").stdout)
-    keys2 = json.loads(check(["keygen"], b"").stdout)
+    keys1 = json.loads(check(["keygen", "--alg", "EdDSA"], b"").stdout)
+    keys2 = json.loads(check(["keygen", "--alg", "EdDSA"], b"").stdout)
     assert len(keys1["private_hex"]) == 64 and len(keys1["public_hex"]) == 64
     assert keys1["private_hex"] != keys2["private_hex"]
     etoken = check(["sign", "--alg", "EdDSA", "--key-hex", keys1["private_hex"],

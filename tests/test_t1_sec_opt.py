@@ -576,8 +576,8 @@ def test_elf_permissions_and_sizes(compiler, tmpdir, repo_root):
         f"loads={loads_h} sec_map={sec_h}",
     )
     check(
-        bh.returncode == 0 and sz_httpd < 573440,
-        f"tase-httpd --strip stays compact (< 560 KiB budget: {sz_httpd} B)",
+        bh.returncode == 0 and sz_httpd < 624640,
+        f"tase-httpd --strip stays compact (< 610 KiB budget: {sz_httpd} B)",
         f"size={sz_httpd}",
     )
 
