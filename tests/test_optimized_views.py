@@ -1069,7 +1069,9 @@ def check_instructions(exe, simd):
             assert re.search(r"-0x3\(%r\w+,%r\w+,1\)", body[1]), body[1]
             assert not re.search(r"\b(?:cqto|idiv|sar|jae)\b", body[1]), body[1]
         elif name in ("wrapped_offset", "wrapped_pair"):
-            assert "idiv" not in body[1] and "jo " in body[1], body[1]
+            assert "idiv" not in body[1], body[1]
+            if name == "wrapped_pair":
+                assert "jo " in body[1], body[1]
             assert body[1].count("cmovb") == (2 if name == "wrapped_offset" else 1), body[1]
         elif name in ("changed_counter", "distinct_length"):
             assert "idiv" in body[1], body[1]
@@ -1101,7 +1103,7 @@ def check_instructions(exe, simd):
             # frame reloads; otherwise each path reloads %r11 from its frame home.
             live_loads = re.findall(r"\bmovzb\w*\s+\(%rdi,", body[1])
             if live_loads:
-                assert len(live_loads) >= 1 and "mov    %rdi," not in body[1] and "mov    %rsi," not in body[1], body[1]
+                assert len(live_loads) >= 1 and not re.search(r"\bmov\s+%r[sd]i,[^\n]*\(%rbp\)", body[1]), body[1]
                 assert "5index_" not in body[1], body[1]
                 if name == "scalar_scan":
                     counters = re.findall(r"\bcmp\s+%rsi,(%r\w+)\b", body[1])

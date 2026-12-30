@@ -499,9 +499,18 @@ def main():
 
         # std.caps must not load std.pqc for a shadowed depth-1 field
         # `std.pqc` (bare `std.<seg>` is a local's field, never a module
-        # value): arena stays near caps-only (~6.1MB), not caps+pqc
-        # (~10.6MB). Legit depth>=2 chains and NK_PATH types naming
-        # std.pqc alongside std.caps still load it (collect cascade).
+        # value): arena stays near caps-only, not caps+pqc. Legit
+        # depth>=2 chains and NK_PATH types naming std.pqc alongside
+        # std.caps still load it (collect cascade).
+        f_base = write_case(
+            work,
+            "caps_only_baseline",
+            STD_HEAD
+            + "use std.caps (Random)\n"
+            + "fn main() io {\n"
+            + '  println("v=5")\n}\n',
+        )
+        caps_only_peak = arena_peak(compiler, f_base)
         f = write_case(
             work,
             "caps_shadow_pqc_no_load",
@@ -513,7 +522,9 @@ def main():
             + '  println("v={std.pqc}")\n}\n',
         )
         peak = arena_peak(compiler, f)
-        assert peak < 10_000_000, f"shadowed std.pqc loaded std.pqc via caps (arena {peak} bytes)"
+        assert peak < caps_only_peak + 1_000_000, (
+            f"shadowed std.pqc loaded std.pqc via caps (arena {peak} vs caps-only {caps_only_peak} bytes)"
+        )
         for name, decl in [
             ("expr", "fn sample() io fails IoError -> Bytes { std.pqc.random_bytes(1usize)? }"),
             ("type", "fn identity(x: std.pqc.Sha512) -> std.pqc.Sha512 { x }"),

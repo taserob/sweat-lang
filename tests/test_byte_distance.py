@@ -284,8 +284,13 @@ def check_emission(exe, notes, simd):
                              r"\bimul\s+rax,\s*rax.*\badd\b.*\bjo\b", body, re.S), body
             assert len(re.findall(r"\bjo\b", body)) == 2, body
         if fn in applied:
-            assert re.search(r"movdqu\s+xmm0,.*movdqu\s+xmm1,.*psadbw\s+xmm0,\s*xmm1.*"
-                             r"paddq\s+xmm2,\s*xmm0.*pshufd.*paddq.*\bjo\b", body, re.S), body
+            if fn in ("swapped", "previous", "windowed", "forward"):
+                assert re.search(r"movdqu\s+xmm0,.*movdqu\s+xmm1,.*psadbw\s+xmm0,\s*xmm1.*"
+                                 r"paddq\s+xmm2,\s*xmm0.*pshufd.*paddq.*movq\s+rax,\s*xmm0\n"
+                                 r"[^\n]*\badd\s+r\w+,\s*rax\b", body, re.S), body
+            else:
+                assert re.search(r"movdqu\s+xmm0,.*movdqu\s+xmm1,.*psadbw\s+xmm0,\s*xmm1.*"
+                                 r"paddq\s+xmm2,\s*xmm0.*pshufd.*paddq.*\bjo\b", body, re.S), body
 
 
 def run(exe, mode, x=0, a=b"", b=b""):

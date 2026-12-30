@@ -744,6 +744,12 @@ fn main() io fails String {
             assert command("scurl", url) == "hello"
             command("sget", url)
             assert Path("message").read_bytes() == b"hello"
+            command("sreq", "init", "sreq-smoke")
+            assert Path("sreq-smoke/api.scfg").is_file()
+            sreq_list = json.loads(command("sreq", "list", "sreq-smoke/api.scfg", "--json"))
+            assert sreq_list["requests"], sreq_list
+            sreq_send = json.loads(command("sreq", "send", "GET", url, "--json"))
+            assert sreq_send["status"] == 200 and sreq_send["body"] == "hello", sreq_send
         finally:
             server.shutdown()
             thread.join()

@@ -187,11 +187,18 @@ fn make_sum(ref t: [Int; 256], ref s: String) -> Int {
   }
   g()
 }
+fn make_captured(ref t: [Int; 256], ref s: String) -> Int {
+  let cx = to_int(s.byte_at(0usize))
+  let g = fn() -> Int {
+    t[cx]
+  }
+  g()
+}
 fn main() io {
   var t: [Int; 256] = [0; 256]
   for i in 0..256 { t[i] = i }
   let s = "ABC"
-  println("sum={make_sum(ref t, ref s)}")
+  println("sum={make_sum(ref t, ref s)} cap={make_captured(ref t, ref s)}")
 }
 '''
 
@@ -614,21 +621,26 @@ def main():
             assert result.stdout.strip() == "sum=198", result.stdout
         print("   OK: ArgView direct-for element binding elides on x86-64")
 
-        # --- Closure capture stays checked (conservative) ---------------------
+        # --- Closure: local byte index elides, captured index stays checked ---
         cl_src = tmpdir / "closure.swt"
         cl_src.write_text(CLOSURE_SRC)
         cl_out = tmpdir / "closure_opt"
         noted_cl = build(compiler, cl_src, cl_out, notes=True)
-        cl_line = line_of(CLOSURE_SRC, "t[x]")
-        cl_bc = [n for n in notes_of(noted_cl.stderr, cl_src)
-                 if n.get("pass") == "bounds-check"
-                 and n.get("evidence", {}).get("line") == cl_line]
-        assert cl_bc, "closure subscript must retain its bounds check"
+        cl_local_line = line_of(CLOSURE_SRC, "t[x]")
+        cl_cap_line = line_of(CLOSURE_SRC, "t[cx]")
+        cl_local_bc = [n for n in notes_of(noted_cl.stderr, cl_src)
+                       if n.get("pass") == "bounds-check"
+                       and n.get("evidence", {}).get("line") == cl_local_line]
+        cl_cap_bc = [n for n in notes_of(noted_cl.stderr, cl_src)
+                     if n.get("pass") == "bounds-check"
+                     and n.get("evidence", {}).get("line") == cl_cap_line]
+        assert not cl_local_bc, "closure local U8 index on fixed [Int; 256] should elide"
+        assert cl_cap_bc, "closure-captured index must retain its bounds check"
         result = run_bin(cl_out, host)
         if result is not None:
             require_ok(result, "run closure opt")
-            assert result.stdout.strip() == "sum=198", result.stdout
-        print("   OK: closure-captured table retains its check")
+            assert result.stdout.strip() == "sum=198 cap=65", result.stdout
+        print("   OK: closure local byte index elides and captured index retains its check")
 
         # --- Traps: identical in opt and --no-opt, at the subscript line -----
         for name, text, needle, panic in TRAPS:

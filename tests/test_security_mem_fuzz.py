@@ -292,26 +292,35 @@ fn main() async io -> Unit {
     cur - base_g
   })
   let th_delta = th.join()
-  /* 2. Async task fiber guard page */
+  /* 2. Async task fiber guard page (and pooled reuse on second scope) */
   var task_delta = 0
   scope {
     let t = spawn task_worker(base_g)
     task_delta = t.join()
   }
-  /* 3. Algebraic effect fiber guard page */
+  let pooled_g = count_guard_pages()
+  var task_delta2 = 0
+  scope {
+    let t2 = spawn task_worker(base_g)
+    task_delta2 = t2.join()
+  }
+  /* 3. Algebraic effect fiber guard page (non-tail-resumptive forces fiber) */
   let eff_res = handle {
     eff_worker(base_g)
   } with Ping {
     fn ping(x, resume) {
-      resume(x + 1)
+      let r = resume(x + 1)
+      r + 0
     }
   }
   let after_g = count_guard_pages()
   assert th_delta >= 1
   assert task_delta >= 1
+  assert task_delta2 >= 1
   assert (eff_res / 100) >= 1
   assert (eff_res % 100) == 11
-  assert after_g == base_g
+  assert pooled_g == base_g + 1
+  assert after_g == pooled_g
   println("GUARDS_OK {th_delta} {task_delta} {eff_res}")
 }
 '''

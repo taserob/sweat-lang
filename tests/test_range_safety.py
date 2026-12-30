@@ -888,7 +888,8 @@ fn compute(ok: Bool) -> Int {
     ("passcut_early_ok", prog("passcut_early_ok", """
 @inline(never)
 fn compute(ok: Bool) -> Int {
-  var y = if ok { 0 } else { 100 }
+  var y = 0
+  if !ok { y = 100 }
   let r = y + 1
   var x1 = 0
   var x2 = 0

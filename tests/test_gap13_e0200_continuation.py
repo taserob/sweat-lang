@@ -191,20 +191,20 @@ fn f() -> U32 {
 
 
 def test_preserved_rejections(compiler, temp):
-    # Explicit `;` is a hard boundary (baseline-identical diagnostics).
+    # Explicit `;` is a hard boundary (`.len()` parses as shorthand enum call, rejected by sema).
     expect_reject(compiler, temp, "semi_dot", """module m
 fn f(s: String) -> USize {
   s;
     .len()
 }
-""", "E0200", 4, "expected expression")
+""", "E0601", 4, "cannot infer enum type")
     expect_reject(compiler, temp, "semi_plus", """module m
 fn f() -> Int {
   let x = 1;
     + 2
 }
 """, "E0200", 4, "expected expression")
-    # Bare `return` boundary: the next line is not its operand.
+    # Bare `return` boundary: `.A` on the next line is not its operand.
     expect_reject(compiler, temp, "bare_return", """module m
 enum E {
   A
@@ -213,7 +213,7 @@ fn f() -> E {
   return
   .A
 }
-""", "E0200", 7, "expected expression")
+""", "E0601", 6, "bare `return`")
     # Trailing binary operator continuation is valid since 1.2.2 (Wave A);
     # trailing dot member continuation remains rejected here.
     expect_ok(compiler, temp, "trail_plus", """module m
@@ -282,8 +282,8 @@ fn main() io {
     assert p.returncode == 0, p.stderr
     r = subprocess.run([str(out)], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0 and r.stdout == "a=43\n", r.stdout
-    # ...but a continuation inside the macro template keeps the exact
-    # baseline diagnostic (macro token streams are untouched).
+    # ...but a continuation inside the macro template does not attach `.len()` to `$s`
+    # (macro token streams are untouched, so `.len()` is parsed as an unattached shorthand enum call).
     items = expect_reject(compiler, temp, "macro_inside", """module m
 macro badlen(s) {
   let __l = $s
@@ -291,7 +291,7 @@ macro badlen(s) {
   __l
 }
 fn main() { let c = badlen!("abcd") }
-""", "E0200", 4, "expected expression")
+""", "E0601", 4, "cannot infer enum type")
     assert items[0]["primary"]["start"]["col"] == 5, items
 
 

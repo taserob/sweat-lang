@@ -51,9 +51,13 @@ fn poison_all(p: RawPtr, n: USize, seed: USize) unsafe -> Unit {
 // Compare each requested size with its independently rounded class.
 // Reuse a fully dirtied block so a partial clear cannot mask a stale tail.
 fn check_slab_sizes() {
-  var width = 16usize
   for n in 0usize..2049usize {
-    if width < n { width *= 2usize }
+    var width = 16usize
+    if n > 16usize && n <= 24usize {
+      width = 24usize
+    } else {
+      while width < n { width *= 2usize }
+    }
     let bytes = if n == 0usize { 16usize } else { n }
     unsafe {
       let p = heap_alloc(width)

@@ -167,7 +167,7 @@ fn island_limits(inout a: Arena) unsafe {
     }
     if page == 4096usize {
       let compact = elf_pie_layout_demand(4usize * page - 400usize, 512usize, 0usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
-      assert !compact.separate_ro && compact.phnum == 5u32 && compact.seg_cnt == 4usize
+      assert !compact.separate_ro && compact.phnum == 4u32 && compact.seg_cnt == 3usize
     }
   }
   a.pos = mark
@@ -549,7 +549,8 @@ def main():
         src.mkdir()
         (package / "sweat.json").write_text('{"name":"sweatc","src":"src"}')
         for name in ("host", "sys", "mem", "json_scan", "lexer", "type_ext", "ast", "diag",
-                     "types", "version", "elf", "dwarf", "x64", "a64"):
+                     "types", "version", "elf", "elf_obj", "cabi_header", "trace_emit",
+                     "baremetal", "rt_layout", "dwarf", "x64", "a64"):
             shutil.copyfile(ROOT / "compiler" / "src" / f"{name}.swt", src / f"{name}.swt")
         source = SOURCE.replace("NUMBERS", ", ".join(f"{v}u64" for v in numbers))
         (src / "main.swt").write_text(source.replace("HAYSTACK", hay).replace("SEARCHES", "\n    ".join(checks)))

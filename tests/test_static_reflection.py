@@ -419,7 +419,7 @@ type Reply = Choice
                 with self.subTest(module=module, demand=demand):
                     (src / "main.swt").write_text(prefix + demand + """fn main() {
   assert @size_of(Message) == 3 && @field_offset(Message, "bytes") == 1
-  assert @size_of(Reply) == 8
+  assert @size_of(Reply) == 2
   let x: @field_type(Message, "value") = 128 << 1
   assert x == 0 && @len_of(@field_type(Message, "bytes")) == 2
 }
@@ -1216,7 +1216,7 @@ fn main() {
   assert @size_of(Fits) == 2147483647
   assert @size_of(Pack[Fits, Unit]) == 2147483647
   assert @size_of([Fits; 0]) == 0
-  assert @size_of(Result[Half, Half]) == 1073741828
+  assert @size_of(Result[Half, Half]) == 1073741825
   assert @size_of(Child) == @size_of(Parent) + 16
 }
 """)

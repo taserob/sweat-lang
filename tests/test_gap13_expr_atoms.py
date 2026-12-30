@@ -275,7 +275,7 @@ macro badlen(s) {
   __l
 }
 fn main() { let c = badlen!("abcd") }
-""", "E0200")
+""", "E0601")
 
 
 def test_depth(compiler, temp):

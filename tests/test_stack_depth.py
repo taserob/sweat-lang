@@ -246,8 +246,8 @@ def check_startup_result(compiler, tmp):
         def report(*opts, rc=0):
             return json.loads(run_sd(compiler, rc, *args, *opts, "--json").stdout)
 
-        # The four-byte discriminant plus the payload crosses a 16-byte edge.
-        for n, slot in ((12, 16), (13, 32), (28, 32), (29, 48), (61, 80)):
+        # The one-byte enum tag plus the payload crosses a 16-byte edge.
+        for n, slot in ((15, 16), (16, 32), (31, 32), (32, 48), (64, 80)):
             src.write_text(f"""module startup
 fn main() fails [U8; {n}] {{
   if false {{ fail [0u8; {n}] }}
@@ -292,8 +292,8 @@ fn rec(n: Int) -> Int {
   if n == 0 { return 0 }
   1 + rec(n - 1)
 }
-fn main() fails [U8; 253] {
-  if false { fail [0u8; 253] }
+fn main() fails [U8; 256] {
+  if false { fail [0u8; 256] }
   let _ = rec(4)
 }
 """)
@@ -1059,7 +1059,7 @@ fn NAME(n: USize, limit: F32) EFFECT -> F32 {
   var src = [1.0f32; 65537]
   var dst = [0.0f32; 65537]
   PREFIX for i in 0usize..n {
-    var x = src[i]
+    GUARDvar x = src[i]
     while x < limit { x = x * 1.5f32 + 1.0f32 }
     dst[i] = x
   }
@@ -1069,6 +1069,7 @@ fn NAME(n: USize, limit: F32) EFFECT -> F32 {
         kinds = {"plain": "", "packed": "simd", "workers": "par simd"}
         kernels.write_text("module kernels\nuse std.io (println)\n" + "".join(
             kernel.replace("NAME", name).replace("PREFIX", prefix)
+            .replace("GUARD", "if i == 0xffffffffusize { break }\n    " if not prefix else "")
             .replace("EFFECT", "io" if "par" in prefix else "")
             for name, prefix in kinds.items()) + "fn main() io {\n" + "".join(
                 f'  println("{{{name}(65537usize, 40.0f32)}}")\n' for name in kinds) + "}\n")

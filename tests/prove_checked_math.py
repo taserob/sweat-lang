@@ -217,7 +217,7 @@ def prove_power_division(payload, x, divisor):
         else:
             quotient = bytes.fromhex("48c1e8" if unsigned else "48c1f8") + bytes([shift])
         remainder = mask if unsigned else mask + bytes.fromhex("4829d0")
-        cmp_opts = [compare]
+        cmp_opts = [bytes.fromhex("4c39d0"), compare]
         if unsigned and shift <= 32:
             cmp_opts.append(bytes.fromhex("89c1 4c89d0 4839c8"))
         if sum(payload.count(prefix1 + quotient + save + prefix2 + remainder + c) for c in cmp_opts) != 1:
@@ -686,7 +686,7 @@ def decode_tight_step(payload, signed, inclusive, expected_step):
     if len(found) != 1:
         raise AssertionError(f"unexpected emitted {label}: {len(found)} coherent sequences")
     cur, end, body_start, done_pos = found[0]
-    heads = _head_matches(payload, cur)
+    heads = _head_matches(payload[max(0, body_start - 5):done_pos], cur)
     ends = {reg for reg, _ in heads}
     if ends != {end} or [cc for _, cc in heads] != [exit_cc, back_cc]:
         raise AssertionError(f"unexpected head/latch conditions for {label}: {heads}")

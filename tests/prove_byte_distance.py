@@ -25,9 +25,18 @@ def check_prefix(name, body, sources, offsets, after):
     ops = [" ".join(text.split("<")[0].split()) for _, text in instructions]
     step = ops.index("psadbw xmm0,xmm1")
     commit = ops.index("movq rax,xmm0", step) + 1
-    scalar = addresses[commit + 4]
-    acc = ops[commit].split(",")[-1]
-    idx = ops[commit + 3].split(",")[0].split()[-1]
+    bounded_acc = name in ("swapped", "previous", "windowed", "forward")
+    if bounded_acc:
+        # Depth-1 loop with bounded constant initial accumulator (0): the
+        # `shr rdx, 0x37` guard proves total <= 255 * (2^55 - 16) < Int.max,
+        # so commit elides `jo` and accumulates directly into `acc`.
+        scalar = addresses[commit + 2]
+        acc = ops[commit].split(",")[0].split()[-1]
+        idx = ops[commit + 1].split(",")[0].split()[-1]
+    else:
+        scalar = addresses[commit + 4]
+        acc = ops[commit].split(",")[-1]
+        idx = ops[commit + 3].split(",")[0].split()[-1]
     locals_ = {"rbx", "r8", "r9", "r12", "r13", "r14", "r15"}
     assert acc != idx and {acc, idx} <= locals_, (name, acc, idx)
     two = sources == 2
@@ -35,8 +44,9 @@ def check_prefix(name, body, sources, offsets, after):
     # Jump-threading may forward guards directly past an unconditional `jmp <head>`
     # at the scalar handoff into the rotated scalar loop header itself.
     targets = {f"{scalar:x}"}
-    if ops[commit + 4].startswith("jmp "):
-        targets.add(ops[commit + 4].split()[1])
+    handoff = commit + (2 if bounded_acc else 4)
+    if ops[handoff].startswith("jmp "):
+        targets.add(ops[handoff].split()[1])
 
     def match_target(op, mnem):
         parts = op.split()
@@ -102,13 +112,17 @@ def check_prefix(name, body, sources, offsets, after):
     if two:
         tail += ["add r10,0x10"]
     tail += ["psadbw xmm0,xmm1", "paddq xmm2,xmm0", "add rax,0x10", "sub rdx,0x10",
-             f"jne {loop:x}", "pshufd xmm0,xmm2,0xee", "paddq xmm0,xmm2", "movq rax,xmm0",
-             f"add rax,{acc}"]
-    assert ops[cur:cur + len(tail)] == tail, (name, ops[cur:cur + len(tail)], tail)
-    cur += len(tail)
-    # In particular, the overflow and guard edges skip *both* commits.
-    assert match_target(ops[cur], "jo") and ops[cur + 1:cur + 3] == [f"mov {acc},rax", f"add {idx},rcx"] \
-        and cur + 3 == commit + 4, (name, ops[cur:commit + 4])
+             f"jne {loop:x}", "pshufd xmm0,xmm2,0xee", "paddq xmm0,xmm2", "movq rax,xmm0"]
+    if bounded_acc:
+        tail += [f"add {acc},rax", f"add {idx},rcx"]
+        assert ops[cur:cur + len(tail)] == tail and cur + len(tail) == commit + 2, (name, ops[cur:commit + 2], tail)
+    else:
+        tail += [f"add rax,{acc}"]
+        assert ops[cur:cur + len(tail)] == tail, (name, ops[cur:cur + len(tail)], tail)
+        cur += len(tail)
+        # In particular, the overflow and guard edges skip *both* commits.
+        assert match_target(ops[cur], "jo") and ops[cur + 1:cur + 3] == [f"mov {acc},rax", f"add {idx},rcx"] \
+            and cur + 3 == commit + 4, (name, ops[cur:commit + 4])
 
 
 def emitted(compiler):
@@ -179,6 +193,13 @@ def laws():
                     z.And(overflow == (exact != z.SignExt(1, a + total)),
                           z.Implies(z.Not(overflow),
                                     z.SignExt(1, a + partial) == z.SignExt(1, a) + z.SignExt(1, partial)))))
+    prove("bounded initial accumulator with 2^55 byte cap never overflows",
+          z.Implies(z.And(a >= -32767, a <= 32767, z.LShR(n, 55) == 0,
+                          total >= 0, z.ULE(z.ZeroExt(8, total), z.ZeroExt(8, n) * 255),
+                          partial >= 0, partial <= total),
+                    z.And(z.Not(overflow),
+                          z.SignExt(1, a + total) == exact,
+                          z.SignExt(1, a + partial) == z.SignExt(1, a) + z.SignExt(1, partial))))
 
 
 if __name__ == "__main__":

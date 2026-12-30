@@ -563,7 +563,9 @@ def test_elf_permissions_and_sizes(compiler, tmpdir, repo_root):
     loads_h, interp_h, rwx_h, stack_h, sec_h = parse_readelf_wl(httpd_bin)
     text_seg_ok = len(loads_h) >= 3 and loads_h[0][2] == "R E" and sec_h.get(0) == [".text"]
     ro_seg_ok = len(loads_h) >= 3 and loads_h[1][2] == "R" and sec_h.get(1) == [".rodata"]
-    bss_seg_ok = len(loads_h) >= 3 and loads_h[2][2] == "RW" and sec_h.get(2) == [".bss"]
+    bss_idx = len(loads_h) - 1
+    cold_seg_ok = bss_idx == 2 or (bss_idx == 3 and loads_h[2][2] == "R E" and sec_h.get(2) == [".text.cold"])
+    bss_seg_ok = len(loads_h) >= 3 and cold_seg_ok and loads_h[bss_idx][2] == "RW" and sec_h.get(bss_idx) == [".bss"]
     # Verify .text and .rodata live on strictly disjoint 4KiB virtual pages!
     text_end_page = (loads_h[0][0] + loads_h[0][1] - 1) >> 12 if loads_h else -1
     ro_start_page = (loads_h[1][0]) >> 12 if len(loads_h) > 1 else -1

@@ -351,8 +351,15 @@ def check_match_witnesses(td):
         human = run_cmd([SWEAT, "check", path, "--human"])
         diags = [json.loads(line) for line in r.stderr.splitlines()]
         msg = diags[0]["message"] if diags else ""
+        fixes = diags[0]["fixes"] if diags else []
+        if pattern == "_":
+            fixes_ok = fixes == []
+        else:
+            fixes_ok = (len(fixes) == 1
+                        and fixes[0].get("confidence") == "medium"
+                        and "add missing `match` arm" in fixes[0].get("title", ""))
         check(r.returncode == human.returncode == 1 and len(diags) == 1
-              and diags[0]["code"] == "E0901" and diags[0]["fixes"] == []
+              and diags[0]["code"] == "E0901" and fixes_ok
               and f"`{pattern}`" in msg and "unguarded" in msg and len(msg.encode()) <= 160
               and msg in human.stderr, f"match {name} suggests {pattern} in JSON and text", r.stderr)
         with open(path, "w") as f:

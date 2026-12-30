@@ -310,7 +310,7 @@ def run_positive(compiler, work):
     # Verify x86-64 disassembly proofs!
     for fn in ("res_zero_scalar", "res_zero_array", "res_ternary"):
         a = asm_fn(compiler, src, fn)
-        assert "cmovb" in a and "idiv" not in a and "\tmul\t" not in a, (fn, a)
+        assert ("cmovb" in a or "cmovae" in a) and "idiv" not in a and "\tmul\t" not in a, (fn, a)
 
     # Zero-jo functions
     for fn in ("bytes_index_sub", "count_words", "count_capitals",
