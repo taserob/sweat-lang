@@ -22,7 +22,7 @@ GTK_CAP_SO = examples/tase-browser/native/libtase_browser_gtk_caption.so
 
 .PHONY: all stage0 bootstrap browser pqc sgrep sprof sapi sreq $(CLI_APPS) cli-tools test-cli-tools test-sweat-vcs test-sweat-eval test-sweat-gpu test-sreq sweat-ui smotion sgpu test-sgrep test-sweat-ui test-sweat-motion fuzz test bench bench-rust check-spec agent-dict clean
 .PHONY: test-performance test-sawk bench-workloads analytics studio
-.PHONY: dev-tools sweat-mcp check-dev-tools test-charts test-chart-browser
+.PHONY: dev-tools sweat-mcp check-dev-tools pack-stdlib test-charts test-chart-browser
 
 all: bootstrap browser
 
@@ -219,10 +219,17 @@ sweat-mcp: build/sweat-mcp build/gen-agent-dict
 bench-development: bootstrap sweat-mcp
 	python3 tests/bench_development.py
 
+build/pack-stdlib: tools/pack_stdlib.swt $(STAGE2)
+	./$(STAGE2) build $< --release --strip --no-cache --forbid-unsafe -o $@ --human
+
+pack-stdlib: build/pack-stdlib
+	build/pack-stdlib
+
 agent-dict: build/gen-agent-dict
 	build/gen-agent-dict
 
-check-dev-tools: dev-tools
+check-dev-tools: dev-tools build/pack-stdlib
+	build/pack-stdlib --check
 	build/gen-agent-dict --check
 	build/gen-studio --check
 	python3 tests/test_dev_tools.py
@@ -451,7 +458,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.3.0
+RELEASE_BASE = sweat-1.3.1
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -471,7 +478,7 @@ endif
 PREVIEW = $(RELEASE)-$(PREVIEW_ARCH)
 PREVIEW_PACKAGES = audio-dsp chart-input charts codeccli concurrency-check dataframe dispatch download ecs fibers \
 	frame-metrics hashcli jobs kv lineio mcp net-async numeric physics pipeline pool postgres procview property records redis \
-	render-graph service shader-reload simulation sql sweat-eval sweat-gpu sweat-motion sweat-ui sweat-vcs sweat-web tensor \
+	render-graph service shader-reload simulation sql sweat-eval sweat-gpu sweat-motion sweat-train sweat-ui sweat-vcs sweat-web tensor \
 	uring vector-search walk window
 ifeq ($(PREVIEW_ARCH),x86_64)
 PREVIEW_COMPILER = build/sweat

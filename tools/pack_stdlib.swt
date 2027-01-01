@@ -1,0 +1,810 @@
+@forbid(unsafe)
+module pack_stdlib
+
+/* Generate or verify compiler/src/stdlib_pack.swt from compiler/src/stdlib_*.swt.
+
+Usage:
+./build/sweat-stage2 build tools/pack_stdlib.swt --release --strip --forbid-unsafe -o build/pack-stdlib
+./build/pack-stdlib [--root DIR] [--out compiler/src/stdlib_pack.swt] [--check]
+
+Each embedded stdlib module is reconstructed from compiler/src/stdlib_*.swt,
+compressed deterministically with std.compress.zstd_compress(..., 19), and
+encoded as valid UTF-8 Base122 inside raw string literals (stage0-compatible).
+compiler/src/stdlib_data.swt (hot core/io/env slicer) stays uncompressed.
+*/
+
+use std.compress (zstd_compress, zstd_decompress)
+use std.env (args)
+use std.fs (atomic_write_mode, read_bounded, read_dir)
+use std.io (eprintln, println)
+use std.proc (exit)
+use std.rt (to_u8, to_u32, to_u64, to_usize)
+
+const LIMIT: USize = 33554432usize
+const PREFIX: String = "bbuf_lit(inout a, inout b, "
+const USAGE: String = "usage: pack-stdlib [--root DIR] [--out FILE] [--check]"
+
+/* =========================================================================
+1. Valid UTF-8 Base122 Codec (exact 8/7 overhead, zero forbidden raw chars)
+========================================================================= */
+
+// Illegal ASCII bytes excluded from 1-byte output:
+//   0=\0, 9=\t, 10=\n, 11=\x0b, 12=\x0c, 13=\r, 32=' ', 34='"', 92='\'
+// Each illegal 7-bit value is paired with the following 7-bit value (or 128 at
+// EOF) into a canonical 2-byte UTF-8 codepoint in U+0080..U+0508.
+fn illegal_index(v: U8) -> Int {
+  match v {
+    0u8 { 0 }
+    9u8 { 1 }
+    10u8 { 2 }
+    11u8 { 3 }
+    12u8 { 4 }
+    13u8 { 5 }
+    32u8 { 6 }
+    34u8 { 7 }
+    92u8 { 8 }
+    _ { -1 }
+  }
+}
+
+fn illegal_byte(idx: USize) -> U8 {
+  match idx {
+    0usize { 0u8 }
+    1usize { 9u8 }
+    2usize { 10u8 }
+    3usize { 11u8 }
+    4usize { 12u8 }
+    5usize { 13u8 }
+    6usize { 32u8 }
+    7usize { 34u8 }
+    _ { 92u8 }
+  }
+}
+
+fn base122_encode(ref data: Bytes) -> String {
+  let n = data.len()
+  if n == 0usize { return "" }
+  var chunks: Bytes = Bytes.empty()
+  var bit_acc: U32 = 0u32
+  var bit_cnt: U32 = 0u32
+  var i: USize = 0usize
+  while i < n {
+    bit_acc = ((bit_acc << 8u32) | to_u32(data[i])) & 0xffffu32
+    bit_cnt += 8u32
+    while bit_cnt >= 7u32 {
+      bit_cnt -= 7u32
+      chunks.push(to_u8((bit_acc >> bit_cnt) & 127u32))
+    }
+    i += 1usize
+  }
+  if bit_cnt > 0u32 {
+    chunks.push(to_u8((bit_acc << (7u32 - bit_cnt)) & 127u32))
+  }
+  var out: Bytes = Bytes.empty()
+  var ci: USize = 0usize
+  let clen = chunks.len()
+  while ci < clen {
+    let v = chunks[ci]
+    ci += 1usize
+    let idx = illegal_index(v)
+    if idx < 0 {
+      out.push(v)
+    } else {
+      let nxt: USize = if ci < clen {
+        let nv = to_usize(chunks[ci])
+        ci += 1usize
+        nv
+      } else {
+        128usize
+      }
+      let cp: USize = 128usize + to_usize(idx) * 129usize + nxt
+      out.push(to_u8(192usize | (cp >> 6usize)))
+      out.push(to_u8(128usize | (cp & 63usize)))
+    }
+  }
+  String.from_bytes(out)
+}
+
+fn base122_decode(ref enc: String) fails String -> Bytes {
+  let n = enc.len()
+  if n == 0usize { return Bytes.empty() }
+  var out: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  var acc: U32 = 0u32
+  var bits: U32 = 0u32
+  while i < n {
+    let b0 = enc.byte_at(i)
+    i += 1usize
+    if b0 < 128u8 {
+      acc = ((acc << 7u32) | to_u32(b0)) & 0xffffu32
+      bits += 7u32
+      if bits >= 8u32 {
+        bits -= 8u32
+        out.push(to_u8((acc >> bits) & 255u32))
+      }
+    } else {
+      if i >= n { fail "truncated UTF-8 Base122 sequence" }
+      let b1 = enc.byte_at(i)
+      i += 1usize
+      if b0 < 194u8 || b0 > 212u8 || b1 < 128u8 || b1 >= 192u8 {
+        fail "invalid UTF-8 Base122 byte pair"
+      }
+      let raw_cp = (to_usize(b0 & 31u8) << 6usize) | to_usize(b1 & 63u8)
+      if raw_cp < 128usize { fail "overlong UTF-8 Base122 sequence" }
+      let cp = raw_cp - 128usize
+      let idx = cp / 129usize
+      let nxt = cp - idx * 129usize
+      if idx >= 9usize { fail "out-of-range Base122 escape index" }
+      acc = ((acc << 7u32) | to_u32(illegal_byte(idx))) & 0xffffu32
+      bits += 7u32
+      if bits >= 8u32 {
+        bits -= 8u32
+        out.push(to_u8((acc >> bits) & 255u32))
+      }
+      if nxt < 128usize {
+        acc = ((acc << 7u32) | to_u32(nxt)) & 0xffffu32
+        bits += 7u32
+        if bits >= 8u32 {
+          bits -= 8u32
+          out.push(to_u8((acc >> bits) & 255u32))
+        }
+      } else if i != n {
+        fail "Base122 EOF sentinel before end of stream"
+      }
+    }
+  }
+  out
+}
+
+/* =========================================================================
+2. Embedded Stdlib Source Reconstructor (reads compiler/src/stdlib_*.swt)
+========================================================================= */
+
+struct Op {
+  literal: Bool
+  value: String
+}
+
+fn read_text(path: String) io fails String -> String {
+  read_bounded(path, LIMIT) else { fail "cannot read " + path }
+}
+
+fn is_ident_start(c: U8) -> Bool {
+  c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_ident_cont(c: U8) -> Bool {
+  is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+fn skip_ws(ref s: String, start: USize) -> USize {
+  var i = start
+  while i < s.len() {
+    let c = s.byte_at(i)
+    if c != 32u8 && c != 9u8 && c != 13u8 { break }
+    i += 1usize
+  }
+  i
+}
+
+fn ident_end(ref s: String, start: USize) -> USize {
+  var i = start
+  while i < s.len() && is_ident_cont(s.byte_at(i)) { i += 1usize }
+  i
+}
+
+fn decode_quoted_lit(ref line: String, start: USize) fails String -> String {
+  var i = start
+  if line.len() < i + 3usize || line.byte_at(i) != 34u8 || !line.ends_with("\")") {
+    fail "expected quoted bbuf_lit argument in: " + line
+  }
+  i += 1usize
+  let stop = line.len() - 2usize
+  var out = Bytes.empty()
+  while i < stop {
+    let c = line.byte_at(i)
+    i += 1usize
+    if c == 34u8 { fail "unexpected quote in bbuf_lit" }
+    if c != 92u8 {
+      out.push(c)
+      continue
+    }
+    if i == stop { fail "truncated escape in bbuf_lit" }
+    let esc = match line.byte_at(i) {
+      110u8 { 10u8 }
+      116u8 { 9u8 }
+      114u8 { 13u8 }
+      48u8 { 0u8 }
+      34u8 { 34u8 }
+      92u8 { 92u8 }
+      _ { fail "unknown escape in bbuf_lit: " + line }
+    }
+    out.push(esc)
+    i += 1usize
+  }
+  String.from_bytes(out)
+}
+
+// Parse one line or multi-line raw literal from a stdlib_*.swt builder file.
+fn next_piece(ref text: String, inout pos: USize) -> Option[(String, Bool)] {
+  let end = text.find_byte(10u8, pos).unwrap_or(text.len())
+  var lead = pos
+  if end < text.len() { pos = end + 1usize } else { pos = end }
+  while lead < end && (text.byte_at(lead) == 32u8 || text.byte_at(lead) == 9u8) { lead += 1usize }
+  let line = text.slice(lead, end)
+  var pfx_len: USize = 0usize
+  if line.starts_with(PREFIX) {
+    pfx_len = PREFIX.len()
+  } else if line.starts_with("str_lit(") {
+    pfx_len = 8usize
+  } else if line.starts_with("return str_lit(") {
+    pfx_len = 15usize
+  } else {
+    return Option.some((line.trim(), false))
+  }
+  let raw = lead + pfx_len
+  if !text.starts_with_at("r#", raw) {
+    return Option.some((line.trim(), false))
+  }
+  var quote = raw + 2usize
+  while quote < end && text.byte_at(quote) == 35u8 { quote += 1usize }
+  if quote == end || text.byte_at(quote) != 34u8 {
+    return Option.some((line.trim(), false))
+  }
+  let close = "\"" + text.slice(raw + 1usize, quote) + ")"
+  let start = quote + 1usize
+  let stop = text.index_of_from(close, start) else { return Option.none }
+  let nl = text.find_byte(10u8, stop + close.len()).unwrap_or(text.len())
+  if nl < text.len() { pos = nl + 1usize } else { pos = nl }
+  Option.some((text.slice(start, stop), true))
+}
+
+fn parse_fn_header(ref line: String) -> (String, String) {
+  var i: USize = 0usize
+  if line.starts_with("pub ") { i = skip_ws(line, 4usize) }
+  if !line.starts_with_at("fn ", i) { return ("", "") }
+  let ns = skip_ws(line, i + 3usize)
+  let ne = ident_end(line, ns)
+  if ne == ns { return ("", "") }
+  let open = skip_ws(line, ne)
+  if !line.starts_with_at("(", open) { return ("", "") }
+  let close = line.index_of_from(")", open) else { return ("", "") }
+  let name = line.slice(ns, ne)
+  let params = line.slice(open + 1usize, close)
+  // Recognize optional 3rd Bool parameter for conditional helpers (`stdlib_sort_by`, `stdlib_writer_methods`).
+  var cond_param = ""
+  if params.contains(": Bool") {
+    let parts = params.split(",")
+    if parts.len() == 3usize {
+      let last = parts[2usize].trim()
+      if last.ends_with(": Bool") {
+        let colon = last.index_of(":") else { return (name, "") }
+        cond_param = last.slice(0usize, colon).trim()
+      }
+    }
+  }
+  (name, cond_param)
+}
+
+fn parse_helper_call(ref line: String) -> Option[(String, String)] {
+  if line.is_empty() || !is_ident_start(line.byte_at(0usize)) { return Option.none }
+  let ne = ident_end(line, 0usize)
+  let name = line.slice(0usize, ne)
+  if name == "bbuf_lit" || name == "str_lit" || name == "bbuf_new" || name == "bbuf_as_cstr" {
+    return Option.none
+  }
+  let open = skip_ws(line, ne)
+  if !line.starts_with_at("(", open) || !line.ends_with(")") { return Option.none }
+  let args_s = line.slice(open + 1usize, line.len() - 1usize).trim()
+  if args_s == "inout a, inout b" {
+    return Option.some((name, ""))
+  }
+  if args_s == "inout a, inout b, true" {
+    return Option.some((name, "#true"))
+  }
+  if args_s == "inout a, inout b, false" {
+    return Option.some((name, "#false"))
+  }
+  Option.none
+}
+
+fn parse_builder_file(ref src: String, inout funcs: Map[String, List[Op]]) fails String -> Unit {
+  var pos: USize = 0usize
+  var cur_name = ""
+  var cur_cond = ""
+  var depth = 0
+  // branch_state: 0 = unconditional, 1 = inside `if <cond> {`, 2 = inside `} else {`
+  var branch = 0
+  var ops_true: List[Op] = List.empty()
+  var ops_false: List[Op] = List.empty()
+  while pos < src.len() {
+    let (piece, is_raw) = next_piece(src, inout pos) else {
+      fail "unterminated raw string while parsing " + cur_name
+    }
+    if cur_name.is_empty() {
+      if is_raw { continue }
+      let (fn_name, cond_p) = parse_fn_header(piece)
+      if !fn_name.is_empty() && piece.ends_with("{") {
+        cur_name = fn_name
+        cur_cond = cond_p
+        depth = 1
+        branch = 0
+        ops_true = List.empty()
+        ops_false = List.empty()
+      }
+      continue
+    }
+    if is_raw {
+      if cur_cond.is_empty() {
+        ops_true.push(Op(literal: true, value: piece))
+      } else {
+        if branch == 0 || branch == 1 { ops_true.push(Op(literal: true, value: piece)) }
+        if branch == 0 || branch == 2 { ops_false.push(Op(literal: true, value: piece)) }
+      }
+      continue
+    }
+    if !cur_cond.is_empty() {
+      let if_hdr = "if " + cur_cond + " {"
+      if piece == if_hdr {
+        branch = 1
+        depth += 1
+        continue
+      } else if piece == "} else {" {
+        branch = 2
+        continue
+      } else if piece == "}" && depth > 1 {
+        depth -= 1
+        if depth == 1 { branch = 0 }
+        continue
+      }
+    }
+    if piece == "}" && depth == 1 {
+      if cur_cond.is_empty() {
+        funcs.set(cur_name, ops_true)
+      } else {
+        funcs.set(cur_name + "#true", ops_true)
+        funcs.set(cur_name + "#false", ops_false)
+      }
+      cur_name = ""
+      cur_cond = ""
+      depth = 0
+      branch = 0
+      continue
+    }
+    if piece.starts_with(PREFIX) {
+      let lit = decode_quoted_lit(piece, PREFIX.len())?
+      if cur_cond.is_empty() {
+        ops_true.push(Op(literal: true, value: lit))
+      } else {
+        if branch == 0 || branch == 1 { ops_true.push(Op(literal: true, value: lit)) }
+        if branch == 0 || branch == 2 { ops_false.push(Op(literal: true, value: lit)) }
+      }
+      continue
+    }
+    match parse_helper_call(piece) {
+      .some((callee, suffix)) {
+        let key = callee + suffix
+        if cur_cond.is_empty() {
+          ops_true.push(Op(literal: false, value: key))
+        } else {
+          if branch == 0 || branch == 1 { ops_true.push(Op(literal: false, value: key)) }
+          if branch == 0 || branch == 2 { ops_false.push(Op(literal: false, value: key)) }
+        }
+        continue
+      }
+      .none {}
+    }
+    // Track nested braces for non-builder helper blocks (if any).
+    var bi: USize = 0usize
+    while bi < piece.len() {
+      let c = piece.byte_at(bi)
+      if c == 123u8 { depth += 1 }
+      else if c == 125u8 { depth -= 1 }
+      bi += 1usize
+    }
+    if depth <= 0 {
+      if cur_cond.is_empty() {
+        funcs.set(cur_name, ops_true)
+      } else {
+        funcs.set(cur_name + "#true", ops_true)
+        funcs.set(cur_name + "#false", ops_false)
+      }
+      cur_name = ""
+      cur_cond = ""
+      depth = 0
+      branch = 0
+    }
+  }
+}
+
+fn eval_builder(
+  key: String,
+  ref funcs: Map[String, List[Op]],
+  inout out: List[String],
+  depth: Int
+) fails String -> Unit {
+  if depth > 16 { fail "builder recursion limit exceeded at " + key }
+  let ops = funcs.get(key) else { fail "missing stdlib builder: " + key }
+  var i: USize = 0usize
+  while i < ops.len() {
+    let op = ops[i]
+    if op.literal {
+      out.push(op.value)
+    } else {
+      eval_builder(op.value, funcs, inout out, depth + 1)?
+    }
+    i += 1usize
+  }
+}
+
+fn parse_usize_dec(s: String) fails String -> USize {
+  if s.is_empty() { fail "empty integer" }
+  var v: USize = 0usize
+  var i: USize = 0usize
+  while i < s.len() {
+    let c = s.byte_at(i)
+    if c < 48u8 || c > 57u8 { fail "invalid decimal integer: " + s }
+    v = v * 10usize + to_usize(c - 48u8)
+    i += 1usize
+  }
+  v
+}
+
+// Reconstruct stdlib_darwin_rt_src(a, mobile) directly from compiler/src/stdlib_darwin_rt.swt.
+fn extract_darwin_rt(ref text: String, mobile: Bool) fails String -> String {
+  var last_shared: USize = 0usize
+  var shared: Map[USize, String] = Map.empty()
+  var in_shared = false
+  var pos: USize = 0usize
+  while pos < text.len() {
+    let (line, is_raw) = next_piece(text, inout pos) else {
+      fail "unterminated raw string in stdlib_darwin_rt.swt"
+    }
+    if is_raw { continue }
+    if line.starts_with("pub const DARWIN_LAST_SHARED: USize = ") {
+      let rest = line.slice(38usize, line.len())
+      let us = rest.index_of("usize") else { fail "bad DARWIN_LAST_SHARED" }
+      last_shared = parse_usize_dec(rest.slice(0usize, us))?
+    } else if line.starts_with("pub fn darwin_shared_import(") {
+      in_shared = true
+    } else if in_shared {
+      if line == "}" && !line.contains("{") {
+        // Inner `}` closes `match off {`; outer closes fn.
+      }
+      if line.starts_with("pub fn stdlib_darwin_rt_src(") {
+        in_shared = false
+        break
+      }
+      let us_opt = line.index_of("usize { str_lit(\"")
+      match us_opt {
+        .some(us) {
+          let off = parse_usize_dec(line.slice(0usize, us).trim())?
+          let ns = us + 17usize
+          let ne = line.index_of_from("\") }", ns) else { fail "bad darwin_shared_import arm: " + line }
+          shared.set(off, line.slice(ns, ne))
+        }
+        .none {}
+      }
+    }
+  }
+  if last_shared == 0usize { fail "DARWIN_LAST_SHARED not found in stdlib_darwin_rt.swt" }
+
+  let fn_pos = text.index_of("pub fn stdlib_darwin_rt_src(") else {
+    fail "stdlib_darwin_rt_src not found in stdlib_darwin_rt.swt"
+  }
+  pos = fn_pos
+  let _ = next_piece(text, inout pos)
+  var parts: List[String] = List.empty()
+  // branch: 0 = unconditional, 1 = if mobile, 2 = else (desktop)
+  var branch = 0
+  var in_loop = false
+  var loop_depth = 0
+  while pos < text.len() {
+    let (piece, is_raw) = next_piece(text, inout pos) else {
+      fail "unterminated raw string in stdlib_darwin_rt_src"
+    }
+    if is_raw {
+      let take = branch == 0 || (branch == 1 && mobile) || (branch == 2 && !mobile)
+      if take && !in_loop { parts.push(piece) }
+      continue
+    }
+    if in_loop {
+      var bi: USize = 0usize
+      while bi < piece.len() {
+        let c = piece.byte_at(bi)
+        if c == 123u8 { loop_depth += 1 }
+        else if c == 125u8 { loop_depth -= 1 }
+        bi += 1usize
+      }
+      if loop_depth <= 0 { in_loop = false }
+      continue
+    }
+    if piece == "if mobile {" {
+      branch = 1
+    } else if piece == "} else {" {
+      branch = 2
+    } else if piece == "}" {
+      if branch != 0 { branch = 0 } else { break }
+    } else if piece.starts_with("while off <= DARWIN_LAST_SHARED") {
+      in_loop = true
+      loop_depth = 1
+      if !mobile {
+        var off: USize = 8usize
+        while off <= last_shared {
+          match shared.get(off) {
+            .some(nm) {
+              parts.push("  if off == " + String.from_u64(to_u64(off)) + "usize { return str_ptr(\"" + nm + "\\0\") }\n")
+            }
+            .none {}
+          }
+          off += 8usize
+        }
+      }
+    }
+  }
+  parts.join("")
+}
+
+/* =========================================================================
+3. Canonical 81-Module Table & Pack Generation
+========================================================================= */
+
+struct ModSpec {
+  const_name: String
+  builder: String
+  kind: Int // 0 = normal builder, 1 = darwin_rt desktop, 2 = darwin_rt mobile
+}
+
+fn mod_specs() -> List[ModSpec] {
+  var m: List[ModSpec] = List.empty()
+  m.push(ModSpec(const_name: "STDMOD_CORE", builder: "stdlib_core_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_ENV", builder: "stdlib_env_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_IO", builder: "stdlib_io_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_FS", builder: "stdlib_fs_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_PROC", builder: "stdlib_proc_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_SANDBOX", builder: "stdlib_sandbox_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_PQC", builder: "stdlib_pqc_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_TIME", builder: "stdlib_time_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_JSON", builder: "stdlib_json_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_NET", builder: "stdlib_net_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_THREAD", builder: "stdlib_thread_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_HTTP", builder: "stdlib_http_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_REGEX", builder: "stdlib_regex_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_CLI", builder: "stdlib_cli_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_LOG", builder: "stdlib_log_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_MATH", builder: "stdlib_math_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_PATH", builder: "stdlib_path_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_BASE64", builder: "stdlib_base64_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_BASE32", builder: "stdlib_base32_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_UUID", builder: "stdlib_uuid_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_URL", builder: "stdlib_url_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_DNS", builder: "stdlib_dns_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_TLS", builder: "stdlib_tls_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_WS", builder: "stdlib_ws_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_ARENA", builder: "stdlib_arena_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_RING", builder: "stdlib_ring_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_MEM", builder: "stdlib_mem_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_COLLECTIONS", builder: "stdlib_collections_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_STRINGS", builder: "stdlib_strings_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_UNIX", builder: "stdlib_unix_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_OS", builder: "stdlib_os_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_FFI", builder: "stdlib_ffi_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_HOTRELOAD", builder: "stdlib_hotreload_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_XZ", builder: "stdlib_xz_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_WIN_RT", builder: "stdlib_win_rt_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_DARWIN_RT", builder: "stdlib_darwin_rt_src", kind: 1))
+  m.push(ModSpec(const_name: "STDMOD_DARWIN_RT_MOBILE", builder: "stdlib_darwin_rt_src", kind: 2))
+  m.push(ModSpec(const_name: "STDMOD_COMPRESS", builder: "stdlib_compress_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_COMPRESS_XXH64", builder: "stdlib_compress_xxh64_only", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_ARCHIVE", builder: "stdlib_archive_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_DATETIME", builder: "stdlib_datetime_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_UNICODE", builder: "stdlib_unicode_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_XML", builder: "stdlib_xml_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_TOML", builder: "stdlib_toml_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_SQLITE", builder: "stdlib_sqlite_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_BIN", builder: "stdlib_bin_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_ZEROIZE", builder: "stdlib_zeroize_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_WAYLAND", builder: "stdlib_wayland_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_DBUS", builder: "stdlib_dbus_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_KMS", builder: "stdlib_kms_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_AUDIO", builder: "stdlib_audio_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_INPUT", builder: "stdlib_input_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_VULKAN", builder: "stdlib_vulkan_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_IMAGE", builder: "stdlib_image_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_FONT", builder: "stdlib_font_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_PDF", builder: "stdlib_pdf_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_DSP", builder: "stdlib_dsp_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_QUIC", builder: "stdlib_quic_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_MAIL", builder: "stdlib_mail_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_WIN32", builder: "stdlib_win32_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_COCOA", builder: "stdlib_cocoa_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_GUI", builder: "stdlib_gui_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_PTY", builder: "stdlib_pty_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_VECMATH", builder: "stdlib_vecmath_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_FLAC", builder: "stdlib_flac_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_CAPS", builder: "stdlib_caps_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_ALLOC", builder: "stdlib_alloc_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_SIMD", builder: "stdlib_simd_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_WEB", builder: "stdlib_web_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_VIDEO", builder: "stdlib_video_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_CONFIG", builder: "stdlib_config_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_GEN", builder: "stdlib_gen_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_SAFE", builder: "stdlib_safe_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_RESILIENCE", builder: "stdlib_resilience_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_SCFG", builder: "stdlib_scfg_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_URING", builder: "stdlib_uring_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_V4L2", builder: "stdlib_v4l2_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_TRACE", builder: "stdlib_trace_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_TELEMETRY", builder: "stdlib_telemetry_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_RUNTIME", builder: "stdlib_runtime_src", kind: 0))
+  m.push(ModSpec(const_name: "STDMOD_PAR", builder: "stdlib_par_src", kind: 0))
+  m
+}
+
+fn bytes_eq(ref a: Bytes, ref b: Bytes) -> Bool {
+  if a.len() != b.len() { return false }
+  var i: USize = 0usize
+  while i < a.len() {
+    if a[i] != b[i] { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn generate_pack(root: String) io fails String -> (String, USize, USize, USize) {
+  let src_dir = root + "/compiler/src"
+  let files = read_dir(src_dir) else { fail "cannot list " + src_dir }
+  let sorted = files.sort_by(fn(x: String, y: String) -> Bool { x < y })
+  var funcs: Map[String, List[Op]] = Map.empty()
+  var darwin_text = ""
+  for file in sorted {
+    if !file.starts_with("stdlib_") || !file.ends_with(".swt") { continue }
+    if file == "stdlib_data.swt" || file == "stdlib_pack.swt" || file == "stdlib_unpack.swt" { continue }
+    let text = read_text(src_dir + "/" + file)?
+    if file == "stdlib_darwin_rt.swt" {
+      darwin_text = text
+    } else {
+      parse_builder_file(text, inout funcs)?
+    }
+  }
+  if darwin_text.is_empty() { fail "missing compiler/src/stdlib_darwin_rt.swt" }
+
+  let specs = mod_specs()
+  var out: List[String] = List.empty()
+  out.push("module sweatc.stdlib_pack\n\n")
+  out.push("/* Generated by tools/pack_stdlib.swt from compiler/src/stdlib_*.swt.\n")
+  out.push("   Do not edit by hand; run `make pack-stdlib` to regenerate. */\n\n")
+  out.push("use sweatc.mem (Str, str_lit, str_empty)\n\n")
+  out.push("pub const STDMOD_COUNT: USize = " + String.from_u64(to_u64(specs.len())) + "usize\n")
+  var si: USize = 0usize
+  while si < specs.len() {
+    out.push("pub const " + specs[si].const_name + ": U32 = " + String.from_u64(to_u64(si)) + "u32\n")
+    si += 1usize
+  }
+  out.push("\n@cold\n@inline(never)\npub fn stdpack_blob(id: U32) unsafe -> Str {\n  match id {\n")
+
+  var total_raw: USize = 0usize
+  var total_zst: USize = 0usize
+  var total_enc: USize = 0usize
+  si = 0usize
+  while si < specs.len() {
+    let spec = specs[si]
+    let raw_src = if spec.kind == 1 {
+      extract_darwin_rt(darwin_text, false)?
+    } else if spec.kind == 2 {
+      extract_darwin_rt(darwin_text, true)?
+    } else {
+      var parts: List[String] = List.empty()
+      eval_builder(spec.builder, funcs, inout parts, 0)?
+      parts.join("")
+    }
+    if raw_src.is_empty() { fail "empty stdlib source for " + spec.const_name }
+    let raw_bytes = raw_src.as_bytes()
+    let zbuf = zstd_compress(raw_bytes, 19)
+    let enc = base122_encode(zbuf)
+    // Verify lossless Base122 + zstd round-trip before emitting.
+    let dec_z = base122_decode(enc)?
+    if !bytes_eq(dec_z, zbuf) { fail "Base122 round-trip mismatch for " + spec.const_name }
+    let dec_raw = zstd_decompress(dec_z, 8388608usize)?
+    if !bytes_eq(dec_raw, raw_bytes) { fail "zstd round-trip mismatch for " + spec.const_name }
+    total_raw += raw_bytes.len()
+    total_zst += zbuf.len()
+    total_enc += enc.len()
+    out.push("    " + String.from_u64(to_u64(si)) + "u32 {\n")
+    out.push("      str_lit(r###\"" + enc + "\"###)\n")
+    out.push("    }\n")
+    si += 1usize
+  }
+  out.push("    _ { str_empty() }\n  }\n}\n")
+  (out.join(""), total_raw, total_zst, total_enc)
+}
+
+fn run(ref argv: List[String]) io fails String -> Unit {
+  var root = "."
+  var out_path = ""
+  var check = false
+  var i: USize = 1usize
+  while i < argv.len() {
+    let arg = argv[i]
+    i += 1usize
+    if arg == "--check" {
+      check = true
+    } else if arg == "--root" {
+      if i >= argv.len() { fail USAGE }
+      root = argv[i]
+      i += 1usize
+    } else if arg.starts_with("--root=") && arg.len() > 7usize {
+      root = arg.slice(7usize, arg.len())
+    } else if arg == "--out" {
+      if i >= argv.len() { fail USAGE }
+      out_path = argv[i]
+      i += 1usize
+    } else if arg.starts_with("--out=") && arg.len() > 6usize {
+      out_path = arg.slice(6usize, arg.len())
+    } else if arg == "--help" || arg == "-h" {
+      println(USAGE)
+      return
+    } else {
+      fail USAGE
+    }
+  }
+  if out_path.is_empty() {
+    out_path = root + "/compiler/src/stdlib_pack.swt"
+  }
+  let (generated, total_raw, total_zst, total_enc) = generate_pack(root)?
+  if check {
+    let existing = read_bounded(out_path, LIMIT) else {
+      fail out_path + " is missing; run `make pack-stdlib`"
+    }
+    if existing != generated {
+      fail out_path + " is out of date; run `make pack-stdlib`"
+    }
+    println("stdlib_pack.swt up to date (81 modules: raw={total_raw} B, zstd19={total_zst} B, base122={total_enc} B)")
+    return
+  }
+  let gen_bytes = generated.as_bytes()
+  atomic_write_mode(out_path, gen_bytes, 420u32) else { fail "cannot write " + out_path }
+  println("wrote {out_path} (81 modules: raw={total_raw} B, zstd19={total_zst} B, base122={total_enc} B)")
+}
+
+fn main() io -> Unit {
+  let argv = args()
+  match run(argv) {
+    .ok(_) {}
+    .err(msg) {
+      eprintln("pack-stdlib: " + msg)
+      exit(1)
+    }
+  }
+}
+
+test "base122 roundtrip all byte values and edge lengths" {
+  // All 256 byte values + consecutive illegal bytes
+  var all = Bytes.empty()
+  for b in 0..256 { all.push(to_u8(b)) }
+  all.push(0u8)
+  all.push(0u8)
+  all.push(34u8)
+  all.push(92u8)
+  all.push(10u8)
+  all.push(13u8)
+  all.push(32u8)
+  let enc = base122_encode(all)
+  for k in 0usize..enc.len() {
+    let ch = enc.byte_at(k)
+    assert ch != 0u8 && ch != 9u8 && ch != 10u8 && ch != 11u8 && ch != 12u8 && ch != 13u8 && ch != 32u8 && ch != 34u8 && ch != 92u8
+  }
+  let dec = base122_decode(enc) else { assert false; Bytes.empty() }
+  assert bytes_eq(dec, all)
+
+  // Lengths 0..19 including trailing illegal bytes (tests EOF sentinel)
+  for ln in 0usize..20usize {
+    var sample = Bytes.empty()
+    for j in 0usize..ln {
+      sample.push(if j + 1usize == ln { 0u8 } else { to_u8((j * 37usize + 13usize) & 255usize) })
+    }
+    let e = base122_encode(sample)
+    let d = base122_decode(e) else { assert false; Bytes.empty() }
+    assert bytes_eq(d, sample)
+  }
+}

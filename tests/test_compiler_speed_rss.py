@@ -246,9 +246,12 @@ def test_compiler_rss_timings_and_cold_isolation(compiler, work):
             "13std_slice_one_",
             "16elf_write_pie_ex_",
             "9sl_sym_ok_",
+            "15bt_emit_runtime_",
+            "24rt_emit_slab_refill_cold_",
+            "18std_data_cold_blob_",
         ]
         hot_addrs = [a for n, a in syms.items() if any(h in n for h in hot_needles)]
-        assert len(hot_addrs) >= 5, f"missing hot symbols: {len(hot_addrs)}"
+        assert len(hot_addrs) >= 8, f"missing hot symbols: {len(hot_addrs)}"
         hot_end = max(hot_addrs)
         cold_needles = [
             "load_extra_stdlib_mods",

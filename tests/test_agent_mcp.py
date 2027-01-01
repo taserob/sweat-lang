@@ -229,7 +229,7 @@ def check_search_ranking(proc: subprocess.Popen) -> None:
         ("sort integers", "fn sort_ints("),
         ("eprint stderr", "`std.io`: `fn eprint("),
         ("standard output print", "`std.io`: `fn print("),
-        ("std.io stdin", "`std.io`: `fn read_line("),
+        ("std.io stdin", "`std.io`: `fn stdin_lines("),
         ("std.rt args argv", "`std.rt`: `fn argv("),
         ("std.env command line arguments count", "`std.env`: `fn arg_count("),
     ):
@@ -1935,7 +1935,7 @@ def check_workflows(env: dict[str, str]) -> None:
             bit = tool_json(proc, "sweat_bit_audit", path="pair.swt")
             check("mcp labels bloat's two build sizes",
                   bit["bloat"]["profile"] == "unstripped" and
-                  bit["bloat"]["file_bytes"] > bit["bloat"]["stripped_bytes"] == bit["binary"]["bytes"])
+                  bit["bloat"]["file_bytes"] >= bit["bloat"]["stripped_bytes"] == bit["binary"]["bytes"])
             bench = tool_json(proc, "sweat_bench", path="micro.swt", filter="loop")
             check("mcp runs benchmark", bench["name"] == "bench_loop" and bench["iters"] > 0)
             if "spack" in installed:

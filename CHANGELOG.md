@@ -1,5 +1,27 @@
 # Changelog
 
+## Alpha 1.3 · 1.3.1
+
+### Highlights & Benchmarks
+
+- **Deep compiler & runtime optimization rounds (100% `#1` `hbench` sweep)** across execution speed, memory, binary size, and compile speed with zero LLVM, zero libc, zero FMA, and zero SHA-NI — keeping compiler hot `LOAD0 = 0x1db69c`, `dev L2_cold = 0 KiB`, and `examples/hello --release --strip` at exact **840 B (x86-64)** / **792 B (AArch64)** (`0 PT_INTERP`, `0 RWX`, NX `PT_GNU_STACK`).
+- **Expanded ecosystem**: **78** stdlib modules (`8,293` symbols), **43** offline packages (`+sweat-train`), **71** cross-platform SDK commands, **69** standalone `sweat-mcp` tools + 5 resources, and **121** diagnostics.
+
+### CompilerBench-Driven Universal Improvements
+
+- **Standard library (`std.collections`, `std.regex`)**: tombstone-free intrusive hash-chain `LruCache` (**4.5×** faster) and guaranteed `O(N)` full-ASCII DFA + cut-vertex SIMD + zero-copy `find_span` / `find_span_at` / `find_all_spans` in `std.regex` (**15.7×** faster, preserving UTF-8 high-byte class soundness).
+- **Sound incremental dev-loop (`build` / `test`)**: verified in-place ELF relinker and snapshot cache (**6.5×** faster dev loop) with SWLN/DWARF parity, flag-keyed invalidation, ambient-IO live-test tracking, and strict pure-stdlib callee allowlisting.
+- **Compiler & embedded stdlib compaction**: zstd-19 Base122 compressed embedded stdlib pack (**-7.4 MiB** x86-64 / **-8.9 MiB** AArch64) with hardened unpacker caching, plus AArch64 compact delta-ULEB128 `SWLN` backtrace tables (**-2.69 MiB** on AArch64).
+- **x86-64 & AArch64 compute peak codegen & soundness**: hot-loop codegen, optimizer, and register-allocation improvements (`nbody`, `parse`, `shapes`, `sieve`, `bigint`; `MAX_SROA=96`, 12-XMM and leaf `RSI`/`RDI` allocation, single-callsite inline, bounded/DFS BCE, pure-baseline SSE2/AVX2 parity, zero FMA) and magic-division `local_borrow` / `inl_rax_chain` / `loop_body_used_regs` soundness fixes.
+
+### Native AI Training (`packages/sweat-train`)
+
+- **New preview package `packages/sweat-train` + `examples/sweat-train-demo`**: zero-Python, zero-libc, 100% `@forbid(unsafe)` LLM pretraining, LoRA/DoRA/QLoRA fine-tuning, DPO/IPO/ORPO/GRPO (+ RLVR) alignment, FlashAttention-2, arena autograd tape with gradcheck, mixed precision (BF16/F16), pure-Sweat SPIR-V 1.3 / Vulkan 1.3 GPU training kernels (`GpuTrainEngine`), BPE/Unigram tokenizers, paged `TokenShard`/`DataLoader`, SFT masking/packing, CPU data-parallel + TCP Ring-AllReduce, and atomic SafeTensors/GGUF v3 resumable checkpoints (with `packages/tensor` BF16, permute, and GGUF array upgrades).
+
+### Security, Runtime & Ergonomics
+
+- **PQC, TLS 1.3 & sandboxing**: zero-C FIPS 203 `ML-KEM-768` (`0x11ec`), RFC 8446 TLS 1.3 HelloRetryRequest (HRR), `net-async`/QUIC/HTTP3/Zeroize/CT hardening, compiler capability sandbox & `sgit`/`sreq`/`sweat-mcp` confinement hardening, `--release` `emit_dwarf=false`, `io_uring` `PBUF_RING`/`MRECV`/`MACCEPT` scaling & THP-proof allocator `MADV_DONTNEED`, and ergonomics upgrades (formatter, tuple `Ord`, `Map.update`/`sort_by_key`, `Lines`).
+
 ## Alpha 1.3 · 1.3.0
 
 ### Highlights & Benchmarks

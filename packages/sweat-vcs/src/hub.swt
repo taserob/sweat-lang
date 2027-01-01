@@ -7,23 +7,24 @@ module sweat_vcs.hub
 // Immutable Sealed Epoch Bundles (O(1)-CPU Pull Fan-Out), and
 // Hierarchical Parallel AST-Aware Merge Train + Live Cortex Event Feed.
 
+use std.env (current_dir)
 use std.fs (exists)
 use std.json (parse_unique_bounded)
 use std.net (TcpListener, TcpStream)
-use std.path (join)
+use std.path (dirname, join)
 use std.pqc (
   DualSigEd25519MlDsa65, DualSigEd25519MlDsa87, blake3_256, bytes_from_hex,
   bytes_to_hex, ct_bytes_eq, dual_sign_ed25519_mldsa65,
   dual_sign_ed25519_mldsa87, dual_verify_ed25519_mldsa65,
-  dual_verify_ed25519_mldsa87
+  dual_verify_ed25519_mldsa87, random_bytes
 )
 use std.rt (to_i32, to_int, to_u32, to_u64, to_u8, to_usize)
 use std.thread (AtomicInt, TaskPool, Thread)
-use std.time (now_unix_ms)
+use std.time (monotonic_ms, now_unix_ms)
 use sweat_vcs (
   MAX_EPOCHS_PER_PULL, MAX_HTTP_BODY_BYTES, MAX_META_BYTES, MAX_PATH_BYTES,
-  MAX_REF_BYTES, MODE_DIR, OBJ_BLOB, OBJ_COMMIT, OBJ_CONFLICT, OBJ_EPOCH,
-  OBJ_TREE, Oid, acquire_lock_file, bloom_intersects, bytes_append,
+  MAX_REF_BYTES, MAX_TREE_ENTRIES, MODE_DIR, OBJ_BLOB, OBJ_COMMIT, OBJ_CONFLICT,
+  OBJ_EPOCH, OBJ_TREE, Oid, acquire_lock_file, bloom_intersects, bytes_append,
   bytes_append_str, bytes_slice, ensure_dir, is_zero_oid, json_escape,
   oid_eq, oid_from_hex, oid_short, oid_to_hex, push_len_bytes, push_len_str,
   push_u32_le, push_u64_le, read_file_bytes_bounded, read_len_bytes,
@@ -37,17 +38,35 @@ use sweat_vcs.cortex (
 use sweat_vcs.git_bridge (BinaryHttpResp, binary_http_exchange)
 use sweat_vcs.merge (find_merge_base, find_merge_base_with_store, merge_trees_3way)
 use sweat_vcs.model (
-  CommitObj, RefChange, RepoIdentity, TreeObj, load_or_create_identity,
+  CommitObj, FlatEntry, RefChange, RepoIdentity, TreeObj, load_or_create_identity,
   make_signed_commit, new_change_id, read_commit, read_tree, record_op,
   verify_commit_signature
 )
 use sweat_vcs.pack (
-  StoredObject, export_spak_bundle, has_object, ingest_spak_bundle,
-  pack_batch_flush, pack_batch_new, read_all_objects_from_spak
+  MAX_PACK_DECOMPRESSED_BYTES, StoredObject, export_spak_bundle, has_object,
+  ingest_spak_bundle, pack_batch_flush, pack_batch_new,
+  read_all_objects_from_spak, read_all_objects_from_spak_bounded
 )
 use sweat_vcs.refs (
   RefEntry, cas_ref, get_ref, list_refs, set_ref_force
 )
+
+pub const MAX_ENVELOPE_SKEW_MS: U64 = 300000u64       // 5-minute replay/freshness window
+pub const DEFAULT_HUB_IO_TIMEOUT_MS: U64 = 10000u64   // 10s slowloris guard per connection
+pub const MAX_LAND_TICKETS_PER_REQ: USize = 1024usize
+// 32768 * ~79 B/line (~2.59 MiB) fits strictly inside MAX_META_BYTES (4 MiB).
+const MAX_REPLAY_ENTRIES: USize = 32768usize
+
+pub struct HubServeConfig {
+  pub allow_insecure_no_grants: Bool
+  pub io_timeout_ms: U64
+}
+
+impl HubServeConfig {
+  pub fn defaults() -> HubServeConfig {
+    HubServeConfig(allow_insecure_no_grants: false, io_timeout_ms: DEFAULT_HUB_IO_TIMEOUT_MS)
+  }
+}
 
 // =========================================================================
 // 1. Capability-Scoped Post-Quantum Agent ACLs (.sgit/acl/grants.json)
@@ -79,6 +98,73 @@ fn acl_grants_path(repo_root: String) -> String {
   join(join(repo_sgit_dir(repo_root), "acl"), "grants.txt")
 }
 
+fn acl_replay_path(repo_root: String) -> String {
+  join(join(repo_sgit_dir(repo_root), "acl"), "replay.log")
+}
+
+fn acl_replay_lock_path(repo_root: String) -> String {
+  join(join(repo_sgit_dir(repo_root), "acl"), "replay.lock")
+}
+
+fn is_valid_hex_str(ref s: String, expected_len: USize) -> Bool {
+  if s.len() != expected_len { return false }
+  var i: USize = 0usize
+  while i < s.len() {
+    let c = s.byte_at(i)
+    let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+    if !ok { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn validate_grant_prefix(ref p: String, is_path: Bool) fails String -> Unit {
+  if p.is_empty() || p.len() > MAX_PATH_BYTES {
+    fail "ACL grant prefix must be non-empty and within MAX_PATH_BYTES"
+  }
+  var i: USize = 0usize
+  while i < p.len() {
+    let c = p.byte_at(i)
+    if c == 124u8 || c == 10u8 || c == 13u8 || c == 44u8 || c == 0u8 || c < 32u8 || c == 127u8 {
+      fail "ACL grant prefix contains forbidden delimiter or control character"
+    }
+    i += 1usize
+  }
+  if is_path && p != "*" {
+    if p.starts_with("/") || p.contains("\\") {
+      fail "ACL path prefix must be repo-relative without backslashes"
+    }
+    let segs = p.split("/")
+    var si: USize = 0usize
+    while si < segs.len() {
+      if segs[si] == ".." || segs[si] == "." {
+        fail "ACL path prefix cannot contain dot traversal segments"
+      }
+      si += 1usize
+    }
+  }
+}
+
+fn validate_agent_grant(ref g: AgentGrant) fails String -> Unit {
+  validate_agent_id(g.agent_id)?
+  if !is_valid_hex_str(g.ed_pk_hex, 64usize) {
+    fail "ACL grant ed_pk_hex must be 64 hex characters"
+  }
+  if !is_valid_hex_str(g.mldsa_pk_hex, 3904usize) && !is_valid_hex_str(g.mldsa_pk_hex, 5184usize) {
+    fail "ACL grant mldsa_pk_hex must be valid ML-DSA-65 (3904 hex) or ML-DSA-87 (5184 hex) public key"
+  }
+  var r: USize = 0usize
+  while r < g.ref_prefixes.len() {
+    validate_grant_prefix(g.ref_prefixes[r], false)?
+    r += 1usize
+  }
+  var p: USize = 0usize
+  while p < g.path_prefixes.len() {
+    validate_grant_prefix(g.path_prefixes[p], true)?
+    p += 1usize
+  }
+}
+
 // Deterministic line-delimited ACL store (zero JSON overhead on 100k hot path):
 // agent_id|ed_pk_hex|mldsa_pk_hex|ref_pfx1,ref_pfx2|path_pfx1,path_pfx2|max_bytes|can_land
 pub fn save_agent_grants(repo_root: String, ref grants: List[AgentGrant]) io fails String -> Unit {
@@ -87,6 +173,7 @@ pub fn save_agent_grants(repo_root: String, ref grants: List[AgentGrant]) io fai
   var i: USize = 0usize
   while i < grants.len() {
     let g = grants[i]
+    validate_agent_grant(g)?
     var rp = ""
     var r: USize = 0usize
     while r < g.ref_prefixes.len() {
@@ -119,31 +206,43 @@ pub fn load_agent_grants(repo_root: String) io fails String -> List[AgentGrant] 
     let l = lines[i].trim()
     if !l.is_empty() {
       let cols = l.split("|")
-      if cols.len() == 7usize {
-        var rps: List[String] = List.empty()
-        if !cols[3usize].is_empty() {
-          let rs = cols[3usize].split(",")
-          var k: USize = 0usize
-          while k < rs.len() { (inout rps).push(rs[k]); k += 1usize }
-        }
-        var pps: List[String] = List.empty()
-        if !cols[4usize].is_empty() {
-          let ps = cols[4usize].split(",")
-          var k: USize = 0usize
-          while k < ps.len() { (inout pps).push(ps[k]); k += 1usize }
-        }
-        let max_b = match cols[5usize].parse_int() { .some(v) { to_u64(v) } .none { 16777216u64 } }
-        let cl = cols[6usize] == "1"
-        (inout out).push(AgentGrant(
-          agent_id: cols[0usize],
-          ed_pk_hex: cols[1usize],
-          mldsa_pk_hex: cols[2usize],
-          ref_prefixes: rps,
-          path_prefixes: pps,
-          max_bytes_per_push: max_b,
-          can_land: cl
-        ))
+      if cols.len() != 7usize {
+        fail "corrupt ACL grants.txt line (expected 7 columns)"
       }
+      var rps: List[String] = List.empty()
+      if !cols[3usize].is_empty() {
+        let rs = cols[3usize].split(",")
+        var k: USize = 0usize
+        while k < rs.len() { (inout rps).push(rs[k]); k += 1usize }
+      }
+      var pps: List[String] = List.empty()
+      if !cols[4usize].is_empty() {
+        let ps = cols[4usize].split(",")
+        var k: USize = 0usize
+        while k < ps.len() { (inout pps).push(ps[k]); k += 1usize }
+      }
+      let max_b = match cols[5usize].parse_int() {
+        .some(v) { if v > 0 { to_u64(v) } else { fail "invalid max_bytes_per_push in grants.txt" } }
+        .none { fail "invalid max_bytes_per_push in grants.txt" }
+      }
+      let cl = if cols[6usize] == "1" {
+        true
+      } else if cols[6usize] == "0" {
+        false
+      } else {
+        fail "invalid can_land flag in grants.txt"
+      }
+      let g = AgentGrant(
+        agent_id: cols[0usize],
+        ed_pk_hex: cols[1usize],
+        mldsa_pk_hex: cols[2usize],
+        ref_prefixes: rps,
+        path_prefixes: pps,
+        max_bytes_per_push: max_b,
+        can_land: cl
+      )
+      validate_agent_grant(g)?
+      (inout out).push(g)
     }
     i += 1usize
   }
@@ -151,7 +250,7 @@ pub fn load_agent_grants(repo_root: String) io fails String -> List[AgentGrant] 
 }
 
 pub fn upsert_agent_grant(repo_root: String, grant: AgentGrant) io fails String -> Unit {
-  validate_agent_id(grant.agent_id)?
+  validate_agent_grant(grant)?
   let cur = load_agent_grants(repo_root)?
   var next: List[AgentGrant] = List.empty()
   var found = false
@@ -303,20 +402,356 @@ pub fn decode_push_envelope(ref raw: Bytes) fails String -> PushEnvelope {
   )
 }
 
-fn matches_any_prefix(value: String, ref prefixes: List[String]) -> Bool {
-  if prefixes.len() == 0usize { return true }
+pub fn matches_any_prefix(value: String, ref prefixes: List[String]) -> Bool {
+  if prefixes.len() == 0usize { return false }
   var i: USize = 0usize
   while i < prefixes.len() {
     let p = prefixes[i]
-    if p == "*" || value == p || value.starts_with(p) { return true }
+    if p.is_empty() {
+      i += 1usize
+      continue
+    }
+    if p == "*" || value == p { return true }
+    if p.ends_with("/") {
+      if value.starts_with(p) { return true }
+    } else {
+      if value.starts_with(p + "/") { return true }
+    }
     i += 1usize
   }
   false
 }
 
-// Verify capability grant, dual PQC signature, pack digest, and touched path ACLs
+fn check_envelope_freshness(timestamp_ms: U64) io fails String -> Unit {
+  let now = now_unix_ms()
+  if timestamp_ms == 0u64 {
+    fail "ACL denied: envelope timestamp is zero"
+  }
+  let diff = if timestamp_ms > now { timestamp_ms - now } else { now - timestamp_ms }
+  if diff > MAX_ENVELOPE_SKEW_MS {
+    fail "ACL denied: envelope timestamp outside freshness window"
+  }
+}
+
+fn check_and_record_replay(repo_root: String, replay_key: String, timestamp_ms: U64) io fails String -> Unit {
+  ensure_dir(join(repo_sgit_dir(repo_root), "acl"))?
+  var lock = acquire_lock_file(acl_replay_lock_path(repo_root))?
+  let res = check_and_record_replay_locked(repo_root, replay_key, timestamp_ms)
+  release_lock_file(inout lock)
+  res?
+}
+
+fn check_and_record_replay_locked(repo_root: String, replay_key: String, timestamp_ms: U64) io fails String -> Unit {
+  let now = now_unix_ms()
+  let cutoff = if now > MAX_ENVELOPE_SKEW_MS * 2u64 { now - MAX_ENVELOPE_SKEW_MS * 2u64 } else { 0u64 }
+  let rpath = acl_replay_path(repo_root)
+  var kept: List[(U64, String)] = List.empty()
+  if exists(rpath) {
+    let raw = read_file_bytes_bounded(rpath, MAX_META_BYTES)?
+    let lines = raw.as_string().split("\n")
+    var i: USize = 0usize
+    while i < lines.len() {
+      let l = lines[i].trim()
+      if !l.is_empty() {
+        match l.split_once("|") {
+          .some(pair) {
+            let ts = match pair.0.parse_int() { .some(v) { if v > 0 { to_u64(v) } else { 0u64 } } .none { 0u64 } }
+            let key = pair.1
+            if ts >= cutoff {
+              if key == replay_key {
+                fail "ACL denied: replayed signed envelope"
+              }
+              (inout kept).push((ts, key))
+            }
+          }
+          .none {}
+        }
+      }
+      i += 1usize
+    }
+  }
+  if kept.len() >= MAX_REPLAY_ENTRIES {
+    fail "ACL denied: replay protection cache capacity reached"
+  }
+  (inout kept).push((timestamp_ms, replay_key))
+  var buf = Bytes.with_capacity(kept.len() * 88usize + 64usize)
+  var k: USize = 0usize
+  while k < kept.len() {
+    bytes_append_str(inout buf, "{kept[k].0}|{kept[k].1}\n")
+    k += 1usize
+  }
+  write_atomic_checked(rpath, buf)?
+}
+
+fn read_commit_from_spak_or_store(
+  inout store: sweat_vcs.pack.PackStore,
+  ref spak_map: Map[String, StoredObject],
+  ref oid: Oid
+) io fails String -> CommitObj {
+  let hex = oid_to_hex(oid)
+  match spak_map.get(hex) {
+    .some(obj) {
+      if obj.kind != OBJ_COMMIT { fail "ACL denied: expected commit object for {hex}" }
+      return sweat_vcs.model.decode_commit(obj.payload)?
+    }
+    .none {}
+  }
+  sweat_vcs.model.read_commit_with_store(inout store, oid)?
+}
+
+fn read_tree_from_spak_or_store(
+  inout store: sweat_vcs.pack.PackStore,
+  ref spak_map: Map[String, StoredObject],
+  ref oid: Oid
+) io fails String -> TreeObj {
+  let hex = oid_to_hex(oid)
+  match spak_map.get(hex) {
+    .some(obj) {
+      if obj.kind != OBJ_TREE { fail "ACL denied: expected tree object for {hex}" }
+      return sweat_vcs.model.decode_tree(obj.payload)?
+    }
+    .none {}
+  }
+  sweat_vcs.model.read_tree_with_store(inout store, oid)?
+}
+
+fn flatten_tree_hybrid_rec(
+  inout store: sweat_vcs.pack.PackStore,
+  ref spak_map: Map[String, StoredObject],
+  ref tree_oid: Oid,
+  prefix: String,
+  depth: USize,
+  inout out: Map[String, FlatEntry]
+) io fails String -> Unit {
+  if is_zero_oid(tree_oid) { return }
+  if depth > 64usize { fail "ACL denied: tree depth exceeded limit during path diff" }
+  let tree = read_tree_from_spak_or_store(inout store, spak_map, tree_oid)?
+  var i: USize = 0usize
+  while i < tree.entries.len() {
+    let e = tree.entries[i]
+    let full = if prefix.is_empty() { e.name } else { prefix + "/" + e.name }
+    if e.mode == MODE_DIR {
+      flatten_tree_hybrid_rec(inout store, spak_map, e.oid, full, depth + 1usize, inout out)?
+    } else {
+      if out.len() >= MAX_TREE_ENTRIES {
+        fail "ACL denied: flattened tree exceeds MAX_TREE_ENTRIES"
+      }
+      (inout out).set(full, FlatEntry(path: full, mode: e.mode, oid: e.oid))
+    }
+    i += 1usize
+  }
+}
+
+fn compute_tree_diff_paths(
+  ref base_map: Map[String, FlatEntry],
+  ref commit_map: Map[String, FlatEntry]
+) -> List[String] {
+  var diff: List[String] = List.empty()
+  let ckeys = commit_map.keys()
+  var i: USize = 0usize
+  while i < ckeys.len() {
+    let p = ckeys[i]
+    match commit_map.get(p) {
+      .some(ce) {
+        let changed = match base_map.get(p) {
+          .none { true }
+          .some(be) { !oid_eq(be.oid, ce.oid) || be.mode != ce.mode }
+        }
+        if changed { (inout diff).push(p) }
+      }
+      .none {}
+    }
+    i += 1usize
+  }
+  let bkeys = base_map.keys()
+  i = 0usize
+  while i < bkeys.len() {
+    let p = bkeys[i]
+    if commit_map.get(p).is_none() {
+      (inout diff).push(p)
+    }
+    i += 1usize
+  }
+  diff
+}
+
+fn find_merge_base_hybrid(
+  inout store: sweat_vcs.pack.PackStore,
+  ref spak_map: Map[String, StoredObject],
+  ref a: Oid,
+  ref b: Oid
+) io fails String -> Option[Oid] {
+  if oid_eq(a, b) { return Option.some(a) }
+  var anc_a: Map[String, Bool] = Map.empty()
+  var q_a: List[Oid] = List.empty()
+  (inout q_a).push(a)
+  var qi: USize = 0usize
+  while qi < q_a.len() && qi < 8192usize {
+    let cur = q_a[qi]
+    qi += 1usize
+    let hex = oid_to_hex(cur)
+    if anc_a.get(hex).is_some() { continue }
+    (inout anc_a).set(hex, true)
+    let c = match read_commit_from_spak_or_store(inout store, spak_map, cur) {
+      .ok(v) { v }
+      .err(_) { continue }
+    }
+    var p: USize = 0usize
+    while p < c.parents.len() {
+      (inout q_a).push(c.parents[p])
+      p += 1usize
+    }
+  }
+  var seen_b: Map[String, Bool] = Map.empty()
+  var q_b: List[Oid] = List.empty()
+  (inout q_b).push(b)
+  var bi: USize = 0usize
+  while bi < q_b.len() && bi < 8192usize {
+    let cur = q_b[bi]
+    bi += 1usize
+    let hex = oid_to_hex(cur)
+    if anc_a.get(hex).is_some() { return Option.some(cur) }
+    if seen_b.get(hex).is_some() { continue }
+    (inout seen_b).set(hex, true)
+    let c = match read_commit_from_spak_or_store(inout store, spak_map, cur) {
+      .ok(v) { v }
+      .err(_) { continue }
+    }
+    var p: USize = 0usize
+    while p < c.parents.len() {
+      (inout q_b).push(c.parents[p])
+      p += 1usize
+    }
+  }
+  Option.none
+}
+
+fn verify_tree_diff_against_grant(
+  repo_root: String,
+  inout store: sweat_vcs.pack.PackStore,
+  ref spak_map: Map[String, StoredObject],
+  ref base_tree: Oid,
+  ref target_tree: Oid,
+  ref g: AgentGrant,
+  ref ref_oid: Oid,
+  reason: String
+) io fails String -> Unit {
+  if oid_eq(base_tree, target_tree) { return }
+  var base_map: Map[String, FlatEntry] = Map.empty()
+  flatten_tree_hybrid_rec(inout store, spak_map, base_tree, "", 0usize, inout base_map)?
+  var target_map: Map[String, FlatEntry] = Map.empty()
+  flatten_tree_hybrid_rec(inout store, spak_map, target_tree, "", 0usize, inout target_map)?
+  let actual_diff = compute_tree_diff_paths(base_map, target_map)
+  var di: USize = 0usize
+  while di < actual_diff.len() {
+    let p = actual_diff[di]
+    if !matches_any_prefix(p, g.path_prefixes) {
+      let _ = emit_cortex_event(repo_root, "hub", g.agent_id, "vcs.acl_denied", "Server-side " + reason + " path denied for " + g.agent_id, "path=" + p, "Signal", oid_to_hex(ref_oid))
+      fail "ACL denied: path {p} outside agent capability scope ({reason})"
+    }
+    di += 1usize
+  }
+}
+
+fn verify_commit_tree_diff_acl(
+  repo_root: String,
+  inout store: sweat_vcs.pack.PackStore,
+  ref spak_map: Map[String, StoredObject],
+  ref c: CommitObj,
+  ref g: AgentGrant,
+  ref ref_oid: Oid
+) io fails String -> Unit {
+  // Defense-in-depth: check declared touched_paths too
+  var tp: USize = 0usize
+  while tp < c.touched_paths.len() {
+    if !matches_any_prefix(c.touched_paths[tp], g.path_prefixes) {
+      let _ = emit_cortex_event(repo_root, "hub", g.agent_id, "vcs.acl_denied", "Path scope denied for " + g.agent_id, "path=" + c.touched_paths[tp], "Signal", oid_to_hex(ref_oid))
+      fail "ACL denied: path {c.touched_paths[tp]} outside agent capability scope"
+    }
+    tp += 1usize
+  }
+  // Authoritative server-side tree diff against EVERY parent (defeats multi-parent revert merges)
+  var commit_map: Map[String, FlatEntry] = Map.empty()
+  flatten_tree_hybrid_rec(inout store, spak_map, c.tree, "", 0usize, inout commit_map)?
+  if c.parents.len() == 0usize {
+    let empty_base: Map[String, FlatEntry] = Map.empty()
+    let actual_diff = compute_tree_diff_paths(empty_base, commit_map)
+    var di: USize = 0usize
+    while di < actual_diff.len() {
+      let p = actual_diff[di]
+      if !matches_any_prefix(p, g.path_prefixes) {
+        let _ = emit_cortex_event(repo_root, "hub", g.agent_id, "vcs.acl_denied", "Server-side tree diff path denied for " + g.agent_id, "path=" + p, "Signal", oid_to_hex(ref_oid))
+        fail "ACL denied: path {p} outside agent capability scope"
+      }
+      di += 1usize
+    }
+    return
+  }
+  var pi: USize = 0usize
+  while pi < c.parents.len() {
+    let parent_c = match read_commit_from_spak_or_store(inout store, spak_map, c.parents[pi]) {
+      .ok(pc) { pc }
+      .err(_) {
+        let _ = emit_cortex_event(repo_root, "hub", g.agent_id, "vcs.acl_denied", "Missing base parent commit for " + g.agent_id, "parent=" + oid_to_hex(c.parents[pi]), "Signal", oid_to_hex(ref_oid))
+        fail "ACL denied: cannot compute server-side tree diff (parent commit missing)"
+      }
+    }
+    var base_map: Map[String, FlatEntry] = Map.empty()
+    flatten_tree_hybrid_rec(inout store, spak_map, parent_c.tree, "", 0usize, inout base_map)?
+    let actual_diff = compute_tree_diff_paths(base_map, commit_map)
+    var di: USize = 0usize
+    while di < actual_diff.len() {
+      let p = actual_diff[di]
+      if !matches_any_prefix(p, g.path_prefixes) {
+        let _ = emit_cortex_event(repo_root, "hub", g.agent_id, "vcs.acl_denied", "Server-side tree diff path denied for " + g.agent_id, "path=" + p, "Signal", oid_to_hex(ref_oid))
+        fail "ACL denied: path {p} outside agent capability scope"
+      }
+      di += 1usize
+    }
+    pi += 1usize
+  }
+}
+
+fn find_grant_for_agent(ref grants: List[AgentGrant], agent_id: String) -> Option[AgentGrant] {
+  var i: USize = 0usize
+  while i < grants.len() {
+    if grants[i].agent_id == agent_id {
+      return Option.some(grants[i])
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn verify_dual_pqc_sig_for_grant(
+  ref g: AgentGrant,
+  ref msg_v1: Bytes,
+  ref msg_v2: Bytes,
+  ref sig_ed: Bytes,
+  ref sig_pq: Bytes
+) -> Bool {
+  let ed_pk = bytes_from_hex(g.ed_pk_hex)
+  let pq_pk = bytes_from_hex(g.mldsa_pk_hex)
+  if pq_pk.len() == 2592usize {
+    let pair = DualSigEd25519MlDsa87(ed25519: sig_ed, mldsa87: sig_pq)
+    return dual_verify_ed25519_mldsa87(ed_pk, pq_pk, msg_v2, pair)
+  }
+  if pq_pk.len() == 1952usize {
+    let pair = DualSigEd25519MlDsa65(ed25519: sig_ed, mldsa65: sig_pq)
+    return dual_verify_ed25519_mldsa65(ed_pk, pq_pk, msg_v1, pair)
+  }
+  false
+}
+
+// Verify capability grant, dual PQC signature, freshness + replay protection,
+// pack digest + Zstd decompressed budget, and server-side tree diff path ACLs
 // BEFORE writing any objects into the repository!
-pub fn accept_agent_push(repo_root: String, ref env: PushEnvelope) io fails String -> USize {
+// Fails closed when `grants.len() == 0` unless `allow_insecure_no_grants` is explicitly true.
+pub fn accept_agent_push_ex(
+  repo_root: String,
+  ref env: PushEnvelope,
+  allow_insecure_no_grants: Bool
+) io fails String -> USize {
   validate_agent_id(env.agent_id)?
   validate_ref_name(env.ref_name)?
 
@@ -326,19 +761,16 @@ pub fn accept_agent_push(repo_root: String, ref env: PushEnvelope) io fails Stri
     fail "ACL denied: push pack digest mismatch"
   }
 
-  // 2. Enforce capability ACL if grants are configured
+  // 2. Enforce capability ACL (fail-closed when grants.len() == 0 unless explicit insecure dev mode!)
   let grants = load_agent_grants(repo_root)?
-  var matched_grant: Option[AgentGrant] = Option.none
-  if grants.len() > 0usize {
-    var i: USize = 0usize
-    while i < grants.len() {
-      if grants[i].agent_id == env.agent_id {
-        matched_grant = Option.some(grants[i])
-        break
-      }
-      i += 1usize
+  var decomp_budget: USize = MAX_PACK_DECOMPRESSED_BYTES
+  if grants.len() == 0usize {
+    if !allow_insecure_no_grants {
+      let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Hub has no ACL grants configured (fail-closed)", "ref=" + env.ref_name, "Signal", oid_to_hex(env.new_oid))
+      fail "ACL denied: no agent grants configured (hub is fail-closed; configure grants or enable insecure dev mode)"
     }
-    let g = match matched_grant {
+  } else {
+    let g = match find_grant_for_agent(grants, env.agent_id) {
       .some(v) { v }
       .none {
         let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Unknown agent " + env.agent_id, "denied push to " + env.ref_name, "Signal", oid_to_hex(env.new_oid))
@@ -353,43 +785,100 @@ pub fn accept_agent_push(repo_root: String, ref env: PushEnvelope) io fails Stri
       let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Ref scope denied for " + env.agent_id, "ref=" + env.ref_name, "Signal", oid_to_hex(env.new_oid))
       fail "ACL denied: ref {env.ref_name} outside agent capability scope"
     }
-    let ed_pk = bytes_from_hex(g.ed_pk_hex)
-    let pq_pk = bytes_from_hex(g.mldsa_pk_hex)
-    var sig_ok = false
-    if pq_pk.len() == 2592usize {
-      let msg = push_envelope_signing_bytes(2u32, env.agent_id, env.ref_name, env.expected_old, env.new_oid, env.timestamp_ms, env.pack_blake3)
-      let pair = DualSigEd25519MlDsa87(ed25519: env.sig_ed25519, mldsa87: env.sig_mldsa65)
-      sig_ok = dual_verify_ed25519_mldsa87(ed_pk, pq_pk, msg, pair)
-    } else if pq_pk.len() == 1952usize {
-      let msg = push_envelope_signing_bytes(1u32, env.agent_id, env.ref_name, env.expected_old, env.new_oid, env.timestamp_ms, env.pack_blake3)
-      let pair = DualSigEd25519MlDsa65(ed25519: env.sig_ed25519, mldsa65: env.sig_mldsa65)
-      sig_ok = dual_verify_ed25519_mldsa65(ed_pk, pq_pk, msg, pair)
+    match check_envelope_freshness(env.timestamp_ms) {
+      .ok(_) {}
+      .err(e) {
+        let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Stale push envelope timestamp from " + env.agent_id, env.ref_name, "Signal", oid_to_hex(env.new_oid))
+        fail e
+      }
     }
-    if !sig_ok {
+    let msg_v1 = push_envelope_signing_bytes(1u32, env.agent_id, env.ref_name, env.expected_old, env.new_oid, env.timestamp_ms, env.pack_blake3)
+    let msg_v2 = push_envelope_signing_bytes(2u32, env.agent_id, env.ref_name, env.expected_old, env.new_oid, env.timestamp_ms, env.pack_blake3)
+    if !verify_dual_pqc_sig_for_grant(g, msg_v1, msg_v2, env.sig_ed25519, env.sig_mldsa65) {
       let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Invalid dual PQC push signature from " + env.agent_id, env.ref_name, "Signal", oid_to_hex(env.new_oid))
       fail "ACL denied: invalid dual PQC push signature"
     }
+    var rbuf = Bytes.with_capacity(msg_v2.len() + env.sig_ed25519.len() + 8usize)
+    bytes_append_str(inout rbuf, "push\0")
+    bytes_append(inout rbuf, if env.sig_mldsa65.len() == 4627usize { msg_v2 } else { msg_v1 })
+    bytes_append(inout rbuf, env.sig_ed25519)
+    let replay_key = bytes_to_hex(blake3_256(rbuf))
+    match check_and_record_replay(repo_root, replay_key, env.timestamp_ms) {
+      .ok(_) {}
+      .err(e) {
+        let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Replayed push envelope from " + env.agent_id, env.ref_name, "Signal", oid_to_hex(env.new_oid))
+        fail e
+      }
+    }
 
-    // Validate touched paths on every commit object inside the spak BEFORE ingesting!
-    let objs = read_all_objects_from_spak(env.spak_bytes)?
+    // Bound cumulative decompressed pack bytes by g.max_bytes_per_push (defeats Zstd bombs!)
+    decomp_budget = if g.max_bytes_per_push > to_u64(MAX_PACK_DECOMPRESSED_BYTES) {
+      MAX_PACK_DECOMPRESSED_BYTES
+    } else {
+      to_usize(g.max_bytes_per_push)
+    }
+    let objs = read_all_objects_from_spak_bounded(env.spak_bytes, decomp_budget)?
+    var spak_map: Map[String, StoredObject] = Map.empty()
+    var mi: USize = 0usize
+    while mi < objs.len() {
+      (inout spak_map).set(oid_to_hex(objs[mi].oid), objs[mi])
+      mi += 1usize
+    }
+    var store = sweat_vcs.pack.PackStore.open(repo_root)?
+    // Verify EVERY commit object inside the spak via server-side tree diff BEFORE ingesting!
+    var checked_tip = false
     var k: USize = 0usize
     while k < objs.len() {
       if objs[k].kind == OBJ_COMMIT {
         let c = sweat_vcs.model.decode_commit(objs[k].payload)?
-        var tp: USize = 0usize
-        while tp < c.touched_paths.len() {
-          if !matches_any_prefix(c.touched_paths[tp], g.path_prefixes) {
-            let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Path scope denied for " + env.agent_id, "path=" + c.touched_paths[tp], "Signal", oid_to_hex(env.new_oid))
-            fail "ACL denied: path {c.touched_paths[tp]} outside agent capability scope"
-          }
-          tp += 1usize
-        }
+        verify_commit_tree_diff_acl(repo_root, inout store, spak_map, c, g, env.new_oid)?
+        if oid_eq(objs[k].oid, env.new_oid) { checked_tip = true }
       }
       k += 1usize
     }
+    // Also verify env.new_oid itself even if it already existed in the pack store,
+    // AND verify effective diffs against expected_old and default branch merge-base
+    // (defeats piggybacking onto unlanded out-of-scope commits already in the store).
+    let tip_c = match read_commit_from_spak_or_store(inout store, spak_map, env.new_oid) {
+      .ok(c) { c }
+      .err(_) {
+        let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Missing target commit for push from " + env.agent_id, env.ref_name, "Signal", oid_to_hex(env.new_oid))
+        fail "ACL denied: pushed new_oid commit missing from pack and store"
+      }
+    }
+    if !checked_tip {
+      verify_commit_tree_diff_acl(repo_root, inout store, spak_map, tip_c, g, env.new_oid)?
+    }
+    if !is_zero_oid(env.expected_old) {
+      let mb_old = match find_merge_base_hybrid(inout store, spak_map, env.expected_old, env.new_oid)? {
+        .some(bo) { bo }
+        .none { env.expected_old }
+      }
+      let old_c = match read_commit_from_spak_or_store(inout store, spak_map, mb_old) {
+        .ok(c) { c }
+        .err(_) { fail "ACL denied: cannot read expected_old commit for ref diff" }
+      }
+      verify_tree_diff_against_grant(repo_root, inout store, spak_map, old_c.tree, tip_c.tree, g, env.new_oid, "push ref diff")?
+    }
+    let def_ref = read_default_branch_ref(repo_root)
+    match get_ref(repo_root, def_ref)? {
+      .some(def_head) {
+        if !oid_eq(def_head, env.new_oid) {
+          match find_merge_base_hybrid(inout store, spak_map, def_head, env.new_oid)? {
+            .some(bo) {
+              let bo_c = read_commit_from_spak_or_store(inout store, spak_map, bo)?
+              verify_tree_diff_against_grant(repo_root, inout store, spak_map, bo_c.tree, tip_c.tree, g, env.new_oid, "push effective branch diff")?
+            }
+            .none {}
+          }
+        }
+      }
+      .none {}
+    }
   }
 
-  // 3. Ingest verified immutable objects into lock-free pack store
+  // 3. Ingest verified immutable objects into lock-free pack store (with bounded decompression)
+  let _ = read_all_objects_from_spak_bounded(env.spak_bytes, decomp_budget)?
   let count = ingest_spak_bundle(repo_root, env.spak_bytes)?
   // 4. Sharded atomic CAS on the target ref (zero global lock!)
   let exp_opt: Option[Oid] = if is_zero_oid(env.expected_old) { Option.none } else { Option.some(env.expected_old) }
@@ -402,6 +891,10 @@ pub fn accept_agent_push(repo_root: String, ref env: PushEnvelope) io fails Stri
     "Proposed", oid_to_hex(env.new_oid)
   )?
   count
+}
+
+pub fn accept_agent_push(repo_root: String, ref env: PushEnvelope) io fails String -> USize {
+  accept_agent_push_ex(repo_root, env, false)?
 }
 
 // =========================================================================
@@ -649,17 +1142,27 @@ pub struct MergeTrainResult {
 //     any other agent in the batch!
 //   - Advances `target_ref` in ONE atomic CAS and seals ONE immutable .sepk
 //     epoch bundle for O(1)-CPU 100k-agent pull fan-out!
+fn run_merge_train_batch_ex(
+  repo_root: String,
+  target_ref: String,
+  ref tickets: List[LandTicket],
+  ref grant_opt: Option[AgentGrant]
+) io fails String -> MergeTrainResult {
+  validate_ref_name(target_ref)?
+  ensure_dir(epochs_dir(repo_root))?
+  var lock = acquire_lock_file(join(epochs_dir(repo_root), "train.lock"))?
+  let res = run_merge_train_locked(repo_root, target_ref, tickets, grant_opt)
+  release_lock_file(inout lock)
+  res?
+}
+
 pub fn run_merge_train_batch(
   repo_root: String,
   target_ref: String,
   ref tickets: List[LandTicket]
 ) io fails String -> MergeTrainResult {
-  validate_ref_name(target_ref)?
-  ensure_dir(epochs_dir(repo_root))?
-  var lock = acquire_lock_file(join(epochs_dir(repo_root), "train.lock"))?
-  let res = run_merge_train_locked(repo_root, target_ref, tickets)
-  release_lock_file(inout lock)
-  res?
+  let no_grant: Option[AgentGrant] = Option.none
+  run_merge_train_batch_ex(repo_root, target_ref, tickets, no_grant)?
 }
 
 fn read_blob_mem_or_store(inout store: sweat_vcs.pack.PackStore, inout mem_blobs: Map[String, Bytes], ref oid: Oid) io fails String -> Bytes {
@@ -677,7 +1180,8 @@ fn read_blob_mem_or_store(inout store: sweat_vcs.pack.PackStore, inout mem_blobs
 fn run_merge_train_locked(
   repo_root: String,
   target_ref: String,
-  ref tickets: List[LandTicket]
+  ref tickets: List[LandTicket],
+  ref grant_opt: Option[AgentGrant]
 ) io fails String -> MergeTrainResult {
   let start_head_opt = get_ref(repo_root, target_ref)?
   let start_head = match start_head_opt {
@@ -722,11 +1226,13 @@ fn run_merge_train_locked(
           let bc = sweat_vcs.model.read_commit_with_store(inout store, bo)?
           bc.tree
         }
-        .none { start_commit.tree }
+        .none { zero_oid() }
       }
     }
     var base_map = start_map
-    if !oid_eq(base_tree, start_commit.tree) {
+    if is_zero_oid(base_tree) {
+      base_map = Map.empty()
+    } else if !oid_eq(base_tree, start_commit.tree) {
       let bf = sweat_vcs.model.flatten_tree_with_store(inout store, base_tree)?
       base_map = Map.empty()
       var bi: USize = 0usize
@@ -737,40 +1243,39 @@ fn run_merge_train_locked(
     var ti: USize = 0usize
     while ti < their_flat.len() { (inout their_map).set(their_flat[ti].path, their_flat[ti]); ti += 1usize }
 
-    // Collect only paths modified by this ticket (O(|ticket diff|), zero full-repo blob reads!)
+    // Compute the authoritative server-side diff between merge-base and ticket tree.
+    let effective_diff = compute_tree_diff_paths(base_map, their_map)
+    match grant_opt {
+      .some(g) {
+        let empty_spak: Map[String, StoredObject] = Map.empty()
+        verify_commit_tree_diff_acl(repo_root, inout store, empty_spak, tc, g, tk.commit_oid)?
+        var edi: USize = 0usize
+        while edi < effective_diff.len() {
+          let ep = effective_diff[edi]
+          if !matches_any_prefix(ep, g.path_prefixes) {
+            let _ = emit_cortex_event(repo_root, "hub", g.agent_id, "vcs.acl_denied", "Locked merge-train effective diff path denied for " + g.agent_id, "path=" + ep, "Signal", oid_to_hex(tk.commit_oid))
+            fail "ACL denied: effective merge diff path {ep} outside agent capability scope"
+          }
+          edi += 1usize
+        }
+      }
+      .none {}
+    }
+
+    // Collect every path actually modified between base_map and their_map (never trust client touched_paths alone).
     var candidate_paths: List[String] = List.empty()
     var cand_seen: Map[String, Bool] = Map.empty()
+    var edi2: USize = 0usize
+    while edi2 < effective_diff.len() {
+      let p = effective_diff[edi2]
+      if cand_seen.get(p).is_none() { (inout cand_seen).set(p, true); (inout candidate_paths).push(p) }
+      edi2 += 1usize
+    }
     var tp: USize = 0usize
     while tp < tc.touched_paths.len() {
       let p = tc.touched_paths[tp]
       if cand_seen.get(p).is_none() { (inout cand_seen).set(p, true); (inout candidate_paths).push(p) }
       tp += 1usize
-    }
-    // Also detect any path differing between base_map and their_map if touched_paths was empty
-    if candidate_paths.len() == 0usize {
-      var k: USize = 0usize
-      while k < their_flat.len() {
-        let p = their_flat[k].path
-        let changed = match base_map.get(p) {
-          .none { true }
-          .some(be) { !oid_eq(be.oid, their_flat[k].oid) || be.mode != their_flat[k].mode }
-        }
-        if changed && cand_seen.get(p).is_none() {
-          (inout cand_seen).set(p, true)
-          (inout candidate_paths).push(p)
-        }
-        k += 1usize
-      }
-      let bkeys = base_map.keys()
-      k = 0usize
-      while k < bkeys.len() {
-        let p = bkeys[k]
-        if their_map.get(p).is_none() && cand_seen.get(p).is_none() {
-          (inout cand_seen).set(p, true)
-          (inout candidate_paths).push(p)
-        }
-        k += 1usize
-      }
     }
 
     // Provisional updates (applied to cur_map ONLY if entire ticket merges cleanly!)
@@ -950,14 +1455,389 @@ fn run_merge_train_locked(
 }
 
 // =========================================================================
+// 3b. Dual-PQC Authenticated Land Envelopes (`POST /v1/land`)
+// =========================================================================
+
+pub struct LandEnvelope {
+  pub agent_id: String
+  pub target_ref: String
+  pub tickets: List[LandTicket]
+  pub timestamp_ms: U64
+  pub nonce: Bytes          // 16 bytes CSPRNG nonce
+  pub sig_ed25519: Bytes    // 64 bytes
+  pub sig_mldsa65: Bytes    // 3309 B (ML-DSA-65) or 4627 B (ML-DSA-87)
+}
+
+fn land_envelope_signing_bytes(
+  ver: U32,
+  agent_id: String,
+  target_ref: String,
+  ref tickets: List[LandTicket],
+  timestamp_ms: U64,
+  ref nonce: Bytes
+) -> Bytes {
+  var msg = Bytes.with_capacity(256usize + tickets.len() * 96usize)
+  let prefix = if ver == 2u32 { "sgit-land-v2\0" } else { "sgit-land-v1\0" }
+  bytes_append_str(inout msg, "{prefix}{agent_id}\0{target_ref}\0")
+  push_u64_le(inout msg, timestamp_ms)
+  bytes_append(inout msg, nonce)
+  push_u32_le(inout msg, to_u32(tickets.len()))
+  var i: USize = 0usize
+  while i < tickets.len() {
+    let t = tickets[i]
+    push_len_str(inout msg, t.agent_id)
+    push_len_str(inout msg, t.source_ref)
+    bytes_append(inout msg, t.commit_oid.raw)
+    i += 1usize
+  }
+  msg
+}
+
+pub fn build_signed_land_envelope(
+  ref id: RepoIdentity,
+  agent_id: String,
+  target_ref: String,
+  ref tickets: List[LandTicket]
+) io fails String -> LandEnvelope {
+  validate_agent_id(agent_id)?
+  validate_ref_name(target_ref)?
+  if tickets.len() == 0usize || tickets.len() > MAX_LAND_TICKETS_PER_REQ {
+    fail "land envelope requires between 1 and {MAX_LAND_TICKETS_PER_REQ} tickets"
+  }
+  var ti: USize = 0usize
+  while ti < tickets.len() {
+    validate_agent_id(tickets[ti].agent_id)?
+    validate_ref_name(tickets[ti].source_ref)?
+    ti += 1usize
+  }
+  let ts = now_unix_ms()
+  let nonce = match random_bytes(16usize) {
+    .ok(b) { b }
+    .err(e) { fail "land envelope random_bytes failed: {e.message}" }
+  }
+  if id.mldsa_sk.len() == 4896usize {
+    let msg = land_envelope_signing_bytes(2u32, agent_id, target_ref, tickets, ts, nonce)
+    let pair_opt = match dual_sign_ed25519_mldsa87(id.ed_seed, id.mldsa_sk, msg) {
+      .ok(v) { v }
+      .err(e) { fail "land envelope dual_sign_ed25519_mldsa87 failed: {e.message}" }
+    }
+    let pair = match pair_opt {
+      .some(p) { p }
+      .none { fail "land envelope dual_sign_ed25519_mldsa87 returned empty" }
+    }
+    return LandEnvelope(
+      agent_id: agent_id,
+      target_ref: target_ref,
+      tickets: tickets,
+      timestamp_ms: ts,
+      nonce: nonce,
+      sig_ed25519: pair.ed25519,
+      sig_mldsa65: pair.mldsa87
+    )
+  }
+  let msg = land_envelope_signing_bytes(1u32, agent_id, target_ref, tickets, ts, nonce)
+  let pair_opt = match dual_sign_ed25519_mldsa65(id.ed_seed, id.mldsa_sk, msg) {
+    .ok(v) { v }
+    .err(e) { fail "land envelope dual_sign_ed25519_mldsa65 failed: {e.message}" }
+  }
+  let pair = match pair_opt {
+    .some(p) { p }
+    .none { fail "land envelope dual_sign_ed25519_mldsa65 returned empty" }
+  }
+  LandEnvelope(
+    agent_id: agent_id,
+    target_ref: target_ref,
+    tickets: tickets,
+    timestamp_ms: ts,
+    nonce: nonce,
+    sig_ed25519: pair.ed25519,
+    sig_mldsa65: pair.mldsa65
+  )
+}
+
+pub fn encode_land_envelope(ref env: LandEnvelope) -> Bytes {
+  let ver = if env.sig_mldsa65.len() == 4627usize { 2u32 } else { 1u32 }
+  var out = Bytes.with_capacity(5120usize + env.tickets.len() * 128usize)
+  bytes_append_str(inout out, "SGLD")
+  push_u32_le(inout out, ver)
+  push_len_str(inout out, env.agent_id)
+  push_len_str(inout out, env.target_ref)
+  push_u64_le(inout out, env.timestamp_ms)
+  bytes_append(inout out, env.nonce)
+  push_u32_le(inout out, to_u32(env.tickets.len()))
+  var i: USize = 0usize
+  while i < env.tickets.len() {
+    let t = env.tickets[i]
+    push_len_str(inout out, t.agent_id)
+    push_len_str(inout out, t.source_ref)
+    bytes_append(inout out, t.commit_oid.raw)
+    i += 1usize
+  }
+  push_len_bytes(inout out, env.sig_ed25519)
+  push_len_bytes(inout out, env.sig_mldsa65)
+  out
+}
+
+pub fn decode_land_envelope(ref raw: Bytes) fails String -> LandEnvelope {
+  if raw.len() < 128usize || raw[0usize] != 83u8 || raw[1usize] != 71u8 || raw[2usize] != 76u8 || raw[3usize] != 68u8 {
+    fail "ACL denied: missing or invalid signed land envelope (SGLD required)"
+  }
+  let ver = read_u32_le(raw, 4usize)?
+  if ver != 1u32 && ver != 2u32 { fail "unsupported land envelope version" }
+  var pos: USize = 8usize
+  let agent_id = read_len_str(raw, inout pos, 128usize)?
+  let target_ref = read_len_str(raw, inout pos, MAX_REF_BYTES)?
+  let ts = read_u64_le(raw, pos)?
+  pos += 8usize
+  if pos + 16usize > raw.len() { fail "truncated land envelope nonce" }
+  let nonce = bytes_slice(raw, pos, pos + 16usize)
+  pos += 16usize
+  let ntickets = to_usize(read_u32_le(raw, pos)?)
+  pos += 4usize
+  if ntickets == 0usize || ntickets > MAX_LAND_TICKETS_PER_REQ {
+    fail "invalid ticket count in land envelope"
+  }
+  // Each ticket encodes at least 4B agent_id len + 4B source_ref len + 32B oid = 40 bytes.
+  if ntickets > (raw.len() - pos) / 40usize {
+    fail "land envelope ticket count exceeds payload capacity"
+  }
+  var tickets: List[LandTicket] = List.with_capacity(ntickets)
+  var i: USize = 0usize
+  while i < ntickets {
+    let tid = read_len_str(raw, inout pos, 128usize)?
+    let sref = read_len_str(raw, inout pos, MAX_REF_BYTES)?
+    let coid = read_oid(raw, inout pos)?
+    (inout tickets).push(LandTicket(agent_id: tid, source_ref: sref, commit_oid: coid))
+    i += 1usize
+  }
+  let sig_ed = read_len_bytes(raw, inout pos, 128usize)?
+  let sig_pq = read_len_bytes(raw, inout pos, 8192usize)?
+  if pos != raw.len() { fail "trailing bytes in land envelope" }
+  if sig_ed.len() != 64usize {
+    fail "corrupt Ed25519 signature length in land envelope"
+  }
+  if ver == 2u32 && sig_pq.len() != 4627usize {
+    fail "v2 land envelope requires ML-DSA-87 signature"
+  }
+  if ver == 1u32 && sig_pq.len() != 3309usize {
+    fail "v1 land envelope requires ML-DSA-65 signature"
+  }
+  LandEnvelope(
+    agent_id: agent_id,
+    target_ref: target_ref,
+    tickets: tickets,
+    timestamp_ms: ts,
+    nonce: nonce,
+    sig_ed25519: sig_ed,
+    sig_mldsa65: sig_pq
+  )
+}
+
+fn read_default_branch_ref(repo_root: String) io -> String {
+  let cfg_p = join(repo_sgit_dir(repo_root), "config.json")
+  if !exists(cfg_p) { return "refs/heads/main" }
+  match read_file_bytes_bounded(cfg_p, 65536usize) {
+    .ok(raw) {
+      match parse_unique_bounded(raw.as_string(), 64usize) {
+        .ok(doc) {
+          match doc.obj_get(doc.root, "default_branch") {
+            .some(id) {
+              match doc.as_str(id) {
+                .some(b) { if !b.is_empty() { return "refs/heads/" + b } }
+                .none {}
+              }
+            }
+            .none {}
+          }
+        }
+        .err(_) {}
+      }
+    }
+    .err(_) {}
+  }
+  "refs/heads/main"
+}
+
+pub fn accept_agent_land_ex(
+  repo_root: String,
+  ref env: LandEnvelope,
+  allow_insecure_no_grants: Bool
+) io fails String -> MergeTrainResult {
+  validate_agent_id(env.agent_id)?
+  validate_ref_name(env.target_ref)?
+  if env.tickets.len() == 0usize || env.tickets.len() > MAX_LAND_TICKETS_PER_REQ {
+    fail "invalid ticket count in land request"
+  }
+  var ti: USize = 0usize
+  while ti < env.tickets.len() {
+    validate_agent_id(env.tickets[ti].agent_id)?
+    validate_ref_name(env.tickets[ti].source_ref)?
+    ti += 1usize
+  }
+  let grants = load_agent_grants(repo_root)?
+  var active_grant: Option[AgentGrant] = Option.none
+  if grants.len() == 0usize {
+    if !allow_insecure_no_grants {
+      let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Land denied: hub has no ACL grants configured", env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+      fail "ACL denied: no agent grants configured (hub is fail-closed)"
+    }
+  } else {
+    let g = match find_grant_for_agent(grants, env.agent_id) {
+      .some(v) { v }
+      .none {
+        let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Unknown agent attempting land: " + env.agent_id, env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+        fail "ACL denied: unknown agent {env.agent_id}"
+      }
+    }
+    if !g.can_land {
+      let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Land permission denied for " + env.agent_id, "can_land=false target=" + env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+      fail "ACL denied: agent {env.agent_id} does not have can_land permission"
+    }
+    match check_envelope_freshness(env.timestamp_ms) {
+      .ok(_) {}
+      .err(e) {
+        let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Stale land envelope timestamp from " + env.agent_id, env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+        fail e
+      }
+    }
+    let msg_v1 = land_envelope_signing_bytes(1u32, env.agent_id, env.target_ref, env.tickets, env.timestamp_ms, env.nonce)
+    let msg_v2 = land_envelope_signing_bytes(2u32, env.agent_id, env.target_ref, env.tickets, env.timestamp_ms, env.nonce)
+    if !verify_dual_pqc_sig_for_grant(g, msg_v1, msg_v2, env.sig_ed25519, env.sig_mldsa65) {
+      let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Invalid dual PQC land signature from " + env.agent_id, env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+      fail "ACL denied: invalid dual PQC land signature"
+    }
+    var rbuf = Bytes.with_capacity(msg_v2.len() + env.sig_ed25519.len() + 8usize)
+    bytes_append_str(inout rbuf, "land\0")
+    bytes_append(inout rbuf, if env.sig_mldsa65.len() == 4627usize { msg_v2 } else { msg_v1 })
+    bytes_append(inout rbuf, env.sig_ed25519)
+    let replay_key = bytes_to_hex(blake3_256(rbuf))
+    match check_and_record_replay(repo_root, replay_key, env.timestamp_ms) {
+      .ok(_) {}
+      .err(e) {
+        let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Replayed land envelope from " + env.agent_id, env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+        fail e
+      }
+    }
+
+    // Target ref ACL check:
+    // - If `env.target_ref` matches `g.ref_prefixes`, caller has direct authority over `target_ref`.
+    // - Otherwise, caller (with `can_land: true`) may only land its own tickets from its granted
+    //   `source_ref` scope onto the repo's default branch, and every commit's actual server-side
+    //   tree diff (including effective merge-base diff vs target_ref) must satisfy `g.path_prefixes`.
+    let has_target_ref_acl = matches_any_prefix(env.target_ref, g.ref_prefixes)
+    let default_ref = read_default_branch_ref(repo_root)
+    if !has_target_ref_acl && env.target_ref != default_ref {
+      let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Land target ref denied for " + env.agent_id, "target=" + env.target_ref, "Signal", oid_to_hex(env.tickets[0usize].commit_oid))
+      fail "ACL denied: target ref {env.target_ref} outside agent land scope"
+    }
+    var store = sweat_vcs.pack.PackStore.open(repo_root)?
+    let empty_spak: Map[String, StoredObject] = Map.empty()
+    let target_head_opt = get_ref(repo_root, env.target_ref)?
+    var k: USize = 0usize
+    while k < env.tickets.len() {
+      let tk = env.tickets[k]
+      if !has_target_ref_acl {
+        if tk.agent_id != env.agent_id || !matches_any_prefix(tk.source_ref, g.ref_prefixes) {
+          let _ = emit_cortex_event(repo_root, "hub", env.agent_id, "vcs.acl_denied", "Land ticket ownership/source ref denied for " + env.agent_id, "ticket_agent=" + tk.agent_id + " source=" + tk.source_ref, "Signal", oid_to_hex(tk.commit_oid))
+          fail "ACL denied: ticket {tk.agent_id} ({tk.source_ref}) outside caller land scope"
+        }
+      }
+      let tc = sweat_vcs.model.read_commit_with_store(inout store, tk.commit_oid)?
+      verify_commit_tree_diff_acl(repo_root, inout store, empty_spak, tc, g, tk.commit_oid)?
+      match target_head_opt {
+        .some(target_head) {
+          let target_c = sweat_vcs.model.read_commit_with_store(inout store, target_head)?
+          let eff_base_tree = if tc.parents.len() == 1usize && oid_eq(tc.parents[0usize], target_head) {
+            target_c.tree
+          } else {
+            match find_merge_base_with_store(inout store, target_head, tk.commit_oid)? {
+              .some(bo) {
+                let bc = sweat_vcs.model.read_commit_with_store(inout store, bo)?
+                bc.tree
+              }
+              .none { zero_oid() }
+            }
+          }
+          verify_tree_diff_against_grant(repo_root, inout store, empty_spak, eff_base_tree, tc.tree, g, tk.commit_oid, "land effective merge diff")?
+        }
+        .none {}
+      }
+      k += 1usize
+    }
+    active_grant = Option.some(g)
+  }
+  run_merge_train_batch_ex(repo_root, env.target_ref, env.tickets, active_grant)?
+}
+
+pub fn accept_agent_land(repo_root: String, ref env: LandEnvelope) io fails String -> MergeTrainResult {
+  accept_agent_land_ex(repo_root, env, false)?
+}
+
+// =========================================================================
 // 4. Multi-Threaded Binary-Safe Hub HTTP Server (`sgit serve`) & Client
 // =========================================================================
 
-fn read_exact_http_request(ref stream: TcpStream) io fails String -> (String, String, Bytes) {
+fn parse_strict_content_length(ref s: String) fails String -> USize {
+  let t = s.trim()
+  if t.is_empty() || t.len() > 12usize { fail "bad Content-Length" }
+  var i: USize = 0usize
+  while i < t.len() {
+    let c = t.byte_at(i)
+    if c < 48u8 || c > 57u8 { fail "bad Content-Length" }
+    i += 1usize
+  }
+  match t.parse_int() {
+    .some(cl) {
+      if cl < 0 || to_usize(cl) > MAX_HTTP_BODY_BYTES { fail "Content-Length out of bounds" }
+      to_usize(cl)
+    }
+    .none { fail "bad Content-Length" }
+  }
+}
+
+fn is_http_tchar(c: U8) -> Bool {
+  if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+    return true
+  }
+  (c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8 ||
+   c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 94u8 || c == 95u8 ||
+   c == 96u8 || c == 124u8 || c == 126u8)
+}
+
+fn has_forbidden_http_ctl(ref s: String, allow_tab: Bool) -> Bool {
+  var i: USize = 0usize
+  while i < s.len() {
+    let c = s.byte_at(i)
+    if c == 13u8 || c == 10u8 || c == 0u8 || c == 127u8 {
+      return true
+    }
+    if c < 32u8 && !(allow_tab && c == 9u8) {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn is_valid_http_header_name(ref name: String) -> Bool {
+  if name.is_empty() || name.len() > 256usize { return false }
+  var i: USize = 0usize
+  while i < name.len() {
+    if !is_http_tchar(name.byte_at(i)) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn read_exact_http_request(ref stream: TcpStream, io_timeout_ms: U64) io fails String -> (String, String, Bytes) {
+  let eff_timeout = if io_timeout_ms > 0u64 { io_timeout_ms } else { DEFAULT_HUB_IO_TIMEOUT_MS }
+  let _ = stream.set_timeout_ms(eff_timeout)
+  let deadline = monotonic_ms() + eff_timeout
   var raw = Bytes.empty()
   var buf = Bytes.filled(8192usize, 0u8)
   var hdr_end: Option[USize] = Option.none
   while hdr_end.is_none() {
+    if monotonic_ms() > deadline { fail "request header timeout" }
     let n = match stream.read_bytes(inout buf, 0usize, 8192usize) {
       .ok(v) { v }
       .err(e) { fail "socket read failed: {e.message}" }
@@ -978,31 +1858,47 @@ fn read_exact_http_request(ref stream: TcpStream) io fails String -> (String, St
   let hdr_txt = bytes_slice(raw, 0usize, hend).as_string()
   let lines = hdr_txt.split("\r\n")
   if lines.len() == 0usize { fail "empty HTTP request" }
+  if has_forbidden_http_ctl(lines[0usize], false) {
+    fail "malformed HTTP request line (bare CR/LF or control character)"
+  }
   let rparts = lines[0usize].split(" ")
-  if rparts.len() < 2usize { fail "malformed HTTP request line" }
+  if rparts.len() != 3usize { fail "malformed HTTP request line" }
   let method = rparts[0usize]
   let path = rparts[1usize]
+  let proto = rparts[2usize]
+  if !is_valid_http_header_name(method) || path.is_empty() { fail "malformed HTTP request line" }
+  if proto != "HTTP/1.1" && proto != "HTTP/1.0" { fail "unsupported HTTP version" }
   var content_len: USize = 0usize
+  var seen_cl = false
   var i: USize = 1usize
   while i < lines.len() {
-    match lines[i].split_once(":") {
+    let line = lines[i]
+    if line.is_empty() || has_forbidden_http_ctl(line, true) {
+      fail "malformed HTTP header line (bare CR/LF or control character)"
+    }
+    match line.split_once(":") {
       .some(pair) {
-        if pair.0.trim().to_lower() == "content-length" {
-          match pair.1.trim().parse_int() {
-            .some(cl) {
-              if cl < 0 || to_usize(cl) > MAX_HTTP_BODY_BYTES { fail "Content-Length out of bounds" }
-              content_len = to_usize(cl)
-            }
-            .none { fail "bad Content-Length" }
-          }
+        // RFC 9112 §5.1: NO whitespace allowed between field-name and colon; strictly tchar+.
+        if !is_valid_http_header_name(pair.0) {
+          fail "malformed HTTP header name"
+        }
+        let hname = pair.0.to_lower()
+        if hname == "transfer-encoding" {
+          fail "Transfer-Encoding is not supported"
+        }
+        if hname == "content-length" {
+          if seen_cl { fail "duplicate Content-Length header" }
+          content_len = parse_strict_content_length(pair.1)?
+          seen_cl = true
         }
       }
-      .none {}
+      .none { fail "malformed HTTP header line" }
     }
     i += 1usize
   }
   var body = bytes_slice(raw, hend + 4usize, raw.len())
   while body.len() < content_len {
+    if monotonic_ms() > deadline { fail "request body timeout" }
     let need = content_len - body.len()
     let want = if need < 16384usize { need } else { 16384usize }
     var rbuf = Bytes.filled(want, 0u8)
@@ -1020,7 +1916,25 @@ fn read_exact_http_request(ref stream: TcpStream) io fails String -> (String, St
 }
 
 fn write_http_response(ref stream: TcpStream, status: Int, content_type: String, cache_ctrl: String, ref body: Bytes) io -> Unit {
-  let st_txt = if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else { "Internal Server Error" }
+  let st_txt = if status == 200 {
+    "OK"
+  } else if status == 400 {
+    "Bad Request"
+  } else if status == 401 {
+    "Unauthorized"
+  } else if status == 403 {
+    "Forbidden"
+  } else if status == 404 {
+    "Not Found"
+  } else if status == 408 {
+    "Request Timeout"
+  } else if status == 413 {
+    "Payload Too Large"
+  } else if status == 501 {
+    "Not Implemented"
+  } else {
+    "Internal Server Error"
+  }
   var hdr = Bytes.with_capacity(256usize)
   bytes_append_str(inout hdr, "HTTP/1.1 {status} {st_txt}\r\n")
   bytes_append_str(inout hdr, "Content-Type: {content_type}\r\n")
@@ -1045,12 +1959,19 @@ fn write_http_response(ref stream: TcpStream, status: Int, content_type: String,
   }
 }
 
-fn handle_hub_conn(repo_root: String, stream: TcpStream) io -> Int {
-  let req_res = read_exact_http_request(stream)
+fn handle_hub_conn(repo_root: String, stream: TcpStream, allow_insecure_no_grants: Bool, io_timeout_ms: U64) io -> Int {
+  let req_res = read_exact_http_request(stream, io_timeout_ms)
   match req_res {
     .err(msg) {
+      let code = if msg.contains("timeout") {
+        408
+      } else if msg.contains("Transfer-Encoding") {
+        501
+      } else {
+        400
+      }
       let body = ("{\"error\":" + json_escape(msg) + "}").as_bytes()
-      write_http_response(stream, 400, "application/json", "", body)
+      write_http_response(stream, code, "application/json", "", body)
       stream.close()
       return 0
     }
@@ -1146,7 +2067,7 @@ fn handle_hub_conn(repo_root: String, stream: TcpStream) io -> Int {
             write_http_response(stream, 400, "application/json", "", err_b)
           }
           .ok(env) {
-            match accept_agent_push(repo_root, env) {
+            match accept_agent_push_ex(repo_root, env, allow_insecure_no_grants) {
               .ok(cnt) {
                 let ok_b = ("{\"ok\":true,\"objects\":{cnt},\"head\":" + json_escape(oid_to_hex(env.new_oid)) + "}").as_bytes()
                 write_http_response(stream, 200, "application/json", "", ok_b)
@@ -1160,42 +2081,22 @@ fn handle_hub_conn(repo_root: String, stream: TcpStream) io -> Int {
           }
         }
       } else if method == "POST" && path == "/v1/land" {
-        // Simple line-formatted batch ticket payload: "<target_ref>\n<agent_id> <source_ref> <commit_oid>\n..."
-        let ls = body.as_string().split("\n")
-        if ls.len() < 2usize {
-          write_http_response(stream, 400, "application/json", "", b"{\"error\":\"empty land request\"}")
-        } else {
-          let target_ref = ls[0usize].trim()
-          var tickets: List[LandTicket] = List.empty()
-          var parse_err = ""
-          var i: USize = 1usize
-          while i < ls.len() {
-            let l = ls[i].trim()
-            if !l.is_empty() {
-              let cols = l.split(" ")
-              if cols.len() == 3usize {
-                match oid_from_hex(cols[2usize]) {
-                  .ok(co) {
-                    (inout tickets).push(LandTicket(agent_id: cols[0usize], source_ref: cols[1usize], commit_oid: co))
-                  }
-                  .err(e) { parse_err = e; break }
-                }
-              }
-            }
-            i += 1usize
+        match decode_land_envelope(body) {
+          .err(e) {
+            let code = if e.starts_with("ACL denied") { 403 } else { 400 }
+            let err_b = ("{\"error\":" + json_escape(e) + "}").as_bytes()
+            write_http_response(stream, code, "application/json", "", err_b)
           }
-          if !parse_err.is_empty() {
-            let err_b = ("{\"error\":" + json_escape(parse_err) + "}").as_bytes()
-            write_http_response(stream, 400, "application/json", "", err_b)
-          } else {
-            match run_merge_train_batch(repo_root, target_ref, tickets) {
+          .ok(env) {
+            match accept_agent_land_ex(repo_root, env, allow_insecure_no_grants) {
               .ok(res) {
                 let ok_b = ("{\"ok\":true,\"epoch\":{res.epoch_num},\"landed\":{res.landed_agents.len()},\"bounced\":{res.bounced.len()},\"head\":" + json_escape(oid_to_hex(res.new_head)) + "}").as_bytes()
                 write_http_response(stream, 200, "application/json", "", ok_b)
               }
               .err(e) {
+                let code = if e.starts_with("ACL denied") { 403 } else { 400 }
                 let err_b = ("{\"error\":" + json_escape(e) + "}").as_bytes()
-                write_http_response(stream, 400, "application/json", "", err_b)
+                write_http_response(stream, code, "application/json", "", err_b)
               }
             }
           }
@@ -1209,11 +2110,12 @@ fn handle_hub_conn(repo_root: String, stream: TcpStream) io -> Int {
   }
 }
 
-pub fn serve_hub_until(
+pub fn serve_hub_with_config(
   repo_root: String,
   a: U8, b: U8, c: U8, d: U8, port: U32,
   workers: USize,
-  max_requests: USize
+  max_requests: USize,
+  ref cfg: HubServeConfig
 ) io fails String -> U32 {
   let listener = match TcpListener.bind_ipv4(a, b, c, d, port) {
     .ok(l) { l }
@@ -1222,6 +2124,8 @@ pub fn serve_hub_until(
   let bound_port = listener.local_port()
   let nworkers = if workers == 0usize { 8usize } else { workers }
   let pool = TaskPool.new(nworkers)
+  let allow_insecure = cfg.allow_insecure_no_grants
+  let timeout_ms = cfg.io_timeout_ms
   var handled: USize = 0usize
   while max_requests == 0usize || handled < max_requests {
     match listener.accept() {
@@ -1229,7 +2133,7 @@ pub fn serve_hub_until(
         handled += 1usize
         let root_copy = repo_root
         let _ = pool.submit_checked(fn() io -> Int {
-          handle_hub_conn(root_copy, conn)
+          handle_hub_conn(root_copy, conn, allow_insecure, timeout_ms)
         })
       }
       .err(_) { break }
@@ -1237,6 +2141,16 @@ pub fn serve_hub_until(
   }
   listener.close()
   bound_port
+}
+
+pub fn serve_hub_until(
+  repo_root: String,
+  a: U8, b: U8, c: U8, d: U8, port: U32,
+  workers: USize,
+  max_requests: USize
+) io fails String -> U32 {
+  let cfg = HubServeConfig.defaults()
+  serve_hub_with_config(repo_root, a, b, c, d, port, workers, max_requests, cfg)?
 }
 
 // Hub Client Helpers (local repo <-> TaseOS hub server)
@@ -1286,25 +2200,48 @@ pub fn hub_pull_epochs(repo_root: String, hub_url: String) io fails String -> US
   pulled
 }
 
+fn find_local_repo_root_for_signing() io fails String -> String {
+  var cur = match current_dir() {
+    .ok(d) { d }
+    .err(e) { fail "cannot determine cwd for signed hub land: {e.message}" }
+  }
+  var steps: USize = 0usize
+  while steps < 64usize {
+    if exists(join(cur, ".sgit")) { return cur }
+    let parent = dirname(cur)
+    if parent == cur || parent.is_empty() { break }
+    cur = parent
+    steps += 1usize
+  }
+  fail "not inside an sgit repository (needed to dual-PQC sign POST /v1/land)"
+}
+
+pub fn hub_submit_land_signed(
+  repo_root: String,
+  hub_url: String,
+  agent_id: String,
+  target_ref: String,
+  ref tickets: List[LandTicket]
+) io fails String -> String {
+  let id = load_or_create_identity(repo_root)?
+  let env = build_signed_land_envelope(id, agent_id, target_ref, tickets)?
+  let wire = encode_land_envelope(env)
+  let clean = if hub_url.ends_with("/") { hub_url.slice(0usize, hub_url.len() - 1usize) } else { hub_url }
+  var hdrs: List[(String, String)] = List.empty()
+  (inout hdrs).push(("Content-Type", "application/octet-stream"))
+  let resp = binary_http_exchange("POST", clean + "/v1/land", hdrs, wire)?
+  if resp.status != 200 { fail "hub land failed (HTTP {resp.status}): " + resp.body.as_string() }
+  resp.body.as_string()
+}
+
 pub fn hub_submit_land(
   hub_url: String,
   target_ref: String,
   ref tickets: List[LandTicket]
 ) io fails String -> String {
-  var body = Bytes.empty()
-  bytes_append_str(inout body, target_ref + "\n")
-  var i: USize = 0usize
-  while i < tickets.len() {
-    let t = tickets[i]
-    bytes_append_str(inout body, "{t.agent_id} {t.source_ref} " + oid_to_hex(t.commit_oid) + "\n")
-    i += 1usize
-  }
-  let clean = if hub_url.ends_with("/") { hub_url.slice(0usize, hub_url.len() - 1usize) } else { hub_url }
-  var hdrs: List[(String, String)] = List.empty()
-  (inout hdrs).push(("Content-Type", "text/plain"))
-  let resp = binary_http_exchange("POST", clean + "/v1/land", hdrs, body)?
-  if resp.status != 200 { fail "hub land failed (HTTP {resp.status}): " + resp.body.as_string() }
-  resp.body.as_string()
+  if tickets.len() == 0usize { fail "hub land requires at least one ticket" }
+  let local_root = find_local_repo_root_for_signing()?
+  hub_submit_land_signed(local_root, hub_url, tickets[0usize].agent_id, target_ref, tickets)?
 }
 
 test "100k-agent hub: PQC capability ACLs, AST merge train batching, conflict bounce, and O(1) epoch pull" {

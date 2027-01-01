@@ -426,7 +426,7 @@ from . import step
 
 NOTE = "Self-hosted zero-libc native compiler (`--release --strip`, static PIE). Checked 64-bit Int, zero unsafe."
 SOURCE, LICENSE, TOOL = "https://github.com/taserob/sweat-lang", "MIT", "bin/sweat"
-NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "1.2.9", "7461231a3e7617948254de28e2825d3395c57c92", "4d5fa73a82c56ad562cbae336ff4104abe6e9275e03211952dc61b7d4e016c12"
+NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "1.3.0", "3a7aed332f208891ebef89d23f962d6785de5083", "ae680904ca340a1e9a3148eb68fc230b734c081f7568c155761c053a59244ee6"
 ARTIFACT, LAUNCH, RUN_ENV = "suite", ["./suite"], {}
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 INT_MIN_LITERAL = 2**63

@@ -1,0 +1,2343 @@
+module sweat_train.trainer
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (atomic_write, mkdir_all, read_bounded)
+use std.json (parse_unique_bounded)
+use std.math (exp, fmt_f64, is_finite, is_nan_f32)
+use std.mem (replace)
+use std.os (TempDir)
+use std.path (dirname, join)
+use std.rt (f32_bits, f32_from_bits, to_f32, to_f64, to_int, to_u64, to_usize)
+use std.strings (Builder)
+use std.time (monotonic_ns)
+use sweat_train.align (
+  DpoConfig, DpoStepOutput, GrpoConfig, GrpoStepOutput, OrpoConfig,
+  OrpoStepOutput, dpo_loss_and_grad, grpo_loss_and_grad, orpo_loss_and_grad,
+  reward_boxed_answer
+)
+use sweat_train.autograd (NodeId, Tape)
+use sweat_train.checkpoint (
+  CheckpointMeta, load_training_checkpoint, save_safetensors_single,
+  save_training_checkpoint_sharded
+)
+use sweat_train.data (
+  PretrainDataLoader, TOKEN_SHARD_DTYPE_U16, TokenShardReader, encode_token_shard
+)
+use sweat_train.distributed (CpuDataParallel, MicroBatchGrads, RingAllReduce)
+use sweat_train.gpu_ops (
+  AdamWStepResult, CrossEntropyResult, FusedLossAdamWResult, GpuTrainConfig,
+  GpuTrainEngine, RmsNormBwdResult, SwigluLinearStepResult
+)
+use sweat_train.mixed_precision (GradScaler, MasterWeightStore)
+use sweat_train.model (CausalLM)
+use sweat_train.ops (cross_entropy_fwd_bwd)
+use sweat_train.optim (Optimizer, clip_grad_norm, lr_at_step, validate_optim_config)
+use sweat_train.sft (
+  CustomChatTemplate, GrpoDataLoader, GrpoExample, PackedSftSequence,
+  PreferenceDataLoader, PreferenceExample, SftDataLoader, SftExample
+)
+use sweat_train.tokenizer (Tokenizer, train_bpe)
+use sweat_train.types (
+  ChatMessage, ChatTemplateKind, ComputeBackend, DataLoaderState, GrpoBatch,
+  IGNORE_INDEX, LlamaConfig, LoraConfig, LrScheduleConfig, OptimConfig,
+  OptimKind, OptimTensorState, ParamStore, PrecisionMode, PreferenceBatch,
+  Rng, StepMetrics, all_finite_f32, approx_eq_f32, f32_is_finite
+)
+use tensor.core (Tensor)
+use tensor.safetensors (NamedTensor)
+
+/// Maximum in-memory/on-disk size for the atomic JSONL metrics log (16 MiB).
+pub const MAX_METRICS_JSONL_BYTES: USize = 16777216usize
+
+// =========================================================================
+// Training Objective, Config, Telemetry & GPU Session Types
+// =========================================================================
+
+/// Training objective executed by `Trainer`.
+pub enum TrainObjective {
+  pretrain
+  sft
+  dpo(cfg: DpoConfig)
+  orpo(cfg: OrpoConfig)
+  grpo(cfg: GrpoConfig)
+}
+
+/// Complete configuration for `Trainer` covering pretraining, SFT, LoRA/DoRA/QLoRA,
+/// preference alignment (DPO/IPO/ORPO), RLVR (GRPO), mixed precision, checkpointing, and telemetry.
+pub struct TrainerConfig {
+  pub objective: TrainObjective
+  pub optim: OptimConfig
+  pub lr_schedule: LrScheduleConfig
+  pub precision: PrecisionMode
+  pub backend: ComputeBackend
+  pub grad_accum_steps: USize
+  pub max_grad_norm: F32
+  pub max_steps: USize
+  pub eval_every: USize
+  pub save_every: USize
+  pub log_every: USize
+  pub activation_checkpointing: Bool
+  pub z_loss_weight: F32
+  pub early_stop_patience: USize
+  pub checkpoint_dir: String
+  pub metrics_jsonl_path: String
+  pub seed: U64
+  pub grpo_max_new_tokens: USize
+  pub grpo_temperature: F32
+  pub grpo_top_k: USize
+  pub grpo_top_p: F32
+  pub max_shard_bytes: USize
+}
+
+impl TrainerConfig {
+  /// Construct a default causal pretraining configuration.
+  pub fn pretrain(lr: F32, max_steps: USize, seed: U64) -> TrainerConfig {
+    let steps = if max_steps == 0usize { 1usize } else { max_steps }
+    let warmup = if steps >= 10usize { steps / 10usize } else { 0usize }
+    TrainerConfig(
+      objective: TrainObjective.pretrain,
+      optim: OptimConfig.adamw(lr, 0.01f32),
+      lr_schedule: LrScheduleConfig.warmup_cosine(lr, lr * 0.1f32, warmup, steps),
+      precision: PrecisionMode.f32,
+      backend: ComputeBackend.cpu,
+      grad_accum_steps: 1usize,
+      max_grad_norm: 1.0f32,
+      max_steps: steps,
+      eval_every: 0usize,
+      save_every: 0usize,
+      log_every: 1usize,
+      activation_checkpointing: false,
+      z_loss_weight: 0.0f32,
+      early_stop_patience: 0usize,
+      checkpoint_dir: "",
+      metrics_jsonl_path: "",
+      seed: seed,
+      grpo_max_new_tokens: 16usize,
+      grpo_temperature: 0.8f32,
+      grpo_top_k: 40usize,
+      grpo_top_p: 0.95f32,
+      max_shard_bytes: 0usize
+    )
+  }
+
+  /// Construct a default supervised fine-tuning (full or LoRA/DoRA/QLoRA) configuration.
+  pub fn sft(lr: F32, max_steps: USize, seed: U64) -> TrainerConfig {
+    let base = TrainerConfig.pretrain(lr, max_steps, seed)
+    TrainerConfig(..base, objective: TrainObjective.sft)
+  }
+
+  /// Construct a default DPO/IPO preference alignment configuration.
+  pub fn dpo(dpo_cfg: DpoConfig, lr: F32, max_steps: USize, seed: U64) -> TrainerConfig {
+    let base = TrainerConfig.pretrain(lr, max_steps, seed)
+    TrainerConfig(
+      ..base,
+      objective: TrainObjective.dpo(cfg: dpo_cfg),
+      optim: OptimConfig.adamw(lr, 0.0f32),
+      lr_schedule: LrScheduleConfig.constant(lr)
+    )
+  }
+
+  /// Construct a default reference-free ORPO preference alignment configuration.
+  pub fn orpo(orpo_cfg: OrpoConfig, lr: F32, max_steps: USize, seed: U64) -> TrainerConfig {
+    let base = TrainerConfig.pretrain(lr, max_steps, seed)
+    TrainerConfig(
+      ..base,
+      objective: TrainObjective.orpo(cfg: orpo_cfg),
+      optim: OptimConfig.adamw(lr, 0.0f32),
+      lr_schedule: LrScheduleConfig.constant(lr)
+    )
+  }
+
+  /// Construct a default GRPO reinforcement learning with verifiable rewards configuration.
+  pub fn grpo(grpo_cfg: GrpoConfig, lr: F32, max_steps: USize, seed: U64) -> TrainerConfig {
+    let base = TrainerConfig.pretrain(lr, max_steps, seed)
+    TrainerConfig(
+      ..base,
+      objective: TrainObjective.grpo(cfg: grpo_cfg),
+      optim: OptimConfig.adamw(lr, 0.0f32),
+      lr_schedule: LrScheduleConfig.constant(lr)
+    )
+  }
+
+  /// Validate all trainer, objective, optimizer, precision, and gradient-accumulation settings.
+  pub fn validate(ref self) fails String -> Unit {
+    match self.objective {
+      .pretrain {}
+      .sft {}
+      .dpo(cfg: c) { c.validate()? }
+      .orpo(cfg: c) { c.validate()? }
+      .grpo(cfg: c) { c.validate()? }
+    }
+    validate_optim_config(self.optim)?
+    if !f32_is_finite(self.lr_schedule.base_lr) || self.lr_schedule.base_lr < 0.0f32 {
+      fail "TrainerConfig: lr_schedule.base_lr must be finite and >= 0"
+    }
+    if !f32_is_finite(self.lr_schedule.min_lr) || self.lr_schedule.min_lr < 0.0f32 {
+      fail "TrainerConfig: lr_schedule.min_lr must be finite and >= 0"
+    }
+    if self.grad_accum_steps == 0usize {
+      fail "TrainerConfig: grad_accum_steps must be >= 1"
+    }
+    if !f32_is_finite(self.max_grad_norm) || self.max_grad_norm < 0.0f32 {
+      fail "TrainerConfig: max_grad_norm must be finite and >= 0"
+    }
+    if !f32_is_finite(self.z_loss_weight) || self.z_loss_weight < 0.0f32 {
+      fail "TrainerConfig: z_loss_weight must be finite and >= 0"
+    }
+    if !f32_is_finite(self.grpo_temperature) || self.grpo_temperature < 0.0f32 {
+      fail "TrainerConfig: grpo_temperature must be finite and >= 0"
+    }
+    if !f32_is_finite(self.grpo_top_p) || self.grpo_top_p < 0.0f32 || self.grpo_top_p > 1.0f32 {
+      fail "TrainerConfig: grpo_top_p must be finite in [0, 1]"
+    }
+    if self.save_every > 0usize && self.checkpoint_dir.is_empty() {
+      fail "TrainerConfig: checkpoint_dir must be non-empty when save_every > 0"
+    }
+  }
+}
+
+/// Evaluation loss and perplexity metrics returned by `eval_perplexity` helpers.
+pub struct EvalResult {
+  pub loss: F32
+  pub perplexity: F32
+  pub valid_tokens: USize
+  pub batches: USize
+}
+
+/// Alignment telemetry returned by DPO, IPO, ORPO, and GRPO training steps.
+pub struct AlignStepReport {
+  pub metrics: StepMetrics
+  pub chosen_reward: F32
+  pub rejected_reward: F32
+  pub reward_margin: F32
+  pub reward_accuracy: F32
+  pub sft_loss: F32
+  pub or_loss: F32
+  pub mean_reward: F32
+  pub mean_kl: F32
+  pub clip_fraction: F32
+}
+
+/// Summary returned after completing a `train_pretrain` or `train_sft` loop.
+pub struct TrainSummary {
+  pub steps_completed: USize
+  pub final_loss: F32
+  pub best_eval_loss: F32
+  pub stopped_early: Bool
+  pub total_tokens: U64
+  pub history: List[StepMetrics]
+}
+
+// =========================================================================
+// GpuTrainingSession (Vulkan 1.3 & SPIR-V 1.3 VM Accelerated Training Helper)
+// =========================================================================
+
+/// Managed GPU training session wrapping `GpuTrainEngine` (`sweat_train.gpu_ops`) for
+/// Vulkan 1.3 hardware or zero-libc SPIR-V 1.3 VM execution of GEMM, RMSNorm, SwiGLU,
+/// Cross-Entropy, and AdamW compute pipelines.
+pub struct GpuTrainingSession {
+  pub engine: GpuTrainEngine
+  pub gpu_steps: U64
+}
+
+impl GpuTrainingSession {
+  /// Initialize a `GpuTrainingSession` for `backend` (`gpu_mock`, `gpu_vulkan`, or `gpu_auto`).
+  pub fn init(backend: ComputeBackend, validate: Bool) io fails String -> GpuTrainingSession {
+    let eng = match backend {
+      .gpu_mock { GpuTrainEngine.init_mock()? }
+      .gpu_vulkan { GpuTrainEngine.init_vulkan(validate)? }
+      .gpu_auto { GpuTrainEngine.init_auto(validate)? }
+      .cpu { fail "GpuTrainingSession.init: expected gpu_mock, gpu_vulkan, or gpu_auto (got cpu)" }
+      .cpu_par { fail "GpuTrainingSession.init: expected gpu_mock, gpu_vulkan, or gpu_auto (got cpu_par)" }
+    }
+    GpuTrainingSession(engine: eng, gpu_steps: 0u64)
+  }
+
+  /// Initialize a `GpuTrainingSession` with an explicit `GpuTrainConfig` tile/workgroup layout.
+  pub fn init_with_config(
+    backend: ComputeBackend,
+    validate: Bool,
+    cfg: GpuTrainConfig
+  ) io fails String -> GpuTrainingSession {
+    let eng = GpuTrainEngine.init_from_backend(backend, validate, cfg)?
+    GpuTrainingSession(engine: eng, gpu_steps: 0u64)
+  }
+
+  /// Return active compute backend name (`"mock"` or `"vulkan"`).
+  pub fn backend(ref self) -> String { self.engine.backend() }
+
+  /// Return active GPU or SPIR-V VM device name.
+  pub fn device_name(ref self) -> String { self.engine.device_name() }
+
+  /// Return true when executing on live hardware Vulkan 1.3.
+  pub fn is_vulkan(ref self) -> Bool { self.engine.is_vulkan() }
+
+  /// Return total number of GPU compute dispatches/steps executed by this session.
+  pub fn steps_executed(ref self) -> U64 { self.gpu_steps }
+
+  /// Execute a 5-pass fused LM-head forward + cross-entropy + dW + grad_scale + AdamW step on GPU.
+  pub fn fused_lm_head_step(
+    inout self,
+    ref hidden: List[F32],
+    ref lm_head_w: List[F32],
+    ref m_state: List[F32],
+    ref v_state: List[F32],
+    ref targets: List[I64],
+    rows: USize,
+    dim: USize,
+    vocab: USize,
+    grad_clip_scale: F32,
+    lr: F32,
+    beta1: F32,
+    beta2: F32,
+    eps: F32,
+    weight_decay: F32,
+    step: U64
+  ) io fails String -> FusedLossAdamWResult {
+    let res = self.engine.fused_loss_and_adamw(
+      hidden, lm_head_w, m_state, v_state, targets, rows, dim, vocab,
+      grad_clip_scale, lr, beta1, beta2, eps, weight_decay, step
+    )?
+    self.gpu_steps += 1u64
+    res
+  }
+
+  /// Execute a 9-pass 3-wave fused SwiGLU FFN forward + backward DAG on GPU.
+  pub fn swiglu_ffn_step(
+    inout self,
+    ref x: List[F32],
+    ref w_gate: List[F32],
+    ref w_up: List[F32],
+    ref w_down: List[F32],
+    ref dy: List[F32],
+    rows: USize,
+    dim: USize,
+    hidden_dim: USize
+  ) io fails String -> SwigluLinearStepResult {
+    let res = self.engine.swiglu_linear_step(x, w_gate, w_up, w_down, dy, rows, dim, hidden_dim)?
+    self.gpu_steps += 1u64
+    res
+  }
+
+  /// Execute GPU RMSNorm forward pass (`[rows, cols]`).
+  pub fn rmsnorm_fwd(
+    inout self,
+    ref x: List[F32],
+    ref weight: List[F32],
+    rows: USize,
+    cols: USize,
+    eps: F32
+  ) io fails String -> List[F32] {
+    let res = self.engine.rmsnorm_fwd(x, weight, rows, cols, eps)?
+    self.gpu_steps += 1u64
+    res
+  }
+
+  /// Execute GPU RMSNorm backward pass returning exact `(dx, dw, inv_rms)`.
+  pub fn rmsnorm_bwd(
+    inout self,
+    ref x: List[F32],
+    ref weight: List[F32],
+    ref dy: List[F32],
+    rows: USize,
+    cols: USize,
+    eps: F32
+  ) io fails String -> RmsNormBwdResult {
+    let res = self.engine.rmsnorm_bwd(x, weight, dy, rows, cols, eps)?
+    self.gpu_steps += 1u64
+    res
+  }
+
+  /// Execute GPU masked cross-entropy forward + backward pass.
+  pub fn cross_entropy_fwd_bwd(
+    inout self,
+    ref logits: List[F32],
+    ref targets: List[I64],
+    rows: USize,
+    vocab: USize
+  ) io fails String -> CrossEntropyResult {
+    let res = self.engine.cross_entropy_fwd_bwd(logits, targets, rows, vocab)?
+    self.gpu_steps += 1u64
+    res
+  }
+
+  /// Execute GPU fused AdamW update for one parameter buffer.
+  pub fn adamw_step(
+    inout self,
+    ref param: List[F32],
+    ref grad: List[F32],
+    ref m: List[F32],
+    ref v: List[F32],
+    lr: F32,
+    beta1: F32,
+    beta2: F32,
+    eps: F32,
+    weight_decay: F32,
+    step: U64
+  ) io fails String -> AdamWStepResult {
+    let res = self.engine.adamw_step(param, grad, m, v, lr, beta1, beta2, eps, weight_decay, step)?
+    self.gpu_steps += 1u64
+    res
+  }
+
+  /// Run GPU `spv_adamw_step` across all trainable parameters in `store` while keeping `optim`'s
+  /// resumable `OptimTensorState` (`{name}.m` and `{name}.v`) synchronized.
+  pub fn step_param_store_adamw(
+    inout self,
+    inout store: ParamStore,
+    inout optim: Optimizer,
+    lr: F32
+  ) io fails String -> U64 {
+    if optim.kind != OptimKind.adamw {
+      fail "GpuTrainingSession.step_param_store_adamw requires OptimKind.adamw"
+    }
+    let st = optim.export_state()
+    var state_map: Map[String, Tensor] = Map.empty()
+    var si = 0usize
+    while si < st.tensors.len() {
+      state_map.set(st.tensors[si].name, st.tensors[si].tensor)
+      si += 1usize
+    }
+
+    let next_step = st.step + 1u64
+    let cfg = optim.cfg
+    var out_tensors: List[NamedTensor] = List.empty()
+    var updated_params = 0u64
+
+    var i = 0usize
+    while i < store.len() {
+      if store.params[i].requires_grad {
+        let p = store.params[i]
+        let pf = p.data.to_f32()?
+        let m_name = "{p.name}.m"
+        let v_name = "{p.name}.v"
+        let m_buf: List[F32] = match state_map.get(m_name) {
+          .some(mt) { mt.to_f32()?.f32_data }
+          .none { List.filled(p.data.numel, 0.0f32) }
+        }
+        let v_buf: List[F32] = match state_map.get(v_name) {
+          .some(vt) { vt.to_f32()?.f32_data }
+          .none { List.filled(p.data.numel, 0.0f32) }
+        }
+        let wd = if p.weight_decay_exempt { 0.0f32 } else { cfg.weight_decay }
+        let res = self.engine.adamw_step(
+          pf.f32_data, p.grad, m_buf, v_buf, lr, cfg.beta1, cfg.beta2, cfg.eps, wd, next_step
+        )?
+        store.params[i].data = Tensor.from_f32(p.data.shape, res.param)?
+        out_tensors.push(NamedTensor(name: m_name, tensor: Tensor.from_f32(p.data.shape, res.m)?))
+        out_tensors.push(NamedTensor(name: v_name, tensor: Tensor.from_f32(p.data.shape, res.v)?))
+        updated_params += 1u64
+        self.gpu_steps += 1u64
+      }
+      i += 1usize
+    }
+    optim.load_state(OptimTensorState(step: next_step, tensors: out_tensors))?
+    updated_params
+  }
+}
+
+// =========================================================================
+// Internal Tape & Telemetry Helpers
+// =========================================================================
+
+fn backend_uses_gpu(backend: ComputeBackend) -> Bool {
+  match backend {
+    .gpu_mock { true }
+    .gpu_vulkan { true }
+    .gpu_auto { true }
+    .cpu { false }
+    .cpu_par { false }
+  }
+}
+
+fn scale_vec_copy(ref xs: List[F32], factor: F32) -> List[F32] {
+  if factor == 1.0f32 { return xs }
+  var out: List[F32] = List.with_capacity(xs.len())
+  var i = 0usize
+  while i < xs.len() {
+    out.push(xs[i] * factor)
+    i += 1usize
+  }
+  out
+}
+
+fn accumulate_tape_leaf_grads(
+  ref tape: Tape,
+  up_to_node: NodeId,
+  inout store: ParamStore
+) fails String -> Unit {
+  var i = 0usize
+  while i <= up_to_node && i < tape.len() {
+    if tape.has_grad(i) {
+      match tape.nodes[i].op {
+        .leaf_param(param_id: pid) {
+          let g = tape.grad_list(i)?
+          store.accum_grad(pid, g)?
+        }
+        _ {}
+      }
+    }
+    i += 1usize
+  }
+}
+
+fn push_json_f32_or_null(inout b: Builder, v: F32) -> Unit {
+  if !f32_is_finite(v) {
+    b.push_str("null")
+  } else {
+    b.push_str(fmt_f64(to_f64(v), 9u32))
+  }
+}
+
+fn push_json_f64_or_null(inout b: Builder, v: F64) -> Unit {
+  if !is_finite(v) {
+    b.push_str("null")
+  } else {
+    b.push_str(fmt_f64(v, 9u32))
+  }
+}
+
+fn format_step_metrics_jsonl(ref m: StepMetrics) -> String {
+  var b = Builder.with_capacity(256usize)
+  b.push_str("{\"step\":")
+  b.append_u64(to_u64(m.step))
+  b.push_str(",\"epoch\":")
+  b.append_u64(to_u64(m.epoch))
+  b.push_str(",\"loss\":")
+  push_json_f32_or_null(inout b, m.loss)
+  b.push_str(",\"aux_loss\":")
+  push_json_f32_or_null(inout b, m.aux_loss)
+  b.push_str(",\"grad_norm\":")
+  push_json_f32_or_null(inout b, m.grad_norm)
+  b.push_str(",\"lr\":")
+  push_json_f32_or_null(inout b, m.lr)
+  b.push_str(",\"grad_scale\":")
+  push_json_f32_or_null(inout b, m.grad_scale)
+  b.push_str(",\"tokens\":")
+  b.append_u64(m.tokens)
+  b.push_str(",\"elapsed_ns\":")
+  b.append_u64(m.elapsed_ns)
+  b.push_str(",\"step_ms\":")
+  push_json_f64_or_null(inout b, to_f64(m.elapsed_ns) / 1000000.0)
+  b.push_str(",\"tokens_per_sec\":")
+  push_json_f64_or_null(inout b, m.tokens_per_sec)
+  b.push_str(",\"eval_loss\":")
+  push_json_f32_or_null(inout b, m.eval_loss)
+  b.push_str(",\"eval_perplexity\":")
+  push_json_f32_or_null(inout b, m.eval_perplexity)
+  b.push_str("}\n")
+  b.as_string()
+}
+
+fn ensure_parent_dir_trainer(path: String) io fails String -> Unit {
+  let parent = dirname(path)
+  if !parent.is_empty() && parent != "." {
+    match mkdir_all(parent) {
+      .ok(_) {}
+      .err(e) { fail "Trainer: mkdir_all('{parent}') failed: {e.message}" }
+    }
+  }
+}
+
+fn safe_perplexity(loss: F32) -> F32 {
+  if !f32_is_finite(loss) { return f32_from_bits(0x7f800000u32) }
+  let clamped = if loss > 80.0f32 { 80.0 } else if loss < -80.0f32 { -80.0 } else { to_f64(loss) }
+  to_f32(exp(clamped))
+}
+
+fn build_grpo_rollout_tensors(
+  ref prompt_ids: List[USize],
+  ref completions: List[List[USize]],
+  pad_id: USize,
+  max_seq_len: USize
+) fails String -> (List[USize], List[I64], USize) {
+  let g = completions.len()
+  if g == 0usize { fail "build_grpo_rollout_tensors: empty completions" }
+  let plen = prompt_ids.len()
+  var max_total = 0usize
+  var i = 0usize
+  while i < g {
+    var total = plen + completions[i].len()
+    if total > max_seq_len + 1usize { total = max_seq_len + 1usize }
+    if total > max_total { max_total = total }
+    i += 1usize
+  }
+  if max_total < 2usize {
+    fail "build_grpo_rollout_tensors: rollout length must be >= 2 tokens"
+  }
+  let seq_len = max_total - 1usize
+  var ids: List[USize] = List.with_capacity(g * seq_len)
+  var labels: List[I64] = List.with_capacity(g * seq_len)
+
+  i = 0usize
+  while i < g {
+    let comp = completions[i]
+    var full: List[USize] = List.with_capacity(plen + comp.len())
+    var k = 0usize
+    while k < plen {
+      full.push(prompt_ids[k])
+      k += 1usize
+    }
+    k = 0usize
+    while k < comp.len() {
+      full.push(comp[k])
+      k += 1usize
+    }
+    if full.len() > max_total {
+      full.truncate(max_total)
+    }
+
+    var t = 0usize
+    while t < seq_len {
+      if t + 1usize < full.len() {
+        ids.push(full[t])
+        // Predict token at index t+1: active ONLY when t+1 >= plen (completion tokens!)
+        if t + 1usize >= plen {
+          labels.push(to_i64_safe(full[t + 1usize]))
+        } else {
+          labels.push(IGNORE_INDEX)
+        }
+      } else {
+        ids.push(pad_id)
+        labels.push(IGNORE_INDEX)
+      }
+      t += 1usize
+    }
+    i += 1usize
+  }
+  (ids, labels, seq_len)
+}
+
+fn to_i64_safe(v: USize) -> I64 {
+  to_int(v)
+}
+
+// =========================================================================
+// Unified Trainer Implementation
+// =========================================================================
+
+/// Unified LLM trainer supporting full pretraining, SFT, LoRA/DoRA/QLoRA fine-tuning,
+/// DPO/IPO/ORPO/GRPO alignment, mixed precision (`F32`/`BF16`/`F16`), gradient accumulation,
+/// distributed gradient sync, evaluation perplexity, early stopping, atomic JSONL metrics,
+/// optional Vulkan 1.3 / SPIR-V VM GPU acceleration, and bit-exact resumable checkpointing.
+pub struct Trainer {
+  pub cfg: TrainerConfig
+  pub optim: Optimizer
+  pub master: Option[MasterWeightStore]
+  pub scaler: GradScaler
+  pub rng: Rng
+  pub step: U64
+  pub epoch: USize
+  pub best_eval_loss: F32
+  pub no_improve_evals: USize
+  pub stopped_early: Bool
+  pub total_tokens: U64
+  pub gpu: Option[GpuTrainingSession]
+  pub history: List[StepMetrics]
+  metrics_buf: String
+}
+
+impl Trainer {
+  /// Initialize a `Trainer` bound to `cfg` and initial parameter layout of `model`.
+  /// Automatically initializes `MasterWeightStore` + `GradScaler` when `cfg.precision != f32`,
+  /// and initializes `GpuTrainingSession` when `cfg.backend` selects GPU execution.
+  pub fn new(cfg: TrainerConfig, ref model: CausalLM) io fails String -> Trainer {
+    cfg.validate()?
+    let optim = Optimizer.new(cfg.optim)?
+    let master: Option[MasterWeightStore] = if cfg.precision != PrecisionMode.f32 {
+      Option.some(MasterWeightStore.from_param_store(model.store, cfg.precision)?)
+    } else {
+      Option.none
+    }
+    let scaler = GradScaler.for_precision(cfg.precision)
+    let gpu: Option[GpuTrainingSession] = if backend_uses_gpu(cfg.backend) {
+      Option.some(GpuTrainingSession.init(cfg.backend, false)?)
+    } else {
+      Option.none
+    }
+    Trainer(
+      cfg: cfg,
+      optim: optim,
+      master: master,
+      scaler: scaler,
+      rng: Rng.seed(cfg.seed),
+      step: 0u64,
+      epoch: 0usize,
+      best_eval_loss: f32_from_bits(0x7f800000u32), // +Inf sentinel before first eval
+      no_improve_evals: 0usize,
+      stopped_early: false,
+      total_tokens: 0u64,
+      gpu: gpu,
+      history: List.empty(),
+      metrics_buf: ""
+    )
+  }
+
+  /// Return true when a GPU training session (Vulkan 1.3 or SPIR-V VM) is attached.
+  pub fn has_gpu(ref self) -> Bool { self.gpu.is_some() }
+
+  /// Synchronize accumulated gradients across all ranks of a `RingAllReduce` ring (mean).
+  pub fn sync_grads_ring(ref self, inout ring: RingAllReduce, inout model: CausalLM) io fails String -> Unit {
+    ring.allreduce_param_grads(inout model.store, true)?
+  }
+
+  /// Execute `num_microbatches` workers in parallel via `CpuDataParallel` and deterministically
+  /// average gradients into `model.store`, returning mean scalar loss.
+  pub fn accumulate_microbatches_cpu_parallel(
+    ref self,
+    ref dp: CpuDataParallel,
+    inout model: CausalLM,
+    num_microbatches: USize,
+    worker: fn(USize) drops(io) io -> Result[MicroBatchGrads, String]
+  ) io fails String -> F32 {
+    dp.accumulate_microbatches(inout model.store, num_microbatches, true, worker)?
+  }
+
+  /// Update early-stopping tracker with a newly measured `eval_loss`.
+  /// Returns true if `early_stop_patience > 0` has been reached.
+  pub fn record_eval_loss(inout self, eval_loss: F32) -> Bool {
+    if !f32_is_finite(eval_loss) { return self.stopped_early }
+    if eval_loss < self.best_eval_loss {
+      self.best_eval_loss = eval_loss
+      self.no_improve_evals = 0usize
+    } else {
+      self.no_improve_evals += 1usize
+      if self.cfg.early_stop_patience > 0usize && self.no_improve_evals >= self.cfg.early_stop_patience {
+        self.stopped_early = true
+      }
+    }
+    self.stopped_early
+  }
+
+  fn append_metrics_jsonl(inout self, ref m: StepMetrics) io fails String -> Unit {
+    if self.cfg.metrics_jsonl_path.is_empty() { return }
+    let line = format_step_metrics_jsonl(m)
+    if self.metrics_buf.len() + line.len() > MAX_METRICS_JSONL_BYTES {
+      fail "Trainer: metrics_jsonl_path log exceeds bounded limit ({MAX_METRICS_JSONL_BYTES} bytes)"
+    }
+    self.metrics_buf = self.metrics_buf + line
+    ensure_parent_dir_trainer(self.cfg.metrics_jsonl_path)?
+    match atomic_write(self.cfg.metrics_jsonl_path, self.metrics_buf) {
+      .ok(_) {}
+      .err(e) { fail "Trainer: failed to write metrics JSONL: {e.message}" }
+    }
+  }
+
+  fn effective_checkpointing(ref self, ref model: CausalLM) -> Bool {
+    self.cfg.activation_checkpointing || model.cfg.activation_checkpointing
+  }
+
+  fn finalize_optimizer_step(
+    inout self,
+    inout model: CausalLM,
+    avg_loss: F32,
+    avg_aux_loss: F32,
+    batch_tokens: U64,
+    start_ns: U64,
+    cur_epoch: USize,
+    emit_log: Bool
+  ) io fails String -> StepMetrics {
+    let finite_ok = self.scaler.step_check_and_update(inout model.store)
+    var grad_norm = 0.0f32
+    let lr = lr_at_step(self.cfg.lr_schedule, to_usize(self.step))
+
+    if finite_ok {
+      grad_norm = clip_grad_norm(inout model.store, self.cfg.max_grad_norm)
+      let use_gpu_adamw = self.gpu.is_some() && self.cfg.optim.kind == OptimKind.adamw
+      if use_gpu_adamw {
+        let taken = replace(inout self.gpu, Option.none)
+        match taken {
+          .some(g0) {
+            var g = g0
+            let step_res = g.step_param_store_adamw(inout model.store, inout self.optim, lr)
+            self.gpu = Option.some(g)
+            let _ = step_res?
+          }
+          .none {}
+        }
+      } else {
+        self.optim.step_with_lr(inout model.store, lr)?
+      }
+      if let m0 = self.master {
+        var mws = m0
+        mws.sync_from_param_store(model.store)?
+        self.master = Option.some(mws)
+      }
+      if model.has_lora() {
+        model.sync_adapters_from_store()?
+      }
+    }
+
+    model.store.zero_grad()
+    self.step += 1u64
+    self.epoch = cur_epoch
+    self.total_tokens += batch_tokens
+
+    let end_ns = monotonic_ns()
+    let elapsed_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    let tps = if elapsed_ns > 0u64 {
+      to_f64(batch_tokens) * 1.0e9 / to_f64(elapsed_ns)
+    } else {
+      0.0
+    }
+
+    let metrics = StepMetrics(
+      step: to_usize(self.step),
+      epoch: cur_epoch,
+      loss: avg_loss,
+      aux_loss: avg_aux_loss,
+      grad_norm: grad_norm,
+      lr: lr,
+      grad_scale: self.scaler.current_scale(),
+      tokens: batch_tokens,
+      elapsed_ns: elapsed_ns,
+      tokens_per_sec: tps,
+      eval_loss: 0.0f32,
+      eval_perplexity: 0.0f32
+    )
+    self.history.push(metrics)
+    if emit_log && self.cfg.log_every > 0usize && (metrics.step % self.cfg.log_every) == 0usize {
+      self.append_metrics_jsonl(metrics)?
+    }
+    metrics
+  }
+
+  fn maybe_emit_metrics_log(inout self, ref m: StepMetrics) io fails String -> Unit {
+    if self.cfg.log_every > 0usize && (m.step % self.cfg.log_every) == 0usize {
+      self.append_metrics_jsonl(m)?
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // 1. Causal Pretraining Steps & Loop
+  // -----------------------------------------------------------------------
+
+  fn step_pretrain_inner(
+    inout self,
+    inout model: CausalLM,
+    inout loader: PretrainDataLoader,
+    emit_log: Bool
+  ) io fails String -> StepMetrics {
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let accum = self.cfg.grad_accum_steps
+    let micro_scale = self.scaler.current_scale() / to_f32(to_u64(accum))
+    let use_ckpt = self.effective_checkpointing(model)
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+
+    var loss_sum = 0.0
+    var aux_sum = 0.0
+    var step_tokens = 0u64
+    var m = 0usize
+    while m < accum {
+      let batch = loader.next_batch()?
+      var tape = Tape.new()
+      let lo = model.forward_loss_with_master(
+        inout tape, batch.input_ids, batch.labels, batch.batch_size, batch.seq_len,
+        no_pos, no_doc, self.cfg.z_loss_weight, true, use_ckpt, self.master, inout self.rng
+      )?
+      tape.backward_accumulate_scaled(lo.loss_id, micro_scale, inout model.store)?
+      tape.clear()
+      loss_sum += to_f64(lo.loss)
+      aux_sum += to_f64(lo.aux_loss)
+      step_tokens += to_u64(lo.valid_tokens)
+      m += 1usize
+    }
+
+    let avg_loss = to_f32(loss_sum / to_f64(accum))
+    let avg_aux = to_f32(aux_sum / to_f64(accum))
+    self.finalize_optimizer_step(inout model, avg_loss, avg_aux, step_tokens, start_ns, loader.epoch(), emit_log)?
+  }
+
+  /// Execute one optimizer step of causal pretraining with `grad_accum_steps` micro-batches.
+  pub fn step_pretrain(
+    inout self,
+    inout model: CausalLM,
+    inout loader: PretrainDataLoader
+  ) io fails String -> StepMetrics {
+    self.step_pretrain_inner(inout model, inout loader, true)?
+  }
+
+  /// Execute one pretraining optimizer step synchronized across distributed ranks via `RingAllReduce`.
+  pub fn step_pretrain_with_ring(
+    inout self,
+    inout model: CausalLM,
+    inout loader: PretrainDataLoader,
+    inout ring: RingAllReduce
+  ) io fails String -> StepMetrics {
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let accum = self.cfg.grad_accum_steps
+    let micro_scale = self.scaler.current_scale() / to_f32(to_u64(accum))
+    let use_ckpt = self.effective_checkpointing(model)
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+
+    var loss_sum = 0.0
+    var aux_sum = 0.0
+    var step_tokens = 0u64
+    var m = 0usize
+    while m < accum {
+      let batch = loader.next_batch()?
+      var tape = Tape.new()
+      let lo = model.forward_loss_with_master(
+        inout tape, batch.input_ids, batch.labels, batch.batch_size, batch.seq_len,
+        no_pos, no_doc, self.cfg.z_loss_weight, true, use_ckpt, self.master, inout self.rng
+      )?
+      tape.backward_accumulate_scaled(lo.loss_id, micro_scale, inout model.store)?
+      tape.clear()
+      loss_sum += to_f64(lo.loss)
+      aux_sum += to_f64(lo.aux_loss)
+      step_tokens += to_u64(lo.valid_tokens)
+      m += 1usize
+    }
+
+    ring.allreduce_param_grads(inout model.store, true)?
+    let avg_loss = to_f32(loss_sum / to_f64(accum))
+    let avg_aux = to_f32(aux_sum / to_f64(accum))
+    self.finalize_optimizer_step(inout model, avg_loss, avg_aux, step_tokens, start_ns, loader.epoch(), true)?
+  }
+
+  /// Run causal pretraining until `self.step >= self.cfg.max_steps` (or early stop),
+  /// with optional periodic evaluation and atomic checkpoint saving.
+  pub fn train_pretrain(
+    inout self,
+    inout model: CausalLM,
+    inout loader: PretrainDataLoader,
+    eval_batches: USize
+  ) io fails String -> TrainSummary {
+    var completed = 0usize
+    var last_loss = 0.0f32
+    while to_usize(self.step) < self.cfg.max_steps && !self.stopped_early {
+      let next_step = to_usize(self.step) + 1usize
+      let will_eval = self.cfg.eval_every > 0usize && eval_batches > 0usize && (next_step % self.cfg.eval_every) == 0usize
+      var m = self.step_pretrain_inner(inout model, inout loader, !will_eval)?
+      last_loss = m.loss
+      completed += 1usize
+
+      if will_eval {
+        let saved_st = loader.state()
+        let ev = eval_pretrain_perplexity(model, inout loader, eval_batches)?
+        loader.restore_state(saved_st)?
+        if ev.valid_tokens > 0usize {
+          m = StepMetrics(..m, eval_loss: ev.loss, eval_perplexity: ev.perplexity)
+          let last_idx = self.history.len() - 1usize
+          self.history[last_idx] = m
+          let _ = self.record_eval_loss(ev.loss)
+        }
+        self.maybe_emit_metrics_log(m)?
+      }
+
+      if self.cfg.save_every > 0usize && (m.step % self.cfg.save_every) == 0usize {
+        let cdir = join(self.cfg.checkpoint_dir, "step-{m.step}")
+        self.save_checkpoint(cdir, model, loader.state())?
+      }
+    }
+    TrainSummary(
+      steps_completed: completed,
+      final_loss: last_loss,
+      best_eval_loss: self.best_eval_loss,
+      stopped_early: self.stopped_early,
+      total_tokens: self.total_tokens,
+      history: self.history
+    )
+  }
+
+  // -----------------------------------------------------------------------
+  // 2. Supervised Fine-Tuning (Full SFT & LoRA / DoRA / QLoRA SFT)
+  // -----------------------------------------------------------------------
+
+  fn step_sft_inner(
+    inout self,
+    inout model: CausalLM,
+    inout loader: SftDataLoader,
+    emit_log: Bool
+  ) io fails String -> StepMetrics {
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let accum = self.cfg.grad_accum_steps
+    let micro_scale = self.scaler.current_scale() / to_f32(to_u64(accum))
+    let use_ckpt = self.effective_checkpointing(model)
+
+    var loss_sum = 0.0
+    var aux_sum = 0.0
+    var step_tokens = 0u64
+    var m = 0usize
+    while m < accum {
+      let batch = loader.next_batch()?
+      var tape = Tape.new()
+      let lo = model.forward_loss_with_master(
+        inout tape, batch.input_ids, batch.labels, batch.batch_size, batch.seq_len,
+        Option.some(batch.position_ids), Option.some(batch.doc_ids),
+        self.cfg.z_loss_weight, true, use_ckpt, self.master, inout self.rng
+      )?
+      tape.backward_accumulate_scaled(lo.loss_id, micro_scale, inout model.store)?
+      tape.clear()
+      loss_sum += to_f64(lo.loss)
+      aux_sum += to_f64(lo.aux_loss)
+      step_tokens += to_u64(lo.valid_tokens)
+      m += 1usize
+    }
+
+    let avg_loss = to_f32(loss_sum / to_f64(accum))
+    let avg_aux = to_f32(aux_sum / to_f64(accum))
+    self.finalize_optimizer_step(inout model, avg_loss, avg_aux, step_tokens, start_ns, loader.epoch(), emit_log)?
+  }
+
+  /// Execute one optimizer step of SFT (full-parameter or LoRA/DoRA/QLoRA) over packed/padded `SftBatch`es
+  /// with assistant-only `IGNORE_INDEX` loss masking, reset `position_ids`, and block-diagonal `doc_ids`.
+  pub fn step_sft(
+    inout self,
+    inout model: CausalLM,
+    inout loader: SftDataLoader
+  ) io fails String -> StepMetrics {
+    self.step_sft_inner(inout model, inout loader, true)?
+  }
+
+  /// Run supervised fine-tuning (full or LoRA/DoRA/QLoRA) until `max_steps` or early stopping.
+  pub fn train_sft(
+    inout self,
+    inout model: CausalLM,
+    inout loader: SftDataLoader,
+    eval_batches: USize
+  ) io fails String -> TrainSummary {
+    var completed = 0usize
+    var last_loss = 0.0f32
+    while to_usize(self.step) < self.cfg.max_steps && !self.stopped_early {
+      let next_step = to_usize(self.step) + 1usize
+      let will_eval = self.cfg.eval_every > 0usize && eval_batches > 0usize && (next_step % self.cfg.eval_every) == 0usize
+      var m = self.step_sft_inner(inout model, inout loader, !will_eval)?
+      last_loss = m.loss
+      completed += 1usize
+
+      if will_eval {
+        let saved_st = loader.state()
+        let ev = eval_sft_perplexity(model, inout loader, eval_batches)?
+        loader.restore_state(saved_st)?
+        if ev.valid_tokens > 0usize {
+          m = StepMetrics(..m, eval_loss: ev.loss, eval_perplexity: ev.perplexity)
+          let last_idx = self.history.len() - 1usize
+          self.history[last_idx] = m
+          let _ = self.record_eval_loss(ev.loss)
+        }
+        self.maybe_emit_metrics_log(m)?
+      }
+
+      if self.cfg.save_every > 0usize && (m.step % self.cfg.save_every) == 0usize {
+        let cdir = join(self.cfg.checkpoint_dir, "step-{m.step}")
+        self.save_checkpoint(cdir, model, loader.state())?
+      }
+    }
+    TrainSummary(
+      steps_completed: completed,
+      final_loss: last_loss,
+      best_eval_loss: self.best_eval_loss,
+      stopped_early: self.stopped_early,
+      total_tokens: self.total_tokens,
+      history: self.history
+    )
+  }
+
+  // -----------------------------------------------------------------------
+  // 3. Preference Alignment: DPO / IPO and ORPO
+  // -----------------------------------------------------------------------
+
+  fn accum_dpo_microbatch(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    ref batch: PreferenceBatch,
+    ref dpo_cfg: DpoConfig,
+    micro_scale: F32
+  ) fails String -> (DpoStepOutput, U64) {
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+    let use_ckpt = self.effective_checkpointing(model)
+
+    let ref_c_logps: List[F32] = if dpo_cfg.reference_free {
+      List.empty()
+    } else {
+      match ref_model_opt {
+        .some(rm) { rm.sequence_logprobs(batch.chosen_ids, batch.chosen_labels, batch.batch_size, batch.chosen_len, no_pos, no_doc)? }
+        .none { model.sequence_logprobs(batch.chosen_ids, batch.chosen_labels, batch.batch_size, batch.chosen_len, no_pos, no_doc)? }
+      }
+    }
+    let ref_r_logps: List[F32] = if dpo_cfg.reference_free {
+      List.empty()
+    } else {
+      match ref_model_opt {
+        .some(rm) { rm.sequence_logprobs(batch.rejected_ids, batch.rejected_labels, batch.batch_size, batch.rejected_len, no_pos, no_doc)? }
+        .none { model.sequence_logprobs(batch.rejected_ids, batch.rejected_labels, batch.batch_size, batch.rejected_len, no_pos, no_doc)? }
+      }
+    }
+
+    var tape_c = Tape.new()
+    let (c_id, _) = model.forward_logits_with_master(
+      inout tape_c, batch.chosen_ids, batch.batch_size, batch.chosen_len,
+      no_pos, no_doc, true, use_ckpt, self.master, inout self.rng
+    )?
+    let c_logits = tape_c.value(c_id)?.f32_data
+
+    var tape_r = Tape.new()
+    let (r_id, _) = model.forward_logits_with_master(
+      inout tape_r, batch.rejected_ids, batch.batch_size, batch.rejected_len,
+      no_pos, no_doc, true, use_ckpt, self.master, inout self.rng
+    )?
+    let r_logits = tape_r.value(r_id)?.f32_data
+
+    let out = dpo_loss_and_grad(
+      c_logits, r_logits, batch.chosen_labels, batch.rejected_labels,
+      ref_c_logps, ref_r_logps, batch.batch_size, batch.chosen_len, batch.rejected_len,
+      model.cfg.vocab_size, dpo_cfg
+    )?
+
+    let dc_scaled = scale_vec_copy(out.d_chosen_logits, micro_scale)
+    let dr_scaled = scale_vec_copy(out.d_rejected_logits, micro_scale)
+    tape_c.backward_with_grad(c_id, dc_scaled)?
+    accumulate_tape_leaf_grads(tape_c, c_id, inout model.store)?
+    tape_c.clear()
+
+    tape_r.backward_with_grad(r_id, dr_scaled)?
+    accumulate_tape_leaf_grads(tape_r, r_id, inout model.store)?
+    tape_r.clear()
+
+    let toks = to_u64(batch.batch_size * (batch.chosen_len + batch.rejected_len))
+    (out, toks)
+  }
+
+  /// Execute one DPO or IPO alignment step on a single `PreferenceBatch`.
+  /// When `!dpo_cfg.reference_free` and `ref_model_opt` is `none`, treats the pre-step model as reference.
+  pub fn step_dpo_batch(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    ref batch: PreferenceBatch,
+    ref dpo_cfg: DpoConfig,
+    cur_epoch: USize
+  ) io fails String -> AlignStepReport {
+    dpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let (out, toks) = self.accum_dpo_microbatch(inout model, ref_model_opt, batch, dpo_cfg, self.scaler.current_scale())?
+    let metrics = self.finalize_optimizer_step(inout model, out.loss, 0.0f32, toks, start_ns, cur_epoch, true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: out.chosen_reward,
+      rejected_reward: out.rejected_reward,
+      reward_margin: out.reward_margin,
+      reward_accuracy: out.reward_accuracy,
+      sft_loss: 0.0f32,
+      or_loss: 0.0f32,
+      mean_reward: out.chosen_reward,
+      mean_kl: 0.0f32,
+      clip_fraction: 0.0f32
+    )
+  }
+
+  /// Execute one DPO/IPO optimizer step accumulating `self.cfg.grad_accum_steps` batches from `loader`.
+  pub fn step_dpo(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    inout loader: PreferenceDataLoader,
+    ref dpo_cfg: DpoConfig
+  ) io fails String -> AlignStepReport {
+    dpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let accum = self.cfg.grad_accum_steps
+    let micro_scale = self.scaler.current_scale() / to_f32(to_u64(accum))
+    var loss_sum = 0.0
+    var crew_sum = 0.0
+    var rrew_sum = 0.0
+    var margin_sum = 0.0
+    var acc_sum = 0.0
+    var toks = 0u64
+    var m = 0usize
+    while m < accum {
+      let batch = loader.next_batch()?
+      let (out, btoks) = self.accum_dpo_microbatch(inout model, ref_model_opt, batch, dpo_cfg, micro_scale)?
+      loss_sum += to_f64(out.loss)
+      crew_sum += to_f64(out.chosen_reward)
+      rrew_sum += to_f64(out.rejected_reward)
+      margin_sum += to_f64(out.reward_margin)
+      acc_sum += to_f64(out.reward_accuracy)
+      toks += btoks
+      m += 1usize
+    }
+    let inv = 1.0 / to_f64(accum)
+    let avg_loss = to_f32(loss_sum * inv)
+    let avg_crew = to_f32(crew_sum * inv)
+    let avg_rrew = to_f32(rrew_sum * inv)
+    let avg_margin = to_f32(margin_sum * inv)
+    let avg_acc = to_f32(acc_sum * inv)
+    let metrics = self.finalize_optimizer_step(inout model, avg_loss, 0.0f32, toks, start_ns, loader.epoch(), true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: avg_crew,
+      rejected_reward: avg_rrew,
+      reward_margin: avg_margin,
+      reward_accuracy: avg_acc,
+      sft_loss: 0.0f32,
+      or_loss: 0.0f32,
+      mean_reward: avg_crew,
+      mean_kl: 0.0f32,
+      clip_fraction: 0.0f32
+    )
+  }
+
+  /// Run DPO / IPO alignment training loop over `PreferenceDataLoader` up to `self.cfg.max_steps`
+  /// honoring `grad_accum_steps` and optional periodic `save_every` checkpoints.
+  /// Automatically creates a frozen reference snapshot of `model` when `ref_model_opt` is `none`
+  /// and `!dpo_cfg.reference_free`.
+  pub fn train_dpo(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    inout loader: PreferenceDataLoader
+  ) io fails String -> List[AlignStepReport] {
+    let dpo_cfg = match self.cfg.objective {
+      .dpo(cfg: c) { c }
+      _ { DpoConfig.default() }
+    }
+    let eff_ref: Option[CausalLM] = if dpo_cfg.reference_free {
+      Option.none
+    } else {
+      match ref_model_opt {
+        .some(rm) { Option.some(rm) }
+        .none { Option.some(model.clone_frozen()?) }
+      }
+    }
+    var reports: List[AlignStepReport] = List.empty()
+    while to_usize(self.step) < self.cfg.max_steps {
+      let rep = self.step_dpo(inout model, eff_ref, inout loader, dpo_cfg)?
+      reports.push(rep)
+      if self.cfg.save_every > 0usize && (rep.metrics.step % self.cfg.save_every) == 0usize {
+        let cdir = join(self.cfg.checkpoint_dir, "step-{rep.metrics.step}")
+        self.save_checkpoint(cdir, model, loader.state())?
+      }
+    }
+    reports
+  }
+
+  fn accum_orpo_microbatch(
+    inout self,
+    inout model: CausalLM,
+    ref batch: PreferenceBatch,
+    ref orpo_cfg: OrpoConfig,
+    micro_scale: F32
+  ) fails String -> (OrpoStepOutput, U64) {
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+    let use_ckpt = self.effective_checkpointing(model)
+
+    var tape_c = Tape.new()
+    let (c_id, _) = model.forward_logits_with_master(
+      inout tape_c, batch.chosen_ids, batch.batch_size, batch.chosen_len,
+      no_pos, no_doc, true, use_ckpt, self.master, inout self.rng
+    )?
+    let c_logits = tape_c.value(c_id)?.f32_data
+
+    var tape_r = Tape.new()
+    let (r_id, _) = model.forward_logits_with_master(
+      inout tape_r, batch.rejected_ids, batch.batch_size, batch.rejected_len,
+      no_pos, no_doc, true, use_ckpt, self.master, inout self.rng
+    )?
+    let r_logits = tape_r.value(r_id)?.f32_data
+
+    let out = orpo_loss_and_grad(
+      c_logits, r_logits, batch.chosen_labels, batch.rejected_labels,
+      batch.batch_size, batch.chosen_len, batch.rejected_len,
+      model.cfg.vocab_size, orpo_cfg
+    )?
+
+    let dc_scaled = scale_vec_copy(out.d_chosen_logits, micro_scale)
+    let dr_scaled = scale_vec_copy(out.d_rejected_logits, micro_scale)
+    tape_c.backward_with_grad(c_id, dc_scaled)?
+    accumulate_tape_leaf_grads(tape_c, c_id, inout model.store)?
+    tape_c.clear()
+
+    tape_r.backward_with_grad(r_id, dr_scaled)?
+    accumulate_tape_leaf_grads(tape_r, r_id, inout model.store)?
+    tape_r.clear()
+
+    let toks = to_u64(batch.batch_size * (batch.chosen_len + batch.rejected_len))
+    (out, toks)
+  }
+
+  /// Execute one reference-free ORPO alignment step on a single `PreferenceBatch`.
+  pub fn step_orpo_batch(
+    inout self,
+    inout model: CausalLM,
+    ref batch: PreferenceBatch,
+    ref orpo_cfg: OrpoConfig,
+    cur_epoch: USize
+  ) io fails String -> AlignStepReport {
+    orpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let (out, toks) = self.accum_orpo_microbatch(inout model, batch, orpo_cfg, self.scaler.current_scale())?
+    let metrics = self.finalize_optimizer_step(inout model, out.loss, 0.0f32, toks, start_ns, cur_epoch, true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: out.log_odds_ratio,
+      rejected_reward: 0.0f32,
+      reward_margin: out.log_odds_ratio,
+      reward_accuracy: out.reward_accuracy,
+      sft_loss: out.sft_loss,
+      or_loss: out.or_loss,
+      mean_reward: out.log_odds_ratio,
+      mean_kl: 0.0f32,
+      clip_fraction: 0.0f32
+    )
+  }
+
+  /// Execute one reference-free ORPO optimizer step accumulating `self.cfg.grad_accum_steps` batches from `loader`.
+  pub fn step_orpo(
+    inout self,
+    inout model: CausalLM,
+    inout loader: PreferenceDataLoader,
+    ref orpo_cfg: OrpoConfig
+  ) io fails String -> AlignStepReport {
+    orpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let accum = self.cfg.grad_accum_steps
+    let micro_scale = self.scaler.current_scale() / to_f32(to_u64(accum))
+    var loss_sum = 0.0
+    var sft_sum = 0.0
+    var or_sum = 0.0
+    var lor_sum = 0.0
+    var acc_sum = 0.0
+    var toks = 0u64
+    var m = 0usize
+    while m < accum {
+      let batch = loader.next_batch()?
+      let (out, btoks) = self.accum_orpo_microbatch(inout model, batch, orpo_cfg, micro_scale)?
+      loss_sum += to_f64(out.loss)
+      sft_sum += to_f64(out.sft_loss)
+      or_sum += to_f64(out.or_loss)
+      lor_sum += to_f64(out.log_odds_ratio)
+      acc_sum += to_f64(out.reward_accuracy)
+      toks += btoks
+      m += 1usize
+    }
+    let inv = 1.0 / to_f64(accum)
+    let avg_loss = to_f32(loss_sum * inv)
+    let avg_lor = to_f32(lor_sum * inv)
+    let metrics = self.finalize_optimizer_step(inout model, avg_loss, 0.0f32, toks, start_ns, loader.epoch(), true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: avg_lor,
+      rejected_reward: 0.0f32,
+      reward_margin: avg_lor,
+      reward_accuracy: to_f32(acc_sum * inv),
+      sft_loss: to_f32(sft_sum * inv),
+      or_loss: to_f32(or_sum * inv),
+      mean_reward: avg_lor,
+      mean_kl: 0.0f32,
+      clip_fraction: 0.0f32
+    )
+  }
+
+  /// Run reference-free ORPO alignment training loop over `PreferenceDataLoader` up to `self.cfg.max_steps`
+  /// honoring `grad_accum_steps` and optional periodic `save_every` checkpoints.
+  pub fn train_orpo(
+    inout self,
+    inout model: CausalLM,
+    inout loader: PreferenceDataLoader
+  ) io fails String -> List[AlignStepReport] {
+    let orpo_cfg = match self.cfg.objective {
+      .orpo(cfg: c) { c }
+      _ { OrpoConfig.default() }
+    }
+    var reports: List[AlignStepReport] = List.empty()
+    while to_usize(self.step) < self.cfg.max_steps {
+      let rep = self.step_orpo(inout model, inout loader, orpo_cfg)?
+      reports.push(rep)
+      if self.cfg.save_every > 0usize && (rep.metrics.step % self.cfg.save_every) == 0usize {
+        let cdir = join(self.cfg.checkpoint_dir, "step-{rep.metrics.step}")
+        self.save_checkpoint(cdir, model, loader.state())?
+      }
+    }
+    reports
+  }
+
+  // -----------------------------------------------------------------------
+  // 4. Group Relative Policy Optimization (GRPO) with RLVR Reward Verifier Hook
+  // -----------------------------------------------------------------------
+
+  fn accum_grpo_rollout_microbatch(
+    inout self,
+    inout model: CausalLM,
+    ref rollout_ids: List[USize],
+    ref rollout_labels: List[I64],
+    ref old_token_logps: List[F32],
+    ref ref_token_logps: List[F32],
+    ref group_rewards: List[F32],
+    group_size: USize,
+    seq_len: USize,
+    ref grpo_cfg: GrpoConfig,
+    micro_scale: F32
+  ) fails String -> (GrpoStepOutput, U64) {
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+    let use_ckpt = self.effective_checkpointing(model)
+
+    var tape = Tape.new()
+    let (pol_id, _) = model.forward_logits_with_master(
+      inout tape, rollout_ids, group_size, seq_len,
+      no_pos, no_doc, true, use_ckpt, self.master, inout self.rng
+    )?
+    let pol_logits = tape.value(pol_id)?.f32_data
+
+    let out = grpo_loss_and_grad(
+      pol_logits, old_token_logps, ref_token_logps, rollout_labels,
+      group_rewards, group_size, seq_len, model.cfg.vocab_size, grpo_cfg
+    )?
+
+    let d_scaled = scale_vec_copy(out.d_policy_logits, micro_scale)
+    tape.backward_with_grad(pol_id, d_scaled)?
+    accumulate_tape_leaf_grads(tape, pol_id, inout model.store)?
+    tape.clear()
+
+    let toks = to_u64(group_size * seq_len)
+    (out, toks)
+  }
+
+  fn accum_grpo_online_microbatch(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    ref batch: GrpoBatch,
+    ref tok: Tokenizer,
+    reward_fn: fn(String, String) -> F32,
+    ref grpo_cfg: GrpoConfig,
+    micro_scale: F32
+  ) fails String -> (GrpoStepOutput, U64) {
+    let g = batch.group_size
+    if g == 0usize { fail "Trainer.step_grpo_batch: group_size must be > 0" }
+    let max_new = if self.cfg.grpo_max_new_tokens > 0usize { self.cfg.grpo_max_new_tokens } else { 8usize }
+    let pad_id = tok.pad_id() else (tok.eos_id() else 0usize)
+    let eos_opt = tok.eos_id()
+
+    var completions: List[List[USize]] = List.with_capacity(g)
+    var rewards: List[F32] = List.with_capacity(g)
+    var i = 0usize
+    while i < g {
+      let comp = model.generate(
+        batch.prompt_ids, max_new, self.cfg.grpo_temperature, self.cfg.grpo_top_k,
+        self.cfg.grpo_top_p, eos_opt, inout self.rng
+      )?
+      let text = tok.decode(comp, true)
+      rewards.push(reward_fn(text, batch.expected_answer))
+      completions.push(comp)
+      i += 1usize
+    }
+
+    let (roll_ids, roll_labels, seq_len) = build_grpo_rollout_tensors(
+      batch.prompt_ids, completions, pad_id, model.cfg.max_seq_len
+    )?
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+    let old_logps = model.sequence_logprobs_detail(roll_ids, roll_labels, g, seq_len, no_pos, no_doc)?.token_logps
+    let ref_logps: List[F32] = if grpo_cfg.kl_beta > 0.0f32 {
+      match ref_model_opt {
+        .some(rm) { rm.sequence_logprobs_detail(roll_ids, roll_labels, g, seq_len, no_pos, no_doc)?.token_logps }
+        .none { old_logps }
+      }
+    } else {
+      List.empty()
+    }
+
+    self.accum_grpo_rollout_microbatch(
+      inout model, roll_ids, roll_labels, old_logps, ref_logps, rewards,
+      g, seq_len, grpo_cfg, micro_scale
+    )?
+  }
+
+  /// Execute one GRPO policy-gradient + Schulman KL update given pre-collected group rollouts,
+  /// detached `old_token_logps`, optional frozen `ref_token_logps`, and verifiable `group_rewards`.
+  pub fn step_grpo_rollouts(
+    inout self,
+    inout model: CausalLM,
+    ref rollout_ids: List[USize],
+    ref rollout_labels: List[I64],
+    ref old_token_logps: List[F32],
+    ref ref_token_logps: List[F32],
+    ref group_rewards: List[F32],
+    group_size: USize,
+    seq_len: USize,
+    ref grpo_cfg: GrpoConfig,
+    cur_epoch: USize
+  ) io fails String -> AlignStepReport {
+    grpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let (out, toks) = self.accum_grpo_rollout_microbatch(
+      inout model, rollout_ids, rollout_labels, old_token_logps, ref_token_logps,
+      group_rewards, group_size, seq_len, grpo_cfg, self.scaler.current_scale()
+    )?
+    let metrics = self.finalize_optimizer_step(inout model, out.loss, 0.0f32, toks, start_ns, cur_epoch, true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: out.mean_reward,
+      rejected_reward: 0.0f32,
+      reward_margin: out.mean_reward,
+      reward_accuracy: 0.0f32,
+      sft_loss: out.pg_loss,
+      or_loss: out.kl_loss,
+      mean_reward: out.mean_reward,
+      mean_kl: out.mean_kl,
+      clip_fraction: out.clip_fraction
+    )
+  }
+
+  /// Generate `batch.group_size` rollouts from `model`, score each decoded completion with `reward_fn`,
+  /// and execute one GRPO update against `ref_model_opt`.
+  pub fn step_grpo_batch(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    ref batch: GrpoBatch,
+    ref tok: Tokenizer,
+    reward_fn: fn(String, String) -> F32,
+    ref grpo_cfg: GrpoConfig,
+    cur_epoch: USize
+  ) io fails String -> AlignStepReport {
+    grpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let (out, toks) = self.accum_grpo_online_microbatch(
+      inout model, ref_model_opt, batch, tok, reward_fn, grpo_cfg, self.scaler.current_scale()
+    )?
+    let metrics = self.finalize_optimizer_step(inout model, out.loss, 0.0f32, toks, start_ns, cur_epoch, true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: out.mean_reward,
+      rejected_reward: 0.0f32,
+      reward_margin: out.mean_reward,
+      reward_accuracy: 0.0f32,
+      sft_loss: out.pg_loss,
+      or_loss: out.kl_loss,
+      mean_reward: out.mean_reward,
+      mean_kl: out.mean_kl,
+      clip_fraction: out.clip_fraction
+    )
+  }
+
+  /// Execute one online GRPO optimizer step accumulating `self.cfg.grad_accum_steps` prompt groups from `loader`.
+  pub fn step_grpo(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    inout loader: GrpoDataLoader,
+    ref tok: Tokenizer,
+    reward_fn: fn(String, String) -> F32,
+    ref grpo_cfg: GrpoConfig
+  ) io fails String -> AlignStepReport {
+    grpo_cfg.validate()?
+    let start_ns = monotonic_ns()
+    model.store.zero_grad()
+    let accum = self.cfg.grad_accum_steps
+    let micro_scale = self.scaler.current_scale() / to_f32(to_u64(accum))
+    var loss_sum = 0.0
+    var pg_sum = 0.0
+    var kl_loss_sum = 0.0
+    var rew_sum = 0.0
+    var kl_sum = 0.0
+    var clip_sum = 0.0
+    var toks = 0u64
+    var m = 0usize
+    while m < accum {
+      let batch = loader.next_batch()
+      let (out, btoks) = self.accum_grpo_online_microbatch(
+        inout model, ref_model_opt, batch, tok, reward_fn, grpo_cfg, micro_scale
+      )?
+      loss_sum += to_f64(out.loss)
+      pg_sum += to_f64(out.pg_loss)
+      kl_loss_sum += to_f64(out.kl_loss)
+      rew_sum += to_f64(out.mean_reward)
+      kl_sum += to_f64(out.mean_kl)
+      clip_sum += to_f64(out.clip_fraction)
+      toks += btoks
+      m += 1usize
+    }
+    let inv = 1.0 / to_f64(accum)
+    let avg_loss = to_f32(loss_sum * inv)
+    let avg_rew = to_f32(rew_sum * inv)
+    let metrics = self.finalize_optimizer_step(inout model, avg_loss, 0.0f32, toks, start_ns, loader.epoch(), true)?
+    AlignStepReport(
+      metrics: metrics,
+      chosen_reward: avg_rew,
+      rejected_reward: 0.0f32,
+      reward_margin: avg_rew,
+      reward_accuracy: 0.0f32,
+      sft_loss: to_f32(pg_sum * inv),
+      or_loss: to_f32(kl_loss_sum * inv),
+      mean_reward: avg_rew,
+      mean_kl: to_f32(kl_sum * inv),
+      clip_fraction: to_f32(clip_sum * inv)
+    )
+  }
+
+  /// Run online GRPO alignment loop over `GrpoDataLoader` with verifiable `reward_fn`
+  /// honoring `grad_accum_steps` and optional periodic `save_every` checkpoints.
+  pub fn train_grpo(
+    inout self,
+    inout model: CausalLM,
+    ref ref_model_opt: Option[CausalLM],
+    inout loader: GrpoDataLoader,
+    ref tok: Tokenizer,
+    reward_fn: fn(String, String) -> F32
+  ) io fails String -> List[AlignStepReport] {
+    let grpo_cfg = match self.cfg.objective {
+      .grpo(cfg: c) { c }
+      _ { GrpoConfig.default() }
+    }
+    let eff_ref: Option[CausalLM] = if grpo_cfg.kl_beta > 0.0f32 {
+      match ref_model_opt {
+        .some(rm) { Option.some(rm) }
+        .none { Option.some(model.clone_frozen()?) }
+      }
+    } else {
+      Option.none
+    }
+    var reports: List[AlignStepReport] = List.empty()
+    while to_usize(self.step) < self.cfg.max_steps {
+      let rep = self.step_grpo(inout model, eff_ref, inout loader, tok, reward_fn, grpo_cfg)?
+      reports.push(rep)
+      if self.cfg.save_every > 0usize && (rep.metrics.step % self.cfg.save_every) == 0usize {
+        let cdir = join(self.cfg.checkpoint_dir, "step-{rep.metrics.step}")
+        self.save_checkpoint(cdir, model, loader.state())?
+      }
+    }
+    reports
+  }
+
+  // -----------------------------------------------------------------------
+  // 5. Atomic Save & Bit-Exact Resumable Checkpoint Restore
+  // -----------------------------------------------------------------------
+
+  /// Atomically persist a complete bit-exact resumable training checkpoint to `dir`
+  /// (weights, optimizer moments, GradScaler, DataLoader cursor, SplitMix64 RNG state, and
+  /// standalone `adapter_model.safetensors` when LoRA/DoRA/QLoRA is active).
+  pub fn save_checkpoint(
+    ref self,
+    dir: String,
+    ref model: CausalLM,
+    loader_state: DataLoaderState
+  ) io fails String -> Unit {
+    let lora_cfg_opt: Option[LoraConfig] = match model.adapters {
+      .some(aset) { Option.some(aset.config) }
+      .none { Option.none }
+    }
+    let meta = CheckpointMeta(
+      step: self.step,
+      epoch: self.epoch,
+      best_eval_loss: self.best_eval_loss,
+      is_lora: model.has_lora(),
+      cfg: model.cfg,
+      lora_cfg: lora_cfg_opt,
+      scaler: self.scaler.export_state(),
+      loader: loader_state,
+      rng_state: self.rng.state
+    )
+    let opt_state = self.optim.export_state()
+    save_training_checkpoint_sharded(dir, meta, model.store, opt_state, self.cfg.max_shard_bytes)?
+    if model.has_lora() {
+      let _ = model.save_adapter_safetensors(join(dir, "adapter_model.safetensors"))?
+    }
+  }
+
+  /// Atomically restore weights, optimizer moments, GradScaler, RNG, step/epoch counters,
+  /// mixed-precision shadow views, and LoRA bindings from `dir`, returning the saved `DataLoaderState`.
+  /// Stages all deserialized state and validates `meta.is_lora == model.has_lora()`, optimizer
+  /// tensors, and GradScaler invariants BEFORE mutating `model` or `self`.
+  pub fn resume_from_checkpoint(
+    inout self,
+    dir: String,
+    inout model: CausalLM
+  ) io fails String -> DataLoaderState {
+    var staged_store = model.store
+    let (meta, opt_state) = load_training_checkpoint(dir, inout staged_store)?
+    if meta.is_lora != model.has_lora() {
+      fail "Trainer.resume_from_checkpoint: checkpoint is_lora ({meta.is_lora}) != model.has_lora() ({model.has_lora()})"
+    }
+
+    var staged_optim = self.optim
+    staged_optim.load_state(opt_state)?
+
+    let staged_scaler = GradScaler.from_state(meta.scaler, self.cfg.precision == PrecisionMode.f16)?
+    let staged_master: Option[MasterWeightStore] = if self.cfg.precision != PrecisionMode.f32 {
+      Option.some(MasterWeightStore.from_param_store(staged_store, self.cfg.precision)?)
+    } else {
+      Option.none
+    }
+
+    var staged_adapters = model.adapters
+    if let aset0 = staged_adapters {
+      var aset = aset0
+      aset.sync_from_store(staged_store)?
+      staged_adapters = Option.some(aset)
+    }
+
+    // All validations succeeded — commit atomically!
+    model.store = staged_store
+    model.adapters = staged_adapters
+    self.optim = staged_optim
+    self.scaler = staged_scaler
+    self.master = staged_master
+    self.rng = Rng(state: meta.rng_state)
+    self.step = meta.step
+    self.epoch = meta.epoch
+    self.best_eval_loss = meta.best_eval_loss
+    self.no_improve_evals = 0usize
+    self.stopped_early = false
+    meta.loader
+  }
+}
+
+// =========================================================================
+// Standalone Evaluation Perplexity Helpers
+// =========================================================================
+
+/// Compute tape-free evaluation cross-entropy loss and perplexity `exp(loss)` on one batch.
+pub fn eval_perplexity(
+  ref model: CausalLM,
+  ref input_ids: List[USize],
+  ref labels: List[I64],
+  batch_size: USize,
+  seq_len: USize,
+  ref position_ids_opt: Option[List[USize]],
+  ref doc_ids_opt: Option[List[USize]]
+) fails String -> EvalResult {
+  let logits = model.forward_eval(input_ids, batch_size, seq_len, position_ids_opt, doc_ids_opt)?
+  let ce = cross_entropy_fwd_bwd(logits, labels, 0.0f32)?
+  EvalResult(
+    loss: ce.ce_loss,
+    perplexity: safe_perplexity(ce.ce_loss),
+    valid_tokens: ce.valid_tokens,
+    batches: 1usize
+  )
+}
+
+/// Evaluate token-weighted mean cross-entropy loss and perplexity over `num_batches` from `PretrainDataLoader`.
+pub fn eval_pretrain_perplexity(
+  ref model: CausalLM,
+  inout loader: PretrainDataLoader,
+  num_batches: USize
+) io fails String -> EvalResult {
+  if num_batches == 0usize { fail "eval_pretrain_perplexity: num_batches must be > 0" }
+  let no_pos: Option[List[USize]] = Option.none
+  let no_doc: Option[List[USize]] = Option.none
+  var weighted_loss = 0.0
+  var total_toks = 0usize
+  var b = 0usize
+  while b < num_batches {
+    let batch = loader.next_batch()?
+    let ev = eval_perplexity(model, batch.input_ids, batch.labels, batch.batch_size, batch.seq_len, no_pos, no_doc)?
+    weighted_loss += to_f64(ev.loss) * to_f64(ev.valid_tokens)
+    total_toks += ev.valid_tokens
+    b += 1usize
+  }
+  let mean_loss = if total_toks > 0usize { to_f32(weighted_loss / to_f64(total_toks)) } else { 0.0f32 }
+  EvalResult(
+    loss: mean_loss,
+    perplexity: safe_perplexity(mean_loss),
+    valid_tokens: total_toks,
+    batches: num_batches
+  )
+}
+
+/// Evaluate token-weighted mean assistant-token loss and perplexity over `num_batches` from `SftDataLoader`.
+pub fn eval_sft_perplexity(
+  ref model: CausalLM,
+  inout loader: SftDataLoader,
+  num_batches: USize
+) fails String -> EvalResult {
+  if num_batches == 0usize { fail "eval_sft_perplexity: num_batches must be > 0" }
+  var weighted_loss = 0.0
+  var total_toks = 0usize
+  var b = 0usize
+  while b < num_batches {
+    let batch = loader.next_batch()?
+    let ev = eval_perplexity(
+      model, batch.input_ids, batch.labels, batch.batch_size, batch.seq_len,
+      Option.some(batch.position_ids), Option.some(batch.doc_ids)
+    )?
+    weighted_loss += to_f64(ev.loss) * to_f64(ev.valid_tokens)
+    total_toks += ev.valid_tokens
+    b += 1usize
+  }
+  let mean_loss = if total_toks > 0usize { to_f32(weighted_loss / to_f64(total_toks)) } else { 0.0f32 }
+  EvalResult(
+    loss: mean_loss,
+    perplexity: safe_perplexity(mean_loss),
+    valid_tokens: total_toks,
+    batches: num_batches
+  )
+}
+
+// =========================================================================
+// Inline Unit Tests (Pretrain, LoRA-SFT, DPO/IPO/ORPO/GRPO, Resume, BF16+GPU)
+// =========================================================================
+
+fn make_synthetic_pretrain_loader(seq_len: USize, batch_size: USize, seed: U64) io fails String -> PretrainDataLoader {
+  // Repeating structured token pattern so a tiny model cleanly converges in ~18 steps
+  var toks: List[USize] = List.with_capacity(256usize)
+  var i = 0usize
+  while i < 256usize {
+    let pat = (i % 8usize) + 1usize
+    toks.push(pat)
+    i += 1usize
+  }
+  let raw = encode_token_shard(toks, TOKEN_SHARD_DTYPE_U16)?
+  let reader = TokenShardReader.from_bytes(raw)?
+  var readers: List[TokenShardReader] = List.with_capacity(1usize)
+  readers.push(reader)
+  PretrainDataLoader.new(readers, batch_size, seq_len, seed, true)?
+}
+
+test "trainer: tiny Llama pretraining convergence on synthetic corpus" {
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 16usize,
+    hidden_dim: 32usize,
+    n_layers: 2usize,
+    n_heads: 4usize,
+    n_kv_heads: 2usize,
+    max_seq_len: 16usize
+  )
+  var model = CausalLM.init_random(cfg, 1001u64) else panic("init")
+  var loader = make_synthetic_pretrain_loader(8usize, 2usize, 42u64) else panic("loader")
+
+  let tcfg = TrainerConfig(
+    ..TrainerConfig.pretrain(2.5e-2f32, 20usize, 77u64),
+    lr_schedule: LrScheduleConfig.warmup_cosine(2.5e-2f32, 5.0e-3f32, 2usize, 20usize)
+  )
+  var trainer = Trainer.new(tcfg, model) else panic("trainer")
+  let summary = trainer.train_pretrain(inout model, inout loader, 0usize) else panic("train")
+  assert summary.steps_completed == 20usize
+  assert summary.history.len() == 20usize
+  let first_loss = summary.history[0usize].loss
+  let last_loss = summary.final_loss
+  assert f32_is_finite(first_loss) && f32_is_finite(last_loss)
+  assert last_loss < first_loss * 0.4f32
+  assert summary.total_tokens == 320u64
+}
+
+test "trainer: LoRA-SFT fine-tuning on frozen base weights, adapter save/reload, and lossless merge-back" {
+  let tmp = TempDir.new("sweat-trainer-lora-sft-") else panic("tmp")
+  let corpus: List[String] = List.from([
+      "User: What is 2+2? Assistant: 4.",
+      "User: Name the language. Assistant: Sweat.",
+      "User: What is 3+3? Assistant: 6.",
+      "User: Zero libc native compiler. Assistant: Sweat."
+  ])
+  let specials: List[String] = List.from(["<|im_start|>", "<|im_end|>", "<|endoftext|>"])
+  let tok = train_bpe(corpus, 272usize, specials) else panic("bpe")
+
+  let examples: List[SftExample] = List.from([
+      SftExample(messages: List.from([
+            ChatMessage(role: "user", content: "2+2?"),
+            ChatMessage(role: "assistant", content: "4")
+      ])),
+      SftExample(messages: List.from([
+            ChatMessage(role: "user", content: "lang?"),
+            ChatMessage(role: "assistant", content: "Sweat")
+      ]))
+  ])
+  let custom = CustomChatTemplate.chatml()
+  var sft_loader = SftDataLoader.new(
+    examples, tok, ChatTemplateKind.chatml, custom, 2usize, 24usize, true, 123u64, false
+  ) else panic("sft loader")
+
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(tok.vocab_size()),
+    dim: 32usize,
+    hidden_dim: 64usize,
+    n_layers: 1usize,
+    n_heads: 4usize,
+    n_kv_heads: 2usize,
+    max_seq_len: 32usize
+  )
+  var model = CausalLM.init_random(cfg, 2002u64) else panic("model")
+  let lcfg = LoraConfig.default_attention(4usize, 8.0f32)
+  let injected = model.apply_lora(lcfg, 3003u64) else panic("lora")
+  assert injected == 4usize
+
+  let q_base_before = (model.store.get(model.layers[0usize].q_proj) else panic("qb")).data
+  let emb_before = (model.store.get(model.embed_tokens) else panic("eb")).data
+
+  let tcfg = TrainerConfig(
+    ..TrainerConfig.sft(3.0e-2f32, 16usize, 4004u64),
+    lr_schedule: LrScheduleConfig.constant(3.0e-2f32)
+  )
+  var trainer = Trainer.new(tcfg, model) else panic("trainer")
+  let summary = trainer.train_sft(inout model, inout sft_loader, 0usize) else panic("train sft")
+  assert summary.steps_completed == 16usize
+  assert summary.final_loss < summary.history[0usize].loss * 0.6f32
+
+  // Verify frozen base weights are bit-identical after LoRA-SFT training
+  let q_base_after = (model.store.get(model.layers[0usize].q_proj) else panic("qa")).data
+  let emb_after = (model.store.get(model.embed_tokens) else panic("ea")).data
+  for i in 0usize..q_base_before.numel {
+    assert f32_bits(q_base_after.f32_data[i]) == f32_bits(q_base_before.f32_data[i])
+  }
+  for i in 0usize..emb_before.numel {
+    assert f32_bits(emb_after.f32_data[i]) == f32_bits(emb_before.f32_data[i])
+  }
+
+  // Adapter-only save/reload AND lossless merge-back forward parity
+  let probe = tok.encode("2+2?", false, false)
+  let no_pos: Option[List[USize]] = Option.none
+  let no_doc: Option[List[USize]] = Option.none
+  let logits_before_merge = model.forward_eval(probe, 1usize, probe.len(), no_pos, no_doc) else panic("eval pre")
+
+  let apath = join(tmp.path(), "sft_adapter.safetensors")
+  let _ = model.save_adapter_safetensors(apath) else panic("save adapter")
+  var reloaded = CausalLM.init_random(cfg, 2002u64) else panic("reinit")
+  let _ = reloaded.load_adapter_safetensors(apath, true) else panic("load adapter")
+  let logits_reloaded = reloaded.forward_eval(probe, 1usize, probe.len(), no_pos, no_doc) else panic("eval rel")
+  for i in 0usize..logits_before_merge.numel {
+    assert approx_eq_f32(logits_reloaded.f32_data[i], logits_before_merge.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+  }
+
+  let _ = model.merge_and_unload() else panic("merge")
+  let logits_merged = model.forward_eval(probe, 1usize, probe.len(), no_pos, no_doc) else panic("eval merged")
+  for i in 0usize..logits_before_merge.numel {
+    assert approx_eq_f32(logits_merged.f32_data[i], logits_before_merge.f32_data[i], 1.0e-4f32, 1.0e-4f32)
+  }
+}
+
+test "trainer: DPO, IPO, ORPO, and GRPO alignment training steps converge cleanly with 0 NaNs" {
+  let corpus: List[String] = List.from([
+      "Q: 1+1? A: \\boxed{2}",
+      "Q: 2+2? A: \\boxed{4}",
+      "Q: 2+2? A: wrong"
+  ])
+  let specials: List[String] = List.from(["<|bos|>", "<|eos|>", "<|pad|>"])
+  let tok = train_bpe(corpus, 268usize, specials) else panic("bpe")
+
+  let pref_examples: List[PreferenceExample] = List.from([
+      PreferenceExample(prompt: "Q: 2+2? A:", chosen: " 4", rejected: " 99"),
+      PreferenceExample(prompt: "Q: 1+1? A:", chosen: " 2", rejected: " 77")
+  ])
+
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(tok.vocab_size()),
+    dim: 16usize,
+    hidden_dim: 32usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 32usize
+  )
+
+  // 1. DPO (sigmoid with automatic frozen reference snapshot)
+  var dpo_model = CausalLM.init_random(cfg, 5001u64) else panic("dpo m")
+  var dpo_loader = PreferenceDataLoader.new(pref_examples, tok, 2usize, 24usize, 11u64, false) else panic("dpo l")
+  var dpo_tr = Trainer.new(TrainerConfig.dpo(DpoConfig.new(0.2f32), 2.0e-2f32, 8usize, 12u64), dpo_model) else panic("dpo tr")
+  let no_ref: Option[CausalLM] = Option.none
+  let dpo_reps = dpo_tr.train_dpo(inout dpo_model, no_ref, inout dpo_loader) else panic("train dpo")
+  assert dpo_reps.len() == 8usize
+  assert f32_is_finite(dpo_reps[0usize].metrics.loss) && f32_is_finite(dpo_reps[7usize].metrics.loss)
+  assert dpo_reps[7usize].metrics.loss < dpo_reps[0usize].metrics.loss
+  assert dpo_reps[7usize].reward_margin > dpo_reps[0usize].reward_margin
+
+  // 2. IPO
+  var ipo_model = CausalLM.init_random(cfg, 5002u64) else panic("ipo m")
+  var ipo_loader = PreferenceDataLoader.new(pref_examples, tok, 2usize, 24usize, 13u64, false) else panic("ipo l")
+  var ipo_tr = Trainer.new(TrainerConfig.dpo(DpoConfig.ipo(0.2f32), 1.5e-2f32, 6usize, 14u64), ipo_model) else panic("ipo tr")
+  let ipo_reps = ipo_tr.train_dpo(inout ipo_model, no_ref, inout ipo_loader) else panic("train ipo")
+  assert ipo_reps.len() == 6usize
+  assert f32_is_finite(ipo_reps[5usize].metrics.loss)
+  assert ipo_reps[5usize].metrics.loss < ipo_reps[0usize].metrics.loss
+
+  // 3. ORPO (reference-free)
+  var orpo_model = CausalLM.init_random(cfg, 5003u64) else panic("orpo m")
+  var orpo_loader = PreferenceDataLoader.new(pref_examples, tok, 2usize, 24usize, 15u64, false) else panic("orpo l")
+  var orpo_tr = Trainer.new(TrainerConfig.orpo(OrpoConfig.new(0.2f32), 2.0e-2f32, 8usize, 16u64), orpo_model) else panic("orpo tr")
+  let orpo_reps = orpo_tr.train_orpo(inout orpo_model, inout orpo_loader) else panic("train orpo")
+  assert orpo_reps.len() == 8usize
+  assert f32_is_finite(orpo_reps[7usize].metrics.loss)
+  assert orpo_reps[7usize].metrics.loss < orpo_reps[0usize].metrics.loss
+
+  // 4. GRPO (both online rollout+reward_fn AND multi-step verifiable rollout update improving log-prob of high-reward rollout!)
+  var grpo_model = CausalLM.init_random(cfg, 5004u64) else panic("grpo m")
+  let grpo_ref = grpo_model.clone_frozen() else panic("grpo ref")
+  let grpo_cfg = GrpoConfig.new(0.2f32, 0.02f32)
+  var grpo_tr = Trainer.new(
+    TrainerConfig(..TrainerConfig.grpo(grpo_cfg, 2.0e-2f32, 2usize, 17u64), grpo_max_new_tokens: 4usize),
+    grpo_model
+  ) else panic("grpo tr")
+
+  // Online rollout step via GrpoDataLoader + reward_boxed_answer
+  let grpo_ex: List[GrpoExample] = List.from([GrpoExample(prompt: "Q: 2+2?", expected_answer: "4")])
+  var grpo_loader = GrpoDataLoader.new(grpo_ex, tok, 3usize, 16usize, 18u64, false) else panic("gl")
+  let online_rep = grpo_tr.step_grpo_batch(
+    inout grpo_model, Option.some(grpo_ref), grpo_loader.next_batch(), tok,
+    fn(comp: String, exp_ans: String) -> F32 { reward_boxed_answer(comp, exp_ans) },
+    grpo_cfg, 0usize
+  ) else panic("grpo online")
+  assert f32_is_finite(online_rep.metrics.loss) && f32_is_finite(online_rep.mean_kl)
+
+  // Controlled GRPO rollout convergence: positive reward on rollout 0, zero reward on rollout 1 -> rollout 0 logp strictly increases!
+  let roll_ids: List[USize] = List.from([
+      1usize, 2usize, 3usize, 4usize,
+      1usize, 2usize, 5usize, 6usize
+  ])
+  let roll_labels: List[I64] = List.from([
+      IGNORE_INDEX, 3i64, 4i64, 7i64,
+      IGNORE_INDEX, 5i64, 6i64, 8i64
+  ])
+  let rewards: List[F32] = List.from([1.0f32, 0.0f32])
+  let no_pos: Option[List[USize]] = Option.none
+  let no_doc: Option[List[USize]] = Option.none
+  let init_slp = grpo_model.sequence_logprobs_detail(roll_ids, roll_labels, 2usize, 4usize, no_pos, no_doc) else panic("init slp")
+  let ref_tok_logps = grpo_ref.sequence_logprobs_detail(roll_ids, roll_labels, 2usize, 4usize, no_pos, no_doc) else panic("ref slp")
+
+  var cur_old = init_slp.token_logps
+  for _ in 0usize..5usize {
+    let rep = grpo_tr.step_grpo_rollouts(
+      inout grpo_model, roll_ids, roll_labels, cur_old, ref_tok_logps.token_logps,
+      rewards, 2usize, 4usize, grpo_cfg, 0usize
+    ) else panic("grpo step")
+    assert f32_is_finite(rep.metrics.loss) && f32_is_finite(rep.mean_kl)
+    cur_old = (grpo_model.sequence_logprobs_detail(roll_ids, roll_labels, 2usize, 4usize, no_pos, no_doc) else panic("cur")).token_logps
+  }
+  let final_slp = grpo_model.sequence_logprobs_detail(roll_ids, roll_labels, 2usize, 4usize, no_pos, no_doc) else panic("fin slp")
+  // High-reward rollout 0 margin over low-reward rollout 1 must strictly increase!
+  let margin_before = init_slp.sum_logp[0usize] - init_slp.sum_logp[1usize]
+  let margin_after = final_slp.sum_logp[0usize] - final_slp.sum_logp[1usize]
+  assert margin_after > margin_before
+}
+
+test "trainer: atomic checkpoint save and bit-exact resumable training trajectory" {
+  let tmp = TempDir.new("sweat-trainer-resume-") else panic("tmp")
+  let ckpt_dir = join(tmp.path(), "ckpt-step-3")
+
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 16usize,
+    hidden_dim: 32usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize
+  )
+  let tcfg = TrainerConfig(
+    ..TrainerConfig.pretrain(1.0e-2f32, 6usize, 999u64),
+    lr_schedule: LrScheduleConfig.warmup_cosine(1.0e-2f32, 1.0e-3f32, 2usize, 6usize)
+  )
+
+  // Baseline: train 6 uninterrupted steps
+  var m_full = CausalLM.init_random(cfg, 7007u64) else panic("mf")
+  var l_full = make_synthetic_pretrain_loader(8usize, 2usize, 555u64) else panic("lf")
+  var tr_full = Trainer.new(tcfg, m_full) else panic("trf")
+  var full_losses: List[F32] = List.with_capacity(6usize)
+  for _ in 0usize..6usize {
+    let m = tr_full.step_pretrain(inout m_full, inout l_full) else panic("sf")
+    full_losses.push(m.loss)
+  }
+
+  // Interrupted run: train 3 steps -> atomic save -> brand-new model/trainer/loader -> resume -> train 3 steps
+  var m_part = CausalLM.init_random(cfg, 7007u64) else panic("mp")
+  var l_part = make_synthetic_pretrain_loader(8usize, 2usize, 555u64) else panic("lp")
+  var tr_part = Trainer.new(tcfg, m_part) else panic("trp")
+  var res_losses: List[F32] = List.with_capacity(6usize)
+  for _ in 0usize..3usize {
+    let m = tr_part.step_pretrain(inout m_part, inout l_part) else panic("sp1")
+    res_losses.push(m.loss)
+  }
+  tr_part.save_checkpoint(ckpt_dir, m_part, l_part.state()) else panic("save ckpt")
+
+  // Resume from completely fresh zero-initialized/different-seed model, fresh Trainer, fresh DataLoader!
+  var m_res = CausalLM.init_random(cfg, 12345u64) else panic("mr")
+  var l_res = make_synthetic_pretrain_loader(8usize, 2usize, 555u64) else panic("lr")
+  var tr_res = Trainer.new(tcfg, m_res) else panic("trr")
+  let loaded_lstate = tr_res.resume_from_checkpoint(ckpt_dir, inout m_res) else panic("resume")
+  l_res.restore_state(loaded_lstate) else panic("restore loader")
+  assert tr_res.step == 3u64
+
+  for _ in 0usize..3usize {
+    let m = tr_res.step_pretrain(inout m_res, inout l_res) else panic("sp2")
+    res_losses.push(m.loss)
+  }
+
+  // Verify BIT-EXACT loss trajectory and BIT-EXACT final weights!
+  for s in 0usize..6usize {
+    assert f32_bits(res_losses[s]) == f32_bits(full_losses[s])
+  }
+  var pid = 0usize
+  while pid < m_full.store.len() {
+    let pf = (m_full.store.get(pid) else panic("pf")).data.to_f32() else panic("pf32")
+    let pr = (m_res.store.get(pid) else panic("pr")).data.to_f32() else panic("pr32")
+    var k = 0usize
+    while k < pf.numel {
+      assert f32_bits(pr.f32_data[k]) == f32_bits(pf.f32_data[k])
+      k += 1usize
+    }
+    pid += 1usize
+  }
+}
+
+test "trainer: BF16 mixed precision + grad_accum=2 + eval_perplexity + JSONL metrics + GpuTrainingSession" {
+  let tmp = TempDir.new("sweat-trainer-bf16-gpu-") else panic("tmp")
+  let jsonl_path = join(tmp.path(), "metrics.jsonl")
+
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 16usize,
+    hidden_dim: 32usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize
+  )
+  var model = CausalLM.init_random(cfg, 8008u64) else panic("init")
+  var loader = make_synthetic_pretrain_loader(8usize, 2usize, 88u64) else panic("loader")
+
+  let ev_before = eval_pretrain_perplexity(model, inout loader, 2usize) else panic("eval0")
+  assert f32_is_finite(ev_before.loss) && f32_is_finite(ev_before.perplexity) && ev_before.perplexity > 1.0f32
+  loader.reset()
+
+  let tcfg = TrainerConfig(
+    ..TrainerConfig.pretrain(2.0e-2f32, 6usize, 9009u64),
+    precision: PrecisionMode.bf16,
+    backend: ComputeBackend.gpu_mock,
+    grad_accum_steps: 2usize,
+    eval_every: 3usize,
+    log_every: 1usize,
+    early_stop_patience: 5usize,
+    metrics_jsonl_path: jsonl_path
+  )
+  var trainer = Trainer.new(tcfg, model) else panic("trainer")
+  assert trainer.has_gpu()
+  let summary = trainer.train_pretrain(inout model, inout loader, 2usize) else panic("train")
+  assert summary.steps_completed == 6usize
+  assert summary.final_loss < summary.history[0usize].loss
+  assert f32_is_finite(summary.best_eval_loss) && !is_nan_f32(summary.best_eval_loss)
+
+  let ev_after = eval_pretrain_perplexity(model, inout loader, 2usize) else panic("eval1")
+  assert ev_after.perplexity < ev_before.perplexity
+
+  // Verify JSONL metrics log was atomically written with 6 valid lines
+  let log_text = match read_bounded(jsonl_path, 1048576usize) {
+    .ok(s) { s }
+    .err(e) { panic("read jsonl: {e.message}") }
+  }
+  var newlines = 0usize
+  var i = 0usize
+  while i < log_text.len() {
+    if log_text.byte_at(i) == 10u8 { newlines += 1usize }
+    i += 1usize
+  }
+  assert newlines == 6usize
+
+  // Verify GpuTrainingSession fused LM-head step runs cleanly & reduces loss on SPIR-V VM
+  var gpu = GpuTrainingSession.init(ComputeBackend.gpu_mock, false) else panic("gpu")
+  assert gpu.backend() == "mock"
+  var rng = Rng.seed(31415u64)
+  let hidden = (rng.init_normal(List.from([4usize, 8usize]), 0.0f32, 0.5f32) else panic("h")).f32_data
+  var lm_w = (rng.init_normal(List.from([8usize, 8usize]), 0.0f32, 0.2f32) else panic("w")).f32_data
+  var m_st: List[F32] = List.filled(64usize, 0.0f32)
+  var v_st: List[F32] = List.filled(64usize, 0.0f32)
+  let tgts: List[I64] = List.from([1i64, 3i64, IGNORE_INDEX, 5i64])
+  let g0 = gpu.fused_lm_head_step(hidden, lm_w, m_st, v_st, tgts, 4usize, 8usize, 8usize, 1.0f32, 0.08f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32, 1u64) else panic("g0")
+  lm_w = g0.param
+  m_st = g0.m
+  v_st = g0.v
+  let g1 = gpu.fused_lm_head_step(hidden, lm_w, m_st, v_st, tgts, 4usize, 8usize, 8usize, 1.0f32, 0.08f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32, 2u64) else panic("g1")
+  assert f32_is_finite(g0.loss) && f32_is_finite(g1.loss) && g1.loss < g0.loss && g0.valid_tokens == 3usize
+  assert all_finite_f32(g1.param) && gpu.steps_executed() == 2u64
+}
+
+test "trainer: audit regressions (atomic resume, align grad_accum+save_every, eval JSONL, NaN/tiny JSON, all-masked eval)" {
+  let tmp = TempDir.new("sweat-trainer-regressions-") else panic("tmp")
+
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 16usize,
+    hidden_dim: 32usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize
+  )
+
+  // 1. Atomic resume_from_checkpoint: corrupt optimizer.safetensors (negative .v) leaves BOTH model.store and trainer 100% untouched!
+  var m_src = CausalLM.init_random(cfg, 6101u64) else panic("msrc")
+  var l_src = make_synthetic_pretrain_loader(8usize, 2usize, 6102u64) else panic("lsrc")
+  var tr_src = Trainer.new(TrainerConfig.pretrain(1.0e-2f32, 2usize, 6103u64), m_src) else panic("trsrc")
+  let _ = tr_src.step_pretrain(inout m_src, inout l_src) else panic("s1")
+  let bad_ckpt = join(tmp.path(), "corrupt-opt-ckpt")
+  tr_src.save_checkpoint(bad_ckpt, m_src, l_src.state()) else panic("save")
+
+  // Overwrite optimizer.safetensors with negative .v tensor (step matches checkpoint.json!)
+  let opt_st = tr_src.optim.export_state()
+  var corrupt_tensors = opt_st.tensors
+  var ti = 0usize
+  while ti < corrupt_tensors.len() {
+    let tn = corrupt_tensors[ti].name
+    if tn.len() > 2usize && tn.slice(tn.len() - 2usize, tn.len()) == ".v" {
+      corrupt_tensors[ti] = NamedTensor(
+        name: tn,
+        tensor: Tensor.filled(corrupt_tensors[ti].tensor.shape, -1.0f32) else panic("neg v")
+      )
+    }
+    ti += 1usize
+  }
+  var ometa: Map[String, String] = Map.empty()
+  ometa.set("format", "pt")
+  ometa.set("optim_step", "{opt_st.step}")
+  let _ = save_safetensors_single(join(bad_ckpt, "optimizer.safetensors"), corrupt_tensors, ometa) else panic("write bad opt")
+
+  var m_guard = CausalLM.init_random(cfg, 9999u64) else panic("mguard")
+  let w0_before = (m_guard.store.get(0usize) else panic("g0")).data
+  var tr_guard = Trainer.new(TrainerConfig.pretrain(1.0e-2f32, 2usize, 6104u64), m_guard) else panic("trg")
+  tr_guard.no_improve_evals = 3usize
+  tr_guard.stopped_early = true
+  assert tr_guard.resume_from_checkpoint(bad_ckpt, inout m_guard).is_err()
+  let w0_after = (m_guard.store.get(0usize) else panic("g0a")).data
+  for k in 0usize..w0_before.numel {
+    assert f32_bits(w0_after.f32_data[k]) == f32_bits(w0_before.f32_data[k])
+  }
+  assert tr_guard.step == 0u64 && tr_guard.no_improve_evals == 3usize && tr_guard.stopped_early
+
+  // Clean checkpoint resume resets no_improve_evals=0 and stopped_early=false
+  let good_ckpt = join(tmp.path(), "good-ckpt")
+  tr_src.save_checkpoint(good_ckpt, m_src, l_src.state()) else panic("save good")
+  let _ = tr_guard.resume_from_checkpoint(good_ckpt, inout m_guard) else panic("resume good")
+  assert tr_guard.step == 1u64 && tr_guard.no_improve_evals == 0usize && !tr_guard.stopped_early
+
+  // LoRA mismatch rejection (non-LoRA checkpoint into LoRA model rejected atomically)
+  var m_lora = CausalLM.init_random(cfg, 9999u64) else panic("mlora")
+  let _ = m_lora.apply_lora(LoraConfig.default_attention(2usize, 4.0f32), 6105u64) else panic("lora")
+  var tr_lora = Trainer.new(TrainerConfig.pretrain(1.0e-2f32, 2usize, 6106u64), m_lora) else panic("trl")
+  assert tr_lora.resume_from_checkpoint(good_ckpt, inout m_lora).is_err()
+
+  // 2. Alignment loops honor grad_accum_steps > 1 and save_every!
+  let corpus: List[String] = List.from(["Q: 1+1? A: 2", "Q: 2+2? A: 4", "Q: 3+3? A: 6", "Q: 4+4? A: 8"])
+  let specials: List[String] = List.from(["<|bos|>", "<|eos|>", "<|pad|>"])
+  let tok = train_bpe(corpus, 268usize, specials) else panic("bpe")
+  let pref_ex: List[PreferenceExample] = List.from([
+      PreferenceExample(prompt: "Q: 1+1? A:", chosen: " 2", rejected: " 9"),
+      PreferenceExample(prompt: "Q: 2+2? A:", chosen: " 4", rejected: " 8"),
+      PreferenceExample(prompt: "Q: 3+3? A:", chosen: " 6", rejected: " 7"),
+      PreferenceExample(prompt: "Q: 4+4? A:", chosen: " 8", rejected: " 5")
+  ])
+  let acfg = LlamaConfig(..cfg, vocab_size: tok.vocab_size(), max_seq_len: 32usize)
+  var dpo_m = CausalLM.init_random(acfg, 6201u64) else panic("dpom")
+  var dpo_l = PreferenceDataLoader.new(pref_ex, tok, 1usize, 24usize, 6202u64, false) else panic("dpol")
+  let dpo_ckpt_dir = join(tmp.path(), "dpo-ckpts")
+  let dpo_tcfg = TrainerConfig(
+    ..TrainerConfig.dpo(DpoConfig.new(0.2f32), 1.0e-2f32, 1usize, 6203u64),
+    grad_accum_steps: 2usize,
+    save_every: 1usize,
+    checkpoint_dir: dpo_ckpt_dir
+  )
+  var dpo_tr = Trainer.new(dpo_tcfg, dpo_m) else panic("dpotr")
+  let no_ref: Option[CausalLM] = Option.none
+  let dpo_reps = dpo_tr.train_dpo(inout dpo_m, no_ref, inout dpo_l) else panic("train dpo")
+  assert dpo_reps.len() == 1usize
+  assert dpo_l.cursor() == 2usize // consumed 2 batches for grad_accum_steps=2!
+
+  // ORPO grad_accum_steps=2
+  var orpo_m = CausalLM.init_random(acfg, 6204u64) else panic("orpom")
+  var orpo_l = PreferenceDataLoader.new(pref_ex, tok, 1usize, 24usize, 6205u64, false) else panic("orpol")
+  let orpo_tcfg = TrainerConfig(
+    ..TrainerConfig.orpo(OrpoConfig.new(0.2f32), 1.0e-2f32, 1usize, 6206u64),
+    grad_accum_steps: 2usize
+  )
+  var orpo_tr = Trainer.new(orpo_tcfg, orpo_m) else panic("orpotr")
+  let orpo_reps = orpo_tr.train_orpo(inout orpo_m, inout orpo_l) else panic("train orpo")
+  assert orpo_reps.len() == 1usize && orpo_l.cursor() == 2usize
+
+  // GRPO grad_accum_steps=2
+  let grpo_ex: List[GrpoExample] = List.from([
+      GrpoExample(prompt: "Q: 1+1?", expected_answer: "2"),
+      GrpoExample(prompt: "Q: 2+2?", expected_answer: "4"),
+      GrpoExample(prompt: "Q: 3+3?", expected_answer: "6")
+  ])
+  var grpo_m = CausalLM.init_random(acfg, 6207u64) else panic("grpom")
+  var grpo_l = GrpoDataLoader.new(grpo_ex, tok, 2usize, 16usize, 6208u64, false) else panic("grpol")
+  let grpo_tcfg = TrainerConfig(
+    ..TrainerConfig.grpo(GrpoConfig.new(0.2f32, 0.02f32), 1.0e-2f32, 1usize, 6209u64),
+    grad_accum_steps: 2usize,
+    grpo_max_new_tokens: 3usize
+  )
+  var grpo_tr = Trainer.new(grpo_tcfg, grpo_m) else panic("grpotr")
+  let grpo_reps = grpo_tr.train_grpo(
+    inout grpo_m, no_ref, inout grpo_l, tok,
+    fn(c: String, e: String) -> F32 { reward_boxed_answer(c, e) }
+  ) else panic("train grpo")
+  assert grpo_reps.len() == 1usize && grpo_l.cursor() == 2usize
+
+  // 3. metrics.jsonl writes actual non-zero eval_loss & eval_perplexity on eval steps AND emits valid JSON on NaN/tiny LR!
+  let m_jsonl = join(tmp.path(), "eval_metrics.jsonl")
+  var m_ev = CausalLM.init_random(cfg, 6301u64) else panic("mev")
+  var l_ev = make_synthetic_pretrain_loader(8usize, 2usize, 6302u64) else panic("lev")
+  let ev_tcfg = TrainerConfig(
+    ..TrainerConfig.pretrain(1.0e-7f32, 2usize, 6303u64),
+    lr_schedule: LrScheduleConfig.constant(1.0e-7f32),
+    eval_every: 2usize,
+    log_every: 1usize,
+    metrics_jsonl_path: m_jsonl
+  )
+  var tr_ev = Trainer.new(ev_tcfg, m_ev) else panic("trev")
+  let _ = tr_ev.train_pretrain(inout m_ev, inout l_ev, 1usize) else panic("train ev")
+  let jtext = match read_bounded(m_jsonl, 1048576usize) {
+    .ok(s) { s }
+    .err(e) { panic("read j: {e.message}") }
+  }
+  let nl1 = jtext.find_byte(10u8, 0usize) else panic("nl1")
+  let line1 = jtext.slice(0usize, nl1)
+  let nl2 = jtext.find_byte(10u8, nl1 + 1usize) else panic("nl2")
+  let line2 = jtext.slice(nl1 + 1usize, nl2)
+  let doc1 = parse_unique_bounded(line1, 4096usize) else panic("parse l1")
+  let doc2 = parse_unique_bounded(line2, 4096usize) else panic("parse l2")
+  let lr1_id = doc1.obj_get(0, "lr") else panic("lr1")
+  let lr1_val = doc1.as_f64(lr1_id) else panic("lr1 f64")
+  assert lr1_val > 0.0 // 1e-7 preserved without rounding to 0.000000!
+  let ev_l2_id = doc2.obj_get(0, "eval_loss") else panic("evl2")
+  let ev_p2_id = doc2.obj_get(0, "eval_perplexity") else panic("evp2")
+  let ev_l2 = doc2.as_f64(ev_l2_id) else panic("evl2 f64")
+  let ev_p2 = doc2.as_f64(ev_p2_id) else panic("evp2 f64")
+  assert ev_l2 > 0.0 && ev_p2 > 1.0
+
+  // NaN/Inf metrics format as valid JSON null
+  let nan_m = StepMetrics(
+    ..StepMetrics.zero(),
+    step: 1usize,
+    loss: f32_from_bits(0x7fc00000u32),
+    eval_perplexity: f32_from_bits(0x7f800000u32),
+    lr: 1.0e-7f32
+  )
+  let nan_json = format_step_metrics_jsonl(nan_m)
+  let nan_doc = parse_unique_bounded(nan_json, 4096usize) else panic("parse nan json")
+  assert nan_doc.obj_get(0, "loss").is_some()
+
+  // 4. All-IGNORE_INDEX eval batch does NOT poison best_eval_loss!
+  let all_masked_seq = PackedSftSequence(
+    input_ids: List.from([1usize, 2usize, 3usize, 4usize]),
+    labels: List.from([IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]),
+    position_ids: List.from([0usize, 1usize, 2usize, 3usize]),
+    doc_ids: List.from([0usize, 0usize, 0usize, 0usize]),
+    active_tokens: 0usize,
+    num_docs: 1usize
+  )
+  var masked_loader = SftDataLoader.from_packed(List.from([all_masked_seq]), 1usize, 4usize, 1u64, false) else panic("ml")
+  var m_mask = CausalLM.init_random(cfg, 6401u64) else panic("mmask")
+  var tr_mask = Trainer.new(
+    TrainerConfig(..TrainerConfig.sft(1.0e-2f32, 1usize, 6402u64), eval_every: 1usize),
+    m_mask
+  ) else panic("trm")
+  let sum_mask = tr_mask.train_sft(inout m_mask, inout masked_loader, 1usize) else panic("train mask")
+  // best_eval_loss MUST still be +Inf (NOT poisoned to 0.0)!
+  assert !f32_is_finite(sum_mask.best_eval_loss)
+}

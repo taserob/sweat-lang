@@ -1,0 +1,1895 @@
+module sweat_train.optim
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (abs_f32, cos, is_finite, pi, pow, sqrt, sqrt_f32)
+use std.rt (f32_bits, f32_from_bits, to_f32, to_f64)
+use std.simd (F32x8)
+use sweat_train.types (
+  LrScheduleConfig, OptimConfig, OptimKind, OptimTensorState,
+  Param, ParamStore, Rng, all_finite_f32, approx_eq_f32, f32_is_finite,
+  shapes_equal, vec_l2_norm_f32
+)
+use tensor.core (Tensor)
+use tensor.dtype (DType)
+use tensor.kernels (matmul)
+use tensor.safetensors (NamedTensor)
+
+// =========================================================================
+// Learning Rate Schedules
+// =========================================================================
+
+/// Compute the scheduled learning rate at 0-indexed training `step` for `cfg`.
+///
+/// - `constant`: always returns `cfg.base_lr`.
+/// - `warmup_cosine`: linear warmup from `0` to `base_lr` over `[0, warmup_steps)`,
+///   then half-cycle cosine decay from `base_lr` to `min_lr` over `[warmup_steps, total_steps]`,
+///   clamped to `min_lr` for `step >= total_steps`.
+/// - `wsd` (Warmup-Stable-Decay): linear warmup over `[0, warmup_steps)`,
+///   constant `base_lr` over `[warmup_steps, total_steps - decay_steps)`,
+///   then linear decay from `base_lr` to `min_lr` over the final `decay_steps`,
+///   clamped to `min_lr` for `step >= total_steps`.
+pub fn lr_at_step(ref cfg: LrScheduleConfig, step: USize) -> F32 {
+  match cfg.kind {
+    .constant { cfg.base_lr }
+    .warmup_cosine {
+      if step >= cfg.total_steps {
+        return cfg.min_lr
+      }
+      if cfg.warmup_steps > 0usize && step < cfg.warmup_steps {
+        let ratio = to_f64(step) / to_f64(cfg.warmup_steps)
+        return to_f32(to_f64(cfg.base_lr) * ratio)
+      }
+      if cfg.total_steps <= cfg.warmup_steps {
+        return cfg.min_lr
+      }
+      let span = cfg.total_steps - cfg.warmup_steps
+      let progress = to_f64(step - cfg.warmup_steps) / to_f64(span)
+      let cosine = 0.5 * (1.0 + cos(pi() * progress))
+      let base = to_f64(cfg.base_lr)
+      let min_v = to_f64(cfg.min_lr)
+      to_f32(min_v + (base - min_v) * cosine)
+    }
+    .wsd {
+      if step >= cfg.total_steps {
+        return cfg.min_lr
+      }
+      if cfg.warmup_steps > 0usize && step < cfg.warmup_steps {
+        let ratio = to_f64(step) / to_f64(cfg.warmup_steps)
+        return to_f32(to_f64(cfg.base_lr) * ratio)
+      }
+      let raw_decay_start = if cfg.decay_steps >= cfg.total_steps {
+        0usize
+      } else {
+        cfg.total_steps - cfg.decay_steps
+      }
+      let decay_start = if raw_decay_start < cfg.warmup_steps {
+        cfg.warmup_steps
+      } else {
+        raw_decay_start
+      }
+      if step < decay_start {
+        return cfg.base_lr
+      }
+      let decay_len = cfg.total_steps - decay_start
+      if decay_len == 0usize {
+        return cfg.min_lr
+      }
+      let progress = to_f64(step - decay_start) / to_f64(decay_len)
+      let base = to_f64(cfg.base_lr)
+      let min_v = to_f64(cfg.min_lr)
+      to_f32(base + (min_v - base) * progress)
+    }
+  }
+}
+
+// =========================================================================
+// Gradient Norm & Global L2 Gradient Clipping
+// =========================================================================
+
+fn scale_vec_simd_f32(inout xs: List[F32], scale: F32) -> Unit {
+  let n = xs.len()
+  let sv = F32x8.splat(scale)
+  var i = 0usize
+  while i + 8usize <= n {
+    let v = F32x8.load(xs, i).mul(sv)
+    v.store(inout xs, i)
+    i += 8usize
+  }
+  while i < n {
+    xs[i] *= scale
+    i += 1usize
+  }
+}
+
+/// Compute the global Euclidean (L2) norm of accumulated gradients across all trainable
+/// parameters (`requires_grad == true`) in `store`, using `F64` accumulation to prevent
+/// intermediate overflow. Returns canonical `qNaN` if any gradient is NaN, or `+Inf` if
+/// any gradient is infinite.
+pub fn global_grad_norm(ref store: ParamStore) -> F32 {
+  var sum_sq = 0.0
+  var has_nan = false
+  var has_inf = false
+  var pi_idx = 0usize
+  while pi_idx < store.params.len() {
+    if store.params[pi_idx].requires_grad {
+      let g_len = store.params[pi_idx].grad.len()
+      var j = 0usize
+      while j < g_len {
+        let v = store.params[pi_idx].grad[j]
+        if !f32_is_finite(v) {
+          let bits = f32_bits(v)
+          if (bits & 0x7fffffffu32) > 0x7f800000u32 {
+            has_nan = true
+          } else {
+            has_inf = true
+          }
+        } else {
+          let vd = to_f64(v)
+          sum_sq += vd * vd
+        }
+        j += 1usize
+      }
+    }
+    pi_idx += 1usize
+  }
+  if has_nan {
+    return f32_from_bits(0x7fc00000u32)
+  }
+  if has_inf {
+    return f32_from_bits(0x7f800000u32)
+  }
+  to_f32(sqrt(sum_sq))
+}
+
+/// Clip gradients across all trainable parameters in `store` so their global L2 norm
+/// does not exceed `max_norm`, returning the pre-clip global L2 norm.
+///
+/// Safety guarantees:
+/// - Skips frozen parameters (`requires_grad == false`).
+/// - Handles zero gradients without division by zero (returns `0.0`).
+/// - If `max_norm <= 0.0` or non-finite, returns the pre-clip norm without scaling.
+/// - If any gradient is `NaN` or `+/-Inf`, returns the non-finite norm without scaling
+///   so callers (e.g. `GradScaler`) can cleanly detect and skip the step without
+///   introducing `0 * Inf = NaN` corruption.
+pub fn clip_grad_norm(inout store: ParamStore, max_norm: F32) -> F32 {
+  var sum_sq = 0.0
+  var has_nan = false
+  var has_inf = false
+  var pi_idx = 0usize
+  while pi_idx < store.params.len() {
+    if store.params[pi_idx].requires_grad {
+      let g_len = store.params[pi_idx].grad.len()
+      var j = 0usize
+      while j < g_len {
+        let v = store.params[pi_idx].grad[j]
+        if !f32_is_finite(v) {
+          let bits = f32_bits(v)
+          if (bits & 0x7fffffffu32) > 0x7f800000u32 {
+            has_nan = true
+          } else {
+            has_inf = true
+          }
+        } else {
+          let vd = to_f64(v)
+          sum_sq += vd * vd
+        }
+        j += 1usize
+      }
+    }
+    pi_idx += 1usize
+  }
+  if has_nan {
+    return f32_from_bits(0x7fc00000u32)
+  }
+  if has_inf {
+    return f32_from_bits(0x7f800000u32)
+  }
+  let norm_f64 = sqrt(sum_sq)
+  let pre_clip_norm = to_f32(norm_f64)
+  if !is_finite(norm_f64) || !f32_is_finite(pre_clip_norm) {
+    return pre_clip_norm
+  }
+  if max_norm <= 0.0f32 || !f32_is_finite(max_norm) {
+    return pre_clip_norm
+  }
+  let max_f64 = to_f64(max_norm)
+  if norm_f64 > max_f64 && norm_f64 > 0.0 {
+    let scale = to_f32(max_f64 / norm_f64)
+    var k = 0usize
+    while k < store.params.len() {
+      if store.params[k].requires_grad && store.params[k].grad.len() > 0usize {
+        scale_vec_simd_f32(inout store.params[k].grad, scale)
+      }
+      k += 1usize
+    }
+  }
+  pre_clip_norm
+}
+
+// =========================================================================
+// Shared Optimizer Validation & Parameter Helpers
+// =========================================================================
+
+/// Validate hyperparameters in an `OptimConfig` for numerical soundness.
+pub fn validate_optim_config(ref cfg: OptimConfig) fails String -> Unit {
+  if !f32_is_finite(cfg.lr) || cfg.lr < 0.0f32 {
+    fail "OptimConfig: lr must be finite and >= 0 (got {cfg.lr})"
+  }
+  if !f32_is_finite(cfg.beta1) || cfg.beta1 < 0.0f32 || cfg.beta1 >= 1.0f32 {
+    fail "OptimConfig: beta1 must be finite in [0, 1) (got {cfg.beta1})"
+  }
+  if !f32_is_finite(cfg.beta2) || cfg.beta2 < 0.0f32 || cfg.beta2 >= 1.0f32 {
+    fail "OptimConfig: beta2 must be finite in [0, 1) (got {cfg.beta2})"
+  }
+  if !f32_is_finite(cfg.eps) || cfg.eps <= 0.0f32 {
+    fail "OptimConfig: eps must be finite and > 0 (got {cfg.eps})"
+  }
+  if !f32_is_finite(cfg.weight_decay) || cfg.weight_decay < 0.0f32 {
+    fail "OptimConfig: weight_decay must be finite and >= 0 (got {cfg.weight_decay})"
+  }
+  if !f32_is_finite(cfg.momentum) || cfg.momentum < 0.0f32 || cfg.momentum >= 1.0f32 {
+    fail "OptimConfig: momentum must be finite in [0, 1) (got {cfg.momentum})"
+  }
+  if !f32_is_finite(cfg.max_grad_norm) || cfg.max_grad_norm < 0.0f32 {
+    fail "OptimConfig: max_grad_norm must be finite and >= 0 (got {cfg.max_grad_norm})"
+  }
+}
+
+fn resolve_effective_lr(base_lr: F32, lr_override: Option[F32]) fails String -> F32 {
+  let lr = match lr_override {
+    .some(v) { v }
+    .none { base_lr }
+  }
+  if !f32_is_finite(lr) || lr < 0.0f32 {
+    fail "optimizer step: learning rate must be finite and >= 0 (got {lr})"
+  }
+  lr
+}
+
+fn validate_trainable_param(ref p: Param) fails String -> Unit {
+  if p.data.dtype != DType.f32 {
+    fail "optimizer: trainable parameter '{p.name}' must have F32 master weights"
+  }
+  if p.grad.len() != p.data.numel {
+    fail "optimizer: parameter '{p.name}' grad length ({p.grad.len()}) != numel ({p.data.numel})"
+  }
+  if !p.data.is_contiguous() || p.data.offset != 0usize || p.data.f32_data.len() != p.data.numel {
+    let _ = p.data.to_f32()?
+  }
+}
+
+fn prepare_trainable_param(inout p: Param) fails String -> Unit {
+  validate_trainable_param(p)?
+  if !p.data.is_contiguous() || p.data.offset != 0usize || p.data.f32_data.len() != p.data.numel {
+    p.data = p.data.to_f32()?
+  }
+}
+
+fn str_has_suffix(ref s: String, ref suffix: String) -> Bool {
+  let sl = s.len()
+  let fl = suffix.len()
+  if fl > sl { return false }
+  let start = sl - fl
+  var i = 0usize
+  while i < fl {
+    if s.byte_at(start + i) != suffix.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn str_contains_ascii(ref haystack: String, ref needle: String) -> Bool {
+  let hl = haystack.len()
+  let nl = needle.len()
+  if nl == 0usize { return true }
+  if nl > hl { return false }
+  var i = 0usize
+  let limit = hl - nl
+  while i <= limit {
+    var ok = true
+    var j = 0usize
+    while j < nl {
+      if haystack.byte_at(i + j) != needle.byte_at(j) {
+        ok = false
+        break
+      }
+      j += 1usize
+    }
+    if ok { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn build_state_tensor_infallible(ref shape: List[USize], ref data: List[F32]) -> Tensor {
+  match Tensor.from_f32(shape, data) {
+    .ok(t) { t }
+    .err(_) {
+      match Tensor.from_f32(List.from([data.len()]), data) {
+        .ok(t2) { t2 }
+        .err(_) { Tensor(
+            dtype: DType.f32,
+            shape: List.from([0usize]),
+            strides: List.from([1usize]),
+            offset: 0usize,
+            numel: 0usize,
+            f32_data: List.empty(),
+            raw_data: Bytes.empty(),
+            raw_byte_offset: 0usize
+          ) }
+      }
+    }
+  }
+}
+
+// =========================================================================
+// SIMD AdamW Kernel & Optimizer
+// =========================================================================
+
+fn adamw_update_vec_simd(
+  inout w: List[F32],
+  ref g: List[F32],
+  inout m: List[F32],
+  inout v: List[F32],
+  lr: F32,
+  beta1: F32,
+  beta2: F32,
+  eps: F32,
+  wd: F32,
+  step_count: U64
+) -> Unit {
+  let n = w.len()
+  if n == 0usize { return }
+  let t_f64 = to_f64(step_count)
+  let bc1 = 1.0 - pow(to_f64(beta1), t_f64)
+  let bc2 = 1.0 - pow(to_f64(beta2), t_f64)
+  let step_size = to_f32(to_f64(lr) / bc1)
+  let inv_sqrt_bc2 = to_f32(1.0 / sqrt(bc2))
+  let decay_factor = 1.0f32 - lr * wd
+  let one_m_b1 = 1.0f32 - beta1
+  let one_m_b2 = 1.0f32 - beta2
+
+  let b1_v = F32x8.splat(beta1)
+  let omb1_v = F32x8.splat(one_m_b1)
+  let b2_v = F32x8.splat(beta2)
+  let omb2_v = F32x8.splat(one_m_b2)
+  let decay_v = F32x8.splat(decay_factor)
+  let step_v = F32x8.splat(step_size)
+  let inv_bc2_v = F32x8.splat(inv_sqrt_bc2)
+  let eps_v = F32x8.splat(eps)
+
+  var i = 0usize
+  while i + 8usize <= n {
+    let gv = F32x8.load(g, i)
+    let mv = b1_v.fma(F32x8.load(m, i), omb1_v.mul(gv))
+    let vv = b2_v.fma(F32x8.load(v, i), omb2_v.mul(gv.mul(gv)))
+    mv.store(inout m, i)
+    vv.store(inout v, i)
+
+    let va = vv.to_array()
+    let sqrt_v = F32x8.new(
+      sqrt_f32(va[0usize]),
+      sqrt_f32(va[1usize]),
+      sqrt_f32(va[2usize]),
+      sqrt_f32(va[3usize]),
+      sqrt_f32(va[4usize]),
+      sqrt_f32(va[5usize]),
+      sqrt_f32(va[6usize]),
+      sqrt_f32(va[7usize])
+    )
+    let denom = sqrt_v.fma(inv_bc2_v, eps_v)
+    let w_dec = F32x8.load(w, i).mul(decay_v)
+    let w_new = w_dec.sub(step_v.mul(mv.div(denom)))
+    w_new.store(inout w, i)
+    i += 8usize
+  }
+  while i < n {
+    let gi = g[i]
+    let mi = beta1 * m[i] + one_m_b1 * gi
+    let vi = beta2 * v[i] + one_m_b2 * gi * gi
+    m[i] = mi
+    v[i] = vi
+    let denom = sqrt_f32(vi) * inv_sqrt_bc2 + eps
+    w[i] = w[i] * decay_factor - step_size * (mi / denom)
+    i += 1usize
+  }
+}
+
+/// Decoupled AdamW optimizer with SIMD-accelerated updates, exact `F64` bias correction,
+/// per-parameter `weight_decay_exempt` handling, and deterministic state checkpointing.
+pub struct AdamW {
+  pub cfg: OptimConfig
+  pub step_count: U64
+  param_names: List[String]
+  param_shapes: List[List[USize]]
+  m_states: List[List[F32]]
+  v_states: List[List[F32]]
+  name_to_slot: Map[String, USize]
+}
+
+impl AdamW {
+  /// Construct a fresh `AdamW` optimizer from `cfg`, validating all hyperparameters.
+  pub fn new(cfg: OptimConfig) fails String -> AdamW {
+    validate_optim_config(cfg)?
+    AdamW(
+      cfg: cfg,
+      step_count: 0u64,
+      param_names: List.empty(),
+      param_shapes: List.empty(),
+      m_states: List.empty(),
+      v_states: List.empty(),
+      name_to_slot: Map.empty()
+    )
+  }
+
+  /// Return the number of completed optimizer steps.
+  pub fn steps(ref self) -> U64 { self.step_count }
+
+  fn validate_existing_slot(ref self, ref name: String, numel: USize) fails String -> Unit {
+    if let slot = self.name_to_slot.get(name) {
+      if self.m_states[slot].len() != numel || self.v_states[slot].len() != numel {
+        fail "AdamW: state length mismatch for '{name}' (expected {numel}, got m={self.m_states[slot].len()}, v={self.v_states[slot].len()})"
+      }
+    }
+  }
+
+  fn ensure_slot(inout self, ref name: String, ref shape: List[USize], numel: USize) fails String -> USize {
+    match self.name_to_slot.get(name) {
+      .some(slot) {
+        if self.m_states[slot].len() != numel || self.v_states[slot].len() != numel {
+          fail "AdamW: state length mismatch for '{name}' (expected {numel}, got m={self.m_states[slot].len()}, v={self.v_states[slot].len()})"
+        }
+        if !shapes_equal(self.param_shapes[slot], shape) {
+          self.param_shapes[slot] = shape
+        }
+        slot
+      }
+      .none {
+        let slot = self.param_names.len()
+        self.param_names.push(name)
+        self.param_shapes.push(shape)
+        self.m_states.push(List.filled(numel, 0.0f32))
+        self.v_states.push(List.filled(numel, 0.0f32))
+        self.name_to_slot.set(name, slot)
+        slot
+      }
+    }
+  }
+
+  fn step_single_param(inout self, inout p: Param, lr: F32, step_t: U64) fails String -> Unit {
+    prepare_trainable_param(inout p)?
+    let slot = self.ensure_slot(p.name, p.data.shape, p.data.numel)?
+    let wd = if p.weight_decay_exempt { 0.0f32 } else { self.cfg.weight_decay }
+    adamw_update_vec_simd(
+      inout p.data.f32_data,
+      p.grad,
+      inout self.m_states[slot],
+      inout self.v_states[slot],
+      lr,
+      self.cfg.beta1,
+      self.cfg.beta2,
+      self.cfg.eps,
+      wd,
+      step_t
+    )
+  }
+
+  /// Apply one AdamW update step across all trainable parameters in `store`.
+  /// When `lr_override` is `.some(lr)`, uses `lr` (including `0.0`); otherwise uses `self.cfg.lr`.
+  /// Pre-validates all trainable parameters and existing optimizer states before mutating
+  /// any weights or moments so failures leave `store` and optimizer state untouched.
+  pub fn step(inout self, inout store: ParamStore, lr_override: Option[F32]) fails String -> Unit {
+    let lr = resolve_effective_lr(self.cfg.lr, lr_override)?
+    var vi = 0usize
+    while vi < store.params.len() {
+      if store.params[vi].requires_grad {
+        validate_trainable_param(store.params[vi])?
+        self.validate_existing_slot(store.params[vi].name, store.params[vi].data.numel)?
+      }
+      vi += 1usize
+    }
+    let next_step = self.step_count + 1u64
+    var i = 0usize
+    while i < store.params.len() {
+      if store.params[i].requires_grad {
+        self.step_single_param(inout store.params[i], lr, next_step)?
+      }
+      i += 1usize
+    }
+    self.step_count = next_step
+  }
+
+  /// Convenience wrapper applying one AdamW step with explicit learning rate `lr`.
+  pub fn step_with_lr(inout self, inout store: ParamStore, lr: F32) fails String -> Unit {
+    self.step(inout store, Option.some(lr))?
+  }
+
+  /// Export step count and first/second moment tensors (`{name}.m`, `{name}.v`) for checkpointing.
+  pub fn export_state(ref self) -> OptimTensorState {
+    var tensors: List[NamedTensor] = List.with_capacity(self.param_names.len() * 2usize)
+    var i = 0usize
+    while i < self.param_names.len() {
+      let nm = self.param_names[i]
+      let mt = build_state_tensor_infallible(self.param_shapes[i], self.m_states[i])
+      let vt = build_state_tensor_infallible(self.param_shapes[i], self.v_states[i])
+      tensors.push(NamedTensor(name: "{nm}.m", tensor: mt))
+      tensors.push(NamedTensor(name: "{nm}.v", tensor: vt))
+      i += 1usize
+    }
+    OptimTensorState(step: self.step_count, tensors: tensors)
+  }
+
+  /// Restore AdamW step count and first/second moment tensors from a checkpoint `OptimTensorState`.
+  pub fn load_state(inout self, ref st: OptimTensorState) fails String -> Unit {
+    let m_sfx = ".m"
+    let v_sfx = ".v"
+    var names: List[String] = List.empty()
+    var shapes: List[List[USize]] = List.empty()
+    var ms: List[List[F32]] = List.empty()
+    var vs: List[List[F32]] = List.empty()
+    var has_m: List[Bool] = List.empty()
+    var has_v: List[Bool] = List.empty()
+    var idx_map: Map[String, USize] = Map.empty()
+
+    var i = 0usize
+    while i < st.tensors.len() {
+      let item = st.tensors[i]
+      let is_m = str_has_suffix(item.name, m_sfx)
+      let is_v = str_has_suffix(item.name, v_sfx)
+      if !is_m && !is_v {
+        fail "AdamW.load_state: unrecognized state tensor '{item.name}' (expected '.m' or '.v' suffix)"
+      }
+      if item.name.len() <= 2usize {
+        fail "AdamW.load_state: empty parameter name in state tensor '{item.name}'"
+      }
+      let base_name = item.name.slice(0usize, item.name.len() - 2usize)
+      let tf = item.tensor.to_f32()?
+      if !all_finite_f32(tf.f32_data) {
+        fail "AdamW.load_state: non-finite value in state tensor '{item.name}'"
+      }
+      if is_v {
+        var vk = 0usize
+        while vk < tf.f32_data.len() {
+          if tf.f32_data[vk] < 0.0f32 {
+            fail "AdamW.load_state: negative second moment in '{item.name}' at index {vk}"
+          }
+          vk += 1usize
+        }
+      }
+      match idx_map.get(base_name) {
+        .some(slot) {
+          if !shapes_equal(shapes[slot], tf.shape) {
+            fail "AdamW.load_state: shape mismatch between .m and .v for '{base_name}'"
+          }
+          if is_m {
+            if has_m[slot] { fail "AdamW.load_state: duplicate .m tensor for '{base_name}'" }
+            ms[slot] = tf.f32_data
+            has_m[slot] = true
+          } else {
+            if has_v[slot] { fail "AdamW.load_state: duplicate .v tensor for '{base_name}'" }
+            vs[slot] = tf.f32_data
+            has_v[slot] = true
+          }
+        }
+        .none {
+          let slot = names.len()
+          names.push(base_name)
+          shapes.push(tf.shape)
+          if is_m {
+            ms.push(tf.f32_data)
+            vs.push(List.empty())
+            has_m.push(true)
+            has_v.push(false)
+          } else {
+            ms.push(List.empty())
+            vs.push(tf.f32_data)
+            has_m.push(false)
+            has_v.push(true)
+          }
+          idx_map.set(base_name, slot)
+        }
+      }
+      i += 1usize
+    }
+
+    var j = 0usize
+    while j < names.len() {
+      if !has_m[j] || !has_v[j] {
+        fail "AdamW.load_state: incomplete moment pair for '{names[j]}'"
+      }
+      j += 1usize
+    }
+
+    self.step_count = st.step
+    self.param_names = names
+    self.param_shapes = shapes
+    self.m_states = ms
+    self.v_states = vs
+    self.name_to_slot = idx_map
+  }
+}
+
+// =========================================================================
+// Muon Optimizer (Quintic Newton-Schulz Orthogonalization + AdamW Fallback)
+// =========================================================================
+
+/// Quintic Newton-Schulz polynomial linear coefficient `a` (`3.4445`).
+pub const MUON_NS_A: F32 = 3.4445f32
+/// Quintic Newton-Schulz polynomial cubic coefficient `b` (`-4.7750`).
+pub const MUON_NS_B: F32 = -4.7750f32
+/// Quintic Newton-Schulz polynomial quintic coefficient `c` (`2.0315`).
+pub const MUON_NS_C: F32 = 2.0315f32
+
+/// Return whether `param` should be updated by Muon's 2D Newton-Schulz orthogonalization
+/// rather than the automatic AdamW fallback.
+///
+/// Requires `param.is_matrix_2d == true`, rank-2 non-empty shape, and excludes token
+/// embedding tables and `lm_head` / output projection weights by canonical name.
+pub fn is_muon_param(ref param: Param) -> Bool {
+  if !param.is_matrix_2d { return false }
+  if param.data.shape.len() != 2usize { return false }
+  if param.data.shape[0usize] == 0usize || param.data.shape[1usize] == 0usize { return false }
+  let nm = param.name
+  let s_embed = "embed"
+  let s_wte = "wte"
+  let s_wpe = "wpe"
+  let s_lm_head = "lm_head"
+  let s_output_w = "output.weight"
+  let s_dot_output_w = ".output.weight"
+  if str_contains_ascii(nm, s_embed) { return false }
+  if str_contains_ascii(nm, s_wte) { return false }
+  if str_contains_ascii(nm, s_wpe) { return false }
+  if str_contains_ascii(nm, s_lm_head) { return false }
+  if nm == s_output_w || str_has_suffix(nm, s_dot_output_w) { return false }
+  true
+}
+
+fn transpose_2d_flat(ref src: List[F32], rows: USize, cols: USize) -> List[F32] {
+  var out: List[F32] = List.filled(rows * cols, 0.0f32)
+  var r = 0usize
+  while r < rows {
+    let row_off = r * cols
+    var c = 0usize
+    while c < cols {
+      out[c * rows + r] = src[row_off + c]
+      c += 1usize
+    }
+    r += 1usize
+  }
+  out
+}
+
+fn combine_scaled_pair_simd(
+  ref x: List[F32],
+  alpha: F32,
+  ref y: List[F32],
+  beta: F32
+) -> List[F32] {
+  let n = x.len()
+  var out: List[F32] = List.filled(n, 0.0f32)
+  let av = F32x8.splat(alpha)
+  let bv = F32x8.splat(beta)
+  var i = 0usize
+  while i + 8usize <= n {
+    let xv = F32x8.load(x, i)
+    let yv = F32x8.load(y, i)
+    av.fma(xv, bv.mul(yv)).store(inout out, i)
+    i += 8usize
+  }
+  while i < n {
+    out[i] = alpha * x[i] + beta * y[i]
+    i += 1usize
+  }
+  out
+}
+
+/// Apply `steps` iterations of quintic Newton-Schulz orthogonalization
+/// (`X <- a*X + (b*A + c*A^2)*X`, `A = X X^T`, `a=3.4445, b=-4.7750, c=2.0315`)
+/// to a 2D `F32` matrix `g` with Frobenius upper-bound spectral normalization.
+///
+/// Automatically transposes tall matrices (`rows > cols`) so the inner Gram matrix `A`
+/// always has minimal dimension `min(rows, cols) x min(rows, cols)`, then transposes back.
+/// Zero matrices return zeros safely without NaN.
+pub fn newton_schulz_orthogonalize(ref g: Tensor, steps: USize) fails String -> Tensor {
+  if g.rank() != 2usize {
+    fail "newton_schulz_orthogonalize requires a 2D tensor, got rank {g.rank()}"
+  }
+  let rows = g.shape[0usize]
+  let cols = g.shape[1usize]
+  if rows == 0usize || cols == 0usize {
+    return Tensor.zeros(List.from([rows, cols]))?
+  }
+  let gf = g.to_f32()?
+  let norm = vec_l2_norm_f32(gf.f32_data)
+  if !f32_is_finite(norm) {
+    fail "newton_schulz_orthogonalize: non-finite input matrix"
+  }
+  if norm == 0.0f32 {
+    return Tensor.zeros(List.from([rows, cols]))?
+  }
+
+  let transposed = rows > cols
+  let r = if transposed { cols } else { rows }
+  let k = if transposed { rows } else { cols }
+
+  var x_data = if transposed {
+    transpose_2d_flat(gf.f32_data, rows, cols)
+  } else {
+    gf.f32_data
+  }
+  let inv_norm = 1.0f32 / (norm + 1.0e-7f32)
+  scale_vec_simd_f32(inout x_data, inv_norm)
+
+  var x_mat = Tensor.from_f32(List.from([r, k]), x_data)?
+  let n_steps = if steps == 0usize { 5usize } else { steps }
+  var s = 0usize
+  while s < n_steps {
+    let xt = x_mat.transpose_2d()?
+    let a_mat = matmul(x_mat, xt)?
+    let a2_mat = matmul(a_mat, a_mat)?
+    let b_data = combine_scaled_pair_simd(a_mat.f32_data, MUON_NS_B, a2_mat.f32_data, MUON_NS_C)
+    let b_mat = Tensor.from_f32(List.from([r, r]), b_data)?
+    let bx_mat = matmul(b_mat, x_mat)?
+    let next_data = combine_scaled_pair_simd(x_mat.f32_data, MUON_NS_A, bx_mat.f32_data, 1.0f32)
+    x_mat = Tensor.from_f32(List.from([r, k]), next_data)?
+    s += 1usize
+  }
+
+  if transposed {
+    let out_data = transpose_2d_flat(x_mat.f32_data, r, k)
+    return Tensor.from_f32(List.from([rows, cols]), out_data)?
+  }
+  x_mat
+}
+
+fn muon_momentum_update_simd(
+  inout buf: List[F32],
+  ref g: List[F32],
+  momentum: F32,
+  nesterov: Bool
+) -> List[F32] {
+  let n = g.len()
+  let one_m_mu = 1.0f32 - momentum
+  let mu_v = F32x8.splat(momentum)
+  let omm_v = F32x8.splat(one_m_mu)
+  var update: List[F32] = List.filled(n, 0.0f32)
+
+  var i = 0usize
+  while i + 8usize <= n {
+    let gv = F32x8.load(g, i)
+    let bv = mu_v.fma(F32x8.load(buf, i), omm_v.mul(gv))
+    bv.store(inout buf, i)
+    let uv = if nesterov { mu_v.fma(bv, omm_v.mul(gv)) } else { bv }
+    uv.store(inout update, i)
+    i += 8usize
+  }
+  while i < n {
+    let gi = g[i]
+    let bi = momentum * buf[i] + one_m_mu * gi
+    buf[i] = bi
+    update[i] = if nesterov { momentum * bi + one_m_mu * gi } else { bi }
+    i += 1usize
+  }
+  update
+}
+
+fn apply_decayed_step_simd(
+  inout w: List[F32],
+  ref delta: List[F32],
+  decay_factor: F32,
+  eff_lr: F32
+) -> Unit {
+  let n = w.len()
+  let dec_v = F32x8.splat(decay_factor)
+  let lr_v = F32x8.splat(eff_lr)
+  var i = 0usize
+  while i + 8usize <= n {
+    let wv = F32x8.load(w, i).mul(dec_v)
+    let dv = F32x8.load(delta, i)
+    wv.sub(lr_v.mul(dv)).store(inout w, i)
+    i += 8usize
+  }
+  while i < n {
+    w[i] = w[i] * decay_factor - eff_lr * delta[i]
+    i += 1usize
+  }
+}
+
+/// Muon optimizer: Momentum + optional Nesterov + quintic Newton-Schulz orthogonalization
+/// with `sqrt(max(1, rows / cols))` aspect-ratio scaling and decoupled weight decay for
+/// 2D hidden weight matrices, plus automatic `AdamW` fallback for 1D, embedding, and
+/// `lm_head` parameters.
+pub struct Muon {
+  pub cfg: OptimConfig
+  pub step_count: U64
+  pub aux_lr_scale: F32
+  muon_names: List[String]
+  muon_shapes: List[List[USize]]
+  muon_bufs: List[List[F32]]
+  muon_name_to_slot: Map[String, USize]
+  aux_adamw: AdamW
+}
+
+impl Muon {
+  /// Construct a `Muon` optimizer from `cfg` with default `aux_lr_scale = 1.0`.
+  pub fn new(cfg: OptimConfig) fails String -> Muon {
+    Muon.with_aux_lr_scale(cfg, 1.0f32)?
+  }
+
+  /// Construct a `Muon` optimizer with an explicit learning-rate multiplier `aux_lr_scale`
+  /// applied to the AdamW fallback parameters (1D norms, biases, embeddings, `lm_head`).
+  pub fn with_aux_lr_scale(cfg: OptimConfig, aux_lr_scale: F32) fails String -> Muon {
+    validate_optim_config(cfg)?
+    if !f32_is_finite(aux_lr_scale) || aux_lr_scale < 0.0f32 {
+      fail "Muon: aux_lr_scale must be finite and >= 0 (got {aux_lr_scale})"
+    }
+    let aux = AdamW.new(cfg)?
+    Muon(
+      cfg: cfg,
+      step_count: 0u64,
+      aux_lr_scale: aux_lr_scale,
+      muon_names: List.empty(),
+      muon_shapes: List.empty(),
+      muon_bufs: List.empty(),
+      muon_name_to_slot: Map.empty(),
+      aux_adamw: aux
+    )
+  }
+
+  /// Return the number of completed optimizer steps.
+  pub fn steps(ref self) -> U64 { self.step_count }
+
+  fn validate_existing_muon_slot(ref self, ref name: String, numel: USize) fails String -> Unit {
+    if let slot = self.muon_name_to_slot.get(name) {
+      if self.muon_bufs[slot].len() != numel {
+        fail "Muon: momentum buffer length mismatch for '{name}' (expected {numel}, got {self.muon_bufs[slot].len()})"
+      }
+    }
+  }
+
+  fn ensure_muon_slot(inout self, ref name: String, ref shape: List[USize], numel: USize) fails String -> USize {
+    match self.muon_name_to_slot.get(name) {
+      .some(slot) {
+        if self.muon_bufs[slot].len() != numel {
+          fail "Muon: momentum buffer length mismatch for '{name}' (expected {numel}, got {self.muon_bufs[slot].len()})"
+        }
+        if !shapes_equal(self.muon_shapes[slot], shape) {
+          self.muon_shapes[slot] = shape
+        }
+        slot
+      }
+      .none {
+        let slot = self.muon_names.len()
+        self.muon_names.push(name)
+        self.muon_shapes.push(shape)
+        self.muon_bufs.push(List.filled(numel, 0.0f32))
+        self.muon_name_to_slot.set(name, slot)
+        slot
+      }
+    }
+  }
+
+  /// Apply one Muon step across all trainable parameters in `store`:
+  /// 2D hidden matrices use Newton-Schulz orthogonalized momentum updates;
+  /// 1D parameters, embeddings, and `lm_head` automatically use the embedded `AdamW` fallback.
+  /// Pre-validates all parameters, learning rates, and existing optimizer states before
+  /// mutating any weights or buffers so failures leave `store` and optimizer state untouched.
+  pub fn step(inout self, inout store: ParamStore, lr_override: Option[F32]) fails String -> Unit {
+    let lr = resolve_effective_lr(self.cfg.lr, lr_override)?
+    let aux_lr = lr * self.aux_lr_scale
+    if !f32_is_finite(aux_lr) || aux_lr < 0.0f32 {
+      fail "Muon.step: aux learning rate must be finite and >= 0 (got {aux_lr})"
+    }
+
+    var vi = 0usize
+    while vi < store.params.len() {
+      if store.params[vi].requires_grad {
+        validate_trainable_param(store.params[vi])?
+        if is_muon_param(store.params[vi]) {
+          self.validate_existing_muon_slot(store.params[vi].name, store.params[vi].data.numel)?
+          if !all_finite_f32(store.params[vi].grad) {
+            fail "Muon.step: non-finite gradient in parameter '{store.params[vi].name}'"
+          }
+        } else {
+          self.aux_adamw.validate_existing_slot(store.params[vi].name, store.params[vi].data.numel)?
+        }
+      }
+      vi += 1usize
+    }
+
+    let next_step = self.step_count + 1u64
+    let ns_steps = if self.cfg.muon_ns_steps == 0usize { 5usize } else { self.cfg.muon_ns_steps }
+
+    var i = 0usize
+    while i < store.params.len() {
+      if store.params[i].requires_grad {
+        if is_muon_param(store.params[i]) {
+          prepare_trainable_param(inout store.params[i])?
+          let rows = store.params[i].data.shape[0usize]
+          let cols = store.params[i].data.shape[1usize]
+          let slot = self.ensure_muon_slot(store.params[i].name, store.params[i].data.shape, store.params[i].data.numel)?
+          let u_vec = muon_momentum_update_simd(
+            inout self.muon_bufs[slot],
+            store.params[i].grad,
+            self.cfg.momentum,
+            self.cfg.nesterov
+          )
+          let u_mat = Tensor.from_f32(List.from([rows, cols]), u_vec)?
+          let ortho = newton_schulz_orthogonalize(u_mat, ns_steps)?
+          let ratio = to_f64(rows) / to_f64(cols)
+          let aspect_scale = to_f32(sqrt(if ratio > 1.0 { ratio } else { 1.0 }))
+          let wd = if store.params[i].weight_decay_exempt { 0.0f32 } else { self.cfg.weight_decay }
+          let decay_factor = 1.0f32 - lr * wd
+          let eff_lr = lr * aspect_scale
+          apply_decayed_step_simd(inout store.params[i].data.f32_data, ortho.f32_data, decay_factor, eff_lr)
+        } else {
+          self.aux_adamw.step_single_param(inout store.params[i], aux_lr, next_step)?
+        }
+      }
+      i += 1usize
+    }
+    self.step_count = next_step
+    self.aux_adamw.step_count = next_step
+  }
+
+  /// Convenience wrapper applying one Muon step with explicit learning rate `lr`.
+  pub fn step_with_lr(inout self, inout store: ParamStore, lr: F32) fails String -> Unit {
+    self.step(inout store, Option.some(lr))?
+  }
+
+  /// Export step count, Muon momentum buffers (`{name}.muon_buf`), and AdamW fallback
+  /// moment buffers (`{name}.m`, `{name}.v`) into a uniform `OptimTensorState`.
+  pub fn export_state(ref self) -> OptimTensorState {
+    let aux_st = self.aux_adamw.export_state()
+    var tensors: List[NamedTensor] = List.with_capacity(self.muon_names.len() + aux_st.tensors.len())
+    var i = 0usize
+    while i < self.muon_names.len() {
+      let nm = self.muon_names[i]
+      let bt = build_state_tensor_infallible(self.muon_shapes[i], self.muon_bufs[i])
+      tensors.push(NamedTensor(name: "{nm}.muon_buf", tensor: bt))
+      i += 1usize
+    }
+    var j = 0usize
+    while j < aux_st.tensors.len() {
+      tensors.push(aux_st.tensors[j])
+      j += 1usize
+    }
+    OptimTensorState(step: self.step_count, tensors: tensors)
+  }
+
+  /// Restore Muon momentum buffers and AdamW fallback states from a checkpoint `OptimTensorState`.
+  pub fn load_state(inout self, ref st: OptimTensorState) fails String -> Unit {
+    let buf_sfx = ".muon_buf"
+    let m_sfx = ".m"
+    let v_sfx = ".v"
+
+    var m_names: List[String] = List.empty()
+    var m_shapes: List[List[USize]] = List.empty()
+    var m_bufs: List[List[F32]] = List.empty()
+    var m_map: Map[String, USize] = Map.empty()
+    var aux_tensors: List[NamedTensor] = List.empty()
+
+    var i = 0usize
+    while i < st.tensors.len() {
+      let item = st.tensors[i]
+      if str_has_suffix(item.name, buf_sfx) {
+        if item.name.len() <= 9usize {
+          fail "Muon.load_state: empty parameter name in '{item.name}'"
+        }
+        let base_name = item.name.slice(0usize, item.name.len() - 9usize)
+        if m_map.get(base_name).is_some() {
+          fail "Muon.load_state: duplicate .muon_buf tensor for '{base_name}'"
+        }
+        let tf = item.tensor.to_f32()?
+        if !all_finite_f32(tf.f32_data) {
+          fail "Muon.load_state: non-finite value in state tensor '{item.name}'"
+        }
+        let slot = m_names.len()
+        m_names.push(base_name)
+        m_shapes.push(tf.shape)
+        m_bufs.push(tf.f32_data)
+        m_map.set(base_name, slot)
+      } else if str_has_suffix(item.name, m_sfx) || str_has_suffix(item.name, v_sfx) {
+        aux_tensors.push(item)
+      } else {
+        fail "Muon.load_state: unrecognized state tensor '{item.name}'"
+      }
+      i += 1usize
+    }
+
+    let aux_st = OptimTensorState(step: st.step, tensors: aux_tensors)
+    self.aux_adamw.load_state(aux_st)?
+    self.step_count = st.step
+    self.muon_names = m_names
+    self.muon_shapes = m_shapes
+    self.muon_bufs = m_bufs
+    self.muon_name_to_slot = m_map
+  }
+}
+
+// =========================================================================
+// SGD with Momentum, Optional Nesterov & Decoupled Weight Decay
+// =========================================================================
+
+fn sgd_update_vec_simd(
+  inout w: List[F32],
+  ref g: List[F32],
+  inout vel: List[F32],
+  lr: F32,
+  momentum: F32,
+  nesterov: Bool,
+  wd: F32
+) -> Unit {
+  let n = w.len()
+  if n == 0usize { return }
+  let decay_factor = 1.0f32 - lr * wd
+  let dec_v = F32x8.splat(decay_factor)
+  let lr_v = F32x8.splat(lr)
+
+  if momentum == 0.0f32 {
+    var i = 0usize
+    while i + 8usize <= n {
+      let wv = F32x8.load(w, i).mul(dec_v)
+      let gv = F32x8.load(g, i)
+      wv.sub(lr_v.mul(gv)).store(inout w, i)
+      i += 8usize
+    }
+    while i < n {
+      w[i] = w[i] * decay_factor - lr * g[i]
+      i += 1usize
+    }
+    return
+  }
+
+  let mu_v = F32x8.splat(momentum)
+  var i = 0usize
+  while i + 8usize <= n {
+    let gv = F32x8.load(g, i)
+    let vv = mu_v.fma(F32x8.load(vel, i), gv)
+    vv.store(inout vel, i)
+    let upd = if nesterov { mu_v.fma(vv, gv) } else { vv }
+    let wv = F32x8.load(w, i).mul(dec_v)
+    wv.sub(lr_v.mul(upd)).store(inout w, i)
+    i += 8usize
+  }
+  while i < n {
+    let gi = g[i]
+    let vi = momentum * vel[i] + gi
+    vel[i] = vi
+    let upd = if nesterov { gi + momentum * vi } else { vi }
+    w[i] = w[i] * decay_factor - lr * upd
+    i += 1usize
+  }
+}
+
+/// Stochastic Gradient Descent with heavy-ball or Nesterov momentum, decoupled weight decay
+/// (respecting `param.weight_decay_exempt`), SIMD updates, and state checkpointing.
+pub struct SgdMomentum {
+  pub cfg: OptimConfig
+  pub step_count: U64
+  param_names: List[String]
+  param_shapes: List[List[USize]]
+  vel_states: List[List[F32]]
+  name_to_slot: Map[String, USize]
+}
+
+impl SgdMomentum {
+  /// Construct a fresh `SgdMomentum` optimizer from `cfg`, validating all hyperparameters.
+  pub fn new(cfg: OptimConfig) fails String -> SgdMomentum {
+    validate_optim_config(cfg)?
+    SgdMomentum(
+      cfg: cfg,
+      step_count: 0u64,
+      param_names: List.empty(),
+      param_shapes: List.empty(),
+      vel_states: List.empty(),
+      name_to_slot: Map.empty()
+    )
+  }
+
+  /// Return the number of completed optimizer steps.
+  pub fn steps(ref self) -> U64 { self.step_count }
+
+  fn validate_existing_slot(ref self, ref name: String, numel: USize) fails String -> Unit {
+    if let slot = self.name_to_slot.get(name) {
+      if self.vel_states[slot].len() != numel {
+        fail "SgdMomentum: velocity length mismatch for '{name}' (expected {numel}, got {self.vel_states[slot].len()})"
+      }
+    }
+  }
+
+  fn ensure_slot(inout self, ref name: String, ref shape: List[USize], numel: USize) fails String -> USize {
+    match self.name_to_slot.get(name) {
+      .some(slot) {
+        if self.vel_states[slot].len() != numel {
+          fail "SgdMomentum: velocity length mismatch for '{name}' (expected {numel}, got {self.vel_states[slot].len()})"
+        }
+        if !shapes_equal(self.param_shapes[slot], shape) {
+          self.param_shapes[slot] = shape
+        }
+        slot
+      }
+      .none {
+        let slot = self.param_names.len()
+        self.param_names.push(name)
+        self.param_shapes.push(shape)
+        self.vel_states.push(List.filled(numel, 0.0f32))
+        self.name_to_slot.set(name, slot)
+        slot
+      }
+    }
+  }
+
+  /// Apply one SGD+Momentum update step across all trainable parameters in `store`.
+  /// Pre-validates all trainable parameters and existing velocity states before mutating
+  /// any weights or velocities so failures leave `store` and optimizer state untouched.
+  pub fn step(inout self, inout store: ParamStore, lr_override: Option[F32]) fails String -> Unit {
+    let lr = resolve_effective_lr(self.cfg.lr, lr_override)?
+    var vi = 0usize
+    while vi < store.params.len() {
+      if store.params[vi].requires_grad {
+        validate_trainable_param(store.params[vi])?
+        if self.cfg.momentum > 0.0f32 {
+          self.validate_existing_slot(store.params[vi].name, store.params[vi].data.numel)?
+        }
+      }
+      vi += 1usize
+    }
+    let next_step = self.step_count + 1u64
+    var i = 0usize
+    while i < store.params.len() {
+      if store.params[i].requires_grad {
+        prepare_trainable_param(inout store.params[i])?
+        let wd = if store.params[i].weight_decay_exempt { 0.0f32 } else { self.cfg.weight_decay }
+        if self.cfg.momentum > 0.0f32 {
+          let slot = self.ensure_slot(store.params[i].name, store.params[i].data.shape, store.params[i].data.numel)?
+          sgd_update_vec_simd(
+            inout store.params[i].data.f32_data,
+            store.params[i].grad,
+            inout self.vel_states[slot],
+            lr,
+            self.cfg.momentum,
+            self.cfg.nesterov,
+            wd
+          )
+        } else {
+          var dummy_vel: List[F32] = List.empty()
+          sgd_update_vec_simd(
+            inout store.params[i].data.f32_data,
+            store.params[i].grad,
+            inout dummy_vel,
+            lr,
+            0.0f32,
+            false,
+            wd
+          )
+        }
+      }
+      i += 1usize
+    }
+    self.step_count = next_step
+  }
+
+  /// Convenience wrapper applying one SGD+Momentum step with explicit learning rate `lr`.
+  pub fn step_with_lr(inout self, inout store: ParamStore, lr: F32) fails String -> Unit {
+    self.step(inout store, Option.some(lr))?
+  }
+
+  /// Export step count and velocity tensors (`{name}.vel`) for checkpointing.
+  pub fn export_state(ref self) -> OptimTensorState {
+    var tensors: List[NamedTensor] = List.with_capacity(self.param_names.len())
+    var i = 0usize
+    while i < self.param_names.len() {
+      let nm = self.param_names[i]
+      let vt = build_state_tensor_infallible(self.param_shapes[i], self.vel_states[i])
+      tensors.push(NamedTensor(name: "{nm}.vel", tensor: vt))
+      i += 1usize
+    }
+    OptimTensorState(step: self.step_count, tensors: tensors)
+  }
+
+  /// Restore SGD+Momentum step count and velocity buffers from a checkpoint `OptimTensorState`.
+  pub fn load_state(inout self, ref st: OptimTensorState) fails String -> Unit {
+    let vel_sfx = ".vel"
+    var names: List[String] = List.empty()
+    var shapes: List[List[USize]] = List.empty()
+    var vels: List[List[F32]] = List.empty()
+    var idx_map: Map[String, USize] = Map.empty()
+
+    var i = 0usize
+    while i < st.tensors.len() {
+      let item = st.tensors[i]
+      if !str_has_suffix(item.name, vel_sfx) {
+        fail "SgdMomentum.load_state: unrecognized state tensor '{item.name}' (expected '.vel' suffix)"
+      }
+      if item.name.len() <= 4usize {
+        fail "SgdMomentum.load_state: empty parameter name in state tensor '{item.name}'"
+      }
+      let base_name = item.name.slice(0usize, item.name.len() - 4usize)
+      if idx_map.get(base_name).is_some() {
+        fail "SgdMomentum.load_state: duplicate .vel tensor for '{base_name}'"
+      }
+      let tf = item.tensor.to_f32()?
+      if !all_finite_f32(tf.f32_data) {
+        fail "SgdMomentum.load_state: non-finite value in state tensor '{item.name}'"
+      }
+      let slot = names.len()
+      names.push(base_name)
+      shapes.push(tf.shape)
+      vels.push(tf.f32_data)
+      idx_map.set(base_name, slot)
+      i += 1usize
+    }
+
+    self.step_count = st.step
+    self.param_names = names
+    self.param_shapes = shapes
+    self.vel_states = vels
+    self.name_to_slot = idx_map
+  }
+}
+
+// =========================================================================
+// Unified Optimizer Dispatcher
+// =========================================================================
+
+/// Unified optimizer wrapper dispatching `OptimConfig.kind` (`adamw`, `muon`, `sgd`)
+/// with zero-copy in-place parameter updates and uniform state checkpointing.
+pub struct Optimizer {
+  pub kind: OptimKind
+  pub cfg: OptimConfig
+  adamw: AdamW
+  muon: Muon
+  sgd: SgdMomentum
+}
+
+impl Optimizer {
+  /// Construct an `Optimizer` matching `cfg.kind` (`adamw`, `muon`, or `sgd`).
+  pub fn new(cfg: OptimConfig) fails String -> Optimizer {
+    validate_optim_config(cfg)?
+    let aw = AdamW.new(cfg)?
+    let mu = Muon.new(cfg)?
+    let sg = SgdMomentum.new(cfg)?
+    Optimizer(kind: cfg.kind, cfg: cfg, adamw: aw, muon: mu, sgd: sg)
+  }
+
+  /// Return the active optimizer algorithm variant.
+  pub fn optim_kind(ref self) -> OptimKind { self.kind }
+
+  /// Return the number of completed optimizer steps.
+  pub fn step_count(ref self) -> U64 {
+    match self.kind {
+      .adamw { self.adamw.step_count }
+      .muon { self.muon.step_count }
+      .sgd { self.sgd.step_count }
+    }
+  }
+
+  /// Execute one optimization step on all trainable parameters in `store`.
+  pub fn step(inout self, inout store: ParamStore, lr_override: Option[F32]) fails String -> Unit {
+    match self.kind {
+      .adamw { self.adamw.step(inout store, lr_override)? }
+      .muon { self.muon.step(inout store, lr_override)? }
+      .sgd { self.sgd.step(inout store, lr_override)? }
+    }
+  }
+
+  /// Convenience wrapper executing one optimization step with explicit learning rate `lr`.
+  pub fn step_with_lr(inout self, inout store: ParamStore, lr: F32) fails String -> Unit {
+    self.step(inout store, Option.some(lr))?
+  }
+
+  /// Export optimizer state (`step` + named moment/velocity tensors) for checkpointing.
+  pub fn export_state(ref self) -> OptimTensorState {
+    match self.kind {
+      .adamw { self.adamw.export_state() }
+      .muon { self.muon.export_state() }
+      .sgd { self.sgd.export_state() }
+    }
+  }
+
+  /// Restore optimizer state from a checkpoint `OptimTensorState`.
+  pub fn load_state(inout self, ref st: OptimTensorState) fails String -> Unit {
+    match self.kind {
+      .adamw { self.adamw.load_state(st)? }
+      .muon { self.muon.load_state(st)? }
+      .sgd { self.sgd.load_state(st)? }
+    }
+  }
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+test "lr_at_step exact values for constant, warmup_cosine, and wsd schedules" {
+  // Constant schedule
+  let c_cfg = LrScheduleConfig.constant(3.0e-4f32)
+  assert approx_eq_f32(lr_at_step(c_cfg, 0usize), 3.0e-4f32, 1.0e-8f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(c_cfg, 5000usize), 3.0e-4f32, 1.0e-8f32, 1.0e-6f32)
+
+  // WarmupCosine: linear warmup [0, 10), cosine anneal [10, 110] from 1.0 to 0.1
+  let wc = LrScheduleConfig.warmup_cosine(1.0f32, 0.1f32, 10usize, 110usize)
+  assert approx_eq_f32(lr_at_step(wc, 0usize), 0.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc, 5usize), 0.5f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc, 10usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  // Exact midpoint of cosine: step 60 -> progress 0.5 -> 0.5 * (1.0 + 0.1) = 0.55
+  assert approx_eq_f32(lr_at_step(wc, 60usize), 0.55f32, 1.0e-6f32, 1.0e-6f32)
+  // Exact quarter cosine: step 35 -> progress 0.25 -> 0.1 + 0.9 * 0.5 * (1 + cos(pi/4))
+  let q_expected = to_f32(0.1 + 0.9 * 0.5 * (1.0 + cos(pi() * 0.25)))
+  assert approx_eq_f32(lr_at_step(wc, 35usize), q_expected, 1.0e-6f32, 1.0e-6f32)
+  // Endpoint and past end clamped to min_lr
+  assert approx_eq_f32(lr_at_step(wc, 110usize), 0.1f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc, 500usize), 0.1f32, 1.0e-7f32, 1.0e-6f32)
+
+  // Monotonicity checks
+  var prev = lr_at_step(wc, 0usize)
+  var s = 1usize
+  while s <= 10usize {
+    let cur = lr_at_step(wc, s)
+    assert cur > prev
+    prev = cur
+    s += 1usize
+  }
+  while s <= 110usize {
+    let cur = lr_at_step(wc, s)
+    assert cur < prev
+    prev = cur
+    s += 1usize
+  }
+
+  // WSD: warmup [0, 10), stable [10, 80), decay [80, 100] from 1.0 to 0.2
+  let wsd = LrScheduleConfig.wsd(1.0f32, 0.2f32, 10usize, 100usize, 20usize)
+  assert approx_eq_f32(lr_at_step(wsd, 0usize), 0.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd, 5usize), 0.5f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd, 10usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd, 45usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd, 80usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  // Midpoint of decay: step 90 -> 0.6
+  assert approx_eq_f32(lr_at_step(wsd, 90usize), 0.6f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd, 100usize), 0.2f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd, 150usize), 0.2f32, 1.0e-7f32, 1.0e-6f32)
+
+  // Edge cases: warmup_steps > total_steps must clamp to min_lr at step >= total_steps
+  let wc_short = LrScheduleConfig.warmup_cosine(1.0f32, 0.1f32, 20usize, 10usize)
+  assert approx_eq_f32(lr_at_step(wc_short, 5usize), 0.25f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc_short, 10usize), 0.1f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc_short, 15usize), 0.1f32, 1.0e-7f32, 1.0e-6f32)
+
+  let wsd_short = LrScheduleConfig.wsd(1.0f32, 0.2f32, 20usize, 10usize, 5usize)
+  assert approx_eq_f32(lr_at_step(wsd_short, 5usize), 0.25f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd_short, 10usize), 0.2f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd_short, 15usize), 0.2f32, 1.0e-7f32, 1.0e-6f32)
+
+  // Edge cases: warmup_steps == 0 and decay_steps == 0
+  let wc_no_warm = LrScheduleConfig.warmup_cosine(1.0f32, 0.1f32, 0usize, 100usize)
+  assert approx_eq_f32(lr_at_step(wc_no_warm, 0usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc_no_warm, 50usize), 0.55f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wc_no_warm, 100usize), 0.1f32, 1.0e-7f32, 1.0e-6f32)
+
+  let wsd_no_decay = LrScheduleConfig.wsd(1.0f32, 0.2f32, 0usize, 100usize, 0usize)
+  assert approx_eq_f32(lr_at_step(wsd_no_decay, 0usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd_no_decay, 99usize), 1.0f32, 1.0e-7f32, 1.0e-6f32)
+  assert approx_eq_f32(lr_at_step(wsd_no_decay, 100usize), 0.2f32, 1.0e-7f32, 1.0e-6f32)
+}
+
+test "clip_grad_norm scales global L2 norm cleanly and handles 0 and non-finite safely" {
+  var ps = ParamStore.new()
+  let p0 = ps.add("w0", Tensor.filled(List.from([2usize, 5usize]), 1.0f32) else panic("t0"), true) else panic("a0")
+  let p1 = ps.add("b0", Tensor.filled(List.from([2usize]), 1.0f32) else panic("t1"), true) else panic("a1")
+  let _pf = ps.add("frozen", Tensor.filled(List.from([4usize]), 1.0f32) else panic("tf"), false) else panic("af")
+
+  // Zero gradients -> norm 0, no NaN
+  let z_norm = clip_grad_norm(inout ps, 1.0f32)
+  assert z_norm == 0.0f32
+  assert all_finite_f32((ps.get(p0) else panic("g0")).grad)
+
+  // Set grads: p0 has 10 elements of 0.0 except first two = [3.0, 4.0] (sq=25), p1 = [0.0, 12.0] (sq=144)
+  // Total L2 norm = sqrt(25 + 144) = 13.0
+  var g0 = List.filled(10usize, 0.0f32)
+  g0[0usize] = 3.0f32
+  g0[1usize] = 4.0f32
+  ps.accum_grad(p0, g0) else panic("acc0")
+  ps.accum_grad(p1, List.from([0.0f32, 12.0f32])) else panic("acc1")
+
+  let pre = clip_grad_norm(inout ps, 6.5f32)
+  assert approx_eq_f32(pre, 13.0f32, 1.0e-5f32, 1.0e-5f32)
+  let post = global_grad_norm(ps)
+  assert approx_eq_f32(post, 6.5f32, 1.0e-5f32, 1.0e-5f32)
+  assert approx_eq_f32((ps.get(p0) else panic("gp0")).grad[0usize], 1.5f32, 1.0e-5f32, 1.0e-5f32)
+  assert approx_eq_f32((ps.get(p1) else panic("gp1")).grad[1usize], 6.0f32, 1.0e-5f32, 1.0e-5f32)
+
+  // Norm already <= max_norm -> unchanged
+  let pre2 = clip_grad_norm(inout ps, 10.0f32)
+  assert approx_eq_f32(pre2, 6.5f32, 1.0e-5f32, 1.0e-5f32)
+  assert approx_eq_f32((ps.get(p1) else panic("gp1b")).grad[1usize], 6.0f32, 1.0e-5f32, 1.0e-5f32)
+
+  // Inf gradient -> returns +Inf without corrupting finite grads into NaN
+  ps.params[p0].grad[9usize] = f32_from_bits(0x7f800000u32)
+  let inf_norm = clip_grad_norm(inout ps, 1.0f32)
+  assert !f32_is_finite(inf_norm)
+  assert approx_eq_f32((ps.get(p1) else panic("gp1c")).grad[1usize], 6.0f32, 1.0e-5f32, 1.0e-5f32)
+
+  // NaN gradient -> returns NaN safely
+  ps.params[p0].grad[9usize] = f32_from_bits(0x7fc00000u32)
+  let nan_norm = clip_grad_norm(inout ps, 1.0f32)
+  assert !f32_is_finite(nan_norm)
+}
+
+test "AdamW convergence, decoupled weight decay exemption, and exact state save/restore" {
+  // Verify weight_decay_exempt on 1D norm vs 2D weight with zero gradient
+  var ps_wd = ParamStore.new()
+  let id_w = ps_wd.add("layers.0.proj.weight", Tensor.filled(List.from([3usize, 4usize]), 2.0f32) else panic("tw"), true) else panic("aw")
+  let id_n = ps_wd.add("layers.0.norm.weight", Tensor.filled(List.from([12usize]), 2.0f32) else panic("tn"), true) else panic("an")
+  var opt_wd = AdamW.new(OptimConfig.adamw(0.1f32, 0.5f32)) else panic("opt_wd")
+  opt_wd.step(inout ps_wd, Option.none) else panic("step_wd")
+  // 2D weight decayed by (1 - 0.1 * 0.5) = 0.95 -> 1.9; 1D norm exempt -> stays 2.0
+  let w_after = (ps_wd.get(id_w) else panic("gw")).data.f32_data
+  let n_after = (ps_wd.get(id_n) else panic("gn")).data.f32_data
+  for v in w_after { assert approx_eq_f32(v, 1.9f32, 1.0e-6f32, 1.0e-6f32) }
+  for v in n_after { assert approx_eq_f32(v, 2.0f32, 1.0e-6f32, 1.0e-6f32) }
+
+  // Exact 3-step numerical equivalence between SIMD F32x8 path (lanes 0..8 + tail 8..11) and scalar reference
+  var ps_ref = ParamStore.new()
+  let init_ref: List[F32] = List.from([
+      0.5f32, -1.2f32, 0.3f32, 2.1f32, -0.7f32, 1.4f32, -0.2f32, 0.9f32, -1.5f32, 0.6f32, 1.1f32
+  ])
+  let g_ref: List[F32] = List.from([
+      0.25f32, -0.4f32, 0.8f32, -0.15f32, 0.6f32, -0.9f32, 0.35f32, -0.5f32, 0.7f32, -0.2f32, 0.45f32
+  ])
+  let id_ref = ps_ref.add("w.weight", Tensor.from_f32(List.from([1usize, 11usize]), init_ref) else panic("tref"), true) else panic("aref")
+  let cfg_ref = OptimConfig.adamw(0.05f32, 0.1f32)
+  var opt_ref = AdamW.new(cfg_ref) else panic("oref")
+  var ref_w = init_ref
+  var ref_m = List.filled(11usize, 0.0f32)
+  var ref_v = List.filled(11usize, 0.0f32)
+  var t_step = 1u64
+  while t_step <= 3u64 {
+    ps_ref.zero_grad()
+    ps_ref.accum_grad(id_ref, g_ref) else panic("gref")
+    opt_ref.step(inout ps_ref, Option.none) else panic("sref")
+    let bc1 = 1.0 - pow(to_f64(cfg_ref.beta1), to_f64(t_step))
+    let bc2 = 1.0 - pow(to_f64(cfg_ref.beta2), to_f64(t_step))
+    var k = 0usize
+    while k < 11usize {
+      ref_m[k] = cfg_ref.beta1 * ref_m[k] + (1.0f32 - cfg_ref.beta1) * g_ref[k]
+      ref_v[k] = cfg_ref.beta2 * ref_v[k] + (1.0f32 - cfg_ref.beta2) * g_ref[k] * g_ref[k]
+      let m_hat = to_f64(ref_m[k]) / bc1
+      let v_hat = to_f64(ref_v[k]) / bc2
+      ref_w[k] = to_f32(to_f64(ref_w[k]) * (1.0 - to_f64(cfg_ref.lr) * to_f64(cfg_ref.weight_decay)) - to_f64(cfg_ref.lr) * m_hat / (sqrt(v_hat) + to_f64(cfg_ref.eps)))
+      assert approx_eq_f32(ps_ref.params[id_ref].data.f32_data[k], ref_w[k], 1.0e-6f32, 1.0e-6f32)
+      k += 1usize
+    }
+    t_step += 1u64
+  }
+
+  // lr_override = Option.some(0.0f32) advances step without changing weights
+  let before_zero_lr = ps_ref.params[id_ref].data.f32_data[0usize]
+  opt_ref.step(inout ps_ref, Option.some(0.0f32)) else panic("zero lr")
+  assert opt_ref.steps() == 4u64
+  assert f32_bits(ps_ref.params[id_ref].data.f32_data[0usize]) == f32_bits(before_zero_lr)
+
+  // Quadratic minimization convergence + exact bit-for-bit save/restore parity
+  // Minimize 0.5 * sum((w - target)^2) across 11 elements (exercises F32x8 + scalar tail)
+  let target: List[F32] = List.from([
+      1.5f32, -2.0f32, 0.75f32, 3.25f32, -0.5f32, 2.0f32, -1.25f32, 0.25f32, 4.0f32, -3.0f32, 1.0f32
+  ])
+  let init_vals = List.filled(11usize, 0.0f32)
+
+  var ps_cont = ParamStore.new()
+  let id_c = ps_cont.add_with_flags(
+    "proj.weight",
+    Tensor.from_f32(List.from([1usize, 11usize]), init_vals) else panic("ic"),
+    true,
+    true,
+    true
+  ) else panic("ac")
+  var ps_res = ParamStore.new()
+  let id_r = ps_res.add_with_flags(
+    "proj.weight",
+    Tensor.from_f32(List.from([1usize, 11usize]), init_vals) else panic("ir"),
+    true,
+    true,
+    true
+  ) else panic("ar")
+
+  let cfg = OptimConfig.adamw(0.15f32, 0.0f32)
+  var opt_cont = Optimizer.new(cfg) else panic("oc")
+  var opt_res = Optimizer.new(cfg) else panic("or")
+
+  // Run 50 steps on both
+  var st_i = 0usize
+  while st_i < 50usize {
+    ps_cont.zero_grad()
+    ps_res.zero_grad()
+    var g_c: List[F32] = List.with_capacity(11usize)
+    var g_r: List[F32] = List.with_capacity(11usize)
+    var k = 0usize
+    while k < 11usize {
+      g_c.push(ps_cont.params[id_c].data.f32_data[k] - target[k])
+      g_r.push(ps_res.params[id_r].data.f32_data[k] - target[k])
+      k += 1usize
+    }
+    ps_cont.accum_grad(id_c, g_c) else panic("acg")
+    ps_res.accum_grad(id_r, g_r) else panic("arg")
+    opt_cont.step(inout ps_cont, Option.none) else panic("sc")
+    opt_res.step(inout ps_res, Option.none) else panic("sr")
+    st_i += 1usize
+  }
+
+  // Save state from opt_res and load into a brand-new Optimizer instance
+  let saved = opt_res.export_state()
+  assert saved.step == 50u64 && saved.tensors.len() == 2usize
+  var opt_reloaded = Optimizer.new(cfg) else panic("ore")
+  opt_reloaded.load_state(saved) else panic("load")
+  assert opt_reloaded.step_count() == 50u64
+
+  // Run 120 more steps with cosine-decayed LR on opt_cont vs opt_reloaded
+  let sched = LrScheduleConfig.warmup_cosine(0.15f32, 0.001f32, 0usize, 120usize)
+  st_i = 0usize
+  while st_i < 120usize {
+    ps_cont.zero_grad()
+    ps_res.zero_grad()
+    var g_c: List[F32] = List.with_capacity(11usize)
+    var g_r: List[F32] = List.with_capacity(11usize)
+    var k = 0usize
+    while k < 11usize {
+      g_c.push(ps_cont.params[id_c].data.f32_data[k] - target[k])
+      g_r.push(ps_res.params[id_r].data.f32_data[k] - target[k])
+      k += 1usize
+    }
+    ps_cont.accum_grad(id_c, g_c) else panic("acg2")
+    ps_res.accum_grad(id_r, g_r) else panic("arg2")
+    let cur_lr = lr_at_step(sched, st_i)
+    opt_cont.step_with_lr(inout ps_cont, cur_lr) else panic("sc2")
+    opt_reloaded.step_with_lr(inout ps_res, cur_lr) else panic("sr2")
+    st_i += 1usize
+  }
+
+  // Exact bit-for-bit parity between continuous and checkpoint-resumed runs + tight convergence
+  var k = 0usize
+  while k < 11usize {
+    let wc = ps_cont.params[id_c].data.f32_data[k]
+    let wr = ps_res.params[id_r].data.f32_data[k]
+    assert f32_bits(wc) == f32_bits(wr)
+    assert abs_f32(wc - target[k]) < 1.0e-3f32
+    k += 1usize
+  }
+
+  // Error handling checks: invalid config & malformed state rejected
+  assert Optimizer.new(OptimConfig.adamw(-0.01f32, 0.0f32)).is_err()
+  assert Optimizer.new(OptimConfig(..cfg, beta1: 1.0f32)).is_err()
+  let bad_st = OptimTensorState(
+    step: 1u64,
+    tensors: List.from([NamedTensor(name: "w.m", tensor: Tensor.zeros(List.from([2usize])) else panic("zt"))])
+  )
+  assert opt_reloaded.load_state(bad_st).is_err()
+}
+
+test "Muon Newton-Schulz orthogonality on square/rectangular matrices, AdamW fallback, convergence, and state resume" {
+  var rng = Rng.seed(123u64)
+
+  // Verify ||Gram - I||_F / r < 0.25 after 5 Newton-Schulz steps on square (8x8), tall (16x8), and wide (8x16)
+  let shapes: List[List[USize]] = List.from([
+      List.from([8usize, 8usize]),
+      List.from([16usize, 8usize]),
+      List.from([8usize, 16usize])
+  ])
+  var si = 0usize
+  while si < shapes.len() {
+    let sh = shapes[si]
+    let rows = sh[0usize]
+    let cols = sh[1usize]
+    let g = rng.init_normal(sh, 0.0f32, 1.0f32) else panic("ns init")
+    let o = newton_schulz_orthogonalize(g, 5usize) else panic("ns5")
+    assert o.shape[0usize] == rows && o.shape[1usize] == cols
+    assert all_finite_f32(o.f32_data)
+
+    // Compute smaller Gram matrix: O^T O if rows >= cols, else O O^T
+    let ot = o.transpose_2d() else panic("ot")
+    let gram = if rows >= cols {
+      matmul(ot, o) else panic("ot*o")
+    } else {
+      matmul(o, ot) else panic("o*ot")
+    }
+    let r = if rows < cols { rows } else { cols }
+    var diff_sq = 0.0
+    var rr = 0usize
+    while rr < r {
+      var cc = 0usize
+      while cc < r {
+        let val = gram.get_2d(rr, cc) else panic("g2d")
+        let eye = if rr == cc { 1.0f32 } else { 0.0f32 }
+        let d = to_f64(val - eye)
+        diff_sq += d * d
+        cc += 1usize
+      }
+      rr += 1usize
+    }
+    let norm_err = to_f32(sqrt(diff_sq) / to_f64(r))
+    assert norm_err < 0.25f32
+    si += 1usize
+  }
+
+  // Zero matrix returns exact zeros without NaN
+  let z_in = Tensor.zeros(List.from([6usize, 4usize])) else panic("z")
+  let z_out = newton_schulz_orthogonalize(z_in, 5usize) else panic("zns")
+  for v in z_out.f32_data { assert v == 0.0f32 }
+
+  // Routing check: 2D hidden -> Muon; 1D norm, tok_embeddings, lm_head -> AdamW fallback
+  let mat_init = rng.init_normal(List.from([6usize, 4usize]), 0.0f32, 0.5f32) else panic("m")
+  var ps = ParamStore.new()
+  let id_mat = ps.add("layers.0.q_proj.weight", mat_init, true) else panic("am")
+  let id_norm = ps.add("layers.0.norm.weight", Tensor.filled(List.from([4usize]), 1.0f32) else panic("n"), true) else panic("an")
+  let id_emb = ps.add("tok_embeddings.weight", Tensor.filled(List.from([8usize, 4usize]), 0.5f32) else panic("e"), true) else panic("ae")
+  let id_head = ps.add("lm_head.weight", Tensor.filled(List.from([8usize, 4usize]), 0.5f32) else panic("h"), true) else panic("ah")
+
+  var ps_cont = ParamStore.new()
+  let _ = ps_cont.add("layers.0.q_proj.weight", mat_init, true) else panic("amc")
+  let _ = ps_cont.add("layers.0.norm.weight", Tensor.filled(List.from([4usize]), 1.0f32) else panic("nc"), true) else panic("anc")
+  let _ = ps_cont.add("tok_embeddings.weight", Tensor.filled(List.from([8usize, 4usize]), 0.5f32) else panic("ec"), true) else panic("aec")
+  let _ = ps_cont.add("lm_head.weight", Tensor.filled(List.from([8usize, 4usize]), 0.5f32) else panic("hc"), true) else panic("ahc")
+
+  assert is_muon_param(ps.params[id_mat])
+  assert !is_muon_param(ps.params[id_norm])
+  assert !is_muon_param(ps.params[id_emb])
+  assert !is_muon_param(ps.params[id_head])
+
+  // Convergence on 2D quadratic + 1D/embedding/lm_head fallback + exact bit-for-bit save/restore parity
+  let cfg = OptimConfig.muon(0.08f32, 0.0f32)
+  var opt = Optimizer.new(cfg) else panic("muon opt")
+  var opt_cont = Optimizer.new(cfg) else panic("muon opt cont")
+  var init_loss = 0.0f32
+  var final_loss = 0.0f32
+
+  var step_i = 0usize
+  while step_i < 60usize {
+    ps.zero_grad()
+    ps_cont.zero_grad()
+    var loss = 0.0f32
+    var pi_idx = 0usize
+    while pi_idx < ps.params.len() {
+      let n = ps.params[pi_idx].data.numel
+      var g_vec: List[F32] = List.with_capacity(n)
+      var gc_vec: List[F32] = List.with_capacity(n)
+      var j = 0usize
+      while j < n {
+        let diff = ps.params[pi_idx].data.f32_data[j] - 0.25f32
+        loss += 0.5f32 * diff * diff
+        g_vec.push(diff)
+        gc_vec.push(ps_cont.params[pi_idx].data.f32_data[j] - 0.25f32)
+        j += 1usize
+      }
+      ps.accum_grad(pi_idx, g_vec) else panic("macc")
+      ps_cont.accum_grad(pi_idx, gc_vec) else panic("maccc")
+      pi_idx += 1usize
+    }
+    if step_i == 0usize { init_loss = loss }
+    final_loss = loss
+    opt.step(inout ps, Option.none) else panic("mstep")
+    opt_cont.step(inout ps_cont, Option.none) else panic("mstepc")
+    if step_i == 25usize {
+      let st = opt.export_state()
+      // 1 muon_buf + 3 * 2 (m, v) = 7 state tensors
+      assert st.step == 26u64 && st.tensors.len() == 7usize
+      var reloaded = Optimizer.new(cfg) else panic("mreload")
+      reloaded.load_state(st) else panic("mload")
+      opt = reloaded
+    }
+    step_i += 1usize
+  }
+  assert final_loss < init_loss * 0.05f32
+  var pi_chk = 0usize
+  while pi_chk < ps.params.len() {
+    var j = 0usize
+    while j < ps.params[pi_chk].data.numel {
+      assert f32_bits(ps.params[pi_chk].data.f32_data[j]) == f32_bits(ps_cont.params[pi_chk].data.f32_data[j])
+      j += 1usize
+    }
+    pi_chk += 1usize
+  }
+
+  // Verify aspect-ratio scaling sqrt(max(1, rows/cols)) on tall (16x4 -> scale=2.0) vs wide (4x16 -> scale=1.0)
+  let g_tall = rng.init_normal(List.from([16usize, 4usize]), 0.0f32, 1.0f32) else panic("gt")
+  let g_wide = g_tall.transpose_2d() else panic("gw")
+  let g_wide_c = g_wide.contiguous() else panic("gwc")
+  var ps_asp = ParamStore.new()
+  let id_tall = ps_asp.add("tall.weight", Tensor.zeros(List.from([16usize, 4usize])) else panic("ztall"), true) else panic("atall")
+  let id_wide = ps_asp.add("wide.weight", Tensor.zeros(List.from([4usize, 16usize])) else panic("zwide"), true) else panic("awide")
+  ps_asp.accum_grad(id_tall, g_tall.f32_data) else panic("acctall")
+  ps_asp.accum_grad(id_wide, g_wide_c.f32_data) else panic("accwide")
+  var opt_asp = Muon.new(OptimConfig.muon(0.1f32, 0.0f32)) else panic("oasp")
+  opt_asp.step(inout ps_asp, Option.none) else panic("sasp")
+  let tall_norm = vec_l2_norm_f32(ps_asp.params[id_tall].data.f32_data)
+  let wide_norm = vec_l2_norm_f32(ps_asp.params[id_wide].data.f32_data)
+  // sqrt(16/4) = 2.0, so ||Delta W_tall||_F == 2.0 * ||Delta W_wide||_F
+  assert approx_eq_f32(tall_norm, 2.0f32 * wide_norm, 1.0e-4f32, 1.0e-4f32)
+}
+
+test "SgdMomentum with Nesterov converges and round-trips state exactly" {
+  let target: List[F32] = List.from([2.0f32, -1.5f32, 0.5f32, 3.0f32, -2.5f32, 1.0f32, 0.25f32, -0.75f32, 1.25f32])
+  let init_v = List.filled(9usize, 0.0f32)
+
+  var ps1 = ParamStore.new()
+  let id1 = ps1.add("bias", Tensor.from_f32(List.from([9usize]), init_v) else panic("s1"), true) else panic("sa1")
+  var ps2 = ParamStore.new()
+  let id2 = ps2.add("bias", Tensor.from_f32(List.from([9usize]), init_v) else panic("s2"), true) else panic("sa2")
+
+  let cfg = OptimConfig.sgd(0.05f32, 0.9f32, true, 0.0f32)
+  var opt1 = Optimizer.new(cfg) else panic("so1")
+  var opt2 = Optimizer.new(cfg) else panic("so2")
+
+  var step_i = 0usize
+  while step_i < 20usize {
+    ps1.zero_grad()
+    ps2.zero_grad()
+    var g1: List[F32] = List.with_capacity(9usize)
+    var g2: List[F32] = List.with_capacity(9usize)
+    var k = 0usize
+    while k < 9usize {
+      g1.push(ps1.params[id1].data.f32_data[k] - target[k])
+      g2.push(ps2.params[id2].data.f32_data[k] - target[k])
+      k += 1usize
+    }
+    ps1.accum_grad(id1, g1) else panic("sg1")
+    ps2.accum_grad(id2, g2) else panic("sg2")
+    opt1.step(inout ps1, Option.none) else panic("ss1")
+    opt2.step(inout ps2, Option.none) else panic("ss2")
+    step_i += 1usize
+  }
+
+  let st = opt2.export_state()
+  assert st.step == 20u64 && st.tensors.len() == 1usize
+  var opt2_re = Optimizer.new(cfg) else panic("so2r")
+  opt2_re.load_state(st) else panic("sl2")
+
+  step_i = 0usize
+  while step_i < 100usize {
+    ps1.zero_grad()
+    ps2.zero_grad()
+    var g1: List[F32] = List.with_capacity(9usize)
+    var g2: List[F32] = List.with_capacity(9usize)
+    var k = 0usize
+    while k < 9usize {
+      g1.push(ps1.params[id1].data.f32_data[k] - target[k])
+      g2.push(ps2.params[id2].data.f32_data[k] - target[k])
+      k += 1usize
+    }
+    ps1.accum_grad(id1, g1) else panic("sg1b")
+    ps2.accum_grad(id2, g2) else panic("sg2b")
+    opt1.step(inout ps1, Option.none) else panic("ss1b")
+    opt2_re.step(inout ps2, Option.none) else panic("ss2b")
+    step_i += 1usize
+  }
+
+  var k = 0usize
+  while k < 9usize {
+    let v1 = ps1.params[id1].data.f32_data[k]
+    let v2 = ps2.params[id2].data.f32_data[k]
+    assert f32_bits(v1) == f32_bits(v2)
+    assert abs_f32(v1 - target[k]) < 1.0e-3f32
+    k += 1usize
+  }
+
+  // Verify pure SGD (momentum = 0.0) + decoupled weight decay exemption
+  var ps_pure = ParamStore.new()
+  let id_pw = ps_pure.add("w", Tensor.filled(List.from([2usize, 5usize]), 4.0f32) else panic("pw"), true) else panic("apw")
+  let id_pb = ps_pure.add("b", Tensor.filled(List.from([5usize]), 4.0f32) else panic("pb"), true) else panic("apb")
+  ps_pure.accum_grad(id_pw, List.filled(10usize, 1.0f32)) else panic("gpw")
+  ps_pure.accum_grad(id_pb, List.filled(5usize, 1.0f32)) else panic("gpb")
+  var opt_pure = SgdMomentum.new(OptimConfig.sgd(0.1f32, 0.0f32, false, 0.25f32)) else panic("opure")
+  opt_pure.step(inout ps_pure, Option.none) else panic("spure")
+  // w: 4.0 * (1 - 0.1 * 0.25) - 0.1 * 1.0 = 3.9 - 0.1 = 3.8
+  // b (exempt): 4.0 - 0.1 * 1.0 = 3.9
+  assert approx_eq_f32(ps_pure.params[id_pw].data.f32_data[0usize], 3.8f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(ps_pure.params[id_pb].data.f32_data[0usize], 3.9f32, 1.0e-6f32, 1.0e-6f32)
+}
+
+test "optimizers enforce atomic step validation and reject corrupted non-finite or negative state tensors" {
+  let nan_v = f32_from_bits(0x7fc00000u32)
+  let inf_v = f32_from_bits(0x7f800000u32)
+
+  // 1. Corrupted checkpoint rejection: negative .v and NaN/Inf in AdamW, Muon, SgdMomentum
+  var aw = AdamW.new(OptimConfig.adamw(0.05f32, 0.0f32)) else panic("aw")
+  let neg_v_st = OptimTensorState(
+    step: 5u64,
+    tensors: List.from([
+        NamedTensor(name: "p0.m", tensor: Tensor.filled(List.from([4usize]), 0.1f32) else panic("t")),
+        NamedTensor(name: "p0.v", tensor: Tensor.from_f32(List.from([4usize]), List.from([0.1f32, -1.0f32, 0.1f32, 0.1f32])) else panic("t"))
+    ])
+  )
+  assert aw.load_state(neg_v_st).is_err()
+  let nan_m_st = OptimTensorState(
+    step: 5u64,
+    tensors: List.from([
+        NamedTensor(name: "p0.m", tensor: Tensor.from_f32(List.from([4usize]), List.from([nan_v, 0.0f32, 0.0f32, 0.0f32])) else panic("t")),
+        NamedTensor(name: "p0.v", tensor: Tensor.filled(List.from([4usize]), 0.1f32) else panic("t"))
+    ])
+  )
+  assert aw.load_state(nan_m_st).is_err()
+  assert aw.steps() == 0u64
+
+  var mu = Muon.new(OptimConfig.muon(0.05f32, 0.0f32)) else panic("mu")
+  let inf_muon_st = OptimTensorState(
+    step: 3u64,
+    tensors: List.from([
+        NamedTensor(name: "w0.muon_buf", tensor: Tensor.from_f32(List.from([2usize, 2usize]), List.from([1.0f32, inf_v, 0.0f32, 0.0f32])) else panic("t"))
+    ])
+  )
+  assert mu.load_state(inf_muon_st).is_err()
+  assert mu.load_state(neg_v_st).is_err()
+  assert mu.steps() == 0u64
+
+  var sg = SgdMomentum.new(OptimConfig.sgd(0.05f32, 0.9f32, true, 0.0f32)) else panic("sg")
+  let nan_vel_st = OptimTensorState(
+    step: 2u64,
+    tensors: List.from([
+        NamedTensor(name: "p0.vel", tensor: Tensor.from_f32(List.from([4usize]), List.from([0.0f32, nan_v, 0.0f32, 0.0f32])) else panic("t"))
+    ])
+  )
+  assert sg.load_state(nan_vel_st).is_err()
+  assert sg.steps() == 0u64
+
+  // 2. Atomic step validation on 2-param store where p0 matches (len 4) and p1 mismatches (len 8)
+  // AdamW atomic check
+  var ps_aw = ParamStore.new()
+  let aw_p0 = ps_aw.add("p0", Tensor.filled(List.from([4usize]), 10.0f32) else panic("t"), true) else panic("a")
+  let aw_p1 = ps_aw.add("p1", Tensor.filled(List.from([4usize]), 10.0f32) else panic("t"), true) else panic("a")
+  ps_aw.accum_grad(aw_p0, List.filled(4usize, 1.0f32)) else panic("g")
+  ps_aw.accum_grad(aw_p1, List.filled(4usize, 1.0f32)) else panic("g")
+  let mis_aw_st = OptimTensorState(
+    step: 1u64,
+    tensors: List.from([
+        NamedTensor(name: "p0.m", tensor: Tensor.filled(List.from([4usize]), 0.25f32) else panic("t")),
+        NamedTensor(name: "p0.v", tensor: Tensor.filled(List.from([4usize]), 0.5f32) else panic("t")),
+        NamedTensor(name: "p1.m", tensor: Tensor.filled(List.from([8usize]), 0.0f32) else panic("t")),
+        NamedTensor(name: "p1.v", tensor: Tensor.filled(List.from([8usize]), 0.0f32) else panic("t"))
+    ])
+  )
+  aw.load_state(mis_aw_st) else panic("load mis aw")
+  assert aw.step(inout ps_aw, Option.none).is_err()
+  assert aw.steps() == 1u64
+  for v in ps_aw.params[aw_p0].data.f32_data { assert f32_bits(v) == f32_bits(10.0f32) }
+  assert f32_bits(aw.export_state().tensors[0usize].tensor.f32_data[0usize]) == f32_bits(0.25f32)
+
+  // Muon atomic check (p0 is 2x2 Muon matrix matching state, p1 is 1D aux param mismatching state)
+  var ps_mu = ParamStore.new()
+  let mu_p0 = ps_mu.add("w0", Tensor.filled(List.from([2usize, 2usize]), 10.0f32) else panic("t"), true) else panic("a")
+  let mu_p1 = ps_mu.add("b1", Tensor.filled(List.from([4usize]), 10.0f32) else panic("t"), true) else panic("a")
+  ps_mu.accum_grad(mu_p0, List.filled(4usize, 1.0f32)) else panic("g")
+  ps_mu.accum_grad(mu_p1, List.filled(4usize, 1.0f32)) else panic("g")
+  let mis_mu_st = OptimTensorState(
+    step: 1u64,
+    tensors: List.from([
+        NamedTensor(name: "w0.muon_buf", tensor: Tensor.filled(List.from([2usize, 2usize]), 0.5f32) else panic("t")),
+        NamedTensor(name: "b1.m", tensor: Tensor.filled(List.from([8usize]), 0.0f32) else panic("t")),
+        NamedTensor(name: "b1.v", tensor: Tensor.filled(List.from([8usize]), 0.0f32) else panic("t"))
+    ])
+  )
+  mu.load_state(mis_mu_st) else panic("load mis mu")
+  assert mu.step(inout ps_mu, Option.none).is_err()
+  assert mu.steps() == 1u64
+  for v in ps_mu.params[mu_p0].data.f32_data { assert f32_bits(v) == f32_bits(10.0f32) }
+  assert f32_bits(mu.export_state().tensors[0usize].tensor.f32_data[0usize]) == f32_bits(0.5f32)
+
+  // SgdMomentum atomic check
+  var ps_sg = ParamStore.new()
+  let sg_p0 = ps_sg.add("p0", Tensor.filled(List.from([4usize]), 10.0f32) else panic("t"), true) else panic("a")
+  let sg_p1 = ps_sg.add("p1", Tensor.filled(List.from([4usize]), 10.0f32) else panic("t"), true) else panic("a")
+  ps_sg.accum_grad(sg_p0, List.filled(4usize, 1.0f32)) else panic("g")
+  ps_sg.accum_grad(sg_p1, List.filled(4usize, 1.0f32)) else panic("g")
+  let mis_sg_st = OptimTensorState(
+    step: 1u64,
+    tensors: List.from([
+        NamedTensor(name: "p0.vel", tensor: Tensor.filled(List.from([4usize]), 0.75f32) else panic("t")),
+        NamedTensor(name: "p1.vel", tensor: Tensor.filled(List.from([8usize]), 0.0f32) else panic("t"))
+    ])
+  )
+  sg.load_state(mis_sg_st) else panic("load mis sg")
+  assert sg.step(inout ps_sg, Option.none).is_err()
+  assert sg.steps() == 1u64
+  for v in ps_sg.params[sg_p0].data.f32_data { assert f32_bits(v) == f32_bits(10.0f32) }
+  assert f32_bits(sg.export_state().tensors[0usize].tensor.f32_data[0usize]) == f32_bits(0.75f32)
+}

@@ -160,29 +160,38 @@ impl Notify {
     self.state.unlock()
   }
 
-  /// Fast-path wake from an async fiber (direct same-core unpark when local).
-  pub fn notify_one_async(ref self) async io -> Unit {
+  fn claim_one_waiter(ref self) -> Option[Waker] {
     self.state.lock()
     var st = self.state.get()
     self.state.set(NotifyState.new())
-    var woke = false
+    var claimed: Option[Waker] = Option.none
     while st.head < st.waiters.len() {
       let w = st.waiters[st.head]
       st.head += 1usize
       if w.notified.compare_exchange(0, 1) {
-        if w.waker.wake_async() {
-          woke = true
+        if w.waker.try_claim_wake() {
+          claimed = Option.some(w.waker)
           break
         }
+        // Waiter was already cancelled/timed out before claim succeeded;
+        // clear notified back to 0 under lock so it will NOT hand off a duplicate permit.
         w.notified.store(0)
       }
     }
-    if !woke {
+    if claimed.is_none() {
       st.permit = true
     }
     (inout st).compact_if_needed()
     self.state.set(st)
     self.state.unlock()
+    claimed
+  }
+
+  /// Fast-path wake from an async fiber (direct same-core unpark when local).
+  pub fn notify_one_async(ref self) async io -> Unit {
+    if let w = self.claim_one_waiter() {
+      w.finish_wake_async()
+    }
   }
 
   /// Wake all currently waiting fibers (does not store a permit for future waiters).
@@ -207,11 +216,7 @@ impl Notify {
     }
   }
 
-  /// Wait asynchronously until notified. Respects cancellation and deadlines;
-  /// hands off any concurrently delivered `notify_one` permit on cancellation.
-  pub fn notified(ref self, ref fiber: Fiber) async io fails IoError -> Unit {
-    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
-    fiber.check_cancelled_or_expired()?
+  fn try_consume_or_enqueue(ref self, ref fiber: Fiber) -> Option[(U64, U64, AtomicInt)] {
     self.state.lock()
     var st = self.state.get()
     self.state.set(NotifyState.new())
@@ -219,7 +224,7 @@ impl Notify {
       st.permit = false
       self.state.set(st)
       self.state.unlock()
-      return
+      return Option.none
     }
     let my_id = (inout st).alloc_id()
     let (wgen, waker) = fiber.begin_wait()
@@ -227,17 +232,35 @@ impl Notify {
     (inout st.waiters).push(NotifyWaiter(id: my_id, waker: waker, notified: notified_flag))
     self.state.set(st)
     self.state.unlock()
+    Option.some((wgen, my_id, notified_flag))
+  }
+
+  fn cancel_waiter(ref self, my_id: U64, ref notified_flag: AtomicInt) -> Bool {
+    self.state.lock()
+    var st2 = self.state.get()
+    self.state.set(NotifyState.new())
+    (inout st2).remove_id(my_id)
+    let had_one_permit = notified_flag.load() == 1
+    self.state.set(st2)
+    self.state.unlock()
+    had_one_permit
+  }
+
+  /// Wait asynchronously until notified. Respects cancellation and deadlines;
+  /// hands off any concurrently delivered `notify_one` permit on cancellation.
+  pub fn notified(ref self, ref fiber: Fiber) async io fails IoError -> Unit {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    fiber.check_cancelled_or_expired()?
+    let waiter = match self.try_consume_or_enqueue(ref fiber) {
+      .none { return }
+      .some(w) { w }
+    }
+    let (wgen, my_id, notified_flag) = waiter
 
     match fiber.commit_wait(wgen) {
       .ok(_) { return }
       .err(e) {
-        self.state.lock()
-        var st2 = self.state.get()
-        self.state.set(NotifyState.new())
-        (inout st2).remove_id(my_id)
-        let had_one_permit = notified_flag.load() == 1
-        self.state.set(st2)
-        self.state.unlock()
+        let had_one_permit = self.cancel_waiter(my_id, ref notified_flag)
         // Permit handoff ONLY if notify_one() genuinely delivered its permit to us.
         if had_one_permit {
           self.notify_one()
@@ -256,22 +279,10 @@ impl Notify {
   /// Internal uninterruptible wait used by structured combinators (`select2`/`join2`)
   /// while draining already-cancelled child scopes.
   pub(pkg) fn notified_uninterruptible(ref self, ref fiber: Fiber) async io -> Unit {
-    self.state.lock()
-    var st = self.state.get()
-    self.state.set(NotifyState.new())
-    if st.permit {
-      st.permit = false
-      self.state.set(st)
-      self.state.unlock()
-      return
+    if let waiter = self.try_consume_or_enqueue(ref fiber) {
+      let (wgen, _, _) = waiter
+      fiber.commit_wait_uninterruptible(wgen)
     }
-    let my_id = (inout st).alloc_id()
-    let (wgen, waker) = fiber.begin_wait()
-    let notified_flag = AtomicInt.new(0)
-    (inout st.waiters).push(NotifyWaiter(id: my_id, waker: waker, notified: notified_flag))
-    self.state.set(st)
-    self.state.unlock()
-    fiber.commit_wait_uninterruptible(wgen)
   }
 }
 
@@ -464,9 +475,7 @@ impl Semaphore {
     self.try_acquire_many(1usize)
   }
 
-  pub fn acquire_many(ref self, ref fiber: Fiber, n: USize) async io fails IoError -> SemaphorePermit {
-    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
-    fiber.check_cancelled_or_expired()?
+  fn try_acquire_or_enqueue(ref self, ref fiber: Fiber, n: USize) fails IoError -> Option[(U64, U64, AtomicInt)] {
     self.state.lock()
     var st = self.state.get()
     self.state.set(SemState.new(0usize))
@@ -479,7 +488,7 @@ impl Semaphore {
       st.permits -= n
       self.state.set(st)
       self.state.unlock()
-      return SemaphorePermit(sem: Semaphore(state: self.state), permits: n)
+      return Option.none
     }
     let my_id = (inout st).alloc_id()
     let (wgen, waker) = fiber.begin_wait()
@@ -487,6 +496,31 @@ impl Semaphore {
     (inout st.waiters).push(SemWaiter(id: my_id, needed: n, granted: granted, waker: waker))
     self.state.set(st)
     self.state.unlock()
+    Option.some((wgen, my_id, granted))
+  }
+
+  fn cancel_waiter(ref self, my_id: U64, ref granted: AtomicInt) io -> Bool {
+    self.state.lock()
+    var st2 = self.state.get()
+    self.state.set(SemState.new(0usize))
+    (inout st2).remove_id(my_id)
+    let was_granted = granted.load() != 0
+    if !st2.closed {
+      (inout st2).wake_eligible()
+    }
+    self.state.set(st2)
+    self.state.unlock()
+    was_granted
+  }
+
+  pub fn acquire_many(ref self, ref fiber: Fiber, n: USize) async io fails IoError -> SemaphorePermit {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    fiber.check_cancelled_or_expired()?
+    let waiter = match self.try_acquire_or_enqueue(ref fiber, n)? {
+      .none { return SemaphorePermit(sem: Semaphore(state: self.state), permits: n) }
+      .some(w) { w }
+    }
+    let (wgen, my_id, granted) = waiter
 
     match fiber.commit_wait(wgen) {
       .ok(_) {
@@ -496,16 +530,7 @@ impl Semaphore {
         fail IoError(code: 32, message: "semaphore closed")
       }
       .err(e) {
-        self.state.lock()
-        var st2 = self.state.get()
-        self.state.set(SemState.new(0usize))
-        (inout st2).remove_id(my_id)
-        let was_granted = granted.load() != 0
-        if !st2.closed {
-          (inout st2).wake_eligible()
-        }
-        self.state.set(st2)
-        self.state.unlock()
+        let was_granted = self.cancel_waiter(my_id, ref granted)
         if was_granted {
           self.add_permits(n)
         }

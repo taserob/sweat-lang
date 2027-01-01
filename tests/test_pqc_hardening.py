@@ -256,6 +256,7 @@ fn main() io -> Unit {
     if got1 != "PQC-OK" { return 4 }
 
     var cls_cfg = TlsConfig.with_ca_der("localhost", cert_der)
+    cls_cfg.enable_hybrid_mlkem768 = false
     cls_cfg.enable_hybrid_mlkem1024 = false
     cls_cfg.enable_mlkem1024 = false
     let cli2 = TlsStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port, cls_cfg)

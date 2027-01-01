@@ -1,0 +1,585 @@
+module sweat_train.mixed_precision
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.rt (f32_from_bits)
+use std.simd (F32x8)
+use tensor.core (Tensor)
+use tensor.dtype (DType, bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16)
+use sweat_train.types (
+  GradScalerState, ParamId, ParamStore, PrecisionMode,
+  all_finite_f32, approx_eq_f32, f32_is_finite, shapes_equal
+)
+
+// =========================================================================
+// Low-Precision Casting & Autocast Helpers
+// =========================================================================
+
+/// Return the tensor storage `DType` corresponding to a `PrecisionMode`.
+pub fn precision_to_dtype(mode: PrecisionMode) -> DType {
+  match mode {
+    .f32 { DType.f32 }
+    .bf16 { DType.bf16 }
+    .f16 { DType.f16 }
+  }
+}
+
+/// Cast `t` into the target storage dtype of `mode` (`F32`, `BF16`, or `F16`).
+pub fn cast_tensor_precision(ref t: Tensor, mode: PrecisionMode) fails String -> Tensor {
+  match mode {
+    .f32 { t.to_f32()? }
+    .bf16 { t.to_bf16()? }
+    .f16 { t.to_f16()? }
+  }
+}
+
+/// Quantize a contiguous `List[F32]` through exact IEEE-754 RNE `BF16` or `F16` rounding and decode back to `F32`.
+pub fn cast_f32_roundtrip(ref src: List[F32], mode: PrecisionMode) -> List[F32] {
+  match mode {
+    .f32 { src }
+    .bf16 {
+      var out: List[F32] = List.with_capacity(src.len())
+      var i = 0usize
+      while i < src.len() {
+        out.push(bf16_to_f32(f32_to_bf16(src[i])))
+        i += 1usize
+      }
+      out
+    }
+    .f16 {
+      var out: List[F32] = List.with_capacity(src.len())
+      var i = 0usize
+      while i < src.len() {
+        out.push(f16_to_f32(f32_to_f16(src[i])))
+        i += 1usize
+      }
+      out
+    }
+  }
+}
+
+/// Cast `t` to `mode` (`BF16`/`F16`/`F32`) and decode back to contiguous `F32` for autocast emulation.
+pub fn autocast_roundtrip_f32(ref t: Tensor, mode: PrecisionMode) fails String -> Tensor {
+  let f = t.to_f32()?
+  if mode == PrecisionMode.f32 { return f }
+  Tensor.from_f32(t.shape, cast_f32_roundtrip(f.f32_data, mode))?
+}
+
+// =========================================================================
+// MasterWeightStore: F32 Master Params + BF16/F16 Shadow Compute Views
+// =========================================================================
+
+/// Mixed-precision weight manager storing high-precision `F32` master parameters alongside
+/// low-precision (`BF16` / `F16` / `F32`) shadow compute views synchronized after optimizer steps.
+pub struct MasterWeightStore {
+  pub mode: PrecisionMode
+  pub param_names: List[String]
+  pub master_weights: List[Tensor]
+  pub compute_views: List[Tensor]
+  pub sync_count: U64
+}
+
+impl MasterWeightStore {
+  /// Initialize a `MasterWeightStore` from all parameters currently registered in `store`.
+  pub fn from_param_store(ref store: ParamStore, mode: PrecisionMode) fails String -> MasterWeightStore {
+    let n = store.len()
+    var names: List[String] = List.with_capacity(n)
+    var masters: List[Tensor] = List.with_capacity(n)
+    var views: List[Tensor] = List.with_capacity(n)
+    var i = 0usize
+    while i < n {
+      let mf32 = store.params[i].data.to_f32()?
+      let lowp = cast_tensor_precision(mf32, mode)?
+      names.push(store.params[i].name)
+      masters.push(mf32)
+      views.push(lowp)
+      i += 1usize
+    }
+    MasterWeightStore(
+      mode: mode,
+      param_names: names,
+      master_weights: masters,
+      compute_views: views,
+      sync_count: 1u64
+    )
+  }
+
+  /// Return the number of managed parameters.
+  pub fn len(ref self) -> USize { self.master_weights.len() }
+
+  /// Return the target storage dtype of `compute_views` (`F32`, `BF16`, or `F16`).
+  pub fn target_dtype(ref self) -> DType { precision_to_dtype(self.mode) }
+
+  /// Return the `F32` master weight tensor for `id`.
+  pub fn master_weight(ref self, id: ParamId) fails String -> Tensor {
+    if id >= self.master_weights.len() {
+      fail "MasterWeightStore.master_weight: id {id} out of bounds ({self.master_weights.len()})"
+    }
+    self.master_weights[id]
+  }
+
+  /// Return the cast low-precision shadow compute tensor (`BF16`/`F16`/`F32`) for `id`.
+  pub fn compute_view(ref self, id: ParamId) fails String -> Tensor {
+    if id >= self.compute_views.len() {
+      fail "MasterWeightStore.compute_view: id {id} out of bounds ({self.compute_views.len()})"
+    }
+    self.compute_views[id]
+  }
+
+  /// Return the low-precision shadow compute tensor decoded to contiguous `F32` for CPU kernels.
+  pub fn compute_view_as_f32(ref self, id: ParamId) fails String -> Tensor {
+    let v = self.compute_view(id)?
+    v.to_f32()?
+  }
+
+  /// Update one `F32` master parameter and re-cast its low-precision shadow compute view.
+  pub fn sync_param(inout self, id: ParamId, ref updated_f32: Tensor) fails String -> Unit {
+    if id >= self.master_weights.len() {
+      fail "MasterWeightStore.sync_param: id {id} out of bounds ({self.master_weights.len()})"
+    }
+    if !shapes_equal(self.master_weights[id].shape, updated_f32.shape) {
+      fail "MasterWeightStore.sync_param: shape mismatch for '{self.param_names[id]}'"
+    }
+    let mf32 = updated_f32.to_f32()?
+    let lowp = cast_tensor_precision(mf32, self.mode)?
+    self.master_weights[id] = mf32
+    self.compute_views[id] = lowp
+  }
+
+  /// Synchronize `F32` master weights from `store` (e.g. right after an optimizer step on `store`)
+  /// and re-cast every shadow compute view into `self.mode`.
+  pub fn sync_from_param_store(inout self, ref store: ParamStore) fails String -> Unit {
+    if store.len() != self.master_weights.len() {
+      fail "MasterWeightStore.sync_from_param_store: store size ({store.len()}) != master count ({self.master_weights.len()})"
+    }
+    var i = 0usize
+    while i < store.len() {
+      if !shapes_equal(self.master_weights[i].shape, store.params[i].data.shape) {
+        fail "MasterWeightStore.sync_from_param_store: shape mismatch on '{self.param_names[i]}'"
+      }
+      i += 1usize
+    }
+    i = 0usize
+    while i < store.len() {
+      let mf32 = store.params[i].data.to_f32()?
+      self.master_weights[i] = mf32
+      self.compute_views[i] = cast_tensor_precision(mf32, self.mode)?
+      i += 1usize
+    }
+    self.sync_count += 1u64
+  }
+
+  /// Write `F32` master weights back into `store` (e.g. before an optimizer step or checkpoint export).
+  pub fn sync_masters_to_param_store(ref self, inout store: ParamStore) fails String -> Unit {
+    if store.len() != self.master_weights.len() {
+      fail "MasterWeightStore.sync_masters_to_param_store: store size mismatch"
+    }
+    var i = 0usize
+    while i < self.master_weights.len() {
+      if !shapes_equal(store.params[i].data.shape, self.master_weights[i].shape) {
+        fail "MasterWeightStore.sync_masters_to_param_store: shape mismatch on '{self.param_names[i]}'"
+      }
+      i += 1usize
+    }
+    i = 0usize
+    while i < self.master_weights.len() {
+      store.params[i].data = self.master_weights[i]
+      i += 1usize
+    }
+  }
+
+  /// Install the cast low-precision shadow views (`BF16`/`F16`) into `store` for forward/backward passes.
+  pub fn sync_views_to_param_store(ref self, inout store: ParamStore) fails String -> Unit {
+    if store.len() != self.compute_views.len() {
+      fail "MasterWeightStore.sync_views_to_param_store: store size mismatch"
+    }
+    var i = 0usize
+    while i < self.compute_views.len() {
+      if !shapes_equal(store.params[i].data.shape, self.compute_views[i].shape) {
+        fail "MasterWeightStore.sync_views_to_param_store: shape mismatch on '{self.param_names[i]}'"
+      }
+      i += 1usize
+    }
+    i = 0usize
+    while i < self.compute_views.len() {
+      store.params[i].data = self.compute_views[i]
+      i += 1usize
+    }
+  }
+}
+
+// =========================================================================
+// GradScaler: Dynamic Loss Scaling for Mixed-Precision FP16 Training
+// =========================================================================
+
+/// Dynamic gradient loss scaler preventing FP16 gradient underflow while automatically
+/// detecting Inf/NaN overflow, skipping corrupt steps, backing off scale, and growing on clean runs.
+pub struct GradScaler {
+  pub enabled: Bool
+  pub scale: F32
+  pub growth_factor: F32
+  pub backoff_factor: F32
+  pub growth_interval: USize
+  pub good_steps: USize
+  pub skipped_steps: U64
+  pub min_scale: F32
+  pub max_scale: F32
+}
+
+fn unscale_vec_and_check_finite(inout grads: List[F32], inv_scale: F32, do_scale: Bool) -> Bool {
+  let n = grads.len()
+  if do_scale {
+    let sv = F32x8.splat(inv_scale)
+    var i = 0usize
+    while i + 8usize <= n {
+      let gv = F32x8.load(grads, i)
+      gv.mul(sv).store(inout grads, i)
+      i += 8usize
+    }
+    while i < n {
+      grads[i] = grads[i] * inv_scale
+      i += 1usize
+    }
+  }
+  all_finite_f32(grads)
+}
+
+fn valid_scale_f32(s: F32) -> Bool {
+  f32_is_finite(s) && s > 0.0f32 && f32_is_finite(1.0f32 / s)
+}
+
+impl GradScaler {
+  /// Construct a `GradScaler` with explicit hyperparameters, validating all invariants.
+  pub fn new(
+    enabled: Bool,
+    init_scale: F32,
+    growth_factor: F32,
+    backoff_factor: F32,
+    growth_interval: USize
+  ) fails String -> GradScaler {
+    if !valid_scale_f32(init_scale) {
+      fail "GradScaler: init_scale must be finite, > 0, and have finite reciprocal"
+    }
+    if !f32_is_finite(growth_factor) || growth_factor < 1.0f32 {
+      fail "GradScaler: growth_factor must be finite and >= 1.0"
+    }
+    if !f32_is_finite(backoff_factor) || backoff_factor <= 0.0f32 || backoff_factor > 1.0f32 {
+      fail "GradScaler: backoff_factor must be finite in (0, 1]"
+    }
+    if growth_interval == 0usize {
+      fail "GradScaler: growth_interval must be >= 1"
+    }
+    let min_sc = if init_scale < 1.0f32 { init_scale } else { 1.0f32 }
+    let max_sc = if init_scale > 16777216.0f32 { init_scale } else { 16777216.0f32 }
+    GradScaler(
+      enabled: enabled,
+      scale: init_scale,
+      growth_factor: growth_factor,
+      backoff_factor: backoff_factor,
+      growth_interval: growth_interval,
+      good_steps: 0usize,
+      skipped_steps: 0u64,
+      min_scale: min_sc,
+      max_scale: max_sc
+    )
+  }
+
+  /// Create the recommended `GradScaler` for `mode` (enabled dynamic scaling for `F16`, identity for `F32`/`BF16`).
+  pub fn for_precision(mode: PrecisionMode) -> GradScaler {
+    match mode {
+      .f16 {
+        let st = GradScalerState.default_f16()
+        GradScaler(
+          enabled: true,
+          scale: st.scale,
+          growth_factor: st.growth_factor,
+          backoff_factor: st.backoff_factor,
+          growth_interval: st.growth_interval,
+          good_steps: st.good_steps,
+          skipped_steps: st.skipped_steps,
+          min_scale: 1.0f32,
+          max_scale: 16777216.0f32
+        )
+      }
+      .f32 {
+        let st = GradScalerState.disabled()
+        GradScaler(
+          enabled: false,
+          scale: st.scale,
+          growth_factor: st.growth_factor,
+          backoff_factor: st.backoff_factor,
+          growth_interval: st.growth_interval,
+          good_steps: st.good_steps,
+          skipped_steps: st.skipped_steps,
+          min_scale: 1.0f32,
+          max_scale: 16777216.0f32
+        )
+      }
+      .bf16 {
+        let st = GradScalerState.disabled()
+        GradScaler(
+          enabled: false,
+          scale: st.scale,
+          growth_factor: st.growth_factor,
+          backoff_factor: st.backoff_factor,
+          growth_interval: st.growth_interval,
+          good_steps: st.good_steps,
+          skipped_steps: st.skipped_steps,
+          min_scale: 1.0f32,
+          max_scale: 16777216.0f32
+        )
+      }
+    }
+  }
+
+  /// Restore a `GradScaler` from a serialized `GradScalerState` checkpoint payload.
+  pub fn from_state(ref state: GradScalerState, enabled: Bool) fails String -> GradScaler {
+    var scaler = GradScaler.new(
+      enabled,
+      state.scale,
+      state.growth_factor,
+      state.backoff_factor,
+      state.growth_interval
+    )?
+    scaler.good_steps = state.good_steps
+    scaler.skipped_steps = state.skipped_steps
+    scaler
+  }
+
+  /// Export the exact serializable `GradScalerState` for deterministic checkpoint/resume.
+  pub fn export_state(ref self) -> GradScalerState {
+    GradScalerState(
+      scale: self.scale,
+      growth_factor: self.growth_factor,
+      backoff_factor: self.backoff_factor,
+      growth_interval: self.growth_interval,
+      good_steps: self.good_steps,
+      skipped_steps: self.skipped_steps
+    )
+  }
+
+  /// Return the current loss scale factor (`1.0` when disabled).
+  pub fn current_scale(ref self) -> F32 {
+    if self.enabled { self.scale } else { 1.0f32 }
+  }
+
+  /// Scale a scalar loss value prior to backward pass (`loss * scale` when enabled).
+  pub fn scale_loss(ref self, loss: F32) -> F32 {
+    if self.enabled { loss * self.scale } else { loss }
+  }
+
+  /// Unscale a single gradient buffer by `1 / scale` and return `true` iff every element is finite.
+  /// If `scale` is non-positive, non-finite, or has non-finite reciprocal, returns `false` without mutating `grads`.
+  pub fn unscale_list_and_check_finite(ref self, inout grads: List[F32]) -> Bool {
+    if !self.enabled {
+      return all_finite_f32(grads)
+    }
+    if !valid_scale_f32(self.scale) {
+      return false
+    }
+    let do_scale = self.scale != 1.0f32
+    let inv = 1.0f32 / self.scale
+    unscale_vec_and_check_finite(inout grads, inv, do_scale)
+  }
+
+  /// Unscale every trainable parameter gradient in `store` by `1 / scale` and verify all are finite.
+  /// Returns `true` iff all trainable gradients are finite (safe for optimizer step); `false` on Inf/NaN overflow
+  /// or invalid scaler state (without mutating gradients when `scale` is invalid).
+  pub fn unscale_and_check_finite(ref self, inout store: ParamStore) -> Bool {
+    if self.enabled && !valid_scale_f32(self.scale) {
+      return false
+    }
+    let do_scale = self.enabled && self.scale != 1.0f32
+    let inv = if do_scale { 1.0f32 / self.scale } else { 1.0f32 }
+    var all_ok = true
+    var i = 0usize
+    while i < store.params.len() {
+      if store.params[i].requires_grad {
+        let ok = unscale_vec_and_check_finite(inout store.params[i].grad, inv, do_scale)
+        if !ok { all_ok = false }
+      }
+      i += 1usize
+    }
+    all_ok
+  }
+
+  /// Update dynamic loss scale after a step: backs off on `found_inf`, or grows after `growth_interval` clean steps.
+  pub fn update(inout self, found_inf: Bool) -> Unit {
+    if !self.enabled { return }
+    let eff_min = if valid_scale_f32(self.min_scale) { self.min_scale } else { 1.0f32 }
+    let eff_max = if valid_scale_f32(self.max_scale) && self.max_scale >= eff_min { self.max_scale } else { eff_min }
+    if found_inf {
+      if !valid_scale_f32(self.scale) {
+        self.scale = eff_min
+      } else {
+        let reduced = self.scale * self.backoff_factor
+        self.scale = if !valid_scale_f32(reduced) || reduced < eff_min { eff_min } else { reduced }
+      }
+      self.good_steps = 0usize
+      self.skipped_steps += 1u64
+      return
+    }
+    if !valid_scale_f32(self.scale) {
+      self.scale = eff_min
+      self.good_steps = 0usize
+      return
+    }
+    self.good_steps += 1usize
+    if self.good_steps >= self.growth_interval {
+      let grown = self.scale * self.growth_factor
+      self.scale = if valid_scale_f32(grown) && grown <= eff_max { grown } else { eff_max }
+      self.good_steps = 0usize
+    }
+  }
+
+  /// Combined step helper: unscales `store` gradients, checks finiteness, updates scale, and returns
+  /// `true` iff the optimizer step should execute (or `false` if skipped due to Inf/NaN overflow).
+  pub fn step_check_and_update(inout self, inout store: ParamStore) -> Bool {
+    let finite = self.unscale_and_check_finite(inout store)
+    self.update(!finite)
+    finite
+  }
+}
+
+// =========================================================================
+// Unit Tests: MasterWeightStore Shadow Sync & GradScaler Dynamic Scaling
+// =========================================================================
+
+test "mixed_precision: MasterWeightStore BF16/F16 shadow sync and roundtrip accuracy" {
+  var ps = ParamStore.new()
+  let w_orig = Tensor.from_f32(List.from([2usize, 4usize]), List.from([
+        0.1234567f32, -1.5f32, 3.1415927f32, 0.00025f32,
+        -0.015625f32, 2.0f32, 100.25f32, -42.125f32
+  ])) else panic("w_orig")
+  let id = ps.add("layer0.weight", w_orig, true) else panic("add")
+
+  // BF16 MasterWeightStore preserves F32 master precision while shadow view stores DType.bf16
+  var mws_bf16 = MasterWeightStore.from_param_store(ps, PrecisionMode.bf16) else panic("bf16")
+  assert mws_bf16.len() == 1usize && mws_bf16.target_dtype() == DType.bf16
+  let view_bf16 = mws_bf16.compute_view(id) else panic("view bf16")
+  assert view_bf16.dtype == DType.bf16
+  let master_f32 = mws_bf16.master_weight(id) else panic("master")
+  assert master_f32.dtype == DType.f32
+  assert master_f32.f32_data[0usize] == 0.1234567f32
+  let rt_bf16 = mws_bf16.compute_view_as_f32(id) else panic("rt bf16")
+  assert approx_eq_f32(rt_bf16.f32_data[0usize], 0.1234567f32, 1.0e-3f32, 1.0e-2f32)
+  assert rt_bf16.f32_data[1usize] == -1.5f32
+
+  // Simulate small optimizer update on F32 master -> sync back to BF16 shadow view
+  let w_upd = Tensor.from_f32(List.from([2usize, 4usize]), List.from([
+        0.5f32, -1.25f32, 3.0f32, 0.001f32,
+        -0.03125f32, 2.5f32, 99.0f32, -40.0f32
+  ])) else panic("w_upd")
+  ps.params[id].data = w_upd
+  mws_bf16.sync_from_param_store(ps) else panic("sync")
+  assert mws_bf16.sync_count == 2u64
+  let view_after = mws_bf16.compute_view_as_f32(id) else panic("view after")
+  assert view_after.f32_data[0usize] == 0.5f32
+  assert view_after.f32_data[5usize] == 2.5f32
+
+  // F16 shadow view + install views & restore masters roundtrip
+  let mws_f16 = MasterWeightStore.from_param_store(ps, PrecisionMode.f16) else panic("f16")
+  assert (mws_f16.compute_view(id) else panic("vf16")).dtype == DType.f16
+  mws_f16.sync_views_to_param_store(inout ps) else panic("views to ps")
+  assert ps.params[id].data.dtype == DType.f16
+  mws_f16.sync_masters_to_param_store(inout ps) else panic("masters to ps")
+  assert ps.params[id].data.dtype == DType.f32
+  assert ps.params[id].data.f32_data[0usize] == 0.5f32
+}
+
+test "mixed_precision: GradScaler unscaling, Inf/NaN backoff, clean-step growth, and state checkpoint roundtrip" {
+  var ps = ParamStore.new()
+  let w = Tensor.filled(List.from([16usize]), 1.0f32) else panic("w")
+  let id = ps.add("w", w, true) else panic("add")
+
+  var scaler = GradScaler.new(true, 1024.0f32, 2.0f32, 0.5f32, 2usize) else panic("scaler")
+  assert scaler.scale_loss(0.5f32) == 512.0f32
+
+  // Clean step 1: grads scaled by 1024 -> unscaled back to exact 0.25
+  ps.zero_grad()
+  ps.accum_grad(id, List.filled(16usize, 256.0f32)) else panic("acc1")
+  assert scaler.step_check_and_update(inout ps)
+  assert approx_eq_f32(ps.params[id].grad[0usize], 0.25f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(ps.params[id].grad[15usize], 0.25f32, 1.0e-6f32, 1.0e-6f32)
+  assert scaler.good_steps == 1usize && scaler.scale == 1024.0f32
+
+  // Clean step 2: hits growth_interval=2 -> scale doubles to 2048 and good_steps resets to 0
+  ps.zero_grad()
+  ps.accum_grad(id, List.filled(16usize, 512.0f32)) else panic("acc2")
+  assert scaler.step_check_and_update(inout ps)
+  assert approx_eq_f32(ps.params[id].grad[0usize], 0.5f32, 1.0e-6f32, 1.0e-6f32)
+  assert scaler.scale == 2048.0f32 && scaler.good_steps == 0usize && scaler.skipped_steps == 0u64
+
+  // Overflow step (Inf): rejected, scale backs off to 1024, skipped_steps increments
+  ps.zero_grad()
+  var inf_grad = List.filled(16usize, 1.0f32)
+  inf_grad[9usize] = f32_from_bits(0x7f800000u32)
+  ps.accum_grad(id, inf_grad) else panic("acc inf")
+  assert !scaler.step_check_and_update(inout ps)
+  assert scaler.scale == 1024.0f32 && scaler.good_steps == 0usize && scaler.skipped_steps == 1u64
+
+  // Overflow step (NaN): rejected, scale backs off to 512, skipped_steps == 2
+  ps.zero_grad()
+  var nan_grad = List.filled(16usize, 1.0f32)
+  nan_grad[3usize] = f32_from_bits(0x7fc00000u32)
+  ps.accum_grad(id, nan_grad) else panic("acc nan")
+  assert !scaler.step_check_and_update(inout ps)
+  assert scaler.scale == 512.0f32 && scaler.skipped_steps == 2u64
+
+  // Checkpoint export_state / from_state exact round-trip
+  let st = scaler.export_state()
+  assert st.scale == 512.0f32 && st.skipped_steps == 2u64
+  let restored = GradScaler.from_state(st, true) else panic("restore")
+  assert restored.scale == 512.0f32 && restored.growth_factor == 2.0f32
+  assert restored.backoff_factor == 0.5f32 && restored.growth_interval == 2usize
+  assert restored.skipped_steps == 2u64
+
+  // Disabled scaler (BF16 / F32) is identity
+  let bf16_sc = GradScaler.for_precision(PrecisionMode.bf16)
+  assert !bf16_sc.enabled && bf16_sc.current_scale() == 1.0f32 && bf16_sc.scale_loss(3.0f32) == 3.0f32
+}
+
+test "mixed_precision: shape-mismatch rejection and GradScaler boundary/corrupted-scale hardening" {
+  // 1. MasterWeightStore.sync_{masters,views}_to_param_store reject shape mismatches atomically
+  var ps1 = ParamStore.new()
+  let _ = ps1.add("p0", Tensor.filled(List.from([2usize, 2usize]), 1.0f32) else panic("p0"), true) else panic("add0")
+  let _ = ps1.add("p1", Tensor.filled(List.from([2usize, 3usize]), 2.0f32) else panic("p1"), true) else panic("add1")
+  let mws = MasterWeightStore.from_param_store(ps1, PrecisionMode.bf16) else panic("mws")
+
+  var ps_bad = ParamStore.new()
+  let _ = ps_bad.add("p0", Tensor.filled(List.from([2usize, 2usize]), 9.0f32) else panic("bp0"), true) else panic("badd0")
+  let _ = ps_bad.add("p1", Tensor.filled(List.from([3usize, 2usize]), 8.0f32) else panic("bp1"), true) else panic("badd1")
+  assert mws.sync_masters_to_param_store(inout ps_bad).is_err()
+  assert mws.sync_views_to_param_store(inout ps_bad).is_err()
+  // Atomic check: p0 must NOT have been partially overwritten!
+  assert ps_bad.params[0usize].data.f32_data[0usize] == 9.0f32
+
+  // 2. GradScaler rejects subnormal init_scale whose reciprocal overflows to Inf
+  let subnormal = f32_from_bits(0x00000001u32)
+  assert GradScaler.new(true, subnormal, 2.0f32, 0.5f32, 2usize).is_err()
+
+  // 3. init_scale < 1.0 backoff never increases scale; init_scale > 16777216 growth never shrinks scale
+  var sc_lo = GradScaler.new(true, 0.5f32, 2.0f32, 0.5f32, 2usize) else panic("sclo")
+  sc_lo.update(true)
+  assert sc_lo.scale <= 0.5f32 && sc_lo.scale > 0.0f32
+  var sc_hi = GradScaler.new(true, 33554432.0f32, 2.0f32, 0.5f32, 1usize) else panic("schi")
+  sc_hi.update(false)
+  assert sc_hi.scale >= 33554432.0f32
+
+  // 4. Corrupted pub scale == 0.0 or NaN returns false without mutating grads (including empty lists) and recovers on update
+  var sc_bad = GradScaler.new(true, 64.0f32, 2.0f32, 0.5f32, 2usize) else panic("scbad")
+  sc_bad.scale = 0.0f32
+  var empty_g: List[F32] = List.empty()
+  assert !sc_bad.unscale_list_and_check_finite(inout empty_g)
+  var g_vec: List[F32] = List.from([2.0f32, 4.0f32])
+  assert !sc_bad.unscale_list_and_check_finite(inout g_vec)
+  assert g_vec[0usize] == 2.0f32 && g_vec[1usize] == 4.0f32
+  var ps_g = ParamStore.new()
+  let gid = ps_g.add("w", Tensor.filled(List.from([2usize]), 1.0f32) else panic("wg"), true) else panic("ag")
+  ps_g.accum_grad(gid, List.from([3.0f32, 5.0f32])) else panic("acc")
+  assert !sc_bad.unscale_and_check_finite(inout ps_g)
+  assert ps_g.params[gid].grad[0usize] == 3.0f32
+  sc_bad.update(true)
+  assert f32_is_finite(sc_bad.scale) && sc_bad.scale > 0.0f32
+}

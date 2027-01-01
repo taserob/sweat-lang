@@ -1,0 +1,855 @@
+module sweat_train.data
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (File, OpenFlags, atomic_write_bytes)
+use std.io (BufReader)
+use std.mem (replace)
+use std.os (TempDir)
+use std.pqc (Blake3Hasher, ct_eq)
+use std.rt (checked_add, checked_mul, to_int, to_u16, to_u32, to_u64, to_usize)
+use sweat_train.types (DataLoaderState, PretrainBatch, Rng)
+use tensor.dtype (
+  push_u16_le, push_u32_le, push_u64_le, read_u16_le, read_u32_le, read_u64_le
+)
+
+/// Little-endian 4-byte magic `"SWTK"` identifying a Sweat TokenShard binary file.
+pub const TOKEN_SHARD_MAGIC: U32 = 0x4b545753u32
+
+/// Current binary format version for `TokenShard` files.
+pub const TOKEN_SHARD_VERSION: U32 = 1u32
+
+/// Fixed header byte size of a `TokenShard` file (`4 + 4 + 4 + 8 + 32 = 52` bytes).
+pub const TOKEN_SHARD_HEADER_BYTES: USize = 52usize
+
+/// Token element bit-width constant for unsigned 16-bit token IDs (`0..=65535`).
+pub const TOKEN_SHARD_DTYPE_U16: U32 = 16u32
+
+/// Token element bit-width constant for unsigned 32-bit token IDs (`0..=4294967295`).
+pub const TOKEN_SHARD_DTYPE_U32: U32 = 32u32
+
+/// Streaming page size (64 KiB) used for O(1)-RAM BLAKE3 checksum verification.
+const VERIFY_PAGE_BYTES: USize = 65536usize
+
+/// Parsed binary header of a `TokenShard` file (`magic="SWTK"`, `version=1`, `dtype_bits`,
+/// `num_tokens`, and 32-byte `blake3_hash` over header prefix + token payload).
+pub struct TokenShardHeader {
+  pub version: U32
+  pub dtype_bits: U32
+  pub num_tokens: U64
+  pub blake3_hash: [U8; 32]
+}
+
+fn dtype_elem_bytes(dtype_bits: U32) fails String -> USize {
+  if dtype_bits == TOKEN_SHARD_DTYPE_U16 { return 2usize }
+  if dtype_bits == TOKEN_SHARD_DTYPE_U32 { return 4usize }
+  fail "TokenShard: unsupported dtype_bits {dtype_bits} (expected 16 or 32)"
+}
+
+fn encode_header_prefix(dtype_bits: U32, num_tokens: U64) -> Bytes {
+  var p = Bytes.with_capacity(20usize)
+  push_u32_le(inout p, TOKEN_SHARD_MAGIC)
+  push_u32_le(inout p, TOKEN_SHARD_VERSION)
+  push_u32_le(inout p, dtype_bits)
+  push_u64_le(inout p, num_tokens)
+  p
+}
+
+fn hash32_to_bytes(ref arr: [U8; 32]) -> Bytes {
+  var out = Bytes.with_capacity(32usize)
+  var i = 0usize
+  while i < 32usize {
+    out.push(arr[i])
+    i += 1usize
+  }
+  out
+}
+
+fn parse_header_bytes(ref hdr: Bytes, total_file_bytes: U64) fails String -> TokenShardHeader {
+  if hdr.len() < TOKEN_SHARD_HEADER_BYTES {
+    fail "TokenShard: header too short ({hdr.len()} B < {TOKEN_SHARD_HEADER_BYTES} B)"
+  }
+  let magic = read_u32_le(hdr, 0usize)?
+  if magic != TOKEN_SHARD_MAGIC {
+    fail "TokenShard: invalid magic 0x{magic} (expected SWTK)"
+  }
+  let version = read_u32_le(hdr, 4usize)?
+  if version != TOKEN_SHARD_VERSION {
+    fail "TokenShard: unsupported version {version} (expected {TOKEN_SHARD_VERSION})"
+  }
+  let dtype_bits = read_u32_le(hdr, 8usize)?
+  let elem_bytes = dtype_elem_bytes(dtype_bits)?
+  let num_tokens = read_u64_le(hdr, 12usize)?
+
+  let payload_bytes = checked_mul(num_tokens, to_u64(elem_bytes)) else {
+    fail "TokenShard: payload byte length overflow for {num_tokens} tokens"
+  }
+  let expected_total = checked_add(to_u64(TOKEN_SHARD_HEADER_BYTES), payload_bytes) else {
+    fail "TokenShard: total file size overflow"
+  }
+  if total_file_bytes != expected_total {
+    fail "TokenShard: file size mismatch (actual {total_file_bytes} B != expected {expected_total} B)"
+  }
+
+  var hash_arr: [U8; 32] = [0u8; 32]
+  var i = 0usize
+  while i < 32usize {
+    hash_arr[i] = hdr[20usize + i]
+    i += 1usize
+  }
+
+  TokenShardHeader(
+    version: version,
+    dtype_bits: dtype_bits,
+    num_tokens: num_tokens,
+    blake3_hash: hash_arr
+  )
+}
+
+fn decode_tokens_from_buf(
+  ref buf: Bytes,
+  start_off: USize,
+  count: USize,
+  dtype_bits: U32
+) fails String -> List[USize] {
+  var out: List[USize] = List.with_capacity(count)
+  if dtype_bits == TOKEN_SHARD_DTYPE_U16 {
+    var i = 0usize
+    while i < count {
+      let v = read_u16_le(buf, start_off + i * 2usize)?
+      out.push(to_usize(v))
+      i += 1usize
+    }
+  } else {
+    var i = 0usize
+    while i < count {
+      let v = read_u32_le(buf, start_off + i * 4usize)?
+      out.push(to_usize(v))
+      i += 1usize
+    }
+  }
+  out
+}
+
+fn pread_exact(inout f: File, file_offset: U64, len: USize) io fails String -> Bytes {
+  var buf = Bytes.filled(len, 0u8)
+  var got = 0usize
+  while got < len {
+    let off = checked_add(file_offset, to_u64(got)) else {
+      fail "TokenShardReader: file offset overflow"
+    }
+    let n = match f.pread_at(off, inout buf, got, len - got) {
+      .ok(k) { k }
+      .err(e) { fail "TokenShardReader: pread_at failed (io code {e.code})" }
+    }
+    if n == 0usize {
+      fail "TokenShardReader: unexpected EOF at byte offset {off}"
+    }
+    got += n
+  }
+  buf
+}
+
+fn pread_exact_into(inout f: File, file_offset: U64, inout buf: Bytes, len: USize) io fails String -> Unit {
+  var got = 0usize
+  while got < len {
+    let off = checked_add(file_offset, to_u64(got)) else {
+      fail "TokenShardReader: file offset overflow"
+    }
+    let n = match f.pread_at(off, inout buf, got, len - got) {
+      .ok(k) { k }
+      .err(e) { fail "TokenShardReader: pread_at failed (io code {e.code})" }
+    }
+    if n == 0usize {
+      fail "TokenShardReader: unexpected EOF at byte offset {off}"
+    }
+    got += n
+  }
+}
+
+// =========================================================================
+// TokenShardWriter
+// =========================================================================
+
+/// Streaming builder for writing BLAKE3-authenticated `SWTK` binary token shards atomically.
+pub struct TokenShardWriter {
+  dtype_bits: U32
+  num_tokens: U64
+  payload: Bytes
+}
+
+impl TokenShardWriter {
+  /// Create a new `TokenShardWriter` for `dtype_bits` (`16u32` for U16 or `32u32` for U32).
+  pub fn new(dtype_bits: U32) fails String -> TokenShardWriter {
+    let _ = dtype_elem_bytes(dtype_bits)?
+    TokenShardWriter(dtype_bits: dtype_bits, num_tokens: 0u64, payload: Bytes.empty())
+  }
+
+  /// Append a single token ID, validating that it fits in the configured `dtype_bits`.
+  pub fn push_token(inout self, tok: USize) fails String -> Unit {
+    if self.dtype_bits == TOKEN_SHARD_DTYPE_U16 {
+      if tok > 65535usize {
+        fail "TokenShardWriter: token id {tok} overflows U16 (max 65535)"
+      }
+      push_u16_le(inout self.payload, to_u16(tok))
+    } else {
+      if to_u64(tok) > 0xffffffffu64 {
+        fail "TokenShardWriter: token id {tok} overflows U32"
+      }
+      push_u32_le(inout self.payload, to_u32(tok))
+    }
+    self.num_tokens = checked_add(self.num_tokens, 1u64) else {
+      fail "TokenShardWriter: token count overflow"
+    }
+  }
+
+  /// Append a slice of token IDs to the shard payload.
+  pub fn push_tokens(inout self, ref toks: List[USize]) fails String -> Unit {
+    var i = 0usize
+    while i < toks.len() {
+      self.push_token(toks[i])?
+      i += 1usize
+    }
+  }
+
+  /// Return the number of tokens accumulated so far.
+  pub fn num_tokens(ref self) -> U64 { self.num_tokens }
+
+  /// Return the configured token element width in bits (`16` or `32`).
+  pub fn dtype_bits(ref self) -> U32 { self.dtype_bits }
+
+  /// Finalize the shard header, BLAKE3-256 checksum, and payload into a complete `Bytes` buffer.
+  pub fn to_bytes(ref self) -> Bytes {
+    let prefix = encode_header_prefix(self.dtype_bits, self.num_tokens)
+    var hasher = Blake3Hasher.new()
+    hasher.update(prefix)
+    hasher.update(self.payload)
+    let digest = hasher.finalize()
+
+    var out = Bytes.with_capacity(TOKEN_SHARD_HEADER_BYTES + self.payload.len())
+    out.extend(prefix)
+    out.extend(digest)
+    out.extend(self.payload)
+    out
+  }
+
+  /// Atomically serialize and write the shard to `path` via `std.fs.atomic_write_bytes`.
+  pub fn write_atomic(ref self, path: String) io fails String -> Unit {
+    let data = self.to_bytes()
+    match atomic_write_bytes(path, data) {
+      .ok(_) {}
+      .err(e) { fail "TokenShardWriter: atomic_write_bytes failed for '{path}' (io code {e.code})" }
+    }
+  }
+}
+
+/// Encode `tokens` directly into a complete `SWTK` binary `TokenShard` buffer.
+pub fn encode_token_shard(ref tokens: List[USize], dtype_bits: U32) fails String -> Bytes {
+  var w = TokenShardWriter.new(dtype_bits)?
+  w.push_tokens(tokens)?
+  w.to_bytes()
+}
+
+/// Encode and atomically write `tokens` as an `SWTK` binary `TokenShard` file at `path`.
+pub fn write_token_shard(path: String, ref tokens: List[USize], dtype_bits: U32) io fails String -> Unit {
+  var w = TokenShardWriter.new(dtype_bits)?
+  w.push_tokens(tokens)?
+  w.write_atomic(path)?
+}
+
+// =========================================================================
+// TokenShardReader (O(1) Paged pread_at + Zero-Copy In-Memory Mode)
+// =========================================================================
+
+/// Random-access reader for `SWTK` token shards supporting O(1) paged `std.fs.File.pread_at`
+/// reads (never loading multi-GB shards into RAM) as well as in-memory `Bytes` shards.
+pub struct TokenShardReader {
+  hdr: TokenShardHeader
+  elem_bytes: USize
+  is_file: Bool
+  file: Option[File]
+  raw: Bytes
+}
+
+impl TokenShardReader {
+  /// Open a `TokenShard` file on disk, validating magic, version, dtype, and exact byte length
+  /// without loading the token payload into RAM.
+  pub fn open(path: String) io fails String -> TokenShardReader {
+    let flags = OpenFlags(read: true, no_follow: true, resolve_beneath: false, cloexec: true)
+    var f = match File.open(path, flags) {
+      .ok(fh) { fh }
+      .err(e) { fail "TokenShardReader.open: failed to open '{path}' (io code {e.code})" }
+    }
+    let stamp = match f.file_stamp() {
+      .ok(st) { st }
+      .err(e) { fail "TokenShardReader.open: failed to stat '{path}' (io code {e.code})" }
+    }
+    if stamp.size < to_u64(TOKEN_SHARD_HEADER_BYTES) {
+      fail "TokenShardReader.open: file '{path}' too short ({stamp.size} B < {TOKEN_SHARD_HEADER_BYTES} B)"
+    }
+    let hdr_bytes = pread_exact(inout f, 0u64, TOKEN_SHARD_HEADER_BYTES)?
+    let hdr = parse_header_bytes(hdr_bytes, stamp.size)?
+    let eb = dtype_elem_bytes(hdr.dtype_bits)?
+    TokenShardReader(
+      hdr: hdr,
+      elem_bytes: eb,
+      is_file: true,
+      file: Option.some(f),
+      raw: Bytes.empty()
+    )
+  }
+
+  /// Create an in-memory `TokenShardReader` from an already-loaded `Bytes` buffer.
+  pub fn from_bytes(data: Bytes) fails String -> TokenShardReader {
+    let hdr = parse_header_bytes(data, to_u64(data.len()))?
+    let eb = dtype_elem_bytes(hdr.dtype_bits)?
+    TokenShardReader(
+      hdr: hdr,
+      elem_bytes: eb,
+      is_file: false,
+      file: Option.none,
+      raw: data
+    )
+  }
+
+  /// Load an entire `TokenShard` file into an in-memory reader with an explicit `max_bytes` cap
+  /// using bounded buffered I/O (`std.io.BufReader.read_all_bytes_bounded`).
+  pub fn load_bounded(path: String, max_bytes: USize) io fails String -> TokenShardReader {
+    var br = match BufReader.open(path) {
+      .ok(r) { r }
+      .err(e) { fail "TokenShardReader.load_bounded: failed to open '{path}' (io code {e.code})" }
+    }
+    let data = match br.read_all_bytes_bounded(max_bytes) {
+      .ok(bs) { bs }
+      .err(e) {
+        br.close()
+        fail "TokenShardReader.load_bounded: failed to read '{path}' within {max_bytes} B (io code {e.code})"
+      }
+    }
+    br.close()
+    TokenShardReader.from_bytes(data)?
+  }
+
+  /// Return a copy of the parsed `TokenShardHeader`.
+  pub fn header(ref self) -> TokenShardHeader { self.hdr }
+
+  /// Return the total number of tokens stored in this shard.
+  pub fn num_tokens(ref self) -> USize { to_usize(self.hdr.num_tokens) }
+
+  /// Return the token element bit width (`16` for U16 or `32` for U32).
+  pub fn dtype_bits(ref self) -> U32 { self.hdr.dtype_bits }
+
+  /// Return whether this reader is backed by an on-disk file handle (vs in-memory `Bytes`).
+  pub fn is_file_backed(ref self) -> Bool { self.is_file }
+
+  /// Stream-verify the 32-byte BLAKE3 checksum in O(1) RAM using paged `pread_at` reads
+  /// (or directly over the backing buffer for in-memory shards).
+  pub fn verify_checksum(inout self) io fails String -> Unit {
+    let prefix = encode_header_prefix(self.hdr.dtype_bits, self.hdr.num_tokens)
+    var hasher = Blake3Hasher.new()
+    hasher.update(prefix)
+
+    let total_payload_u64 = checked_mul(self.hdr.num_tokens, to_u64(self.elem_bytes)) else {
+      fail "TokenShardReader.verify_checksum: payload byte size overflow"
+    }
+
+    if !self.is_file {
+      let plen = to_usize(total_payload_u64)
+      if plen > 0usize {
+        hasher.update_slice(self.raw, TOKEN_SHARD_HEADER_BYTES, plen)
+      }
+    } else {
+      var page = Bytes.filled(VERIFY_PAGE_BYTES, 0u8)
+      var remaining = total_payload_u64
+      var file_off = to_u64(TOKEN_SHARD_HEADER_BYTES)
+      let taken = replace(inout self.file, Option.none)
+      match taken {
+        .some(f_val) {
+          var f = f_val
+          while remaining > 0u64 {
+            let chunk_u64 = if remaining > to_u64(VERIFY_PAGE_BYTES) {
+              to_u64(VERIFY_PAGE_BYTES)
+            } else {
+              remaining
+            }
+            let chunk = to_usize(chunk_u64)
+            let res = pread_exact_into(inout f, file_off, inout page, chunk)
+            match res {
+              .ok(_) {}
+              .err(msg) {
+                self.file = Option.some(f)
+                fail msg
+              }
+            }
+            hasher.update_prefix(page, chunk)
+            file_off += chunk_u64
+            remaining -= chunk_u64
+          }
+          self.file = Option.some(f)
+        }
+        .none { fail "TokenShardReader.verify_checksum: file handle is closed" }
+      }
+    }
+
+    let computed = hasher.finalize()
+    let expected = hash32_to_bytes(self.hdr.blake3_hash)
+    if !ct_eq(computed, expected) {
+      fail "TokenShardReader: BLAKE3 checksum mismatch (shard data corrupted or tampered)"
+    }
+  }
+
+  /// Verify the BLAKE3 checksum of an in-memory shard without performing file I/O.
+  pub fn verify_checksum_in_memory(ref self) fails String -> Unit {
+    if self.is_file {
+      fail "TokenShardReader.verify_checksum_in_memory: use verify_checksum() for file-backed shards"
+    }
+    let prefix = encode_header_prefix(self.hdr.dtype_bits, self.hdr.num_tokens)
+    var hasher = Blake3Hasher.new()
+    hasher.update(prefix)
+    let plen = self.raw.len() - TOKEN_SHARD_HEADER_BYTES
+    if plen > 0usize {
+      hasher.update_slice(self.raw, TOKEN_SHARD_HEADER_BYTES, plen)
+    }
+    let computed = hasher.finalize()
+    let expected = hash32_to_bytes(self.hdr.blake3_hash)
+    if !ct_eq(computed, expected) {
+      fail "TokenShardReader: BLAKE3 checksum mismatch (shard data corrupted or tampered)"
+    }
+  }
+
+  /// Read `count` tokens starting at token index `start_tok` via O(1) paged `pread_at`
+  /// (or direct slice decoding for in-memory shards).
+  pub fn read_slice(inout self, start_tok: USize, count: USize) io fails String -> List[USize] {
+    let end_tok = checked_add(start_tok, count) else {
+      fail "TokenShardReader.read_slice: token range overflow"
+    }
+    if to_u64(end_tok) > self.hdr.num_tokens {
+      fail "TokenShardReader.read_slice: range [{start_tok}, {end_tok}) out of bounds ({self.hdr.num_tokens} tokens)"
+    }
+    if count == 0usize {
+      return List.empty()
+    }
+    let byte_off_rel = checked_mul(to_u64(start_tok), to_u64(self.elem_bytes)) else {
+      fail "TokenShardReader.read_slice: byte offset overflow"
+    }
+    let file_off = checked_add(to_u64(TOKEN_SHARD_HEADER_BYTES), byte_off_rel) else {
+      fail "TokenShardReader.read_slice: file offset overflow"
+    }
+    let byte_len = checked_mul(count, self.elem_bytes) else {
+      fail "TokenShardReader.read_slice: byte length overflow"
+    }
+
+    if !self.is_file {
+      return decode_tokens_from_buf(self.raw, to_usize(file_off), count, self.hdr.dtype_bits)?
+    }
+
+    let taken = replace(inout self.file, Option.none)
+    match taken {
+      .some(f_val) {
+        var f = f_val
+        let buf_res = pread_exact(inout f, file_off, byte_len)
+        self.file = Option.some(f)
+        let buf = buf_res?
+        decode_tokens_from_buf(buf, 0usize, count, self.hdr.dtype_bits)?
+      }
+      .none { fail "TokenShardReader.read_slice: file handle is closed" }
+    }
+  }
+
+  /// Pure non-I/O slice read for in-memory `TokenShardReader.from_bytes` instances.
+  pub fn read_slice_in_memory(ref self, start_tok: USize, count: USize) fails String -> List[USize] {
+    if self.is_file {
+      fail "TokenShardReader.read_slice_in_memory: use read_slice() for file-backed shards"
+    }
+    let end_tok = checked_add(start_tok, count) else {
+      fail "TokenShardReader.read_slice_in_memory: token range overflow"
+    }
+    if to_u64(end_tok) > self.hdr.num_tokens {
+      fail "TokenShardReader.read_slice_in_memory: range [{start_tok}, {end_tok}) out of bounds"
+    }
+    if count == 0usize { return List.empty() }
+    let rel = checked_mul(start_tok, self.elem_bytes) else { fail "TokenShardReader: byte offset overflow" }
+    let off = checked_add(TOKEN_SHARD_HEADER_BYTES, rel) else { fail "TokenShardReader: offset overflow" }
+    decode_tokens_from_buf(self.raw, off, count, self.hdr.dtype_bits)?
+  }
+
+  /// Explicitly close the underlying file descriptor if this reader is file-backed.
+  pub fn close(inout self) io -> Unit {
+    let taken = replace(inout self.file, Option.none)
+    match taken {
+      .some(f_val) {
+        var f = f_val
+        f.close()
+      }
+      .none {}
+    }
+  }
+}
+
+// =========================================================================
+// Deterministic Resumable PretrainDataLoader
+// =========================================================================
+
+fn build_epoch_order(n: USize, shuffle: Bool, start_state: U64) -> (List[USize], U64) {
+  if !shuffle {
+    var ord: List[USize] = List.with_capacity(n)
+    var i = 0usize
+    while i < n {
+      ord.push(i)
+      i += 1usize
+    }
+    return (ord, start_state)
+  }
+  var rng = Rng(state: start_state)
+  let ord = rng.shuffle_indices(n)
+  (ord, rng.state)
+}
+
+/// Deterministic, multi-shard, resumable causal language-modeling pretraining DataLoader.
+/// Emits shifted `PretrainBatch` pairs (`input_ids[0..S-1]`, `labels[1..S]`), wraps epochs cleanly,
+/// and supports bit-exact checkpoint resume via `state()` / `restore_state(st)`.
+pub struct PretrainDataLoader {
+  shards: List[TokenShardReader]
+  shard_sample_counts: List[USize]
+  shard_sample_starts: List[USize]
+  total_samples: USize
+  pub batch_size: USize
+  pub seq_len: USize
+  pub seed: U64
+  pub shuffle: Bool
+  epoch: USize
+  cursor: USize
+  epoch_rng_state: U64
+  next_epoch_rng_state: U64
+  order: List[USize]
+}
+
+impl PretrainDataLoader {
+  /// Construct a `PretrainDataLoader` over one or more `TokenShardReader` instances.
+  pub fn new(
+    shards: List[TokenShardReader],
+    batch_size: USize,
+    seq_len: USize,
+    seed: U64,
+    shuffle: Bool
+  ) io fails String -> PretrainDataLoader {
+    if shards.len() == 0usize {
+      fail "PretrainDataLoader.new: at least one TokenShardReader is required"
+    }
+    if batch_size == 0usize {
+      fail "PretrainDataLoader.new: batch_size must be > 0"
+    }
+    if seq_len == 0usize {
+      fail "PretrainDataLoader.new: seq_len must be > 0"
+    }
+    let window = checked_add(seq_len, 1usize) else {
+      fail "PretrainDataLoader.new: seq_len + 1 overflow"
+    }
+
+    var counts: List[USize] = List.with_capacity(shards.len())
+    var starts: List[USize] = List.with_capacity(shards.len())
+    var total = 0usize
+    var i = 0usize
+    while i < shards.len() {
+      let ntok = shards[i].num_tokens()
+      let samples = if ntok >= window { (ntok - 1usize) / seq_len } else { 0usize }
+      starts.push(total)
+      counts.push(samples)
+      total = checked_add(total, samples) else {
+        fail "PretrainDataLoader.new: total sample count overflow"
+      }
+      i += 1usize
+    }
+    if total == 0usize {
+      fail "PretrainDataLoader.new: shards contain 0 complete windows of length seq_len + 1 ({window})"
+    }
+
+    let (ord, next_st) = build_epoch_order(total, shuffle, seed)
+    PretrainDataLoader(
+      shards: shards,
+      shard_sample_counts: counts,
+      shard_sample_starts: starts,
+      total_samples: total,
+      batch_size: batch_size,
+      seq_len: seq_len,
+      seed: seed,
+      shuffle: shuffle,
+      epoch: 0usize,
+      cursor: 0usize,
+      epoch_rng_state: seed,
+      next_epoch_rng_state: next_st,
+      order: ord
+    )
+  }
+
+  /// Return the total number of non-overlapping `(seq_len + 1)` windows across all shards.
+  pub fn total_samples(ref self) -> USize { self.total_samples }
+
+  /// Return the number of full batches per epoch (`total_samples / batch_size`).
+  pub fn steps_per_epoch(ref self) -> USize { self.total_samples / self.batch_size }
+
+  /// Return the current 0-based epoch counter.
+  pub fn epoch(ref self) -> USize { self.epoch }
+
+  /// Return the current sample cursor inside the active epoch.
+  pub fn cursor(ref self) -> USize { self.cursor }
+
+  /// Export the deterministic serializable cursor and RNG state for checkpointing.
+  pub fn state(ref self) -> DataLoaderState {
+    DataLoaderState(epoch: self.epoch, cursor: self.cursor, rng_state: self.epoch_rng_state)
+  }
+
+  /// Restore a previously saved `DataLoaderState`, reconstructing the exact epoch permutation
+  /// for bit-identical subsequent batches across mid-epoch and multi-epoch boundaries.
+  pub fn restore_state(inout self, st: DataLoaderState) fails String -> Unit {
+    if st.cursor > self.total_samples {
+      fail "PretrainDataLoader.restore_state: cursor ({st.cursor}) exceeds total_samples ({self.total_samples})"
+    }
+    let (ord, next_st) = build_epoch_order(self.total_samples, self.shuffle, st.rng_state)
+    self.epoch = st.epoch
+    self.cursor = st.cursor
+    self.epoch_rng_state = st.rng_state
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  /// Reset the loader back to epoch 0, cursor 0 with its original seed.
+  pub fn reset(inout self) -> Unit {
+    let (ord, next_st) = build_epoch_order(self.total_samples, self.shuffle, self.seed)
+    self.epoch = 0usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.seed
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  fn advance_epoch(inout self) -> Unit {
+    self.epoch += 1usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.next_epoch_rng_state
+    let (ord, next_st) = build_epoch_order(self.total_samples, self.shuffle, self.epoch_rng_state)
+    self.order = ord
+    self.next_epoch_rng_state = next_st
+  }
+
+  fn locate_sample(ref self, global_sample: USize) -> (USize, USize) {
+    var lo = 0usize
+    var hi = self.shard_sample_starts.len()
+    while lo + 1usize < hi {
+      let mid = lo + (hi - lo) / 2usize
+      if self.shard_sample_starts[mid] <= global_sample {
+        lo = mid
+      } else {
+        hi = mid
+      }
+    }
+    // Skip any trailing zero-sample shards that share the same prefix offset
+    while lo + 1usize < self.shard_sample_counts.len() && self.shard_sample_counts[lo] == 0usize {
+      lo += 1usize
+    }
+    let local_idx = global_sample - self.shard_sample_starts[lo]
+    (lo, local_idx)
+  }
+
+  /// Read the next `PretrainBatch` (`input_ids[0..S-1]`, `labels[1..S]`), wrapping epochs cleanly.
+  pub fn next_batch(inout self) io fails String -> PretrainBatch {
+    let total_elems = checked_mul(self.batch_size, self.seq_len) else {
+      fail "PretrainDataLoader.next_batch: batch element count overflow"
+    }
+    var input_ids: List[USize] = List.with_capacity(total_elems)
+    var labels: List[I64] = List.with_capacity(total_elems)
+    let window = self.seq_len + 1usize
+
+    var b = 0usize
+    while b < self.batch_size {
+      if self.cursor >= self.total_samples {
+        self.advance_epoch()
+      }
+      let sample_id = self.order[self.cursor]
+      self.cursor += 1usize
+      let (shard_idx, local_idx) = self.locate_sample(sample_id)
+      let start_tok = local_idx * self.seq_len
+      let toks = self.shards[shard_idx].read_slice(start_tok, window)?
+      var t = 0usize
+      while t < self.seq_len {
+        input_ids.push(toks[t])
+        labels.push(to_int(toks[t + 1usize]))
+        t += 1usize
+      }
+      b += 1usize
+    }
+
+    PretrainBatch(
+      input_ids: input_ids,
+      labels: labels,
+      batch_size: self.batch_size,
+      seq_len: self.seq_len
+    )
+  }
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+test "TokenShard paged pread_at round-trips U16/U32 shards and rejects BLAKE3 tampering" {
+  let tmp = TempDir.new("sweat_shard_test_") else panic("tempdir")
+
+  // 1) U16 shard written atomically and read via O(1) paged pread_at
+  var toks16: List[USize] = List.with_capacity(512usize)
+  for i in 0usize..512usize {
+    toks16.push((i * 131usize + 7usize) % 65536usize)
+  }
+  let p16 = tmp.path() + "/shard_u16.swtk"
+  write_token_shard(p16, toks16, TOKEN_SHARD_DTYPE_U16) else panic("write u16")
+
+  var r16 = TokenShardReader.open(p16) else panic("open u16")
+  assert r16.is_file_backed()
+  assert r16.num_tokens() == 512usize
+  assert r16.dtype_bits() == 16u32
+  assert r16.header().version == TOKEN_SHARD_VERSION
+  r16.verify_checksum() else panic("verify u16")
+
+  // Random-access slices at start, middle, and end
+  let s_head = r16.read_slice(0usize, 16usize) else panic("head")
+  let s_mid = r16.read_slice(200usize, 37usize) else panic("mid")
+  let s_tail = r16.read_slice(496usize, 16usize) else panic("tail")
+  for i in 0usize..16usize { assert s_head[i] == toks16[i] }
+  for i in 0usize..37usize { assert s_mid[i] == toks16[200usize + i] }
+  for i in 0usize..16usize { assert s_tail[i] == toks16[496usize + i] }
+  assert r16.read_slice(500usize, 20usize).is_err()
+  r16.close()
+
+  // 2) U32 shard supporting IDs > 65535 + U16 overflow rejection
+  let toks32: List[USize] = List.from([0usize, 65535usize, 65536usize, 128255usize, 500000usize])
+  assert encode_token_shard(toks32, TOKEN_SHARD_DTYPE_U16).is_err()
+  let raw32 = encode_token_shard(toks32, TOKEN_SHARD_DTYPE_U32) else panic("encode u32")
+  let p32 = tmp.path() + "/shard_u32.swtk"
+  atomic_write_bytes(p32, raw32) else panic("write u32")
+  var r32 = TokenShardReader.open(p32) else panic("open u32")
+  r32.verify_checksum() else panic("verify u32")
+  let got32 = r32.read_slice(1usize, 4usize) else panic("read u32")
+  assert got32.len() == 4usize
+  assert got32[0usize] == 65535usize && got32[1usize] == 65536usize
+  assert got32[2usize] == 128255usize && got32[3usize] == 500000usize
+  r32.close()
+
+  // 3) BLAKE3 tamper detection (both on-disk paged verify and in-memory verify)
+  var tampered = raw32
+  let last_idx = tampered.len() - 1usize
+  tampered[last_idx] = tampered[last_idx] ^ 0x01u8
+  let mem_bad = TokenShardReader.from_bytes(tampered) else panic("open tampered mem")
+  assert mem_bad.verify_checksum_in_memory().is_err()
+
+  let p_bad = tmp.path() + "/tampered.swtk"
+  atomic_write_bytes(p_bad, tampered) else panic("write tampered")
+  var disk_bad = TokenShardReader.open(p_bad) else panic("open tampered disk")
+  assert disk_bad.verify_checksum().is_err()
+  disk_bad.close()
+
+  // 4) Bad magic and truncated file rejected immediately on open
+  var bad_magic = raw32
+  bad_magic[0usize] = 0u8
+  assert TokenShardReader.from_bytes(bad_magic).is_err()
+  var truncated = raw32
+  truncated.truncate(raw32.len() - 2usize)
+  assert TokenShardReader.from_bytes(truncated).is_err()
+
+  // 5) Multi-page (>64 KiB) shard exercises streaming multi-page pread_at BLAKE3 verify & load_bounded
+  let big_n = 40000usize // 80,000 B payload > 65,536 B VERIFY_PAGE_BYTES
+  var big_toks: List[USize] = List.with_capacity(big_n)
+  for i in 0usize..big_n {
+    big_toks.push((i * 37usize + 11usize) % 65536usize)
+  }
+  let p_big = tmp.path() + "/big_multipage.swtk"
+  write_token_shard(p_big, big_toks, TOKEN_SHARD_DTYPE_U16) else panic("write big")
+  var r_big = TokenShardReader.open(p_big) else panic("open big")
+  r_big.verify_checksum() else panic("verify big multipage")
+  let high_slice = r_big.read_slice(39900usize, 100usize) else panic("high slice")
+  for i in 0usize..100usize { assert high_slice[i] == big_toks[39900usize + i] }
+  r_big.close()
+
+  // load_bounded enforces byte cap and verifies cleanly when cap suffices
+  assert TokenShardReader.load_bounded(p_big, 1024usize).is_err()
+  let r_big_mem = TokenShardReader.load_bounded(p_big, 100000usize) else panic("load_bounded")
+  r_big_mem.verify_checksum_in_memory() else panic("verify big mem")
+  let mem_hi = r_big_mem.read_slice_in_memory(39950usize, 50usize) else panic("mem hi")
+  for i in 0usize..50usize { assert mem_hi[i] == big_toks[39950usize + i] }
+
+  // Tamper a byte in page 2 (> 70,000 B) and ensure streaming BLAKE3 rejects it
+  var big_tampered = encode_token_shard(big_toks, TOKEN_SHARD_DTYPE_U16) else panic("enc big")
+  big_tampered[75000usize] = big_tampered[75000usize] ^ 0x80u8
+  let p_big_bad = tmp.path() + "/big_tampered.swtk"
+  atomic_write_bytes(p_big_bad, big_tampered) else panic("write big bad")
+  var r_big_bad = TokenShardReader.open(p_big_bad) else panic("open big bad")
+  assert r_big_bad.verify_checksum().is_err()
+  r_big_bad.close()
+}
+
+test "PretrainDataLoader emits shifted batches, wraps epochs, and resumes bit-identically via state/restore_state" {
+  let tmp = TempDir.new("sweat_dl_test_") else panic("tempdir")
+
+  // Two shards: shard A (on disk, 33 tokens -> 8 windows of seq_len=4) + shard B (in memory, 21 tokens -> 5 windows)
+  var toks_a: List[USize] = List.with_capacity(33usize)
+  for i in 0usize..33usize { toks_a.push(100usize + i) }
+  var toks_b: List[USize] = List.with_capacity(21usize)
+  for i in 0usize..21usize { toks_b.push(1000usize + i) }
+
+  let pa = tmp.path() + "/a.swtk"
+  write_token_shard(pa, toks_a, TOKEN_SHARD_DTYPE_U16) else panic("write a")
+  let raw_b = encode_token_shard(toks_b, TOKEN_SHARD_DTYPE_U16) else panic("encode b")
+
+  // Check unshuffled exact shifting first
+  var seq_shards: List[TokenShardReader] = List.empty()
+  seq_shards.push(TokenShardReader.open(pa) else panic("open a"))
+  seq_shards.push(TokenShardReader.from_bytes(raw_b) else panic("mem b"))
+  var seq_dl = PretrainDataLoader.new(seq_shards, 2usize, 4usize, 7u64, false) else panic("seq dl")
+  assert seq_dl.total_samples() == 13usize
+  let b0 = seq_dl.next_batch() else panic("b0")
+  assert b0.batch_size == 2usize && b0.seq_len == 4usize
+  assert b0.input_ids.len() == 8usize && b0.labels.len() == 8usize
+  // Sample 0: inputs [100,101,102,103], labels [101,102,103,104]
+  // Sample 1: inputs [104,105,106,107], labels [105,106,107,108]
+  for k in 0usize..8usize {
+    assert b0.input_ids[k] == 100usize + k
+    assert b0.labels[k] == to_int(101usize + k)
+  }
+
+  // Shuffled multi-epoch bit-exact state() / restore_state() parity check
+  var sh1: List[TokenShardReader] = List.empty()
+  sh1.push(TokenShardReader.open(pa) else panic("open a1"))
+  sh1.push(TokenShardReader.from_bytes(raw_b) else panic("mem b1"))
+  var dl_orig = PretrainDataLoader.new(sh1, 3usize, 4usize, 0xdeadbeefu64, true) else panic("dl1")
+
+  // Advance 3 batches mid-epoch (9 of 13 samples), then snapshot state
+  let _ = dl_orig.next_batch() else panic("step 0")
+  let _ = dl_orig.next_batch() else panic("step 1")
+  let _ = dl_orig.next_batch() else panic("step 2")
+  let saved = dl_orig.state()
+  assert saved.epoch == 0usize && saved.cursor == 9usize
+
+  // Build brand-new loader from scratch and restore saved state
+  var sh2: List[TokenShardReader] = List.empty()
+  sh2.push(TokenShardReader.open(pa) else panic("open a2"))
+  sh2.push(TokenShardReader.from_bytes(raw_b) else panic("mem b2"))
+  var dl_resumed = PretrainDataLoader.new(sh2, 3usize, 4usize, 999u64, true) else panic("dl2")
+  dl_resumed.restore_state(saved) else panic("restore")
+
+  // Run 8 more batches spanning 2 epoch boundaries and assert bit-exact parity on every token!
+  for _ in 0usize..8usize {
+    let x = dl_orig.next_batch() else panic("orig batch")
+    let y = dl_resumed.next_batch() else panic("resumed batch")
+    assert x.input_ids.len() == y.input_ids.len()
+    assert x.labels.len() == y.labels.len()
+    for i in 0usize..x.input_ids.len() {
+      assert x.input_ids[i] == y.input_ids[i]
+      assert x.labels[i] == y.labels[i]
+      // Every shifted label in a contiguous ascending shard equals input_id + 1
+      assert x.labels[i] == to_int(x.input_ids[i] + 1usize)
+    }
+  }
+  assert dl_orig.epoch() == dl_resumed.epoch()
+  assert dl_orig.epoch() >= 2usize
+  assert dl_orig.cursor() == dl_resumed.cursor()
+}

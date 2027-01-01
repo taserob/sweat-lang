@@ -1,4 +1,4 @@
-# Sweat Alpha 1.3 (1.3.0 preview)
+# Sweat Alpha 1.3 (1.3.1 preview)
 
 This guide ships with the Linux preview. For macOS ARM64 or Windows x64,
 choose a full SDK. For public [downloads](https://sweat.sh/downloads/),
@@ -9,7 +9,7 @@ checksum alone verifies archive integrity only.
 
 Choose the Linux archive that matches `uname -m` (`x86_64` or `aarch64`).
 It includes the self-hosted compiler, standard library, CLI, offline API
-reference and [42 packages](packages/README.md). Linux x86-64 is the
+reference and [43 packages](packages/README.md). Linux x86-64 is the
 primary host. CI runs the ARM64 SDK on a native runner and checks the
 ARM64 preview under QEMU.
 
@@ -94,7 +94,7 @@ Use small, repeatable inputs. The tools can miss errors in other executions.
 | Linux x86-64 | Primary compiler host. Native tests and offline bootstrap. |
 | Linux ARM64 | Experimental compiler host. Rebuild and installer tested under QEMU. |
 | Android ARM64 and x86-64 | Static PIE workers with separate 16 KiB load pages. Use `--target aarch64-linux-android` or `--target x86_64-linux-android`. |
-| iOS on ARM64 | Libraries for iOS 15+ and I/O workers for iOS 17+. Build device and Apple silicon simulator objects via `--emit-obj`, then link and sign with Xcode. See the [iOS guide](https://github.com/taserob/sweat-lang/blob/v1.3.0/docs/IOS.md). |
+| iOS on ARM64 | Libraries for iOS 15+ and I/O workers for iOS 17+. Build device and Apple silicon simulator objects via `--emit-obj`, then link and sign with Xcode. See the [iOS guide](https://github.com/taserob/sweat-lang/blob/v1.3.1/docs/IOS.md). |
 | macOS ARM64 and Windows x64 | Experimental native compiler hosts. Use the full SDK for your platform. |
 | UEFI x64 and WebAssembly | Cross-compilation targets with platform-specific runtime limits. Check each library and system call on the intended target. |
 

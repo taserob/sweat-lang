@@ -14,13 +14,12 @@ use mcp.protocol (
   MCP_PROTOCOL_VERSION, ToolCallResult
 )
 use mcp.server (McpServer)
-use std.base64 (encode_url_nopad)
 use std.http (
   HttpClientConfig, HttpRequest, HttpResponse, http_request_headers,
   http_response_json, http_response_text, http_status_text
 )
 use std.io (BufReader, BufWriter)
-use std.pqc (ct_eq_str, random_bytes)
+use std.pqc (bytes_to_hex, ct_eq_str, random_bytes)
 use std.strings (Builder)
 use std.unicode (is_valid_utf8)
 
@@ -30,6 +29,12 @@ pub const MCP_SESSION_HEADER: String = "mcp-session-id"
 pub const MCP_PROTOCOL_HEADER: String = "mcp-protocol-version"
 /// Maximum concurrent active sessions tracked by a `StreamableHttpServer`.
 pub const MAX_HTTP_SESSIONS: USize = 1024usize
+/// Maximum concurrent unauthenticated `initialize`-only sessions before FIFO/LRU eviction.
+pub const MAX_UNAUTH_PENDING_SESSIONS: USize = 128usize
+/// Idle timeout for established HTTP sessions (30 minutes).
+pub const SESSION_IDLE_TTL_MS: U64 = 1800000u64
+/// Short idle timeout for unauthenticated sessions that never sent a post-initialize request (60s).
+pub const UNAUTH_PENDING_TTL_MS: U64 = 60000u64
 const MAX_STDIO_READ_CAP: USize = 1073741824usize
 
 /// Structured transport-layer error.
@@ -359,12 +364,12 @@ pub fn is_valid_session_id(ref sid: String) -> Bool {
   true
 }
 
-/// Generate a high-entropy CSPRNG MCP session ID (24 random bytes -> 32-char URL-safe base64).
+/// Generate a high-entropy CSPRNG MCP session ID (32 random bytes -> 64 lowercase hex chars).
 pub fn generate_session_id() io fails TransportError -> String {
-  let bs = random_bytes(24usize) else {
+  let bs = random_bytes(32usize) else {
     fail TransportError.io_failed(message: "CSPRNG failure generating session id")
   }
-  encode_url_nopad(bs)
+  bytes_to_hex(bs)
 }
 
 fn header_lookup_ci(ref headers: Map[String, String], lower_name: String) -> Option[String] {
@@ -445,15 +450,76 @@ fn request_is_initialize(ref body: String) -> Bool {
   }
 }
 
+struct HttpSession {
+  id: String
+  created_ms: U64
+  last_used_ms: U64
+  authenticated: Bool
+  used_after_init: Bool
+}
+
 struct StreamableHttpState {
   endpoint_path: String
   prefer_sse: Bool
   allowed_origin: String
   oauth: Option[OAuthBearer]
   required_scopes: List[String]
-  sessions: List[String]
+  sessions: List[HttpSession]
   next_event_id: Int
   seed_counter: U64
+}
+
+fn session_is_expired(ref s: HttpSession, now_ms: U64) -> Bool {
+  if now_ms <= s.last_used_ms { return false }
+  let ttl = if !s.authenticated && !s.used_after_init {
+    UNAUTH_PENDING_TTL_MS
+  } else {
+    SESSION_IDLE_TTL_MS
+  }
+  (now_ms - s.last_used_ms) >= ttl
+}
+
+fn prune_expired_sessions(ref sessions: List[HttpSession], now_ms: U64) -> List[HttpSession] {
+  var kept: List[HttpSession] = List.empty()
+  for i in 0usize..sessions.len() {
+    if !session_is_expired(sessions[i], now_ms) {
+      kept.push(sessions[i])
+    }
+  }
+  kept
+}
+
+fn evict_session_at(ref sessions: List[HttpSession], drop_idx: USize) -> List[HttpSession] {
+  var kept: List[HttpSession] = List.empty()
+  for i in 0usize..sessions.len() {
+    if i != drop_idx {
+      kept.push(sessions[i])
+    }
+  }
+  kept
+}
+
+fn find_oldest_session_matching(ref sessions: List[HttpSession], only_unauth: Bool, only_pending: Bool) -> Option[USize] {
+  var best: Option[USize] = Option.none
+  var best_ts: U64 = 0u64
+  for i in 0usize..sessions.len() {
+    let s = sessions[i]
+    if only_unauth && s.authenticated { continue }
+    if only_pending && s.used_after_init { continue }
+    match best {
+      .none {
+        best = Option.some(i)
+        best_ts = s.last_used_ms
+      }
+      .some(_) {
+        if s.last_used_ms < best_ts {
+          best = Option.some(i)
+          best_ts = s.last_used_ms
+        }
+      }
+    }
+  }
+  best
 }
 
 /// MCP Streamable HTTP transport server wrapping an `McpServer`.
@@ -514,23 +580,94 @@ impl StreamableHttpServer {
     let st = self.state.get()
     var found = false
     for i in 0usize..st.sessions.len() {
-      if ct_eq_str(st.sessions[i], sid) { found = true }
+      if ct_eq_str(st.sessions[i].id, sid) { found = true }
     }
     found
   }
 
-  fn mint_session(ref self, explicit_sid: Option[String], require_explicit: Bool) -> Result[String, String] {
+  fn touch_session(ref self, ref sid: String, now_ms: U64) -> Bool {
+    if !is_valid_session_id(sid) { return false }
     var st = self.state.get()
-    if st.sessions.len() >= MAX_HTTP_SESSIONS {
-      return Result.err("session capacity limit reached")
+    st.sessions = prune_expired_sessions(st.sessions, now_ms)
+    var found = false
+    var updated: List[HttpSession] = List.empty()
+    for i in 0usize..st.sessions.len() {
+      var s = st.sessions[i]
+      if ct_eq_str(s.id, sid) {
+        found = true
+        s.last_used_ms = now_ms
+        s.used_after_init = true
+      }
+      updated.push(s)
     }
+    st.sessions = updated
+    self.state.set(st)
+    found
+  }
+
+  fn mint_session(
+    ref self,
+    explicit_sid: Option[String],
+    require_explicit: Bool,
+    now_ms: U64,
+    authenticated: Bool
+  ) -> Result[String, String] {
+    var st = self.state.get()
+    st.sessions = prune_expired_sessions(st.sessions, now_ms)
+
+    // Bound unauthenticated initialize-only sessions against 503 exhaustion DoS:
+    // evict the oldest pending unauthenticated session(s) before adding a new one.
+    if !authenticated {
+      var pending_cnt: USize = 0usize
+      for i in 0usize..st.sessions.len() {
+        if !st.sessions[i].authenticated && !st.sessions[i].used_after_init {
+          pending_cnt += 1usize
+        }
+      }
+      while pending_cnt >= MAX_UNAUTH_PENDING_SESSIONS {
+        match find_oldest_session_matching(st.sessions, true, true) {
+          .some(drop_idx) {
+            st.sessions = evict_session_at(st.sessions, drop_idx)
+            pending_cnt -= 1usize
+          }
+          .none { break }
+        }
+      }
+    }
+
+    if st.sessions.len() >= MAX_HTTP_SESSIONS {
+      // Evict in priority order: unauth pending -> unauth LRU -> oldest idle pending -> fail 503.
+      let victim = match find_oldest_session_matching(st.sessions, true, true) {
+        .some(idx) { Option.some(idx) }
+        .none {
+          match find_oldest_session_matching(st.sessions, true, false) {
+            .some(idx) { Option.some(idx) }
+            .none { find_oldest_session_matching(st.sessions, false, true) }
+          }
+        }
+      }
+      match victim {
+        .some(drop_idx) {
+          st.sessions = evict_session_at(st.sessions, drop_idx)
+        }
+        .none {
+          self.state.set(st)
+          return Result.err("session capacity limit reached")
+        }
+      }
+    }
+
     let sid = match explicit_sid {
       .some(s) {
-        if !is_valid_session_id(s) { return Result.err("invalid generated session id") }
+        if !is_valid_session_id(s) {
+          self.state.set(st)
+          return Result.err("invalid generated session id")
+        }
         s
       }
       .none {
         if require_explicit {
+          self.state.set(st)
           return Result.err("CSPRNG session id generation failed")
         }
         let c = st.seed_counter
@@ -538,17 +675,29 @@ impl StreamableHttpServer {
         "mcp-session-deterministic-{c}"
       }
     }
-    st.sessions.push(sid)
+    for i in 0usize..st.sessions.len() {
+      if ct_eq_str(st.sessions[i].id, sid) {
+        self.state.set(st)
+        return Result.err("duplicate session id collision")
+      }
+    }
+    st.sessions.push(HttpSession(
+      id: sid,
+      created_ms: now_ms,
+      last_used_ms: now_ms,
+      authenticated: authenticated,
+      used_after_init: false
+    ))
     self.state.set(st)
     Result.ok(sid)
   }
 
   fn remove_session(ref self, ref sid: String) -> Bool {
     var st = self.state.get()
-    var kept: List[String] = List.empty()
+    var kept: List[HttpSession] = List.empty()
     var removed = false
     for i in 0usize..st.sessions.len() {
-      if ct_eq_str(st.sessions[i], sid) {
+      if ct_eq_str(st.sessions[i].id, sid) {
         removed = true
       } else {
         kept.push(st.sessions[i])
@@ -567,9 +716,34 @@ impl StreamableHttpServer {
     String.from_int(id)
   }
 
-  /// Pure deterministic HTTP request handler (`now_ms` used for OAuth expiry checks,
-  /// `new_session_id` optionally supplies a CSPRNG session ID for `initialize`).
+  /// HTTP request handler (`now_ms` used for OAuth expiry and session idle TTL checks).
+  /// Mints cryptographically random hex session IDs (`std.pqc.random_bytes`) by default
+  /// when `new_session_id` is `Option.none`; pass `Option.some(...)` only for explicit test injection.
   pub fn handle_request_with(
+    ref self,
+    ref req: HttpRequest,
+    now_ms: U64,
+    new_session_id: Option[String]
+  ) io -> HttpResponse {
+    let eff_sid: Option[String] = match new_session_id {
+      .some(s) { Option.some(s) }
+      .none {
+        if req.method == "POST" && request_is_initialize(req.body) {
+          match generate_session_id() {
+            .ok(s) { Option.some(s) }
+            .err(_) { Option.none }
+          }
+        } else {
+          Option.none
+        }
+      }
+    }
+    self.handle_request_internal(req, now_ms, eff_sid, true)
+  }
+
+  /// Pure deterministic request handler for in-memory test harnesses that cannot use `io`.
+  /// Pass an explicit `new_session_id` or `Option.none` for deterministic test-only IDs.
+  pub fn handle_request_deterministic(
     ref self,
     ref req: HttpRequest,
     now_ms: U64,
@@ -607,6 +781,7 @@ impl StreamableHttpServer {
     }
 
     // OAuth 2.1 Bearer token & scope check
+    let is_authenticated = st.oauth.is_some()
     match st.oauth {
       .some(validator) {
         let auth_vals = header_lookup_ci_all(req.headers, "authorization")
@@ -663,7 +838,7 @@ impl StreamableHttpServer {
         return http_response_text(400, "missing or duplicate Mcp-Session-Id header")
       }
       let sid = sids[0usize]
-      if !self.has_session(sid) {
+      if !self.touch_session(sid, now_ms) {
         return http_response_text(404, "invalid or expired Mcp-Session-Id")
       }
       active_sid = sid
@@ -676,7 +851,7 @@ impl StreamableHttpServer {
       match reply_opt {
         .some(rj) {
           if response_is_rpc_ok(rj) {
-            match self.mint_session(new_session_id, require_explicit_sid) {
+            match self.mint_session(new_session_id, require_explicit_sid, now_ms, is_authenticated) {
               .ok(minted) { active_sid = minted }
               .err(msg) {
                 let code = if msg.contains("capacity") { 503 } else { 500 }
@@ -731,11 +906,7 @@ impl StreamableHttpServer {
   /// Pass into `std.http.HttpServer.serve_concurrent` (recommended with `cfg.workers = 1usize`
   /// so multi-segment TCP POST bodies are fully reassembled).
   pub fn handle_http_request(ref self, ref req: HttpRequest, now_ms: U64) io -> HttpResponse {
-    let sid_opt: Option[String] = match generate_session_id() {
-      .ok(s) { Option.some(s) }
-      .err(_) { Option.none }
-    }
-    self.handle_request_internal(req, now_ms, sid_opt, true)
+    self.handle_request_with(req, now_ms, Option.none)
   }
 }
 
@@ -944,7 +1115,7 @@ impl StreamableHttpClient {
   /// Perform one deterministic in-memory HTTP+SSE loopback exchange against a `StreamableHttpServer`.
   pub fn exchange_in_memory(ref self, ref server: StreamableHttpServer, payload: String, now_ms: U64) fails RpcError -> ExchangeReply {
     let req = self.build_post_request(payload)
-    let resp = server.handle_request_with(req, now_ms, Option.none)
+    let resp = server.handle_request_deterministic(req, now_ms, Option.none)
     self.decode_response(resp)?
   }
 }

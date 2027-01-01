@@ -1,0 +1,2330 @@
+module sweat_train.tokenizer
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (atomic_write, read_bounded)
+use std.json (J_ARR, J_NULL, J_OBJ, J_STR, JsonDoc, parse_unique_bounded)
+use std.math (is_finite)
+use std.os (TempDir)
+use std.rt (checked_add, to_f64, to_u32, to_u64, to_u8, to_usize)
+use std.strings (Builder)
+use std.unicode (decode_str_at, encode_utf8, is_valid_utf8)
+use tensor.gguf (GgufFile, GgufWriter)
+
+/// Default maximum byte size read when loading a HuggingFace `tokenizer.json` file (128 MiB).
+pub const MAX_TOKENIZER_FILE_BYTES: USize = 134217728usize
+
+/// Default maximum JSON AST nodes accepted when parsing a HuggingFace `tokenizer.json` document.
+pub const MAX_TOKENIZER_JSON_NODES: USize = 4194304usize
+
+/// Maximum vocabulary entries accepted by tokenizer loaders to prevent unbounded allocations.
+pub const MAX_TOKENIZER_VOCAB_SIZE: USize = 1048576usize
+
+// =========================================================================
+// GPT-2 / Llama-3 Reversible Byte-to-Unicode Mapping
+// =========================================================================
+
+fn is_gpt2_direct_byte(b: U32) -> Bool {
+  (b >= 33u32 && b <= 126u32) || (b >= 161u32 && b <= 172u32) || (b >= 174u32 && b <= 255u32)
+}
+
+/// Map a raw byte `0..=255` to its reversible GPT-2 / Llama-3 Unicode scalar codepoint.
+/// Printable ASCII (`33..=126`) and Latin-1 (`161..=172`, `174..=255`) map to themselves;
+/// all other 68 bytes map bijectively onto `U+0100..=U+0143` (e.g. space `0x20` -> `U+0120` `'Ġ'`).
+pub fn gpt2_byte_to_unicode_cp(b: U8) -> U32 {
+  let bu = to_u32(b)
+  if is_gpt2_direct_byte(bu) {
+    return bu
+  }
+  var n = 0u32
+  var cur = 0u32
+  while cur < bu {
+    if !is_gpt2_direct_byte(cur) {
+      n += 1u32
+    }
+    cur += 1u32
+  }
+  256u32 + n
+}
+
+/// Invert a GPT-2 / Llama-3 Unicode scalar codepoint back to its original raw byte, if in range.
+pub fn gpt2_unicode_cp_to_byte(cp: U32) -> Option[U8] {
+  if cp <= 255u32 && is_gpt2_direct_byte(cp) {
+    return Option.some(to_u8(cp))
+  }
+  if cp >= 256u32 && cp < 324u32 {
+    let target = cp - 256u32
+    var n = 0u32
+    var b = 0u32
+    while b < 256u32 {
+      if !is_gpt2_direct_byte(b) {
+        if n == target {
+          return Option.some(to_u8(b))
+        }
+        n += 1u32
+      }
+      b += 1u32
+    }
+  }
+  Option.none
+}
+
+fn byte_to_gpt2_token_str(b: U8) -> String {
+  var buf = Bytes.with_capacity(4usize)
+  let _ = encode_utf8(gpt2_byte_to_unicode_cp(b), inout buf)
+  String.from_bytes(buf)
+}
+
+/// Encode arbitrary raw bytes into their lossless GPT-2 / Llama-3 byte-level Unicode string.
+pub fn bytes_to_gpt2_unicode(ref data: Bytes) -> String {
+  var out = Bytes.with_capacity(data.len() * 2usize)
+  var i = 0usize
+  while i < data.len() {
+    let _ = encode_utf8(gpt2_byte_to_unicode_cp(data[i]), inout out)
+    i += 1usize
+  }
+  String.from_bytes(out)
+}
+
+/// Decode a GPT-2 / Llama-3 byte-level Unicode string back into exact raw bytes.
+/// Fails if any codepoint is not part of the 256-symbol GPT-2 byte alphabet.
+pub fn gpt2_unicode_to_bytes(ref text: String) fails String -> Bytes {
+  var out = Bytes.with_capacity(text.len())
+  var pos = 0usize
+  while pos < text.len() {
+    let dec = decode_str_at(text, pos)
+    if !dec.valid || dec.len == 0usize {
+      fail "tokenizer: invalid UTF-8 at byte {pos} during GPT-2 byte decode"
+    }
+    match gpt2_unicode_cp_to_byte(dec.cp) {
+      .some(b) { out.push(b) }
+      .none { fail "tokenizer: codepoint U+{dec.cp} is outside the GPT-2 byte alphabet" }
+    }
+    pos += dec.len
+  }
+  out
+}
+
+fn append_gpt2_token_bytes(ref tok: String, inout out: Bytes) -> Unit {
+  var pos = 0usize
+  while pos < tok.len() {
+    let dec = decode_str_at(tok, pos)
+    if !dec.valid || dec.len == 0usize {
+      out.push(tok.byte_at(pos))
+      pos += 1usize
+    } else {
+      match gpt2_unicode_cp_to_byte(dec.cp) {
+        .some(b) { out.push(b) }
+        .none {
+          var k = 0usize
+          while k < dec.len {
+            out.push(tok.byte_at(pos + k))
+            k += 1usize
+          }
+        }
+      }
+      pos += dec.len
+    }
+  }
+}
+
+fn bytes_to_lossy_utf8(ref raw: Bytes) -> String {
+  if is_valid_utf8(raw) {
+    return String.from_bytes(raw)
+  }
+  var clean = Bytes.with_capacity(raw.len())
+  var i = 0usize
+  while i < raw.len() {
+    let b0 = raw[i]
+    if b0 < 0x80u8 {
+      clean.push(b0)
+      i += 1usize
+    } else if b0 >= 0xc2u8 && b0 <= 0xdfu8 && i + 1usize < raw.len() {
+      let b1 = raw[i + 1usize]
+      if (b1 & 0xc0u8) == 0x80u8 {
+        clean.push(b0)
+        clean.push(b1)
+        i += 2usize
+      } else {
+        let _ = encode_utf8(0xfffdu32, inout clean)
+        i += 1usize
+      }
+    } else if b0 >= 0xe0u8 && b0 <= 0xefu8 && i + 2usize < raw.len() {
+      let b1 = raw[i + 1usize]
+      let b2 = raw[i + 2usize]
+      let ok = (b1 & 0xc0u8) == 0x80u8
+        && (b2 & 0xc0u8) == 0x80u8
+        && !(b0 == 0xe0u8 && b1 < 0xa0u8)
+        && !(b0 == 0xedu8 && b1 >= 0xa0u8)
+      if ok {
+        clean.push(b0)
+        clean.push(b1)
+        clean.push(b2)
+        i += 3usize
+      } else {
+        let _ = encode_utf8(0xfffdu32, inout clean)
+        i += 1usize
+      }
+    } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 && i + 3usize < raw.len() {
+      let b1 = raw[i + 1usize]
+      let b2 = raw[i + 2usize]
+      let b3 = raw[i + 3usize]
+      let ok = (b1 & 0xc0u8) == 0x80u8
+        && (b2 & 0xc0u8) == 0x80u8
+        && (b3 & 0xc0u8) == 0x80u8
+        && !(b0 == 0xf0u8 && b1 < 0x90u8)
+        && !(b0 == 0xf4u8 && b1 >= 0x90u8)
+      if ok {
+        clean.push(b0)
+        clean.push(b1)
+        clean.push(b2)
+        clean.push(b3)
+        i += 4usize
+      } else {
+        let _ = encode_utf8(0xfffdu32, inout clean)
+        i += 1usize
+      }
+    } else {
+      let _ = encode_utf8(0xfffdu32, inout clean)
+      i += 1usize
+    }
+  }
+  String.from_bytes(clean)
+}
+
+// =========================================================================
+// Shared Special Token, Pair Key & Pre-Tokenization Helpers
+// =========================================================================
+
+/// Special or added token matched atomically without subword splitting.
+pub struct SpecialToken {
+  pub id: USize
+  pub content: String
+  pub is_special: Bool
+}
+
+fn pair_key(ref left: String, ref right: String) -> String {
+  "{left.len()}:{left}|{right}"
+}
+
+fn is_ascii_letter(b: U8) -> Bool {
+  (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: U8) -> Bool {
+  b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_ws(b: U8) -> Bool {
+  b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_word_byte(b: U8) -> Bool {
+  is_ascii_letter(b) || b >= 128u8
+}
+
+fn bytes_slice_copy(ref data: Bytes, start: USize, end: USize) -> Bytes {
+  var out = Bytes.with_capacity(end - start)
+  var i = start
+  while i < end {
+    out.push(data[i])
+    i += 1usize
+  }
+  out
+}
+
+/// Losslessly partition raw bytes into GPT-2/Llama-3 style word/digit/punctuation/whitespace chunks.
+/// Every input byte appears in exactly one output chunk in identical order.
+fn pretokenize_byte_level(ref data: Bytes) -> List[Bytes] {
+  var chunks: List[Bytes] = List.empty()
+  let n = data.len()
+  var i = 0usize
+  while i < n {
+    let start = i
+    let b = data[i]
+    if b == 32u8 && i + 1usize < n {
+      let nxt = data[i + 1usize]
+      if is_word_byte(nxt) {
+        i += 2usize
+        while i < n && is_word_byte(data[i]) { i += 1usize }
+        chunks.push(bytes_slice_copy(data, start, i))
+        continue
+      }
+      if is_ascii_digit(nxt) {
+        i += 1usize
+        chunks.push(bytes_slice_copy(data, start, i))
+        continue
+      }
+      if !is_ascii_ws(nxt) {
+        i += 2usize
+        while i < n && !is_word_byte(data[i]) && !is_ascii_digit(data[i]) && !is_ascii_ws(data[i]) {
+          i += 1usize
+        }
+        chunks.push(bytes_slice_copy(data, start, i))
+        continue
+      }
+    }
+    if is_word_byte(b) {
+      i += 1usize
+      while i < n && is_word_byte(data[i]) { i += 1usize }
+    } else if is_ascii_digit(b) {
+      i += 1usize
+      var d = 1usize
+      while i < n && is_ascii_digit(data[i]) && d < 3usize {
+        i += 1usize
+        d += 1usize
+      }
+    } else if b == 10u8 || b == 13u8 {
+      i += 1usize
+      while i < n && (data[i] == 10u8 || data[i] == 13u8) { i += 1usize }
+    } else if is_ascii_ws(b) {
+      i += 1usize
+      while i < n && is_ascii_ws(data[i]) && data[i] != 10u8 && data[i] != 13u8 {
+        i += 1usize
+      }
+    } else {
+      i += 1usize
+      while i < n && !is_word_byte(data[i]) && !is_ascii_digit(data[i]) && !is_ascii_ws(data[i]) {
+        i += 1usize
+      }
+    }
+    chunks.push(bytes_slice_copy(data, start, i))
+  }
+  chunks
+}
+
+fn sort_special_tokens_desc(inout specials: List[SpecialToken]) -> Unit {
+  if specials.len() <= 1usize { return }
+  var i = 1usize
+  while i < specials.len() {
+    let cur = specials[i]
+    var j = i
+    while j > 0usize && specials[j - 1usize].content.len() < cur.content.len() {
+      specials[j] = specials[j - 1usize]
+      j -= 1usize
+    }
+    specials[j] = cur
+    i += 1usize
+  }
+}
+
+fn bytes_match_str_at(ref data: Bytes, pos: USize, ref pat: String) -> Bool {
+  let plen = pat.len()
+  if plen == 0usize || pos + plen > data.len() { return false }
+  var i = 0usize
+  while i < plen {
+    if data[pos + i] != pat.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn str_match_at(ref text: String, pos: USize, ref pat: String) -> Bool {
+  let plen = pat.len()
+  if plen == 0usize || pos + plen > text.len() { return false }
+  var i = 0usize
+  while i < plen {
+    if text.byte_at(pos + i) != pat.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+struct BytesSegment {
+  is_special: Bool
+  special_id: USize
+  data: Bytes
+}
+
+fn split_bytes_on_specials(ref data: Bytes, ref specials: List[SpecialToken]) -> List[BytesSegment] {
+  var out: List[BytesSegment] = List.empty()
+  if specials.len() == 0usize {
+    if data.len() > 0usize {
+      out.push(BytesSegment(is_special: false, special_id: 0usize, data: data))
+    }
+    return out
+  }
+  var seg_start = 0usize
+  var pos = 0usize
+  let n = data.len()
+  while pos < n {
+    var matched_idx: Option[USize] = Option.none
+    var si = 0usize
+    while si < specials.len() {
+      if bytes_match_str_at(data, pos, specials[si].content) {
+        matched_idx = Option.some(si)
+        break
+      }
+      si += 1usize
+    }
+    match matched_idx {
+      .some(mi) {
+        if pos > seg_start {
+          out.push(BytesSegment(
+              is_special: false,
+              special_id: 0usize,
+              data: bytes_slice_copy(data, seg_start, pos)
+          ))
+        }
+        let sp = specials[mi]
+        out.push(BytesSegment(is_special: true, special_id: sp.id, data: Bytes.empty()))
+        pos += sp.content.len()
+        seg_start = pos
+      }
+      .none {
+        pos += 1usize
+      }
+    }
+  }
+  if seg_start < n {
+    out.push(BytesSegment(
+        is_special: false,
+        special_id: 0usize,
+        data: bytes_slice_copy(data, seg_start, n)
+    ))
+  }
+  out
+}
+
+struct TextSegment {
+  is_special: Bool
+  special_id: USize
+  text: String
+}
+
+fn split_text_on_specials(ref text: String, ref specials: List[SpecialToken]) -> List[TextSegment] {
+  var out: List[TextSegment] = List.empty()
+  if specials.len() == 0usize {
+    if !text.is_empty() {
+      out.push(TextSegment(is_special: false, special_id: 0usize, text: text))
+    }
+    return out
+  }
+  var seg_start = 0usize
+  var pos = 0usize
+  let n = text.len()
+  while pos < n {
+    var matched_idx: Option[USize] = Option.none
+    var si = 0usize
+    while si < specials.len() {
+      if str_match_at(text, pos, specials[si].content) {
+        matched_idx = Option.some(si)
+        break
+      }
+      si += 1usize
+    }
+    match matched_idx {
+      .some(mi) {
+        if pos > seg_start {
+          out.push(TextSegment(
+              is_special: false,
+              special_id: 0usize,
+              text: text.slice(seg_start, pos)
+          ))
+        }
+        let sp = specials[mi]
+        out.push(TextSegment(is_special: true, special_id: sp.id, text: ""))
+        pos += sp.content.len()
+        seg_start = pos
+      }
+      .none {
+        pos += 1usize
+      }
+    }
+  }
+  if seg_start < n {
+    out.push(TextSegment(
+        is_special: false,
+        special_id: 0usize,
+        text: text.slice(seg_start, n)
+    ))
+  }
+  out
+}
+
+fn replace_substr(ref s: String, ref pat: String, ref repl: String) -> String {
+  if pat.is_empty() || s.is_empty() { return s }
+  var b = Builder.with_capacity(s.len())
+  var pos = 0usize
+  let n = s.len()
+  while pos < n {
+    if str_match_at(s, pos, pat) {
+      b.push_str(repl)
+      pos += pat.len()
+    } else {
+      let dec = decode_str_at(s, pos)
+      let step = if dec.valid && dec.len > 0usize { dec.len } else { 1usize }
+      b.push_str(s.slice(pos, pos + step))
+      pos += step
+    }
+  }
+  b.as_string()
+}
+
+fn has_substring(ref s: String, ref pat: String) -> Bool {
+  if pat.is_empty() { return true }
+  if pat.len() > s.len() { return false }
+  var i = 0usize
+  let lim = s.len() - pat.len()
+  while i <= lim {
+    if str_match_at(s, i, pat) { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn sp_space_marker() -> String {
+  // U+2581 LOWER ONE EIGHTH BLOCK ("▁")
+  var b = Bytes.with_capacity(3usize)
+  b.push(0xe2u8)
+  b.push(0x96u8)
+  b.push(0x81u8)
+  String.from_bytes(b)
+}
+
+fn hex_nibble_upper(n: U8) -> U8 {
+  if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+fn byte_fallback_token(b: U8) -> String {
+  var out = Bytes.with_capacity(6usize)
+  out.push(60u8) // '<'
+  out.push(48u8) // '0'
+  out.push(120u8) // 'x'
+  out.push(hex_nibble_upper((b >> 4u8) & 15u8))
+  out.push(hex_nibble_upper(b & 15u8))
+  out.push(62u8) // '>'
+  String.from_bytes(out)
+}
+
+fn parse_byte_fallback_token(ref tok: String) -> Option[U8] {
+  if tok.len() != 6usize { return Option.none }
+  if tok.byte_at(0usize) != 60u8 || tok.byte_at(1usize) != 48u8 || tok.byte_at(2usize) != 120u8 || tok.byte_at(5usize) != 62u8 {
+    return Option.none
+  }
+  let hi = parse_hex_nibble(tok.byte_at(3usize)) else { return Option.none }
+  let lo = parse_hex_nibble(tok.byte_at(4usize)) else { return Option.none }
+  Option.some((hi << 4u8) | lo)
+}
+
+fn parse_hex_nibble(c: U8) -> Option[U8] {
+  if c >= 48u8 && c <= 57u8 { return Option.some(c - 48u8) }
+  if c >= 65u8 && c <= 70u8 { return Option.some(c - 55u8) }
+  if c >= 97u8 && c <= 102u8 { return Option.some(c - 87u8) }
+  Option.none
+}
+
+fn detect_special_role_ids(
+  ref token_to_id: Map[String, USize],
+  inout bos_id: Option[USize],
+  inout eos_id: Option[USize],
+  inout pad_id: Option[USize],
+  inout unk_id: Option[USize]
+) -> Unit {
+  if bos_id.is_none() {
+    let bos_names: List[String] = List.from(["<|begin_of_text|>", "<|bos|>", "<s>", "<bos>"])
+    var i = 0usize
+    while i < bos_names.len() {
+      if let id = token_to_id.get(bos_names[i]) {
+        bos_id = Option.some(id)
+        break
+      }
+      i += 1usize
+    }
+  }
+  if eos_id.is_none() {
+    let eos_names: List[String] = List.from([
+        "<|end_of_text|>", "<|endoftext|>", "<|eos|>", "</s>", "<eos>", "<|eot_id|>", "<|im_end|>"
+    ])
+    var i = 0usize
+    while i < eos_names.len() {
+      if let id = token_to_id.get(eos_names[i]) {
+        eos_id = Option.some(id)
+        break
+      }
+      i += 1usize
+    }
+  }
+  if pad_id.is_none() {
+    let pad_names: List[String] = List.from(["<|pad|>", "<pad>", "[PAD]", "<|finetune_right_pad_id|>"])
+    var i = 0usize
+    while i < pad_names.len() {
+      if let id = token_to_id.get(pad_names[i]) {
+        pad_id = Option.some(id)
+        break
+      }
+      i += 1usize
+    }
+  }
+  if unk_id.is_none() {
+    let unk_names: List[String] = List.from(["<unk>", "<|unk|>", "[UNK]"])
+    var i = 0usize
+    while i < unk_names.len() {
+      if let id = token_to_id.get(unk_names[i]) {
+        unk_id = Option.some(id)
+        break
+      }
+      i += 1usize
+    }
+  }
+}
+
+fn vocab_looks_byte_level(ref token_to_id: Map[String, USize]) -> Bool {
+  // Space 0x20 -> 'Ġ' (U+0120) and newline 0x0A -> 'Ċ' (U+010A)
+  let g_space = byte_to_gpt2_token_str(32u8)
+  let c_nl = byte_to_gpt2_token_str(10u8)
+  token_to_id.get(g_space).is_some() && token_to_id.get(c_nl).is_some()
+}
+
+fn vocab_uses_sp_space(ref vocab: List[String]) -> Bool {
+  let sp = sp_space_marker()
+  var i = 0usize
+  while i < vocab.len() {
+    if has_substring(vocab[i], sp) { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn register_special_token(
+  inout specials: List[SpecialToken],
+  inout special_ids: Map[USize, Bool],
+  id: USize,
+  content: String,
+  is_special: Bool
+) -> Unit {
+  if content.is_empty() { return }
+  var i = 0usize
+  while i < specials.len() {
+    if specials[i].content == content {
+      if is_special {
+        special_ids.set(id, true)
+      }
+      return
+    }
+    i += 1usize
+  }
+  specials.push(SpecialToken(id: id, content: content, is_special: is_special))
+  if is_special {
+    special_ids.set(id, true)
+  }
+}
+
+// =========================================================================
+// Byte-Level & Subword BPE Tokenizer
+// =========================================================================
+
+/// Native Byte-Pair Encoding (BPE) tokenizer supporting GPT-2/Llama-3 byte-level encoding,
+/// SentencePiece subword BPE, priority merge rank tables, and atomic special-token matching.
+pub struct BpeTokenizer {
+  vocab: List[String]
+  token_to_id: Map[String, USize]
+  merge_ranks: Map[String, USize]
+  merges: List[(String, String)]
+  special_tokens: List[SpecialToken]
+  special_ids: Map[USize, Bool]
+  pub bos_id: Option[USize]
+  pub eos_id: Option[USize]
+  pub pad_id: Option[USize]
+  pub unk_id: Option[USize]
+  pub byte_level: Bool
+  pub use_sp_space: Bool
+}
+
+impl BpeTokenizer {
+  /// Construct a `BpeTokenizer` from explicit vocabulary, ordered merge pairs, and special tokens.
+  pub fn new(
+    vocab: List[String],
+    merges: List[(String, String)],
+    special_tokens: List[SpecialToken],
+    bos_id: Option[USize],
+    eos_id: Option[USize],
+    pad_id: Option[USize],
+    unk_id: Option[USize],
+    byte_level: Bool,
+    use_sp_space: Bool
+  ) fails String -> BpeTokenizer {
+    if vocab.len() == 0usize {
+      fail "BpeTokenizer.new: vocabulary must not be empty"
+    }
+    if vocab.len() > MAX_TOKENIZER_VOCAB_SIZE {
+      fail "BpeTokenizer.new: vocabulary size ({vocab.len()}) exceeds limit ({MAX_TOKENIZER_VOCAB_SIZE})"
+    }
+    var tok_map: Map[String, USize] = Map.empty()
+    var i = 0usize
+    while i < vocab.len() {
+      let s = vocab[i]
+      if !s.is_empty() && tok_map.get(s).is_none() {
+        tok_map.set(s, i)
+      }
+      i += 1usize
+    }
+    var ranks: Map[String, USize] = Map.empty()
+    i = 0usize
+    while i < merges.len() {
+      let (l, r) = merges[i]
+      if l.is_empty() || r.is_empty() {
+        fail "BpeTokenizer.new: merge[{i}] must have non-empty left and right pieces"
+      }
+      let pk = pair_key(l, r)
+      if ranks.get(pk).is_none() {
+        ranks.set(pk, i)
+      }
+      i += 1usize
+    }
+    var sp_list: List[SpecialToken] = List.empty()
+    var sp_ids: Map[USize, Bool] = Map.empty()
+    i = 0usize
+    while i < special_tokens.len() {
+      let st = special_tokens[i]
+      if st.id >= vocab.len() {
+        fail "BpeTokenizer.new: special_tokens[{i}].id ({st.id}) out of bounds ({vocab.len()})"
+      }
+      register_special_token(inout sp_list, inout sp_ids, st.id, st.content, st.is_special)
+      i += 1usize
+    }
+    if let id = bos_id {
+      if id >= vocab.len() { fail "BpeTokenizer.new: bos_id ({id}) out of bounds ({vocab.len()})" }
+    }
+    if let id = eos_id {
+      if id >= vocab.len() { fail "BpeTokenizer.new: eos_id ({id}) out of bounds ({vocab.len()})" }
+    }
+    if let id = pad_id {
+      if id >= vocab.len() { fail "BpeTokenizer.new: pad_id ({id}) out of bounds ({vocab.len()})" }
+    }
+    if let id = unk_id {
+      if id >= vocab.len() { fail "BpeTokenizer.new: unk_id ({id}) out of bounds ({vocab.len()})" }
+    }
+    var b_id = bos_id
+    var e_id = eos_id
+    var p_id = pad_id
+    var u_id = unk_id
+    detect_special_role_ids(tok_map, inout b_id, inout e_id, inout p_id, inout u_id)
+    if let id = b_id {
+      register_special_token(inout sp_list, inout sp_ids, id, vocab[id], true)
+    }
+    if let id = e_id {
+      register_special_token(inout sp_list, inout sp_ids, id, vocab[id], true)
+    }
+    if let id = p_id {
+      register_special_token(inout sp_list, inout sp_ids, id, vocab[id], true)
+    }
+    if let id = u_id {
+      register_special_token(inout sp_list, inout sp_ids, id, vocab[id], true)
+    }
+    sort_special_tokens_desc(inout sp_list)
+    BpeTokenizer(
+      vocab: vocab,
+      token_to_id: tok_map,
+      merge_ranks: ranks,
+      merges: merges,
+      special_tokens: sp_list,
+      special_ids: sp_ids,
+      bos_id: b_id,
+      eos_id: e_id,
+      pad_id: p_id,
+      unk_id: u_id,
+      byte_level: byte_level,
+      use_sp_space: use_sp_space
+    )
+  }
+
+  /// Return the total number of tokens in the vocabulary.
+  pub fn vocab_size(ref self) -> USize { self.vocab.len() }
+
+  /// Return the number of BPE merge rules.
+  pub fn num_merges(ref self) -> USize { self.merges.len() }
+
+  /// Look up the integer token ID for an exact vocabulary piece.
+  pub fn lookup_id(ref self, token: String) -> Option[USize] {
+    self.token_to_id.get(token)
+  }
+
+  /// Look up the raw vocabulary piece string for a token ID.
+  pub fn lookup_token(ref self, id: USize) -> Option[String] {
+    if id >= self.vocab.len() { return Option.none }
+    Option.some(self.vocab[id])
+  }
+
+  /// Return whether `id` is registered as a special token.
+  pub fn is_special(ref self, id: USize) -> Bool {
+    self.special_ids.get(id).is_some()
+  }
+
+  fn apply_bpe_merges(ref self, init_syms: List[String]) -> List[String] {
+    var syms = init_syms
+    if syms.len() <= 1usize || self.merge_ranks.len() == 0usize {
+      return syms
+    }
+    let sentinel = 0xffffffffffffffffusize
+    while syms.len() > 1usize {
+      var best_rank = sentinel
+      var best_l = ""
+      var best_r = ""
+      var i = 0usize
+      while i + 1usize < syms.len() {
+        let pk = pair_key(syms[i], syms[i + 1usize])
+        if let rk = self.merge_ranks.get(pk) {
+          if rk < best_rank {
+            best_rank = rk
+            best_l = syms[i]
+            best_r = syms[i + 1usize]
+          }
+        }
+        i += 1usize
+      }
+      if best_rank == sentinel {
+        break
+      }
+      let merged = best_l + best_r
+      var next_syms: List[String] = List.with_capacity(syms.len())
+      i = 0usize
+      while i < syms.len() {
+        if i + 1usize < syms.len() && syms[i] == best_l && syms[i + 1usize] == best_r {
+          next_syms.push(merged)
+          i += 2usize
+        } else {
+          next_syms.push(syms[i])
+          i += 1usize
+        }
+      }
+      syms = next_syms
+    }
+    syms
+  }
+
+  fn emit_symbols(ref self, ref syms: List[String], inout ids: List[USize]) -> Unit {
+    var i = 0usize
+    while i < syms.len() {
+      let sym = syms[i]
+      match self.token_to_id.get(sym) {
+        .some(tid) { ids.push(tid) }
+        .none {
+          // Byte-fallback `<0xHH>` or `<unk>` for out-of-vocabulary pieces in non-byte-level models
+          var j = 0usize
+          while j < sym.len() {
+            let bf = byte_fallback_token(sym.byte_at(j))
+            match self.token_to_id.get(bf) {
+              .some(bf_id) { ids.push(bf_id) }
+              .none {
+                if let u = self.unk_id { ids.push(u) }
+              }
+            }
+            j += 1usize
+          }
+        }
+      }
+      i += 1usize
+    }
+  }
+
+  fn encode_plain_bytes(ref self, ref data: Bytes, inout ids: List[USize]) -> Unit {
+    if data.len() == 0usize { return }
+    if self.byte_level {
+      let chunks = pretokenize_byte_level(data)
+      var ci = 0usize
+      while ci < chunks.len() {
+        let ch = chunks[ci]
+        var syms: List[String] = List.with_capacity(ch.len())
+        var bi = 0usize
+        while bi < ch.len() {
+          syms.push(byte_to_gpt2_token_str(ch[bi]))
+          bi += 1usize
+        }
+        let merged = self.apply_bpe_merges(syms)
+        self.emit_symbols(merged, inout ids)
+        ci += 1usize
+      }
+      return
+    }
+    // Non-byte-level UTF-8 / SentencePiece BPE
+    var s = bytes_to_lossy_utf8(data)
+    if self.use_sp_space {
+      let sp = sp_space_marker()
+      s = replace_substr(s, " ", sp)
+    }
+    var syms: List[String] = List.empty()
+    var pos = 0usize
+    while pos < s.len() {
+      let dec = decode_str_at(s, pos)
+      let step = if dec.valid && dec.len > 0usize { dec.len } else { 1usize }
+      syms.push(s.slice(pos, pos + step))
+      pos += step
+    }
+    let merged = self.apply_bpe_merges(syms)
+    self.emit_symbols(merged, inout ids)
+  }
+
+  /// Encode arbitrary raw bytes into token IDs, matching special tokens atomically.
+  pub fn encode_bytes(ref self, ref data: Bytes, add_bos: Bool, add_eos: Bool) -> List[USize] {
+    var ids: List[USize] = List.empty()
+    if add_bos {
+      if let bid = self.bos_id { ids.push(bid) }
+    }
+    let segs = split_bytes_on_specials(data, self.special_tokens)
+    var i = 0usize
+    while i < segs.len() {
+      if segs[i].is_special {
+        ids.push(segs[i].special_id)
+      } else {
+        self.encode_plain_bytes(segs[i].data, inout ids)
+      }
+      i += 1usize
+    }
+    if add_eos {
+      if let eid = self.eos_id { ids.push(eid) }
+    }
+    ids
+  }
+
+  /// Encode a UTF-8 string into token IDs, optionally prepending BOS and/or appending EOS.
+  pub fn encode(ref self, text: String, add_bos: Bool, add_eos: Bool) -> List[USize] {
+    var raw = Bytes.with_capacity(text.len())
+    raw.extend(text)
+    self.encode_bytes(raw, add_bos, add_eos)
+  }
+
+  /// Decode token IDs back into exact raw bytes (lossless for byte-level BPE).
+  pub fn decode_bytes(ref self, ref ids: List[USize], skip_special: Bool) -> Bytes {
+    var out = Bytes.empty()
+    var i = 0usize
+    while i < ids.len() {
+      let tid = ids[i]
+      if tid < self.vocab.len() {
+        let is_sp = self.special_ids.get(tid).is_some()
+        if !(skip_special && is_sp) {
+          let piece = self.vocab[tid]
+          if is_sp {
+            out.extend(piece)
+          } else if self.byte_level {
+            append_gpt2_token_bytes(piece, inout out)
+          } else {
+            match parse_byte_fallback_token(piece) {
+              .some(b) { out.push(b) }
+              .none {
+                if self.use_sp_space {
+                  let sp = sp_space_marker()
+                  let restored = replace_substr(piece, sp, " ")
+                  out.extend(restored)
+                } else {
+                  out.extend(piece)
+                }
+              }
+            }
+          }
+        }
+      }
+      i += 1usize
+    }
+    out
+  }
+
+  /// Decode token IDs back into a UTF-8 `String`, optionally skipping special tokens.
+  pub fn decode(ref self, ref ids: List[USize], skip_special: Bool) -> String {
+    let raw = self.decode_bytes(ids, skip_special)
+    bytes_to_lossy_utf8(raw)
+  }
+}
+
+// =========================================================================
+// Unigram Viterbi Tokenizer
+// =========================================================================
+
+/// Exact log-probability Unigram language-model tokenizer using Viterbi dynamic programming.
+pub struct UnigramTokenizer {
+  pieces: List[String]
+  scores: List[F64]
+  token_to_id: Map[String, USize]
+  max_piece_len: USize
+  min_score: F64
+  special_tokens: List[SpecialToken]
+  special_ids: Map[USize, Bool]
+  pub bos_id: Option[USize]
+  pub eos_id: Option[USize]
+  pub pad_id: Option[USize]
+  pub unk_id: Option[USize]
+  pub use_sp_space: Bool
+}
+
+impl UnigramTokenizer {
+  /// Construct a `UnigramTokenizer` from vocabulary pieces, log-probability scores, and special tokens.
+  pub fn new(
+    pieces: List[String],
+    scores: List[F64],
+    special_tokens: List[SpecialToken],
+    bos_id: Option[USize],
+    eos_id: Option[USize],
+    pad_id: Option[USize],
+    unk_id: Option[USize],
+    use_sp_space: Bool
+  ) fails String -> UnigramTokenizer {
+    if pieces.len() == 0usize {
+      fail "UnigramTokenizer.new: vocabulary must not be empty"
+    }
+    if pieces.len() > MAX_TOKENIZER_VOCAB_SIZE {
+      fail "UnigramTokenizer.new: vocabulary size ({pieces.len()}) exceeds limit ({MAX_TOKENIZER_VOCAB_SIZE})"
+    }
+    if scores.len() != pieces.len() {
+      fail "UnigramTokenizer.new: scores length ({scores.len()}) != pieces length ({pieces.len()})"
+    }
+    var tok_map: Map[String, USize] = Map.empty()
+    var max_len = 1usize
+    var min_sc = 0.0
+    var have_min = false
+    var i = 0usize
+    while i < pieces.len() {
+      let sc = scores[i]
+      if !is_finite(sc) {
+        fail "UnigramTokenizer.new: non-finite score at index {i}"
+      }
+      if !have_min || sc < min_sc {
+        min_sc = sc
+        have_min = true
+      }
+      let p = pieces[i]
+      if p.len() > max_len { max_len = p.len() }
+      if !p.is_empty() && tok_map.get(p).is_none() {
+        tok_map.set(p, i)
+      }
+      i += 1usize
+    }
+    var sp_list: List[SpecialToken] = List.empty()
+    var sp_ids: Map[USize, Bool] = Map.empty()
+    i = 0usize
+    while i < special_tokens.len() {
+      let st = special_tokens[i]
+      if st.id >= pieces.len() {
+        fail "UnigramTokenizer.new: special_tokens[{i}].id ({st.id}) out of bounds ({pieces.len()})"
+      }
+      register_special_token(inout sp_list, inout sp_ids, st.id, st.content, st.is_special)
+      i += 1usize
+    }
+    if let id = bos_id {
+      if id >= pieces.len() { fail "UnigramTokenizer.new: bos_id ({id}) out of bounds ({pieces.len()})" }
+    }
+    if let id = eos_id {
+      if id >= pieces.len() { fail "UnigramTokenizer.new: eos_id ({id}) out of bounds ({pieces.len()})" }
+    }
+    if let id = pad_id {
+      if id >= pieces.len() { fail "UnigramTokenizer.new: pad_id ({id}) out of bounds ({pieces.len()})" }
+    }
+    if let id = unk_id {
+      if id >= pieces.len() { fail "UnigramTokenizer.new: unk_id ({id}) out of bounds ({pieces.len()})" }
+    }
+    var b_id = bos_id
+    var e_id = eos_id
+    var p_id = pad_id
+    var u_id = unk_id
+    detect_special_role_ids(tok_map, inout b_id, inout e_id, inout p_id, inout u_id)
+    if let id = b_id {
+      register_special_token(inout sp_list, inout sp_ids, id, pieces[id], true)
+    }
+    if let id = e_id {
+      register_special_token(inout sp_list, inout sp_ids, id, pieces[id], true)
+    }
+    if let id = p_id {
+      register_special_token(inout sp_list, inout sp_ids, id, pieces[id], true)
+    }
+    if let id = u_id {
+      register_special_token(inout sp_list, inout sp_ids, id, pieces[id], true)
+    }
+    sort_special_tokens_desc(inout sp_list)
+    UnigramTokenizer(
+      pieces: pieces,
+      scores: scores,
+      token_to_id: tok_map,
+      max_piece_len: max_len,
+      min_score: min_sc,
+      special_tokens: sp_list,
+      special_ids: sp_ids,
+      bos_id: b_id,
+      eos_id: e_id,
+      pad_id: p_id,
+      unk_id: u_id,
+      use_sp_space: use_sp_space
+    )
+  }
+
+  /// Return the total number of pieces in the Unigram vocabulary.
+  pub fn vocab_size(ref self) -> USize { self.pieces.len() }
+
+  /// Look up the token ID for an exact vocabulary piece.
+  pub fn lookup_id(ref self, token: String) -> Option[USize] {
+    self.token_to_id.get(token)
+  }
+
+  /// Look up the vocabulary piece string for a token ID.
+  pub fn lookup_token(ref self, id: USize) -> Option[String] {
+    if id >= self.pieces.len() { return Option.none }
+    Option.some(self.pieces[id])
+  }
+
+  /// Look up the log-probability score for a token ID.
+  pub fn score(ref self, id: USize) -> Option[F64] {
+    if id >= self.scores.len() { return Option.none }
+    Option.some(self.scores[id])
+  }
+
+  /// Return whether `id` is registered as a special token.
+  pub fn is_special(ref self, id: USize) -> Bool {
+    self.special_ids.get(id).is_some()
+  }
+
+  fn viterbi_segment(ref self, ref raw_text: String, inout out_ids: List[USize]) -> Unit {
+    if raw_text.is_empty() { return }
+    let text = if self.use_sp_space {
+      let sp = sp_space_marker()
+      replace_substr(raw_text, " ", sp)
+    } else {
+      raw_text
+    }
+
+    // Collect UTF-8 codepoint boundary byte offsets: cp_offs[0] = 0, cp_offs[m] = text.len()
+    var cp_offs: List[USize] = List.empty()
+    var pos = 0usize
+    while pos < text.len() {
+      cp_offs.push(pos)
+      let dec = decode_str_at(text, pos)
+      let step = if dec.valid && dec.len > 0usize { dec.len } else { 1usize }
+      pos += step
+    }
+    cp_offs.push(text.len())
+    let m = cp_offs.len() - 1usize
+    if m == 0usize { return }
+
+    let unk_penalty = if self.min_score < -1.0e15 {
+      self.min_score * 2.0
+    } else {
+      self.min_score - 10.0
+    }
+    let fallback_id = self.unk_id else 0usize
+
+    var reachable: List[Bool] = List.filled(m + 1usize, false)
+    var best_score: List[F64] = List.filled(m + 1usize, 0.0)
+    var best_prev: List[USize] = List.filled(m + 1usize, 0usize)
+    var best_tok: List[USize] = List.filled(m + 1usize, fallback_id)
+    var best_is_unk: List[Bool] = List.filled(m + 1usize, false)
+    reachable[0usize] = true
+    best_score[0usize] = 0.0
+
+    var i = 0usize
+    while i < m {
+      if reachable[i] {
+        let base = best_score[i]
+        let start_b = cp_offs[i]
+        var matched_single = false
+        var j = i + 1usize
+        while j <= m {
+          let end_b = cp_offs[j]
+          if end_b - start_b > self.max_piece_len {
+            break
+          }
+          let sub = text.slice(start_b, end_b)
+          if let tid = self.token_to_id.get(sub) {
+            if self.special_ids.get(tid).is_none() {
+              let cand = base + self.scores[tid]
+              if !reachable[j] || cand > best_score[j] {
+                reachable[j] = true
+                best_score[j] = cand
+                best_prev[j] = i
+                best_tok[j] = tid
+                best_is_unk[j] = false
+              }
+              if j == i + 1usize {
+                matched_single = true
+              }
+            }
+          }
+          j += 1usize
+        }
+        if !matched_single {
+          let cand_unk = base + unk_penalty
+          if !reachable[i + 1usize] || cand_unk > best_score[i + 1usize] {
+            reachable[i + 1usize] = true
+            best_score[i + 1usize] = cand_unk
+            best_prev[i + 1usize] = i
+            best_tok[i + 1usize] = fallback_id
+            best_is_unk[i + 1usize] = true
+          }
+        }
+      }
+      i += 1usize
+    }
+
+    // Backtrack optimal path from m -> 0
+    var rev_ids: List[USize] = List.empty()
+    var cur = m
+    while cur > 0usize {
+      let prev = best_prev[cur]
+      if best_is_unk[cur] {
+        // Try `<0xHH>` byte fallback before emitting unk_id
+        let sb = cp_offs[prev]
+        let eb = cp_offs[cur]
+        var all_bf = true
+        var bf_ids: List[USize] = List.empty()
+        var bi = sb
+        while bi < eb {
+          let btok = byte_fallback_token(text.byte_at(bi))
+          match self.token_to_id.get(btok) {
+            .some(bf_id) { bf_ids.push(bf_id) }
+            .none {
+              all_bf = false
+              break
+            }
+          }
+          bi += 1usize
+        }
+        if all_bf && bf_ids.len() > 0usize {
+          var ri = bf_ids.len()
+          while ri > 0usize {
+            ri -= 1usize
+            rev_ids.push(bf_ids[ri])
+          }
+        } else {
+          rev_ids.push(best_tok[cur])
+        }
+      } else {
+        rev_ids.push(best_tok[cur])
+      }
+      cur = prev
+    }
+
+    var k = rev_ids.len()
+    while k > 0usize {
+      k -= 1usize
+      out_ids.push(rev_ids[k])
+    }
+  }
+
+  /// Encode a UTF-8 string using exact Viterbi DP segmentation, matching special tokens atomically.
+  pub fn encode(ref self, text: String, add_bos: Bool, add_eos: Bool) -> List[USize] {
+    var ids: List[USize] = List.empty()
+    if add_bos {
+      if let bid = self.bos_id { ids.push(bid) }
+    }
+    let segs = split_text_on_specials(text, self.special_tokens)
+    var i = 0usize
+    while i < segs.len() {
+      if segs[i].is_special {
+        ids.push(segs[i].special_id)
+      } else {
+        self.viterbi_segment(segs[i].text, inout ids)
+      }
+      i += 1usize
+    }
+    if add_eos {
+      if let eid = self.eos_id { ids.push(eid) }
+    }
+    ids
+  }
+
+  /// Encode raw bytes via lossy UTF-8 conversion (replacing invalid UTF-8 bytes with U+FFFD)
+  /// followed by exact Viterbi DP segmentation.
+  pub fn encode_bytes(ref self, ref data: Bytes, add_bos: Bool, add_eos: Bool) -> List[USize] {
+    self.encode(bytes_to_lossy_utf8(data), add_bos, add_eos)
+  }
+
+  /// Decode token IDs back into raw UTF-8 bytes, optionally skipping special tokens.
+  pub fn decode_bytes(ref self, ref ids: List[USize], skip_special: Bool) -> Bytes {
+    var out = Bytes.empty()
+    let sp = sp_space_marker()
+    var i = 0usize
+    while i < ids.len() {
+      let tid = ids[i]
+      if tid < self.pieces.len() {
+        let is_sp = self.special_ids.get(tid).is_some()
+        if !(skip_special && is_sp) {
+          let piece = self.pieces[tid]
+          if is_sp {
+            out.extend(piece)
+          } else {
+            match parse_byte_fallback_token(piece) {
+              .some(b) { out.push(b) }
+              .none {
+                if self.use_sp_space {
+                  out.extend(replace_substr(piece, sp, " "))
+                } else {
+                  out.extend(piece)
+                }
+              }
+            }
+          }
+        }
+      }
+      i += 1usize
+    }
+    out
+  }
+
+  /// Decode token IDs back into a UTF-8 `String`, optionally skipping special tokens.
+  pub fn decode(ref self, ref ids: List[USize], skip_special: Bool) -> String {
+    let raw = self.decode_bytes(ids, skip_special)
+    bytes_to_lossy_utf8(raw)
+  }
+}
+
+// =========================================================================
+// Unified Tokenizer Wrapper + HF tokenizer.json & GGUF Loaders
+// =========================================================================
+
+/// Underlying subword tokenization algorithm.
+@derive(Eq)
+pub enum TokenizerKind {
+  bpe
+  unigram
+}
+
+enum TokenizerInner {
+  bpe(tok: BpeTokenizer)
+  unigram(tok: UnigramTokenizer)
+}
+
+/// Unified tokenizer wrapping either a `BpeTokenizer` or a `UnigramTokenizer`.
+pub struct Tokenizer {
+  inner: TokenizerInner
+}
+
+fn parse_hf_added_tokens(
+  ref doc: JsonDoc,
+  root_id: Int
+) fails String -> List[SpecialToken] {
+  var out: List[SpecialToken] = List.empty()
+  let arr_id = match doc.obj_get(root_id, "added_tokens") {
+    .some(id) { id }
+    .none { return out }
+  }
+  if doc.nodes[to_usize(arr_id)].kind != J_ARR {
+    fail "tokenizer.json: 'added_tokens' must be a JSON array"
+  }
+  let n = doc.arr_len(arr_id)
+  var i = 0usize
+  while i < n {
+    let item_id = doc.arr_get(arr_id, i) else { fail "tokenizer.json: malformed added_tokens[{i}]" }
+    if doc.nodes[to_usize(item_id)].kind != J_OBJ {
+      fail "tokenizer.json: added_tokens[{i}] must be an object"
+    }
+    let id_node = doc.obj_get(item_id, "id") else {
+      fail "tokenizer.json: added_tokens[{i}] missing 'id'"
+    }
+    let tid_i = doc.as_int(id_node) else {
+      fail "tokenizer.json: added_tokens[{i}].id must be an integer"
+    }
+    if tid_i < 0 {
+      fail "tokenizer.json: added_tokens[{i}].id must be non-negative"
+    }
+    let tid = to_usize(tid_i)
+    if tid >= MAX_TOKENIZER_VOCAB_SIZE {
+      fail "tokenizer.json: added_tokens[{i}].id ({tid}) exceeds vocab cap"
+    }
+    let content_node = doc.obj_get(item_id, "content") else {
+      fail "tokenizer.json: added_tokens[{i}] missing 'content'"
+    }
+    let content = doc.as_str(content_node) else {
+      fail "tokenizer.json: added_tokens[{i}].content must be a string"
+    }
+    let is_sp = match doc.obj_get(item_id, "special") {
+      .some(sp_node) { doc.as_bool(sp_node) else true }
+      .none { true }
+    }
+    out.push(SpecialToken(id: tid, content: content, is_special: is_sp))
+    i += 1usize
+  }
+  out
+}
+
+fn hf_section_has_type(ref doc: JsonDoc, root_id: Int, field: String, expected: String) -> Bool {
+  let sec_id = match doc.obj_get(root_id, field) {
+    .some(id) { id }
+    .none { return false }
+  }
+  if doc.nodes[to_usize(sec_id)].kind != J_OBJ { return false }
+  if let tnode = doc.obj_get(sec_id, "type") {
+    if let ts = doc.as_str(tnode) {
+      if ts == expected { return true }
+      if ts == "Sequence" {
+        // Check nested `pretokenizers` or `decoders` array inside Sequence
+        let child_key = if field == "pre_tokenizer" { "pretokenizers" } else { "decoders" }
+        if let arr_id = doc.obj_get(sec_id, child_key) {
+          if doc.nodes[to_usize(arr_id)].kind == J_ARR {
+            var i = 0usize
+            while i < doc.arr_len(arr_id) {
+              if let cid = doc.arr_get(arr_id, i) {
+                if let ctn = doc.obj_get(cid, "type") {
+                  if let cts = doc.as_str(ctn) {
+                    if cts == expected { return true }
+                  }
+                }
+              }
+              i += 1usize
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn parse_merge_entry_string(ref entry: String) fails String -> (String, String) {
+  match entry.split_once(" ") {
+    .some(pair) {
+      let (l, r) = pair
+      if l.is_empty() || r.is_empty() {
+        fail "tokenizer: malformed BPE merge entry '{entry}' (empty left or right piece)"
+      }
+      pair
+    }
+    .none { fail "tokenizer: malformed BPE merge entry '{entry}' (missing space separator)" }
+  }
+}
+
+impl Tokenizer {
+  /// Wrap a `BpeTokenizer` into a unified `Tokenizer`.
+  pub fn from_bpe(tok: BpeTokenizer) -> Tokenizer {
+    Tokenizer(inner: TokenizerInner.bpe(tok: tok))
+  }
+
+  /// Wrap a `UnigramTokenizer` into a unified `Tokenizer`.
+  pub fn from_unigram(tok: UnigramTokenizer) -> Tokenizer {
+    Tokenizer(inner: TokenizerInner.unigram(tok: tok))
+  }
+
+  /// Parse a HuggingFace `tokenizer.json` document (`model.type` = `"BPE"` or `"Unigram"`),
+  /// strictly validating duplicate keys and bounded node counts via `parse_unique_bounded`.
+  pub fn from_hf_json(ref json_text: String) fails String -> Tokenizer {
+    let doc = parse_unique_bounded(json_text, MAX_TOKENIZER_JSON_NODES)?
+    if doc.nodes[0usize].kind != J_OBJ {
+      fail "tokenizer.json: root must be a JSON object"
+    }
+    let added = parse_hf_added_tokens(doc, 0)?
+    let model_id = doc.obj_get(0, "model") else {
+      fail "tokenizer.json: missing required 'model' object"
+    }
+    if doc.nodes[to_usize(model_id)].kind != J_OBJ {
+      fail "tokenizer.json: 'model' must be a JSON object"
+    }
+    let type_node = doc.obj_get(model_id, "type") else {
+      fail "tokenizer.json: missing 'model.type'"
+    }
+    let model_type = doc.as_str(type_node) else {
+      fail "tokenizer.json: 'model.type' must be a string"
+    }
+
+    let has_byte_level = hf_section_has_type(doc, 0, "pre_tokenizer", "ByteLevel")
+      || hf_section_has_type(doc, 0, "decoder", "ByteLevel")
+    let has_metaspace = hf_section_has_type(doc, 0, "pre_tokenizer", "Metaspace")
+      || hf_section_has_type(doc, 0, "decoder", "Metaspace")
+
+    if model_type == "BPE" {
+      let vocab_id = doc.obj_get(model_id, "vocab") else {
+        fail "tokenizer.json: BPE model missing 'model.vocab'"
+      }
+      let vkeys = doc.obj_keys(vocab_id) else {
+        fail "tokenizer.json: BPE 'model.vocab' must be a JSON object"
+      }
+      var max_id = 0usize
+      var have_any = false
+      var ki = 0usize
+      while ki < vkeys.len() {
+        let vid_node = doc.obj_get(vocab_id, vkeys[ki]) else { fail "tokenizer.json: missing vocab id" }
+        let vid_i = doc.as_int(vid_node) else { fail "tokenizer.json: vocab id must be integer" }
+        if vid_i < 0 { fail "tokenizer.json: negative vocab id {vid_i}" }
+        let vid = to_usize(vid_i)
+        if vid >= MAX_TOKENIZER_VOCAB_SIZE {
+          fail "tokenizer.json: vocab id {vid} exceeds limit ({MAX_TOKENIZER_VOCAB_SIZE})"
+        }
+        if !have_any || vid > max_id {
+          max_id = vid
+          have_any = true
+        }
+        ki += 1usize
+      }
+      var ai = 0usize
+      while ai < added.len() {
+        if !have_any || added[ai].id > max_id {
+          max_id = added[ai].id
+          have_any = true
+        }
+        ai += 1usize
+      }
+      if !have_any {
+        fail "tokenizer.json: BPE vocabulary is empty"
+      }
+      let vlen = checked_add(max_id, 1usize) else { fail "tokenizer.json: vocab size overflow" }
+      var vocab: List[String] = List.filled(vlen, "")
+      var temp_map: Map[String, USize] = Map.empty()
+      ki = 0usize
+      while ki < vkeys.len() {
+        let k = vkeys[ki]
+        let vid_node = doc.obj_get(vocab_id, k) else { fail "tokenizer.json: missing vocab id" }
+        let vid = to_usize(doc.as_int(vid_node) else { fail "tokenizer.json: vocab id must be integer" })
+        vocab[vid] = k
+        temp_map.set(k, vid)
+        ki += 1usize
+      }
+      ai = 0usize
+      while ai < added.len() {
+        let at = added[ai]
+        vocab[at.id] = at.content
+        temp_map.set(at.content, at.id)
+        ai += 1usize
+      }
+
+      var merges: List[(String, String)] = List.empty()
+      if let merges_id = doc.obj_get(model_id, "merges") {
+        if doc.nodes[to_usize(merges_id)].kind != J_ARR {
+          fail "tokenizer.json: 'model.merges' must be a JSON array"
+        }
+        let mlen = doc.arr_len(merges_id)
+        var mi = 0usize
+        while mi < mlen {
+          let en = doc.arr_get(merges_id, mi) else { fail "tokenizer.json: malformed merge[{mi}]" }
+          let ek = doc.nodes[to_usize(en)].kind
+          if ek == J_STR {
+            let ms = doc.as_str(en) else { fail "tokenizer.json: invalid merge string" }
+            merges.push(parse_merge_entry_string(ms)?)
+          } else if ek == J_ARR && doc.arr_len(en) == 2usize {
+            let ln = doc.arr_get(en, 0usize) else { fail "tokenizer.json: invalid merge pair[0]" }
+            let rn = doc.arr_get(en, 1usize) else { fail "tokenizer.json: invalid merge pair[1]" }
+            let ls = doc.as_str(ln) else { fail "tokenizer.json: merge pair[0] must be string" }
+            let rs = doc.as_str(rn) else { fail "tokenizer.json: merge pair[1] must be string" }
+            if ls.is_empty() || rs.is_empty() {
+              fail "tokenizer.json: merge[{mi}] must have non-empty left and right pieces"
+            }
+            merges.push((ls, rs))
+          } else {
+            fail "tokenizer.json: merge[{mi}] must be a string or 2-string array"
+          }
+          mi += 1usize
+        }
+      }
+
+      var unk_id: Option[USize] = Option.none
+      if let un = doc.obj_get(model_id, "unk_token") {
+        if let us = doc.as_str(un) {
+          unk_id = temp_map.get(us)
+        }
+      }
+
+      let byte_level = has_byte_level || (!has_metaspace && vocab_looks_byte_level(temp_map))
+      let use_sp = !byte_level && (has_metaspace || vocab_uses_sp_space(vocab))
+      let bpe = BpeTokenizer.new(
+        vocab,
+        merges,
+        added,
+        Option.none,
+        Option.none,
+        Option.none,
+        unk_id,
+        byte_level,
+        use_sp
+      )?
+      return Tokenizer.from_bpe(bpe)
+    }
+
+    if model_type == "Unigram" {
+      let vocab_id = doc.obj_get(model_id, "vocab") else {
+        fail "tokenizer.json: Unigram model missing 'model.vocab'"
+      }
+      if doc.nodes[to_usize(vocab_id)].kind != J_ARR {
+        fail "tokenizer.json: Unigram 'model.vocab' must be a JSON array of [piece, score]"
+      }
+      let base_len = doc.arr_len(vocab_id)
+      if base_len == 0usize {
+        fail "tokenizer.json: Unigram vocabulary is empty"
+      }
+      if base_len > MAX_TOKENIZER_VOCAB_SIZE {
+        fail "tokenizer.json: Unigram vocab size ({base_len}) exceeds limit"
+      }
+      var max_len = base_len
+      var ai = 0usize
+      while ai < added.len() {
+        let need = checked_add(added[ai].id, 1usize) else { fail "tokenizer.json: added_token id overflow" }
+        if need > max_len { max_len = need }
+        ai += 1usize
+      }
+      var pieces: List[String] = List.filled(max_len, "")
+      var scores: List[F64] = List.filled(max_len, 0.0)
+      var vi = 0usize
+      while vi < base_len {
+        let entry_id = doc.arr_get(vocab_id, vi) else { fail "tokenizer.json: malformed Unigram entry[{vi}]" }
+        if doc.nodes[to_usize(entry_id)].kind != J_ARR || doc.arr_len(entry_id) != 2usize {
+          fail "tokenizer.json: Unigram vocab[{vi}] must be [piece, score]"
+        }
+        let pn = doc.arr_get(entry_id, 0usize) else { fail "tokenizer.json: missing piece" }
+        let sn = doc.arr_get(entry_id, 1usize) else { fail "tokenizer.json: missing score" }
+        let ps = doc.as_str(pn) else { fail "tokenizer.json: Unigram piece[{vi}] must be string" }
+        let sc = match doc.as_f64(sn) {
+          .some(v) { v }
+          .none {
+            match doc.as_int(sn) {
+              .some(iv) { to_f64(iv) }
+              .none { fail "tokenizer.json: Unigram score[{vi}] must be number" }
+            }
+          }
+        }
+        pieces[vi] = ps
+        scores[vi] = sc
+        vi += 1usize
+      }
+      ai = 0usize
+      while ai < added.len() {
+        let at = added[ai]
+        pieces[at.id] = at.content
+        ai += 1usize
+      }
+
+      var unk_id: Option[USize] = Option.none
+      if let un = doc.obj_get(model_id, "unk_id") {
+        if doc.nodes[to_usize(un)].kind != J_NULL {
+          let ui = doc.as_int(un) else {
+            fail "tokenizer.json: Unigram 'model.unk_id' must be a non-negative integer or null"
+          }
+          if ui < 0 || to_usize(ui) >= max_len {
+            fail "tokenizer.json: Unigram 'model.unk_id' ({ui}) out of bounds ({max_len})"
+          }
+          unk_id = Option.some(to_usize(ui))
+        }
+      }
+      let use_sp = has_metaspace || vocab_uses_sp_space(pieces)
+      let uni = UnigramTokenizer.new(
+        pieces,
+        scores,
+        added,
+        Option.none,
+        Option.none,
+        Option.none,
+        unk_id,
+        use_sp
+      )?
+      return Tokenizer.from_unigram(uni)
+    }
+
+    fail "tokenizer.json: unsupported model.type '{model_type}' (expected 'BPE' or 'Unigram')"
+  }
+
+  /// Load and parse a HuggingFace `tokenizer.json` file from disk using bounded I/O.
+  pub fn from_hf_json_file(path: String) io fails String -> Tokenizer {
+    let raw = match read_bounded(path, MAX_TOKENIZER_FILE_BYTES) {
+      .ok(s) { s }
+      .err(e) { fail "tokenizer: failed to read '{path}' (io code {e.code})" }
+    }
+    Tokenizer.from_hf_json(raw)?
+  }
+
+  /// Load a BPE or Unigram tokenizer directly from parsed `GgufFile` metadata (`tokenizer.ggml.*`).
+  pub fn from_gguf(ref gf: GgufFile) fails String -> Tokenizer {
+    let model = gf.get_meta_str("tokenizer.ggml.model") else "gpt2"
+    let tokens = gf.get_meta_str_array("tokenizer.ggml.tokens")?
+    if tokens.len() == 0usize {
+      fail "tokenizer.from_gguf: 'tokenizer.ggml.tokens' is empty"
+    }
+    if tokens.len() > MAX_TOKENIZER_VOCAB_SIZE {
+      fail "tokenizer.from_gguf: vocabulary size ({tokens.len()}) exceeds limit ({MAX_TOKENIZER_VOCAB_SIZE})"
+    }
+    let bos_id: Option[USize] = match gf.get_meta_u32("tokenizer.ggml.bos_token_id") {
+      .ok(v) { Option.some(to_usize(v)) }
+      .err(_) { Option.none }
+    }
+    let eos_id: Option[USize] = match gf.get_meta_u32("tokenizer.ggml.eos_token_id") {
+      .ok(v) { Option.some(to_usize(v)) }
+      .err(_) { Option.none }
+    }
+    let pad_id: Option[USize] = match gf.get_meta_u32("tokenizer.ggml.padding_token_id") {
+      .ok(v) { Option.some(to_usize(v)) }
+      .err(_) {
+        match gf.get_meta_u32("tokenizer.ggml.pad_token_id") {
+          .ok(v2) { Option.some(to_usize(v2)) }
+          .err(_) { Option.none }
+        }
+      }
+    }
+    let unk_id: Option[USize] = match gf.get_meta_u32("tokenizer.ggml.unknown_token_id") {
+      .ok(v) { Option.some(to_usize(v)) }
+      .err(_) {
+        match gf.get_meta_u32("tokenizer.ggml.unk_token_id") {
+          .ok(v2) { Option.some(to_usize(v2)) }
+          .err(_) { Option.none }
+        }
+      }
+    }
+
+    if let id = bos_id {
+      if id >= tokens.len() { fail "tokenizer.from_gguf: bos_token_id ({id}) out of bounds ({tokens.len()})" }
+    }
+    if let id = eos_id {
+      if id >= tokens.len() { fail "tokenizer.from_gguf: eos_token_id ({id}) out of bounds ({tokens.len()})" }
+    }
+    if let id = pad_id {
+      if id >= tokens.len() { fail "tokenizer.from_gguf: pad_token_id ({id}) out of bounds ({tokens.len()})" }
+    }
+    if let id = unk_id {
+      if id >= tokens.len() { fail "tokenizer.from_gguf: unk_token_id ({id}) out of bounds ({tokens.len()})" }
+    }
+
+    // Collect GGUF CONTROL (3) and USER_DEFINED (4) tokens as atomic special tokens
+    var specials: List[SpecialToken] = List.empty()
+    if let ttypes = gf.get_meta_int_array("tokenizer.ggml.token_type") {
+      var ti = 0usize
+      while ti < ttypes.len() && ti < tokens.len() {
+        let tt = ttypes[ti]
+        if tt == 3 || tt == 4 {
+          specials.push(SpecialToken(id: ti, content: tokens[ti], is_special: tt == 3))
+        }
+        ti += 1usize
+      }
+    }
+
+    let merges_opt: Option[List[String]] = match gf.get_meta_str_array("tokenizer.ggml.merges") {
+      .ok(ms) { Option.some(ms) }
+      .err(_) { Option.none }
+    }
+    let scores_opt: Option[List[F64]] = match gf.get_meta_f64_array("tokenizer.ggml.scores") {
+      .ok(sc) { Option.some(sc) }
+      .err(_) { Option.none }
+    }
+
+    let want_unigram = model == "unigram"
+      || model == "t5"
+      || model == "spm"
+      || (model == "llama" && merges_opt.is_none() && scores_opt.is_some())
+
+    if want_unigram {
+      let scores = match scores_opt {
+        .some(sc) { sc }
+        .none { List.filled(tokens.len(), -1.0) }
+      }
+      let use_sp = vocab_uses_sp_space(tokens)
+      let uni = UnigramTokenizer.new(
+        tokens,
+        scores,
+        specials,
+        bos_id,
+        eos_id,
+        pad_id,
+        unk_id,
+        use_sp
+      )?
+      return Tokenizer.from_unigram(uni)
+    }
+
+    // BPE path ("gpt2", "bpe", or "llama" with merges)
+    var merges: List[(String, String)] = List.empty()
+    if let ms = merges_opt {
+      var mi = 0usize
+      while mi < ms.len() {
+        merges.push(parse_merge_entry_string(ms[mi])?)
+        mi += 1usize
+      }
+    }
+    var tok_map: Map[String, USize] = Map.empty()
+    var i = 0usize
+    while i < tokens.len() {
+      if !tokens[i].is_empty() && tok_map.get(tokens[i]).is_none() {
+        tok_map.set(tokens[i], i)
+      }
+      i += 1usize
+    }
+    let byte_level = model == "gpt2" || vocab_looks_byte_level(tok_map)
+    let use_sp = !byte_level && vocab_uses_sp_space(tokens)
+    let bpe = BpeTokenizer.new(
+      tokens,
+      merges,
+      specials,
+      bos_id,
+      eos_id,
+      pad_id,
+      unk_id,
+      byte_level,
+      use_sp
+    )?
+    Tokenizer.from_bpe(bpe)
+  }
+
+  /// Return which subword algorithm backs this tokenizer (`bpe` or `unigram`).
+  pub fn kind(ref self) -> TokenizerKind {
+    match self.inner {
+      .bpe(tok: _) { TokenizerKind.bpe }
+      .unigram(tok: _) { TokenizerKind.unigram }
+    }
+  }
+
+  /// Return the total vocabulary size.
+  pub fn vocab_size(ref self) -> USize {
+    match self.inner {
+      .bpe(tok: t) { t.vocab_size() }
+      .unigram(tok: t) { t.vocab_size() }
+    }
+  }
+
+  /// Return the beginning-of-sequence (BOS) token ID, if configured.
+  pub fn bos_id(ref self) -> Option[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.bos_id }
+      .unigram(tok: t) { t.bos_id }
+    }
+  }
+
+  /// Return the end-of-sequence (EOS) token ID, if configured.
+  pub fn eos_id(ref self) -> Option[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.eos_id }
+      .unigram(tok: t) { t.eos_id }
+    }
+  }
+
+  /// Return the padding (PAD) token ID, if configured.
+  pub fn pad_id(ref self) -> Option[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.pad_id }
+      .unigram(tok: t) { t.pad_id }
+    }
+  }
+
+  /// Return the unknown (UNK) token ID, if configured.
+  pub fn unk_id(ref self) -> Option[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.unk_id }
+      .unigram(tok: t) { t.unk_id }
+    }
+  }
+
+  /// Look up a token ID by exact piece string.
+  pub fn token_to_id(ref self, token: String) -> Option[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.lookup_id(token) }
+      .unigram(tok: t) { t.lookup_id(token) }
+    }
+  }
+
+  /// Look up the piece string for a token ID.
+  pub fn id_to_token(ref self, id: USize) -> Option[String] {
+    match self.inner {
+      .bpe(tok: t) { t.lookup_token(id) }
+      .unigram(tok: t) { t.lookup_token(id) }
+    }
+  }
+
+  /// Return whether `id` is a special token skipped when `skip_special` is true.
+  pub fn is_special_id(ref self, id: USize) -> Bool {
+    match self.inner {
+      .bpe(tok: t) { t.is_special(id) }
+      .unigram(tok: t) { t.is_special(id) }
+    }
+  }
+
+  /// Encode a UTF-8 string into token IDs, optionally adding BOS and/or EOS.
+  pub fn encode(ref self, text: String, add_bos: Bool, add_eos: Bool) -> List[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.encode(text, add_bos, add_eos) }
+      .unigram(tok: t) { t.encode(text, add_bos, add_eos) }
+    }
+  }
+
+  /// Encode arbitrary raw bytes into token IDs, optionally adding BOS and/or EOS.
+  pub fn encode_bytes(ref self, ref data: Bytes, add_bos: Bool, add_eos: Bool) -> List[USize] {
+    match self.inner {
+      .bpe(tok: t) { t.encode_bytes(data, add_bos, add_eos) }
+      .unigram(tok: t) { t.encode_bytes(data, add_bos, add_eos) }
+    }
+  }
+
+  /// Decode token IDs into a UTF-8 string, optionally skipping special tokens.
+  pub fn decode(ref self, ref ids: List[USize], skip_special: Bool) -> String {
+    match self.inner {
+      .bpe(tok: t) { t.decode(ids, skip_special) }
+      .unigram(tok: t) { t.decode(ids, skip_special) }
+    }
+  }
+
+  /// Decode token IDs into exact raw bytes, optionally skipping special tokens.
+  pub fn decode_bytes(ref self, ref ids: List[USize], skip_special: Bool) -> Bytes {
+    match self.inner {
+      .bpe(tok: t) { t.decode_bytes(ids, skip_special) }
+      .unigram(tok: t) { t.decode_bytes(ids, skip_special) }
+    }
+  }
+}
+
+// =========================================================================
+// Native Pure-Sweat Byte-Level BPE Trainer
+// =========================================================================
+
+fn id_pair_key(a: USize, b: USize) -> U64 {
+  (to_u64(a) << 32u64) | to_u64(b)
+}
+
+/// Train a lossless GPT-2/Llama-3 byte-level BPE tokenizer from raw UTF-8 text in pure Sweat.
+/// Reserves IDs `0..255` for the 256 base bytes, followed by unique `special_tokens`, then
+/// greedily learns deterministic BPE merges up to `target_vocab_size`.
+pub fn train_bpe(
+  ref corpus: List[String],
+  target_vocab_size: USize,
+  ref special_tokens: List[String]
+) fails String -> Tokenizer {
+  // Deduplicate non-empty special tokens in caller order
+  var uniq_specials: List[String] = List.empty()
+  var seen_sp: Map[String, Bool] = Map.empty()
+  var si = 0usize
+  while si < special_tokens.len() {
+    let st = special_tokens[si]
+    if !st.is_empty() && seen_sp.get(st).is_none() {
+      seen_sp.set(st, true)
+      uniq_specials.push(st)
+    }
+    si += 1usize
+  }
+
+  let min_vocab = 256usize + uniq_specials.len()
+  if target_vocab_size < min_vocab {
+    fail "train_bpe: target_vocab_size ({target_vocab_size}) must be >= 256 + unique special tokens ({min_vocab})"
+  }
+  if target_vocab_size > MAX_TOKENIZER_VOCAB_SIZE {
+    fail "train_bpe: target_vocab_size ({target_vocab_size}) exceeds limit ({MAX_TOKENIZER_VOCAB_SIZE})"
+  }
+
+  // Base vocabulary: 256 GPT-2 byte-level symbols (IDs 0..=255)
+  var vocab: List[String] = List.with_capacity(target_vocab_size)
+  var b = 0usize
+  while b < 256usize {
+    vocab.push(byte_to_gpt2_token_str(to_u8(b)))
+    b += 1usize
+  }
+
+  // Special tokens directly after base bytes so their IDs stay stable regardless of merge count
+  var specials: List[SpecialToken] = List.with_capacity(uniq_specials.len())
+  si = 0usize
+  while si < uniq_specials.len() {
+    let sp_id = vocab.len()
+    let st = uniq_specials[si]
+    vocab.push(st)
+    specials.push(SpecialToken(id: sp_id, content: st, is_special: true))
+    si += 1usize
+  }
+  sort_special_tokens_desc(inout specials)
+
+  // Pre-tokenize corpus (excluding special tokens) and deduplicate chunks into weighted sequences
+  var chunk_to_idx: Map[String, USize] = Map.empty()
+  var word_seqs: List[List[USize]] = List.empty()
+  var word_freqs: List[USize] = List.empty()
+
+  var ci = 0usize
+  while ci < corpus.len() {
+    let doc_text = corpus[ci]
+    let segs = split_text_on_specials(doc_text, specials)
+    var sgi = 0usize
+    while sgi < segs.len() {
+      if !segs[sgi].is_special {
+        var raw = Bytes.with_capacity(segs[sgi].text.len())
+        raw.extend(segs[sgi].text)
+        let chunks = pretokenize_byte_level(raw)
+        var ki = 0usize
+        while ki < chunks.len() {
+          let ch = chunks[ki]
+          if ch.len() >= 2usize {
+            let gkey = bytes_to_gpt2_unicode(ch)
+            match chunk_to_idx.get(gkey) {
+              .some(widx) {
+                word_freqs[widx] += 1usize
+              }
+              .none {
+                let widx = word_seqs.len()
+                var seq: List[USize] = List.with_capacity(ch.len())
+                var bi = 0usize
+                while bi < ch.len() {
+                  seq.push(to_usize(ch[bi]))
+                  bi += 1usize
+                }
+                word_seqs.push(seq)
+                word_freqs.push(1usize)
+                chunk_to_idx.set(gkey, widx)
+              }
+            }
+          }
+          ki += 1usize
+        }
+      }
+      sgi += 1usize
+    }
+    ci += 1usize
+  }
+
+  // Iteratively learn highest-frequency adjacent pair merges with deterministic tie-breaking
+  var merges: List[(String, String)] = List.empty()
+  while vocab.len() < target_vocab_size {
+    var pair_counts: Map[U64, USize] = Map.empty()
+    var pair_keys: List[U64] = List.empty()
+    var wi = 0usize
+    while wi < word_seqs.len() {
+      let seq = word_seqs[wi]
+      let freq = word_freqs[wi]
+      if seq.len() >= 2usize {
+        var j = 0usize
+        while j + 1usize < seq.len() {
+          let pk = id_pair_key(seq[j], seq[j + 1usize])
+          match pair_counts.get(pk) {
+            .some(old_c) {
+              pair_counts.set(pk, old_c + freq)
+            }
+            .none {
+              pair_counts.set(pk, freq)
+              pair_keys.push(pk)
+            }
+          }
+          j += 1usize
+        }
+      }
+      wi += 1usize
+    }
+
+    var best_count = 0usize
+    var best_key = 0xffffffffffffffffu64
+    var pi = 0usize
+    while pi < pair_keys.len() {
+      let pk = pair_keys[pi]
+      let cnt = pair_counts.get(pk) else 0usize
+      if cnt > best_count || (cnt == best_count && cnt >= 2usize && pk < best_key) {
+        best_count = cnt
+        best_key = pk
+      }
+      pi += 1usize
+    }
+
+    if best_count < 2usize {
+      break
+    }
+
+    let left_id = to_usize(best_key >> 32u64)
+    let right_id = to_usize(best_key & 0xffffffffu64)
+    let left_s = vocab[left_id]
+    let right_s = vocab[right_id]
+    let new_id = vocab.len()
+    vocab.push(left_s + right_s)
+    merges.push((left_s, right_s))
+
+    // Apply winning merge across all deduplicated sequences
+    wi = 0usize
+    while wi < word_seqs.len() {
+      let seq = word_seqs[wi]
+      if seq.len() >= 2usize {
+        var changed = false
+        var j = 0usize
+        while j + 1usize < seq.len() {
+          if seq[j] == left_id && seq[j + 1usize] == right_id {
+            changed = true
+            break
+          }
+          j += 1usize
+        }
+        if changed {
+          var next_seq: List[USize] = List.with_capacity(seq.len())
+          j = 0usize
+          while j < seq.len() {
+            if j + 1usize < seq.len() && seq[j] == left_id && seq[j + 1usize] == right_id {
+              next_seq.push(new_id)
+              j += 2usize
+            } else {
+              next_seq.push(seq[j])
+              j += 1usize
+            }
+          }
+          word_seqs[wi] = next_seq
+        }
+      }
+      wi += 1usize
+    }
+  }
+
+  let bpe = BpeTokenizer.new(
+    vocab,
+    merges,
+    specials,
+    Option.none,
+    Option.none,
+    Option.none,
+    Option.none,
+    true,
+    false
+  )?
+  Tokenizer.from_bpe(bpe)
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+test "GPT-2 byte-to-unicode mapping is an exact bijection over all 256 byte values" {
+  var all_bytes = Bytes.with_capacity(256usize)
+  var seen_cps: Map[U32, Bool] = Map.empty()
+  for i in 0usize..256usize {
+    let b = to_u8(i)
+    all_bytes.push(b)
+    let cp = gpt2_byte_to_unicode_cp(b)
+    assert seen_cps.get(cp).is_none()
+    seen_cps.set(cp, true)
+    let back = gpt2_unicode_cp_to_byte(cp) else panic("missing inverse")
+    assert back == b
+  }
+  assert seen_cps.len() == 256usize
+  let encoded = bytes_to_gpt2_unicode(all_bytes)
+  let decoded = gpt2_unicode_to_bytes(encoded) else panic("decode all 256")
+  assert decoded.len() == 256usize
+  for i in 0usize..256usize {
+    assert decoded[i] == to_u8(i)
+  }
+}
+
+test "train_bpe learns merges, matches special tokens atomically, and round-trips UTF-8/emoji/binary losslessly" {
+  let corpus: List[String] = List.from([
+      "hello world hello world hello sweat training",
+      "sweat training native tokenizer native tokenizer",
+      "hello world! <|im_start|>assistant\nhi there<|im_end|>",
+      "training training training world world world"
+  ])
+  let specials: List[String] = List.from([
+      "<|bos|>", "<|eos|>", "<|pad|>", "<|im_start|>", "<|im_end|>"
+  ])
+  let tok = train_bpe(corpus, 290usize, specials) else panic("train_bpe")
+  assert tok.kind() == TokenizerKind.bpe
+  assert tok.vocab_size() > 261usize && tok.vocab_size() <= 290usize
+  assert tok.bos_id().is_some()
+  assert tok.eos_id().is_some()
+  assert tok.pad_id().is_some()
+
+  // Verify compression happened on repeated corpus text
+  let repeated = "hello world training"
+  let rep_ids = tok.encode(repeated, false, false)
+  assert rep_ids.len() < repeated.len()
+  assert tok.decode(rep_ids, false) == repeated
+
+  // Verify special tokens are matched atomically as single IDs and never split
+  let im_start_id = tok.token_to_id("<|im_start|>") else panic("im_start")
+  let im_end_id = tok.token_to_id("<|im_end|>") else panic("im_end")
+  let chat = "<|im_start|>user\nhello world<|im_end|>"
+  let chat_ids = tok.encode(chat, true, true)
+  assert chat_ids[0usize] == (tok.bos_id() else panic("bos"))
+  assert chat_ids[1usize] == im_start_id
+  assert chat_ids[chat_ids.len() - 2usize] == im_end_id
+  assert chat_ids[chat_ids.len() - 1usize] == (tok.eos_id() else panic("eos"))
+  assert tok.decode(chat_ids, false) == "<|bos|>" + chat + "<|eos|>"
+  assert tok.decode(chat_ids, true) == "user\nhello world"
+
+  // Lossless UTF-8, multilingual, emoji, control chars round-trip (zero <unk> loss!)
+  let tricky = "Café 🚀🦀✨ 日本語 Ελληνικά \t\r\n 0123456789 !@#$%^&*()"
+  let tricky_ids = tok.encode(tricky, false, false)
+  assert tok.decode(tricky_ids, false) == tricky
+
+  // Lossless raw non-UTF-8 binary bytes round-trip (all 256 byte values including 0x00, 0x80, 0xFE, 0xFF)
+  var bin_data = Bytes.with_capacity(260usize)
+  for i in 0usize..256usize { bin_data.push(to_u8(i)) }
+  bin_data.push(0xffu8)
+  bin_data.push(0x00u8)
+  bin_data.push(0xfeu8)
+  bin_data.push(0x80u8)
+  let bin_ids = tok.encode_bytes(bin_data, false, false)
+  let bin_back = tok.decode_bytes(bin_ids, false)
+  assert bin_back.len() == bin_data.len()
+  for i in 0usize..bin_data.len() {
+    assert bin_back[i] == bin_data[i]
+  }
+}
+
+test "Tokenizer.from_hf_json and from_hf_json_file load both BPE and Unigram models" {
+  // 1) HF BPE tokenizer.json with ByteLevel pre_tokenizer, added_tokens, and mixed string/array merges
+  let g_sp = byte_to_gpt2_token_str(32u8)
+  var bpe_json = "{\"added_tokens\":[{\"id\":10,\"content\":\"<|eos|>\",\"special\":true},{\"id\":11,\"content\":\"<|bos|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{"
+  bpe_json = bpe_json + "\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"ab\":4,\"abc\":5,\"" + g_sp + "\":6,\"" + g_sp + "a\":7,\"" + g_sp + "ab\":8,\"cd\":9"
+  bpe_json = bpe_json + "},\"merges\":[\"" + g_sp + " a\",[\"" + g_sp + "a\",\"b\"],\"a b\",[\"ab\",\"c\"],\"c d\"]}}"
+
+  let bpe_tok = Tokenizer.from_hf_json(bpe_json) else panic("hf bpe")
+  assert bpe_tok.kind() == TokenizerKind.bpe
+  assert bpe_tok.vocab_size() == 12usize
+  assert (bpe_tok.bos_id() else panic("bos")) == 11usize
+  assert (bpe_tok.eos_id() else panic("eos")) == 10usize
+  let ids = bpe_tok.encode("abc abcd", true, true)
+  // Expected: [<|bos|>=11, "abc"=5, "Ġab"=8, "cd"=9, <|eos|>=10]
+  assert ids.len() == 5usize
+  assert ids[0usize] == 11usize
+  assert ids[1usize] == 5usize
+  assert ids[2usize] == 8usize
+  assert ids[3usize] == 9usize
+  assert ids[4usize] == 10usize
+  assert bpe_tok.decode(ids, true) == "abc abcd"
+
+  // Also verify priority-rank precedence: when ("a", "b") has rank 0 < ("Ġ", "a") rank 2,
+  // " abcd" merges "a"+"b"->"ab"->"abc" before "Ġ"+"a", yielding ["Ġ", "abc", "d"]!
+  var bpe_prio_json = "{\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{"
+  bpe_prio_json = bpe_prio_json + "\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"ab\":4,\"abc\":5,\"" + g_sp + "\":6,\"" + g_sp + "a\":7,\"" + g_sp + "ab\":8,\"cd\":9"
+  bpe_prio_json = bpe_prio_json + "},\"merges\":[\"a b\",[\"ab\",\"c\"],\"" + g_sp + " a\",[\"" + g_sp + "a\",\"b\"],\"c d\"]}}"
+  let prio_tok = Tokenizer.from_hf_json(bpe_prio_json) else panic("hf bpe prio")
+  let prio_ids = prio_tok.encode(" abcd", false, false)
+  assert prio_ids.len() == 3usize
+  assert prio_ids[0usize] == 6usize && prio_ids[1usize] == 5usize && prio_ids[2usize] == 3usize
+  assert prio_tok.decode(prio_ids, false) == " abcd"
+
+  // 2) HF Unigram tokenizer.json loaded from disk via from_hf_json_file (including integer score 0)
+  let uni_json = "{\"added_tokens\":[{\"id\":0,\"content\":\"<unk>\",\"special\":true},{\"id\":1,\"content\":\"<s>\",\"special\":true},{\"id\":2,\"content\":\"</s>\",\"special\":true}],\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",0],[\"<s>\",0],[\"</s>\",0.0],[\"a\",-5.0],[\"b\",-5.0],[\"c\",-5.0],[\"ab\",-1.0],[\"bc\",-1.0],[\"abc\",-4.5]]}}"
+  let tmp = TempDir.new("sweat_tok_test_") else panic("tempdir")
+  let p = tmp.path() + "/tokenizer.json"
+  atomic_write(p, uni_json) else panic("write tok json")
+  let uni_tok = Tokenizer.from_hf_json_file(p) else panic("from_hf_json_file")
+  assert uni_tok.kind() == TokenizerKind.unigram
+  assert uni_tok.vocab_size() == 9usize
+  // For "abc":
+  //   "abc" = -4.5
+  //   "ab" + "c" = -1.0 + -5.0 = -6.0
+  //   "a" + "bc" = -5.0 + -1.0 = -6.0
+  //   "a" + "b" + "c" = -15.0
+  // Optimal Viterbi segmentation is ["abc"] (id 8)!
+  let u1 = uni_tok.encode("abc", false, false)
+  assert u1.len() == 1usize && u1[0usize] == 8usize
+  assert uni_tok.decode(u1, true) == "abc"
+}
+
+test "UnigramTokenizer Viterbi DP chooses globally optimal log-prob path over greedy longest-match" {
+  // Classic Viterbi vs Greedy test on "abcd":
+  // Greedy longest-match picks "abc" (-8.0) + "d" (-5.0) = -13.0.
+  // Exact Viterbi DP picks "ab" (-1.0) + "cd" (-1.0) = -2.0!
+  let pieces: List[String] = List.from(["<unk>", "<s>", "</s>", "a", "b", "c", "d", "ab", "cd", "abc"])
+  let scores: List[F64] = List.from([0.0, 0.0, 0.0, -5.0, -5.0, -5.0, -5.0, -1.0, -1.0, -8.0])
+  let uni = UnigramTokenizer.new(
+    pieces,
+    scores,
+    List.empty(),
+    Option.some(1usize),
+    Option.some(2usize),
+    Option.none,
+    Option.some(0usize),
+    false
+  ) else panic("uni")
+  let ids = uni.encode("abcd", false, false)
+  assert ids.len() == 2usize
+  assert ids[0usize] == 7usize // "ab"
+  assert ids[1usize] == 8usize // "cd"
+  assert uni.decode(ids, true) == "abcd"
+
+  // Special token embedded inside text is never split by Viterbi
+  let ids_sp = uni.encode("<s>abcd</s>", false, false)
+  assert ids_sp.len() == 4usize
+  assert ids_sp[0usize] == 1usize
+  assert ids_sp[1usize] == 7usize
+  assert ids_sp[2usize] == 8usize
+  assert ids_sp[3usize] == 2usize
+  assert uni.decode(ids_sp, true) == "abcd"
+}
+
+test "Tokenizer.from_gguf loads both BPE and Unigram tokenizers from GGUF v3 metadata" {
+  // 1) GGUF BPE ("gpt2")
+  let g_sp = byte_to_gpt2_token_str(32u8)
+  var w1 = GgufWriter.new(32usize)
+  w1.add_string("tokenizer.ggml.model", "gpt2")
+  let bpe_tokens: List[String] = List.from([
+      "<|bos|>", "<|eos|>", "<|pad|>", "h", "i", g_sp, "hi", g_sp + "hi"
+  ])
+  let bpe_merges: List[String] = List.from(["h i", g_sp + " hi"])
+  let bpe_types: List[I32] = List.from([3i32, 3i32, 3i32, 1i32, 1i32, 1i32, 1i32, 1i32])
+  w1.add_string_array("tokenizer.ggml.tokens", bpe_tokens)
+  w1.add_string_array("tokenizer.ggml.merges", bpe_merges)
+  w1.add_i32_array("tokenizer.ggml.token_type", bpe_types)
+  w1.add_u32("tokenizer.ggml.bos_token_id", 0u32)
+  w1.add_u32("tokenizer.ggml.eos_token_id", 1u32)
+  w1.add_u32("tokenizer.ggml.padding_token_id", 2u32)
+  let raw1 = w1.finish() else panic("gguf bpe finish")
+  let gf1 = GgufFile.parse(raw1) else panic("gguf bpe parse")
+  let t1 = Tokenizer.from_gguf(gf1) else panic("from_gguf bpe")
+  assert t1.kind() == TokenizerKind.bpe
+  assert (t1.bos_id() else panic("bos")) == 0usize
+  assert (t1.eos_id() else panic("eos")) == 1usize
+  assert (t1.pad_id() else panic("pad")) == 2usize
+  let ids1 = t1.encode("hi hi", true, true)
+  // [<|bos|>=0, "hi"=6, "Ġhi"=7, <|eos|>=1]
+  assert ids1.len() == 4usize
+  assert ids1[0usize] == 0usize && ids1[1usize] == 6usize && ids1[2usize] == 7usize && ids1[3usize] == 1usize
+  assert t1.decode(ids1, true) == "hi hi"
+
+  // 2) GGUF Unigram ("llama" with scores and SentencePiece '▁' marker)
+  let sp = sp_space_marker()
+  var w2 = GgufWriter.new(32usize)
+  w2.add_string("tokenizer.ggml.model", "llama")
+  let spm_tokens: List[String] = List.from([
+      "<unk>", "<s>", "</s>", "h", "i", sp, "hi", sp + "hi"
+  ])
+  let spm_scores: List[F32] = List.from([0.0f32, 0.0f32, 0.0f32, -4.0f32, -4.0f32, -3.0f32, -1.0f32, -0.5f32])
+  w2.add_string_array("tokenizer.ggml.tokens", spm_tokens)
+  w2.add_f32_array("tokenizer.ggml.scores", spm_scores)
+  w2.add_u32("tokenizer.ggml.unknown_token_id", 0u32)
+  w2.add_u32("tokenizer.ggml.bos_token_id", 1u32)
+  w2.add_u32("tokenizer.ggml.eos_token_id", 2u32)
+  let raw2 = w2.finish() else panic("gguf spm finish")
+  let gf2 = GgufFile.parse(raw2) else panic("gguf spm parse")
+  let t2 = Tokenizer.from_gguf(gf2) else panic("from_gguf spm")
+  assert t2.kind() == TokenizerKind.unigram
+  let ids2 = t2.encode("hi hi", true, true)
+  // [<s>=1, "hi"=6, "▁hi"=7, </s>=2]
+  assert ids2.len() == 4usize
+  assert ids2[0usize] == 1usize && ids2[1usize] == 6usize && ids2[2usize] == 7usize && ids2[3usize] == 2usize
+  assert t2.decode(ids2, true) == "hi hi"
+
+  // 3) Reject out-of-range bos_token_id and empty-side merges in corrupt GGUF metadata
+  var w3 = GgufWriter.new(32usize)
+  w3.add_string("tokenizer.ggml.model", "gpt2")
+  w3.add_string_array("tokenizer.ggml.tokens", List.from(["a", "b"]))
+  w3.add_u32("tokenizer.ggml.bos_token_id", 99u32)
+  let gf3 = GgufFile.parse(w3.finish() else panic("w3")) else panic("gf3")
+  assert Tokenizer.from_gguf(gf3).is_err()
+
+  var w4 = GgufWriter.new(32usize)
+  w4.add_string("tokenizer.ggml.model", "gpt2")
+  w4.add_string_array("tokenizer.ggml.tokens", List.from(["a", "b"]))
+  w4.add_string_array("tokenizer.ggml.merges", List.from(["a "]))
+  let gf4 = GgufFile.parse(w4.finish() else panic("w4")) else panic("gf4")
+  assert Tokenizer.from_gguf(gf4).is_err()
+}
+
+test "Tokenizer validates extreme Unigram scores, OOB special IDs, empty merges, and Unigram unk_id" {
+  // 1) Viterbi DP handles valid finite extreme scores (e.g. -1.0e305) without collapsing to <unk>
+  let ext_uni = UnigramTokenizer.new(
+    List.from(["<unk>", "a", "b"]),
+    List.from([0.0, -1.0e305, -1.0e305]),
+    List.empty(),
+    Option.none,
+    Option.none,
+    Option.none,
+    Option.some(0usize),
+    false
+  ) else panic("ext uni")
+  let ext_ids = ext_uni.encode("ab", false, false)
+  assert ext_ids.len() == 2usize && ext_ids[0usize] == 1usize && ext_ids[1usize] == 2usize
+
+  // 2) BpeTokenizer.new & UnigramTokenizer.new reject OOB role IDs and OOB special_tokens IDs
+  let tiny_v: List[String] = List.from(["a", "b"])
+  let tiny_s: List[F64] = List.from([-1.0, -1.0])
+  let oob_sp: List[SpecialToken] = List.from([SpecialToken(id: 5usize, content: "<x>", is_special: true)])
+  assert BpeTokenizer.new(tiny_v, List.empty(), List.empty(), Option.some(9usize), Option.none, Option.none, Option.none, false, false).is_err()
+  assert BpeTokenizer.new(tiny_v, List.empty(), List.empty(), Option.none, Option.some(2usize), Option.none, Option.none, false, false).is_err()
+  assert BpeTokenizer.new(tiny_v, List.empty(), List.empty(), Option.none, Option.none, Option.some(3usize), Option.none, false, false).is_err()
+  assert BpeTokenizer.new(tiny_v, List.empty(), List.empty(), Option.none, Option.none, Option.none, Option.some(4usize), false, false).is_err()
+  assert BpeTokenizer.new(tiny_v, List.empty(), oob_sp, Option.none, Option.none, Option.none, Option.none, false, false).is_err()
+  assert UnigramTokenizer.new(tiny_v, tiny_s, List.empty(), Option.some(9usize), Option.none, Option.none, Option.none, false).is_err()
+  assert UnigramTokenizer.new(tiny_v, tiny_s, List.empty(), Option.none, Option.some(2usize), Option.none, Option.none, false).is_err()
+  assert UnigramTokenizer.new(tiny_v, tiny_s, List.empty(), Option.none, Option.none, Option.some(3usize), Option.none, false).is_err()
+  assert UnigramTokenizer.new(tiny_v, tiny_s, List.empty(), Option.none, Option.none, Option.none, Option.some(4usize), false).is_err()
+  assert UnigramTokenizer.new(tiny_v, tiny_s, oob_sp, Option.none, Option.none, Option.none, Option.none, false).is_err()
+
+  // 3) Empty-side BPE merges rejected in BpeTokenizer.new and HF tokenizer.json (both string and array forms)
+  assert BpeTokenizer.new(tiny_v, List.from([("", "a")]), List.empty(), Option.none, Option.none, Option.none, Option.none, false, false).is_err()
+  assert BpeTokenizer.new(tiny_v, List.from([("a", "")]), List.empty(), Option.none, Option.none, Option.none, Option.none, false, false).is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[\" \"]}}").is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[\"a \"]}}").is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[\" b\"]}}").is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[[\"\",\"a\"]]}}").is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[[\"a\",\"\"]]}}").is_err()
+
+  // 4) HF Unigram unk_id accepts null, rejects negative, OOB, and non-integer values
+  let uni_null = Tokenizer.from_hf_json("{\"model\":{\"type\":\"Unigram\",\"unk_id\":null,\"vocab\":[[\"a\",-1.0],[\"b\",-1.0]]}}") else panic("uni null unk_id")
+  assert uni_null.unk_id().is_none()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"Unigram\",\"unk_id\":-1,\"vocab\":[[\"a\",-1.0],[\"b\",-1.0]]}}").is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"Unigram\",\"unk_id\":9,\"vocab\":[[\"a\",-1.0],[\"b\",-1.0]]}}").is_err()
+  assert Tokenizer.from_hf_json("{\"model\":{\"type\":\"Unigram\",\"unk_id\":\"0\",\"vocab\":[[\"a\",-1.0],[\"b\",-1.0]]}}").is_err()
+}

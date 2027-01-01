@@ -1068,11 +1068,11 @@ macro pick(c, a, b) { $c ? $a : $b }
             assert "fn nested(\n" in p.stdout, p
         assert "macro add_four(\n" in p.stdout, p
         assert p.stdout.count("assert longer(\n") == 3, p
-        assert "true ? 666666666666: 777777777777" in p.stdout, p
+        assert "true ? 666666666666 : 777777777777" in p.stdout, p
         assert "pick(true, 666666666666, 777777777777)" in p.stdout, p
         assert "pick!(true, 666666666666, 777777777777)" in p.stdout, p
         assert "if c return pair(333333333333, 444444444444)" in p.stdout
-        assert "min = c ? pair(111111111111, 222222222222): pair(3, 4)" in p.stdout, p
+        assert "min = c ? pair(111111111111, 222222222222) : pair(3, 4)" in p.stdout, p
         assert "pick!(true, 111111111111, 222222222222)" in p.stdout, p
         assert "pick(false, 111111111111, 222222222222)" in p.stdout, p
         path.write_text(p.stdout)
@@ -1289,12 +1289,12 @@ macro plus(x, y) { ($x) + ($y) }
         fmt = ("fmt", "--stdout", "--no-cache", "--width", width, path)
         first = run(compiler, *fmt)
         assert first.returncode == 0, first
-        assert "c ? add(111111111111, 222222222222): add(3, 4)" in first.stdout, first
+        assert "c ? add(111111111111, 222222222222) : add(3, 4)" in first.stdout, first
         assert "let a = choose!(true, add(" in first.stdout, first
         assert "let b = choose(false, add(" in first.stdout, first
         assert first.stdout.count("add(add(111111111110, 1), add(222222222220, 2))") == 2, first
         assert "let e = add_many(\n" in first.stdout, first
-        assert "true ? add(333333333333, 444444444444): 5," in first.stdout, first
+        assert "true ? add(333333333333, 444444444444) : 5," in first.stdout, first
         assert "choose(true, 555555555555, 666666666666)" in first.stdout, first
         if width == "40":
             assert "fn add_many(\n" in first.stdout and "macro choose(\n" in first.stdout, first

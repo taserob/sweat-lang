@@ -40,6 +40,7 @@ as `chart_input` can resolve their sibling dependencies.
 | `sweat_eval` | [sweat-eval](sweat-eval/) | Deterministic evaluation framework with 35 checks, Sweat quality gates, `sgit` worktree isolation, comparison and 6 report formats |
 | `sweat_gpu` | [sweat-gpu](sweat-gpu/) | Native GPU/shader layer with SPIR-V reflection, typed uniform codegen, shader bundling, motion tracks, deterministic mock and Vulkan 1.3 headless rendering |
 | `sweat_motion` | [sweat-motion](sweat-motion/) | Compose and edit Vulkan motion graphics with video, 3D models, effects and audio |
+| `sweat_train` | [sweat-train](sweat-train/) | Zero-libc `@forbid(unsafe)` LLM pretraining, LoRA/DoRA/QLoRA fine-tuning, DPO/ORPO/GRPO alignment, FlashAttention-2, autograd, and SPIR-V/Vulkan 1.3 training kernels |
 | `sweat_ui` | [sweat-ui](sweat-ui/) | Build native interfaces |
 | `sweat_vcs` | [sweat-vcs](sweat-vcs/) | Native BLAKE3/Zstd VCS with AST merge, PQC signing, GitHub sync, 100k-agent hub and Cortex feed |
 | `sweat_web` | [sweat-web](sweat-web/) | Full-stack web framework with SSR, VDOM-free islands, HMR, SSG, and WinterCG edge workers |

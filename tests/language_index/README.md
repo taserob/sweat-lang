@@ -7,7 +7,7 @@ harness.
 
 This proposal uses the `dispatch` declarations, stream scans, folds, and
 checked reductions in
-[Sweat 1.2.9](https://github.com/taserob/sweat-lang/releases/tag/v1.2.9).
+[Sweat 1.3.0](https://github.com/taserob/sweat-lang/releases/tag/v1.3.0).
 The [Edition 17 entry](https://github.com/ParkerrDev/language-index/pull/17)
 uses Sweat 1.2.8. Keep that entry intact until the edition is frozen.
 Only the Language Index's next full measurement can give the proposal an
@@ -89,15 +89,15 @@ official rank or score.
 ## Verify the compiler
 
 Use Linux x86-64 with OpenSSH 8.2 or later. Compare the release identity
-with a trusted copy of the [signing policy](https://github.com/taserob/sweat-lang/blob/v1.2.9/docs/RELEASE.md#release-signer-for-120).
+with a trusted copy of the [signing policy](https://github.com/taserob/sweat-lang/blob/v1.3.0/docs/RELEASE.md#release-signer-for-120).
 In an empty directory, verify the signer file and the archive signature
 before extracting the compiler:
 
 ```sh
 (
   set -eu
-  url=https://github.com/taserob/sweat-lang/releases/download/v1.2.9
-  sdk=sweat-1.2.9-linux-x86_64
+  url=https://github.com/taserob/sweat-lang/releases/download/v1.3.0
+  sdk=sweat-1.3.0-linux-x86_64
   signer=sweat-allowed-signers.txt
   for file in "$signer" "$sdk.tar.gz" "$sdk.tar.gz.sig"; do
     curl -fsSL --proto '=https' --proto-redir '=https' "$url/$file" -o "$file"
@@ -106,18 +106,18 @@ before extracting the compiler:
   ssh-keygen -Y verify -f "$signer" -I taserob -n sweat-release \
     -s "$sdk.tar.gz.sig" < "$sdk.tar.gz"
   tar -xzf "$sdk.tar.gz"
-  echo "4d5fa73a82c56ad562cbae336ff4104abe6e9275e03211952dc61b7d4e016c12  $sdk/bin/sweat" | sha256sum -c -
+  echo "ae680904ca340a1e9a3148eb68fc230b734c081f7568c155761c053a59244ee6  $sdk/bin/sweat" | sha256sum -c -
   "$sdk/bin/sweat" --version
 )
 ```
 
-The signed `v1.2.9` tag points to
-[`7461231a3e7617948254de28e2825d3395c57c92`](https://github.com/taserob/sweat-lang/commit/7461231a3e7617948254de28e2825d3395c57c92).
+The signed `v1.3.0` tag points to
+[`3a7aed332f208891ebef89d23f962d6785de5083`](https://github.com/taserob/sweat-lang/commit/3a7aed332f208891ebef89d23f962d6785de5083).
 Set `SWEAT_COMPILER` to the absolute path of the verified executable
 before changing directories:
 
 ```sh
-export SWEAT_COMPILER="$PWD/sweat-1.2.9-linux-x86_64/bin/sweat"
+export SWEAT_COMPILER="$PWD/sweat-1.3.0-linux-x86_64/bin/sweat"
 ```
 
 For a fresh copy of the harness, use the checkout that contains the
@@ -816,11 +816,11 @@ The normal run checks 15,360 answers. The extra run checks 18,580, including
 the normal inputs. Both should report zero failing launches. The generated
 `suite.swt` has 4,491 bytes and SHA-256
 `62e7f232a63d1fc3c71d35040ed4fd2ae6db2c0e10b5ac2653d0df70bfb5dba0`.
-The executable has 22,376 bytes and SHA-256
-`d7d7bb9c231ad9fe650d4d83245ef1d9f5afab522833a2c9f2f5b1fa08d9de25`.
+The executable has 22,616 bytes and SHA-256
+`6c751be9e60f0b931f24543067336ee11d3406866703dd34ecc7fcea053d9bbd`.
 
 For the next edition, the maintainer first freezes Edition 17 and lets the
-stock updater install Sweat 1.2.9. The updater changes only the release pins.
+stock updater install Sweat 1.3.0. The updater changes only the release pins.
 In the harness checkout, move `sweat_next.py` over `sweat.py` **before**
 regenerating tokens and building the new entries. Keep these tests in
 Sweat's `tests/language_index/`.

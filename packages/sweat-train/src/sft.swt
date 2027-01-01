@@ -1,0 +1,1577 @@
+module sweat_train.sft
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (atomic_write, read_bounded)
+use std.json (J_ARR, J_OBJ, parse_unique_bounded)
+use std.os (TempDir)
+use std.rt (checked_mul, to_int, to_usize)
+use std.strings (Builder, trim_ascii)
+use sweat_train.tokenizer (Tokenizer, train_bpe)
+use sweat_train.types (
+  ChatMessage, ChatTemplateKind, DataLoaderState, GrpoBatch, IGNORE_INDEX,
+  PreferenceBatch, Rng, SftBatch
+)
+
+/// Default maximum byte size read when loading a JSONL dataset file (256 MiB).
+pub const MAX_JSONL_FILE_BYTES: USize = 268435456usize
+
+/// Maximum JSON AST nodes accepted per JSONL line via `parse_unique_bounded`.
+pub const MAX_JSONL_LINE_NODES: USize = 65536usize
+
+// =========================================================================
+// Chat Templates & Automatic Assistant-Only Loss Masking
+// =========================================================================
+
+/// Configurable delimiters for `ChatTemplateKind.custom` conversation formatting.
+pub struct CustomChatTemplate {
+  pub bos_prefix: String
+  pub system_prefix: String
+  pub system_suffix: String
+  pub user_prefix: String
+  pub user_suffix: String
+  pub assistant_prefix: String
+  pub assistant_suffix: String
+  pub eos_suffix: String
+  pub append_eos_token: Bool
+}
+
+impl CustomChatTemplate {
+  /// Construct a custom chat template from explicit role delimiters and EOS behavior.
+  pub fn new(
+    bos_prefix: String,
+    system_prefix: String,
+    system_suffix: String,
+    user_prefix: String,
+    user_suffix: String,
+    assistant_prefix: String,
+    assistant_suffix: String,
+    eos_suffix: String,
+    append_eos_token: Bool
+  ) -> CustomChatTemplate {
+    CustomChatTemplate(
+      bos_prefix: bos_prefix,
+      system_prefix: system_prefix,
+      system_suffix: system_suffix,
+      user_prefix: user_prefix,
+      user_suffix: user_suffix,
+      assistant_prefix: assistant_prefix,
+      assistant_suffix: assistant_suffix,
+      eos_suffix: eos_suffix,
+      append_eos_token: append_eos_token
+    )
+  }
+
+  /// Return the standard ChatML template delimiters (`<|im_start|>role\ncontent<|im_end|>\n`).
+  pub fn chatml() -> CustomChatTemplate {
+    CustomChatTemplate(
+      bos_prefix: "",
+      system_prefix: "<|im_start|>system\n",
+      system_suffix: "<|im_end|>\n",
+      user_prefix: "<|im_start|>user\n",
+      user_suffix: "<|im_end|>\n",
+      assistant_prefix: "<|im_start|>assistant\n",
+      assistant_suffix: "<|im_end|>",
+      eos_suffix: "\n",
+      append_eos_token: false
+    )
+  }
+
+  /// Return the standard Llama-3 Instruct template delimiters.
+  pub fn llama3() -> CustomChatTemplate {
+    CustomChatTemplate(
+      bos_prefix: "<|begin_of_text|>",
+      system_prefix: "<|start_header_id|>system<|end_header_id|>\n\n",
+      system_suffix: "<|eot_id|>",
+      user_prefix: "<|start_header_id|>user<|end_header_id|>\n\n",
+      user_suffix: "<|eot_id|>",
+      assistant_prefix: "<|start_header_id|>assistant<|end_header_id|>\n\n",
+      assistant_suffix: "<|eot_id|>",
+      eos_suffix: "",
+      append_eos_token: false
+    )
+  }
+
+  /// Return the standard Alpaca instruction template delimiters (`### Instruction:` / `### Response:`).
+  pub fn alpaca() -> CustomChatTemplate {
+    CustomChatTemplate(
+      bos_prefix: "",
+      system_prefix: "",
+      system_suffix: "\n\n",
+      user_prefix: "### Instruction:\n",
+      user_suffix: "\n",
+      assistant_prefix: "### Response:\n",
+      assistant_suffix: "",
+      eos_suffix: "",
+      append_eos_token: true
+    )
+  }
+}
+
+/// Tokenized SFT training sequence (`input_ids` and causal-shifted `labels` with `IGNORE_INDEX = -100`
+/// on all non-assistant tokens).
+pub struct SftTokenized {
+  pub input_ids: List[USize]
+  pub labels: List[I64]
+  pub active_tokens: USize
+}
+
+/// Rendered and tokenized multi-turn chat example carrying full text, unshifted token masks,
+/// and causal-shifted `(input_ids, labels)` ready for SFT training or bin-packing.
+pub struct RenderedChat {
+  pub text: String
+  pub full_ids: List[USize]
+  pub train_mask: List[Bool]
+  pub input_ids: List[USize]
+  pub labels: List[I64]
+  pub active_tokens: USize
+}
+
+impl RenderedChat {
+  /// Extract the shifted `SftTokenized` training pair `(input_ids, labels, active_tokens)`.
+  pub fn to_tokenized(ref self) -> SftTokenized {
+    SftTokenized(
+      input_ids: self.input_ids,
+      labels: self.labels,
+      active_tokens: self.active_tokens
+    )
+  }
+}
+
+fn push_segment_tokens(
+  ref tok: Tokenizer,
+  ref seg_text: String,
+  trainable: Bool,
+  inout text_buf: Builder,
+  inout full_ids: List[USize],
+  inout train_mask: List[Bool]
+) -> Unit {
+  if seg_text.is_empty() { return }
+  text_buf.push_str(seg_text)
+  let ids = tok.encode(seg_text, false, false)
+  var i = 0usize
+  while i < ids.len() {
+    full_ids.push(ids[i])
+    train_mask.push(trainable)
+    i += 1usize
+  }
+}
+
+fn push_single_token(
+  tid: USize,
+  trainable: Bool,
+  inout full_ids: List[USize],
+  inout train_mask: List[Bool]
+) -> Unit {
+  full_ids.push(tid)
+  train_mask.push(trainable)
+}
+
+fn build_shifted_from_full(
+  ref full_ids: List[USize],
+  ref train_mask: List[Bool]
+) -> (List[USize], List[I64], USize) {
+  if full_ids.len() < 2usize {
+    return (List.empty(), List.empty(), 0usize)
+  }
+  let n = full_ids.len() - 1usize
+  var input_ids: List[USize] = List.with_capacity(n)
+  var labels: List[I64] = List.with_capacity(n)
+  var active = 0usize
+  var i = 0usize
+  while i < n {
+    input_ids.push(full_ids[i])
+    if train_mask[i + 1usize] {
+      labels.push(to_int(full_ids[i + 1usize]))
+      active += 1usize
+    } else {
+      labels.push(IGNORE_INDEX)
+    }
+    i += 1usize
+  }
+  (input_ids, labels, active)
+}
+
+/// Render and tokenize a single-turn or multi-turn chat conversation using `kind`
+/// (`chatml`, `llama3`, `alpaca`, or `custom`), automatically masking ALL system, user,
+/// and header prompt tokens to `IGNORE_INDEX (-100)` while training ONLY on assistant
+/// response tokens plus each assistant turn-end EOS token.
+pub fn render_chat_example(
+  ref tok: Tokenizer,
+  ref messages: List[ChatMessage],
+  kind: ChatTemplateKind,
+  ref custom: CustomChatTemplate
+) fails String -> RenderedChat {
+  if messages.len() == 0usize {
+    fail "render_chat_example: messages list must not be empty"
+  }
+
+  var text_buf = Builder.with_capacity(256usize)
+  var full_ids: List[USize] = List.empty()
+  var train_mask: List[Bool] = List.empty()
+
+  match kind {
+    .chatml {
+      var i = 0usize
+      while i < messages.len() {
+        let msg = messages[i]
+        if msg.role == "assistant" {
+          let hdr = "<|im_start|>assistant\n"
+          push_segment_tokens(tok, hdr, false, inout text_buf, inout full_ids, inout train_mask)
+          push_segment_tokens(tok, msg.content, true, inout text_buf, inout full_ids, inout train_mask)
+          let turn_end = "<|im_end|>"
+          push_segment_tokens(tok, turn_end, true, inout text_buf, inout full_ids, inout train_mask)
+          let nl = "\n"
+          push_segment_tokens(tok, nl, false, inout text_buf, inout full_ids, inout train_mask)
+        } else {
+          let turn = "<|im_start|>{msg.role}\n{msg.content}<|im_end|>\n"
+          push_segment_tokens(tok, turn, false, inout text_buf, inout full_ids, inout train_mask)
+        }
+        i += 1usize
+      }
+    }
+    .llama3 {
+      let bos_s = "<|begin_of_text|>"
+      push_segment_tokens(tok, bos_s, false, inout text_buf, inout full_ids, inout train_mask)
+      var i = 0usize
+      while i < messages.len() {
+        let msg = messages[i]
+        if msg.role == "assistant" {
+          let hdr = "<|start_header_id|>assistant<|end_header_id|>\n\n"
+          push_segment_tokens(tok, hdr, false, inout text_buf, inout full_ids, inout train_mask)
+          push_segment_tokens(tok, msg.content, true, inout text_buf, inout full_ids, inout train_mask)
+          let eot = "<|eot_id|>"
+          push_segment_tokens(tok, eot, true, inout text_buf, inout full_ids, inout train_mask)
+        } else {
+          let turn = "<|start_header_id|>{msg.role}<|end_header_id|>\n\n{msg.content}<|eot_id|>"
+          push_segment_tokens(tok, turn, false, inout text_buf, inout full_ids, inout train_mask)
+        }
+        i += 1usize
+      }
+    }
+    .alpaca {
+      var i = 0usize
+      while i < messages.len() {
+        let msg = messages[i]
+        if msg.role == "system" {
+          let sys_s = "{msg.content}\n\n"
+          push_segment_tokens(tok, sys_s, false, inout text_buf, inout full_ids, inout train_mask)
+        } else if msg.role == "assistant" {
+          let hdr = "### Response:\n"
+          push_segment_tokens(tok, hdr, false, inout text_buf, inout full_ids, inout train_mask)
+          push_segment_tokens(tok, msg.content, true, inout text_buf, inout full_ids, inout train_mask)
+          if let eid = tok.eos_id() {
+            push_single_token(eid, true, inout full_ids, inout train_mask)
+            if let es = tok.id_to_token(eid) {
+              text_buf.push_str(es)
+            }
+          }
+          if i + 1usize < messages.len() {
+            let sep = "\n"
+            push_segment_tokens(tok, sep, false, inout text_buf, inout full_ids, inout train_mask)
+          }
+        } else {
+          let usr_s = "### Instruction:\n{msg.content}\n"
+          push_segment_tokens(tok, usr_s, false, inout text_buf, inout full_ids, inout train_mask)
+        }
+        i += 1usize
+      }
+    }
+    .custom {
+      push_segment_tokens(tok, custom.bos_prefix, false, inout text_buf, inout full_ids, inout train_mask)
+      var i = 0usize
+      while i < messages.len() {
+        let msg = messages[i]
+        if msg.role == "system" {
+          let seg = custom.system_prefix + msg.content + custom.system_suffix
+          push_segment_tokens(tok, seg, false, inout text_buf, inout full_ids, inout train_mask)
+        } else if msg.role == "assistant" {
+          push_segment_tokens(tok, custom.assistant_prefix, false, inout text_buf, inout full_ids, inout train_mask)
+          push_segment_tokens(tok, msg.content, true, inout text_buf, inout full_ids, inout train_mask)
+          push_segment_tokens(tok, custom.assistant_suffix, true, inout text_buf, inout full_ids, inout train_mask)
+          if custom.append_eos_token {
+            if let eid = tok.eos_id() {
+              let already_eos = full_ids.len() > 0usize && full_ids[full_ids.len() - 1usize] == eid
+              if !already_eos {
+                push_single_token(eid, true, inout full_ids, inout train_mask)
+                if let es = tok.id_to_token(eid) {
+                  text_buf.push_str(es)
+                }
+              }
+            }
+          }
+          push_segment_tokens(tok, custom.eos_suffix, false, inout text_buf, inout full_ids, inout train_mask)
+        } else {
+          let seg = custom.user_prefix + msg.content + custom.user_suffix
+          push_segment_tokens(tok, seg, false, inout text_buf, inout full_ids, inout train_mask)
+        }
+        i += 1usize
+      }
+    }
+  }
+
+  let (input_ids, labels, active_tokens) = build_shifted_from_full(full_ids, train_mask)
+  RenderedChat(
+    text: text_buf.as_string(),
+    full_ids: full_ids,
+    train_mask: train_mask,
+    input_ids: input_ids,
+    labels: labels,
+    active_tokens: active_tokens
+  )
+}
+
+/// Convenience wrapper around `render_chat_example` for built-in templates (`chatml`, `llama3`, `alpaca`).
+/// Fails if `kind == ChatTemplateKind.custom` (pass a `CustomChatTemplate` to `render_chat_example`).
+pub fn render_chat_builtin(
+  ref tok: Tokenizer,
+  ref messages: List[ChatMessage],
+  kind: ChatTemplateKind
+) fails String -> RenderedChat {
+  if kind == ChatTemplateKind.custom {
+    fail "render_chat_builtin: use render_chat_example with an explicit CustomChatTemplate"
+  }
+  let fallback = CustomChatTemplate.chatml()
+  render_chat_example(tok, messages, kind, fallback)?
+}
+
+// =========================================================================
+// Dataset Example Types & JSONL Loaders
+// =========================================================================
+
+/// Supervised fine-tuning conversation example (one or more chat turns).
+pub struct SftExample {
+  pub messages: List[ChatMessage]
+}
+
+/// Pairwise preference alignment example for DPO and ORPO training.
+pub struct PreferenceExample {
+  pub prompt: String
+  pub chosen: String
+  pub rejected: String
+}
+
+/// Group Relative Policy Optimization (GRPO) verifiable-reward example.
+pub struct GrpoExample {
+  pub prompt: String
+  pub expected_answer: String
+}
+
+fn split_non_empty_lines(ref text: String) -> List[(USize, String)] {
+  var lines: List[(USize, String)] = List.empty()
+  var line_no = 1usize
+  var start = 0usize
+  let n = text.len()
+  var i = 0usize
+  while i <= n {
+    if i == n || text.byte_at(i) == 10u8 {
+      var end = i
+      if end > start && text.byte_at(end - 1usize) == 13u8 {
+        end -= 1usize
+      }
+      let raw_line = text.slice(start, end)
+      let trimmed = trim_ascii(raw_line)
+      if !trimmed.is_empty() {
+        lines.push((line_no, trimmed))
+      }
+      start = i + 1usize
+      line_no += 1usize
+    }
+    i += 1usize
+  }
+  lines
+}
+
+/// Parse an SFT JSONL dataset supporting all three standard formats:
+/// 1) `{"messages": [{"role": ..., "content": ...}, ...]}`
+/// 2) `{"instruction": ..., "input": ..., "output": ...}` (optional `input` and `system`)
+/// 3) `{"prompt": ..., "completion": ...}` (optional `system`)
+pub fn parse_sft_jsonl(ref text: String) fails String -> List[SftExample] {
+  let lines = split_non_empty_lines(text)
+  var out: List[SftExample] = List.with_capacity(lines.len())
+  var li = 0usize
+  while li < lines.len() {
+    let (line_no, line) = lines[li]
+    let doc = parse_unique_bounded(line, MAX_JSONL_LINE_NODES) else {
+      fail "parse_sft_jsonl: invalid JSON on line {line_no}"
+    }
+    if doc.nodes[0usize].kind != J_OBJ {
+      fail "parse_sft_jsonl: line {line_no} must be a JSON object"
+    }
+
+    if let msgs_id = doc.obj_get(0, "messages") {
+      if doc.nodes[to_usize(msgs_id)].kind != J_ARR {
+        fail "parse_sft_jsonl: line {line_no} 'messages' must be an array"
+      }
+      let mlen = doc.arr_len(msgs_id)
+      if mlen == 0usize {
+        fail "parse_sft_jsonl: line {line_no} 'messages' must not be empty"
+      }
+      var msgs: List[ChatMessage] = List.with_capacity(mlen)
+      var mi = 0usize
+      while mi < mlen {
+        let item_id = doc.arr_get(msgs_id, mi) else {
+          fail "parse_sft_jsonl: line {line_no} malformed messages[{mi}]"
+        }
+        if doc.nodes[to_usize(item_id)].kind != J_OBJ {
+          fail "parse_sft_jsonl: line {line_no} messages[{mi}] must be an object"
+        }
+        let rn = doc.obj_get(item_id, "role") else {
+          fail "parse_sft_jsonl: line {line_no} messages[{mi}] missing 'role'"
+        }
+        let cn = doc.obj_get(item_id, "content") else {
+          fail "parse_sft_jsonl: line {line_no} messages[{mi}] missing 'content'"
+        }
+        let role = doc.as_str(rn) else {
+          fail "parse_sft_jsonl: line {line_no} messages[{mi}].role must be string"
+        }
+        let content = doc.as_str(cn) else {
+          fail "parse_sft_jsonl: line {line_no} messages[{mi}].content must be string"
+        }
+        msgs.push(ChatMessage(role: role, content: content))
+        mi += 1usize
+      }
+      out.push(SftExample(messages: msgs))
+    } else if let instr_node = doc.obj_get(0, "instruction") {
+      let instr = doc.as_str(instr_node) else {
+        fail "parse_sft_jsonl: line {line_no} 'instruction' must be string"
+      }
+      let out_node = doc.obj_get(0, "output") else {
+        fail "parse_sft_jsonl: line {line_no} missing 'output' for instruction record"
+      }
+      let resp = doc.as_str(out_node) else {
+        fail "parse_sft_jsonl: line {line_no} 'output' must be string"
+      }
+      var msgs: List[ChatMessage] = List.empty()
+      if let sys_node = doc.obj_get(0, "system") {
+        if let sys_s = doc.as_str(sys_node) {
+          if !sys_s.is_empty() {
+            msgs.push(ChatMessage(role: "system", content: sys_s))
+          }
+        }
+      }
+      var user_content = instr
+      if let inp_node = doc.obj_get(0, "input") {
+        if let inp_s = doc.as_str(inp_node) {
+          if !inp_s.is_empty() {
+            user_content = "{instr}\n\n### Input:\n{inp_s}"
+          }
+        }
+      }
+      msgs.push(ChatMessage(role: "user", content: user_content))
+      msgs.push(ChatMessage(role: "assistant", content: resp))
+      out.push(SftExample(messages: msgs))
+    } else if let prompt_node = doc.obj_get(0, "prompt") {
+      let prompt = doc.as_str(prompt_node) else {
+        fail "parse_sft_jsonl: line {line_no} 'prompt' must be string"
+      }
+      let comp_node = doc.obj_get(0, "completion") else {
+        fail "parse_sft_jsonl: line {line_no} missing 'completion' for prompt record"
+      }
+      let comp = doc.as_str(comp_node) else {
+        fail "parse_sft_jsonl: line {line_no} 'completion' must be string"
+      }
+      var msgs: List[ChatMessage] = List.empty()
+      if let sys_node = doc.obj_get(0, "system") {
+        if let sys_s = doc.as_str(sys_node) {
+          if !sys_s.is_empty() {
+            msgs.push(ChatMessage(role: "system", content: sys_s))
+          }
+        }
+      }
+      msgs.push(ChatMessage(role: "user", content: prompt))
+      msgs.push(ChatMessage(role: "assistant", content: comp))
+      out.push(SftExample(messages: msgs))
+    } else {
+      fail "parse_sft_jsonl: line {line_no} must contain 'messages', 'instruction'+'output', or 'prompt'+'completion'"
+    }
+    li += 1usize
+  }
+  out
+}
+
+/// Load and parse an SFT JSONL file from disk using bounded I/O.
+pub fn parse_sft_jsonl_file(path: String) io fails String -> List[SftExample] {
+  let raw = match read_bounded(path, MAX_JSONL_FILE_BYTES) {
+    .ok(s) { s }
+    .err(e) { fail "parse_sft_jsonl_file: failed to read '{path}' (io code {e.code})" }
+  }
+  parse_sft_jsonl(raw)?
+}
+
+/// Parse a pairwise preference JSONL dataset (`{"prompt": ..., "chosen": ..., "rejected": ...}`) for DPO/ORPO.
+pub fn parse_preference_jsonl(ref text: String) fails String -> List[PreferenceExample] {
+  let lines = split_non_empty_lines(text)
+  var out: List[PreferenceExample] = List.with_capacity(lines.len())
+  var li = 0usize
+  while li < lines.len() {
+    let (line_no, line) = lines[li]
+    let doc = parse_unique_bounded(line, MAX_JSONL_LINE_NODES) else {
+      fail "parse_preference_jsonl: invalid JSON on line {line_no}"
+    }
+    if doc.nodes[0usize].kind != J_OBJ {
+      fail "parse_preference_jsonl: line {line_no} must be a JSON object"
+    }
+    let pn = doc.obj_get(0, "prompt") else {
+      fail "parse_preference_jsonl: line {line_no} missing 'prompt'"
+    }
+    let cn = doc.obj_get(0, "chosen") else {
+      fail "parse_preference_jsonl: line {line_no} missing 'chosen'"
+    }
+    let rn = doc.obj_get(0, "rejected") else {
+      fail "parse_preference_jsonl: line {line_no} missing 'rejected'"
+    }
+    let prompt = doc.as_str(pn) else { fail "parse_preference_jsonl: line {line_no} 'prompt' must be string" }
+    let chosen = doc.as_str(cn) else { fail "parse_preference_jsonl: line {line_no} 'chosen' must be string" }
+    let rejected = doc.as_str(rn) else { fail "parse_preference_jsonl: line {line_no} 'rejected' must be string" }
+    out.push(PreferenceExample(prompt: prompt, chosen: chosen, rejected: rejected))
+    li += 1usize
+  }
+  out
+}
+
+/// Load and parse a pairwise preference JSONL file from disk using bounded I/O.
+pub fn parse_preference_jsonl_file(path: String) io fails String -> List[PreferenceExample] {
+  let raw = match read_bounded(path, MAX_JSONL_FILE_BYTES) {
+    .ok(s) { s }
+    .err(e) { fail "parse_preference_jsonl_file: failed to read '{path}' (io code {e.code})" }
+  }
+  parse_preference_jsonl(raw)?
+}
+
+/// Parse a GRPO JSONL dataset (`{"prompt": ..., "expected_answer": ...}`) for verifiable-reward RL.
+pub fn parse_grpo_jsonl(ref text: String) fails String -> List[GrpoExample] {
+  let lines = split_non_empty_lines(text)
+  var out: List[GrpoExample] = List.with_capacity(lines.len())
+  var li = 0usize
+  while li < lines.len() {
+    let (line_no, line) = lines[li]
+    let doc = parse_unique_bounded(line, MAX_JSONL_LINE_NODES) else {
+      fail "parse_grpo_jsonl: invalid JSON on line {line_no}"
+    }
+    if doc.nodes[0usize].kind != J_OBJ {
+      fail "parse_grpo_jsonl: line {line_no} must be a JSON object"
+    }
+    let pn = doc.obj_get(0, "prompt") else {
+      fail "parse_grpo_jsonl: line {line_no} missing 'prompt'"
+    }
+    let an = doc.obj_get(0, "expected_answer") else {
+      fail "parse_grpo_jsonl: line {line_no} missing 'expected_answer'"
+    }
+    let prompt = doc.as_str(pn) else { fail "parse_grpo_jsonl: line {line_no} 'prompt' must be string" }
+    let answer = doc.as_str(an) else { fail "parse_grpo_jsonl: line {line_no} 'expected_answer' must be string" }
+    out.push(GrpoExample(prompt: prompt, expected_answer: answer))
+    li += 1usize
+  }
+  out
+}
+
+/// Load and parse a GRPO JSONL file from disk using bounded I/O.
+pub fn parse_grpo_jsonl_file(path: String) io fails String -> List[GrpoExample] {
+  let raw = match read_bounded(path, MAX_JSONL_FILE_BYTES) {
+    .ok(s) { s }
+    .err(e) { fail "parse_grpo_jsonl_file: failed to read '{path}' (io code {e.code})" }
+  }
+  parse_grpo_jsonl(raw)?
+}
+
+// =========================================================================
+// First-Fit Sequence Packing (Block-Diagonal doc_ids + Reset position_ids)
+// =========================================================================
+
+/// Fixed-length packed SFT sequence holding one or more documents with per-token `doc_ids`
+/// (`0, 0, ..., 1, 1, ...`, trailing padding `0` with `label = IGNORE_INDEX`) and per-document
+/// reset `position_ids` (`0..len0-1, 0..len1-1, ...`) for block-diagonal causal FlashAttention.
+pub struct PackedSftSequence {
+  pub input_ids: List[USize]
+  pub labels: List[I64]
+  pub position_ids: List[USize]
+  pub doc_ids: List[USize]
+  pub active_tokens: USize
+  pub num_docs: USize
+}
+
+struct PackBin {
+  input_ids: List[USize]
+  labels: List[I64]
+  position_ids: List[USize]
+  doc_ids: List[USize]
+  active_tokens: USize
+  num_docs: USize
+}
+
+/// First-fit bin-pack multiple tokenized SFT examples into fixed `seq_len` sequences with
+/// per-document `doc_ids` (`0, 1, ...`) and reset `position_ids` (`0..len_k-1`).
+/// Examples exceeding `seq_len` are truncated cleanly to `seq_len`.
+pub fn pack_sft_examples(
+  ref items: List[SftTokenized],
+  seq_len: USize,
+  pad_id: USize
+) fails String -> List[PackedSftSequence] {
+  if seq_len == 0usize {
+    fail "pack_sft_examples: seq_len must be > 0"
+  }
+  var bins: List[PackBin] = List.empty()
+  var idx = 0usize
+  while idx < items.len() {
+    let item = items[idx]
+    if item.input_ids.len() != item.labels.len() {
+      fail "pack_sft_examples: item[{idx}] input_ids length ({item.input_ids.len()}) != labels length ({item.labels.len()})"
+    }
+    let take_len = if item.input_ids.len() > seq_len { seq_len } else { item.input_ids.len() }
+    if take_len > 0usize {
+      var target_bin: Option[USize] = Option.none
+      var bi = 0usize
+      while bi < bins.len() {
+        if bins[bi].input_ids.len() + take_len <= seq_len {
+          target_bin = Option.some(bi)
+          break
+        }
+        bi += 1usize
+      }
+      let chosen = match target_bin {
+        .some(b) { b }
+        .none {
+          let nb = bins.len()
+          bins.push(PackBin(
+              input_ids: List.with_capacity(seq_len),
+              labels: List.with_capacity(seq_len),
+              position_ids: List.with_capacity(seq_len),
+              doc_ids: List.with_capacity(seq_len),
+              active_tokens: 0usize,
+              num_docs: 0usize
+          ))
+          nb
+        }
+      }
+      let doc_id = bins[chosen].num_docs
+      var k = 0usize
+      while k < take_len {
+        let lbl = item.labels[k]
+        bins[chosen].input_ids.push(item.input_ids[k])
+        bins[chosen].labels.push(lbl)
+        bins[chosen].position_ids.push(k)
+        bins[chosen].doc_ids.push(doc_id)
+        if lbl != IGNORE_INDEX {
+          bins[chosen].active_tokens += 1usize
+        }
+        k += 1usize
+      }
+      bins[chosen].num_docs += 1usize
+    }
+    idx += 1usize
+  }
+
+  var out: List[PackedSftSequence] = List.with_capacity(bins.len())
+  var bi = 0usize
+  while bi < bins.len() {
+    var bin = bins[bi]
+    while bin.input_ids.len() < seq_len {
+      bin.input_ids.push(pad_id)
+      bin.labels.push(IGNORE_INDEX)
+      bin.position_ids.push(0usize)
+      bin.doc_ids.push(0usize)
+    }
+    out.push(PackedSftSequence(
+        input_ids: bin.input_ids,
+        labels: bin.labels,
+        position_ids: bin.position_ids,
+        doc_ids: bin.doc_ids,
+        active_tokens: bin.active_tokens,
+        num_docs: bin.num_docs
+    ))
+    bi += 1usize
+  }
+  out
+}
+
+/// Pad each tokenized SFT example individually (no multi-example packing) to fixed `seq_len`.
+pub fn pad_sft_examples(
+  ref items: List[SftTokenized],
+  seq_len: USize,
+  pad_id: USize
+) fails String -> List[PackedSftSequence] {
+  if seq_len == 0usize {
+    fail "pad_sft_examples: seq_len must be > 0"
+  }
+  var out: List[PackedSftSequence] = List.empty()
+  var idx = 0usize
+  while idx < items.len() {
+    let item = items[idx]
+    if item.input_ids.len() != item.labels.len() {
+      fail "pad_sft_examples: item[{idx}] input_ids length != labels length"
+    }
+    let take_len = if item.input_ids.len() > seq_len { seq_len } else { item.input_ids.len() }
+    if take_len > 0usize {
+      var input_ids: List[USize] = List.with_capacity(seq_len)
+      var labels: List[I64] = List.with_capacity(seq_len)
+      var position_ids: List[USize] = List.with_capacity(seq_len)
+      var doc_ids: List[USize] = List.with_capacity(seq_len)
+      var active = 0usize
+      var k = 0usize
+      while k < take_len {
+        let lbl = item.labels[k]
+        input_ids.push(item.input_ids[k])
+        labels.push(lbl)
+        position_ids.push(k)
+        doc_ids.push(0usize)
+        if lbl != IGNORE_INDEX { active += 1usize }
+        k += 1usize
+      }
+      while input_ids.len() < seq_len {
+        input_ids.push(pad_id)
+        labels.push(IGNORE_INDEX)
+        position_ids.push(0usize)
+        doc_ids.push(0usize)
+      }
+      out.push(PackedSftSequence(
+          input_ids: input_ids,
+          labels: labels,
+          position_ids: position_ids,
+          doc_ids: doc_ids,
+          active_tokens: active,
+          num_docs: 1usize
+      ))
+    }
+    idx += 1usize
+  }
+  out
+}
+
+// =========================================================================
+// Shared Deterministic Epoch Ordering Helper
+// =========================================================================
+
+fn sft_epoch_order(n: USize, shuffle: Bool, start_state: U64) -> (List[USize], U64) {
+  if !shuffle {
+    var ord: List[USize] = List.with_capacity(n)
+    var i = 0usize
+    while i < n {
+      ord.push(i)
+      i += 1usize
+    }
+    return (ord, start_state)
+  }
+  var rng = Rng(state: start_state)
+  let ord = rng.shuffle_indices(n)
+  (ord, rng.state)
+}
+
+// =========================================================================
+// Deterministic Resumable SftDataLoader
+// =========================================================================
+
+/// Deterministic resumable DataLoader emitting packed or padded `SftBatch` records
+/// with assistant-only loss masking, block-diagonal `doc_ids`, and reset `position_ids`.
+pub struct SftDataLoader {
+  sequences: List[PackedSftSequence]
+  pub batch_size: USize
+  pub seq_len: USize
+  pub seed: U64
+  pub shuffle: Bool
+  epoch: USize
+  cursor: USize
+  epoch_rng_state: U64
+  next_epoch_rng_state: U64
+  order: List[USize]
+}
+
+impl SftDataLoader {
+  /// Build an `SftDataLoader` from raw `SftExample` records, rendering via `template`,
+  /// masking prompt tokens to `IGNORE_INDEX`, and optionally bin-packing when `pack` is true.
+  pub fn new(
+    ref examples: List[SftExample],
+    ref tok: Tokenizer,
+    template: ChatTemplateKind,
+    ref custom: CustomChatTemplate,
+    batch_size: USize,
+    seq_len: USize,
+    pack: Bool,
+    seed: U64,
+    shuffle: Bool
+  ) fails String -> SftDataLoader {
+    if examples.len() == 0usize {
+      fail "SftDataLoader.new: examples list must not be empty"
+    }
+    var tokenized: List[SftTokenized] = List.with_capacity(examples.len())
+    var i = 0usize
+    while i < examples.len() {
+      let rendered = render_chat_example(tok, examples[i].messages, template, custom)?
+      tokenized.push(rendered.to_tokenized())
+      i += 1usize
+    }
+    let pad_id = tok.pad_id() else (tok.eos_id() else 0usize)
+    let seqs = if pack {
+      pack_sft_examples(tokenized, seq_len, pad_id)?
+    } else {
+      pad_sft_examples(tokenized, seq_len, pad_id)?
+    }
+    SftDataLoader.from_packed(seqs, batch_size, seq_len, seed, shuffle)?
+  }
+
+  /// Build an `SftDataLoader` directly from pre-packed `PackedSftSequence` items.
+  pub fn from_packed(
+    sequences: List[PackedSftSequence],
+    batch_size: USize,
+    seq_len: USize,
+    seed: U64,
+    shuffle: Bool
+  ) fails String -> SftDataLoader {
+    if sequences.len() == 0usize {
+      fail "SftDataLoader.from_packed: sequences must not be empty"
+    }
+    if batch_size == 0usize {
+      fail "SftDataLoader.from_packed: batch_size must be > 0"
+    }
+    if seq_len == 0usize {
+      fail "SftDataLoader.from_packed: seq_len must be > 0"
+    }
+    var i = 0usize
+    while i < sequences.len() {
+      let seq = sequences[i]
+      if seq.input_ids.len() != seq_len || seq.labels.len() != seq_len || seq.position_ids.len() != seq_len || seq.doc_ids.len() != seq_len {
+        fail "SftDataLoader.from_packed: sequence[{i}] length mismatch (expected all 4 vectors to have len {seq_len})"
+      }
+      i += 1usize
+    }
+    let (ord, next_st) = sft_epoch_order(sequences.len(), shuffle, seed)
+    SftDataLoader(
+      sequences: sequences,
+      batch_size: batch_size,
+      seq_len: seq_len,
+      seed: seed,
+      shuffle: shuffle,
+      epoch: 0usize,
+      cursor: 0usize,
+      epoch_rng_state: seed,
+      next_epoch_rng_state: next_st,
+      order: ord
+    )
+  }
+
+  /// Return the number of packed/padded sequences managed by this loader.
+  pub fn num_sequences(ref self) -> USize { self.sequences.len() }
+
+  /// Return the current 0-based epoch counter.
+  pub fn epoch(ref self) -> USize { self.epoch }
+
+  /// Return the current cursor inside the active epoch.
+  pub fn cursor(ref self) -> USize { self.cursor }
+
+  /// Export serializable cursor and RNG state for deterministic checkpoint resume.
+  pub fn state(ref self) -> DataLoaderState {
+    DataLoaderState(epoch: self.epoch, cursor: self.cursor, rng_state: self.epoch_rng_state)
+  }
+
+  /// Restore cursor and epoch permutation state identically from a checkpointed `DataLoaderState`.
+  pub fn restore_state(inout self, st: DataLoaderState) fails String -> Unit {
+    if st.cursor > self.sequences.len() {
+      fail "SftDataLoader.restore_state: cursor ({st.cursor}) exceeds num_sequences ({self.sequences.len()})"
+    }
+    let (ord, next_st) = sft_epoch_order(self.sequences.len(), self.shuffle, st.rng_state)
+    self.epoch = st.epoch
+    self.cursor = st.cursor
+    self.epoch_rng_state = st.rng_state
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  /// Reset back to epoch 0, cursor 0 with the initial seed.
+  pub fn reset(inout self) -> Unit {
+    let (ord, next_st) = sft_epoch_order(self.sequences.len(), self.shuffle, self.seed)
+    self.epoch = 0usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.seed
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  fn advance_epoch(inout self) -> Unit {
+    self.epoch += 1usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.next_epoch_rng_state
+    let (ord, next_st) = sft_epoch_order(self.sequences.len(), self.shuffle, self.epoch_rng_state)
+    self.order = ord
+    self.next_epoch_rng_state = next_st
+  }
+
+  /// Emit the next flattened `SftBatch` of shape `[batch_size, seq_len]`, wrapping epochs cleanly.
+  pub fn next_batch(inout self) fails String -> SftBatch {
+    let total = checked_mul(self.batch_size, self.seq_len) else {
+      fail "SftDataLoader.next_batch: batch element count overflow"
+    }
+    var input_ids: List[USize] = List.with_capacity(total)
+    var labels: List[I64] = List.with_capacity(total)
+    var position_ids: List[USize] = List.with_capacity(total)
+    var doc_ids: List[USize] = List.with_capacity(total)
+    var active = 0usize
+
+    var b = 0usize
+    while b < self.batch_size {
+      if self.cursor >= self.sequences.len() {
+        self.advance_epoch()
+      }
+      let sidx = self.order[self.cursor]
+      self.cursor += 1usize
+      let seq = self.sequences[sidx]
+      var t = 0usize
+      while t < self.seq_len {
+        input_ids.push(seq.input_ids[t])
+        labels.push(seq.labels[t])
+        position_ids.push(seq.position_ids[t])
+        doc_ids.push(seq.doc_ids[t])
+        t += 1usize
+      }
+      active += seq.active_tokens
+      b += 1usize
+    }
+
+    SftBatch(
+      input_ids: input_ids,
+      labels: labels,
+      position_ids: position_ids,
+      doc_ids: doc_ids,
+      batch_size: self.batch_size,
+      seq_len: self.seq_len,
+      active_tokens: active
+    )
+  }
+}
+
+// =========================================================================
+// Preference (DPO/ORPO) Tokenization & Deterministic Resumable DataLoader
+// =========================================================================
+
+/// Tokenized pairwise preference item with prompt tokens masked to `IGNORE_INDEX (-100)`.
+pub struct TokenizedPreference {
+  pub chosen_ids: List[USize]
+  pub chosen_labels: List[I64]
+  pub rejected_ids: List[USize]
+  pub rejected_labels: List[I64]
+}
+
+fn build_prompt_completion_shifted(
+  ref prompt_ids: List[USize],
+  ref completion_ids: List[USize],
+  max_len: USize
+) -> (List[USize], List[I64]) {
+  var full: List[USize] = List.with_capacity(prompt_ids.len() + completion_ids.len())
+  var mask: List[Bool] = List.with_capacity(prompt_ids.len() + completion_ids.len())
+  var i = 0usize
+  while i < prompt_ids.len() {
+    full.push(prompt_ids[i])
+    mask.push(false)
+    i += 1usize
+  }
+  i = 0usize
+  while i < completion_ids.len() {
+    full.push(completion_ids[i])
+    mask.push(true)
+    i += 1usize
+  }
+  let (mut_in, mut_lbl, _) = build_shifted_from_full(full, mask)
+  var inp = mut_in
+  var lbl = mut_lbl
+  if max_len > 0usize && inp.len() > max_len {
+    inp.truncate(max_len)
+    lbl.truncate(max_len)
+  }
+  (inp, lbl)
+}
+
+/// Tokenize a `PreferenceExample` into causal-shifted `(chosen, rejected)` sequences where all
+/// prompt tokens are masked to `IGNORE_INDEX (-100)` and only completion tokens (+ EOS) carry labels.
+pub fn tokenize_preference_example(
+  ref tok: Tokenizer,
+  ref ex: PreferenceExample,
+  max_seq_len: USize
+) fails String -> TokenizedPreference {
+  let prompt_ids = tok.encode(ex.prompt, true, false)
+  let chosen_comp = tok.encode(ex.chosen, false, true)
+  let rejected_comp = tok.encode(ex.rejected, false, true)
+  let (c_ids, c_lbls) = build_prompt_completion_shifted(prompt_ids, chosen_comp, max_seq_len)
+  let (r_ids, r_lbls) = build_prompt_completion_shifted(prompt_ids, rejected_comp, max_seq_len)
+  if c_ids.len() == 0usize || r_ids.len() == 0usize {
+    fail "tokenize_preference_example: prompt+completion produced empty sequence"
+  }
+  TokenizedPreference(
+    chosen_ids: c_ids,
+    chosen_labels: c_lbls,
+    rejected_ids: r_ids,
+    rejected_labels: r_lbls
+  )
+}
+
+/// Deterministic resumable DataLoader emitting padded `PreferenceBatch` pairs for DPO and ORPO.
+pub struct PreferenceDataLoader {
+  items: List[TokenizedPreference]
+  pad_id: USize
+  pub batch_size: USize
+  pub seed: U64
+  pub shuffle: Bool
+  epoch: USize
+  cursor: USize
+  epoch_rng_state: U64
+  next_epoch_rng_state: U64
+  order: List[USize]
+}
+
+impl PreferenceDataLoader {
+  /// Build a `PreferenceDataLoader` from raw `PreferenceExample` records.
+  pub fn new(
+    ref examples: List[PreferenceExample],
+    ref tok: Tokenizer,
+    batch_size: USize,
+    max_seq_len: USize,
+    seed: U64,
+    shuffle: Bool
+  ) fails String -> PreferenceDataLoader {
+    if examples.len() == 0usize {
+      fail "PreferenceDataLoader.new: examples must not be empty"
+    }
+    if batch_size == 0usize {
+      fail "PreferenceDataLoader.new: batch_size must be > 0"
+    }
+    var items: List[TokenizedPreference] = List.with_capacity(examples.len())
+    var i = 0usize
+    while i < examples.len() {
+      items.push(tokenize_preference_example(tok, examples[i], max_seq_len)?)
+      i += 1usize
+    }
+    let pad_id = tok.pad_id() else (tok.eos_id() else 0usize)
+    let (ord, next_st) = sft_epoch_order(items.len(), shuffle, seed)
+    PreferenceDataLoader(
+      items: items,
+      pad_id: pad_id,
+      batch_size: batch_size,
+      seed: seed,
+      shuffle: shuffle,
+      epoch: 0usize,
+      cursor: 0usize,
+      epoch_rng_state: seed,
+      next_epoch_rng_state: next_st,
+      order: ord
+    )
+  }
+
+  /// Return the total number of preference examples.
+  pub fn num_examples(ref self) -> USize { self.items.len() }
+
+  /// Return the current 0-based epoch counter.
+  pub fn epoch(ref self) -> USize { self.epoch }
+
+  /// Return the current sample cursor inside the active epoch.
+  pub fn cursor(ref self) -> USize { self.cursor }
+
+  /// Export serializable cursor and RNG state for deterministic checkpoint resume.
+  pub fn state(ref self) -> DataLoaderState {
+    DataLoaderState(epoch: self.epoch, cursor: self.cursor, rng_state: self.epoch_rng_state)
+  }
+
+  /// Restore cursor and epoch permutation state identically from a checkpointed `DataLoaderState`.
+  pub fn restore_state(inout self, st: DataLoaderState) fails String -> Unit {
+    if st.cursor > self.items.len() {
+      fail "PreferenceDataLoader.restore_state: cursor ({st.cursor}) exceeds num_examples ({self.items.len()})"
+    }
+    let (ord, next_st) = sft_epoch_order(self.items.len(), self.shuffle, st.rng_state)
+    self.epoch = st.epoch
+    self.cursor = st.cursor
+    self.epoch_rng_state = st.rng_state
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  /// Reset back to epoch 0, cursor 0 with the initial seed.
+  pub fn reset(inout self) -> Unit {
+    let (ord, next_st) = sft_epoch_order(self.items.len(), self.shuffle, self.seed)
+    self.epoch = 0usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.seed
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  fn advance_epoch(inout self) -> Unit {
+    self.epoch += 1usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.next_epoch_rng_state
+    let (ord, next_st) = sft_epoch_order(self.items.len(), self.shuffle, self.epoch_rng_state)
+    self.order = ord
+    self.next_epoch_rng_state = next_st
+  }
+
+  /// Emit the next padded `PreferenceBatch` with prompt and padding tokens masked to `IGNORE_INDEX`.
+  pub fn next_batch(inout self) fails String -> PreferenceBatch {
+    var indices: List[USize] = List.with_capacity(self.batch_size)
+    var max_c = 0usize
+    var max_r = 0usize
+    var b = 0usize
+    while b < self.batch_size {
+      if self.cursor >= self.items.len() {
+        self.advance_epoch()
+      }
+      let idx = self.order[self.cursor]
+      self.cursor += 1usize
+      indices.push(idx)
+      if self.items[idx].chosen_ids.len() > max_c { max_c = self.items[idx].chosen_ids.len() }
+      if self.items[idx].rejected_ids.len() > max_r { max_r = self.items[idx].rejected_ids.len() }
+      b += 1usize
+    }
+
+    let c_total = checked_mul(self.batch_size, max_c) else {
+      fail "PreferenceDataLoader.next_batch: chosen tensor size overflow"
+    }
+    let r_total = checked_mul(self.batch_size, max_r) else {
+      fail "PreferenceDataLoader.next_batch: rejected tensor size overflow"
+    }
+    var chosen_ids: List[USize] = List.with_capacity(c_total)
+    var chosen_labels: List[I64] = List.with_capacity(c_total)
+    var rejected_ids: List[USize] = List.with_capacity(r_total)
+    var rejected_labels: List[I64] = List.with_capacity(r_total)
+
+    b = 0usize
+    while b < self.batch_size {
+      let item = self.items[indices[b]]
+      var i = 0usize
+      while i < max_c {
+        if i < item.chosen_ids.len() {
+          chosen_ids.push(item.chosen_ids[i])
+          chosen_labels.push(item.chosen_labels[i])
+        } else {
+          chosen_ids.push(self.pad_id)
+          chosen_labels.push(IGNORE_INDEX)
+        }
+        i += 1usize
+      }
+      i = 0usize
+      while i < max_r {
+        if i < item.rejected_ids.len() {
+          rejected_ids.push(item.rejected_ids[i])
+          rejected_labels.push(item.rejected_labels[i])
+        } else {
+          rejected_ids.push(self.pad_id)
+          rejected_labels.push(IGNORE_INDEX)
+        }
+        i += 1usize
+      }
+      b += 1usize
+    }
+
+    PreferenceBatch(
+      chosen_ids: chosen_ids,
+      rejected_ids: rejected_ids,
+      chosen_labels: chosen_labels,
+      rejected_labels: rejected_labels,
+      batch_size: self.batch_size,
+      chosen_len: max_c,
+      rejected_len: max_r
+    )
+  }
+}
+
+// =========================================================================
+// GRPO Deterministic Resumable DataLoader
+// =========================================================================
+
+struct TokenizedGrpo {
+  prompt_ids: List[USize]
+  expected_answer: String
+}
+
+/// Deterministic resumable DataLoader emitting `GrpoBatch` prompts and target answers for GRPO RL.
+pub struct GrpoDataLoader {
+  items: List[TokenizedGrpo]
+  pub group_size: USize
+  pub seed: U64
+  pub shuffle: Bool
+  epoch: USize
+  cursor: USize
+  epoch_rng_state: U64
+  next_epoch_rng_state: U64
+  order: List[USize]
+}
+
+impl GrpoDataLoader {
+  /// Build a `GrpoDataLoader` from raw `GrpoExample` records.
+  pub fn new(
+    ref examples: List[GrpoExample],
+    ref tok: Tokenizer,
+    group_size: USize,
+    max_prompt_len: USize,
+    seed: U64,
+    shuffle: Bool
+  ) fails String -> GrpoDataLoader {
+    if examples.len() == 0usize {
+      fail "GrpoDataLoader.new: examples must not be empty"
+    }
+    if group_size == 0usize {
+      fail "GrpoDataLoader.new: group_size must be > 0"
+    }
+    var items: List[TokenizedGrpo] = List.with_capacity(examples.len())
+    var i = 0usize
+    while i < examples.len() {
+      var pids = tok.encode(examples[i].prompt, true, false)
+      if max_prompt_len > 0usize && pids.len() > max_prompt_len {
+        pids.truncate(max_prompt_len)
+      }
+      if pids.len() == 0usize {
+        fail "GrpoDataLoader.new: example[{i}] prompt tokenized to 0 tokens"
+      }
+      items.push(TokenizedGrpo(prompt_ids: pids, expected_answer: examples[i].expected_answer))
+      i += 1usize
+    }
+    let (ord, next_st) = sft_epoch_order(items.len(), shuffle, seed)
+    GrpoDataLoader(
+      items: items,
+      group_size: group_size,
+      seed: seed,
+      shuffle: shuffle,
+      epoch: 0usize,
+      cursor: 0usize,
+      epoch_rng_state: seed,
+      next_epoch_rng_state: next_st,
+      order: ord
+    )
+  }
+
+  /// Return the total number of GRPO prompt examples.
+  pub fn num_examples(ref self) -> USize { self.items.len() }
+
+  /// Return the current 0-based epoch counter.
+  pub fn epoch(ref self) -> USize { self.epoch }
+
+  /// Return the current sample cursor inside the active epoch.
+  pub fn cursor(ref self) -> USize { self.cursor }
+
+  /// Export serializable cursor and RNG state for deterministic checkpoint resume.
+  pub fn state(ref self) -> DataLoaderState {
+    DataLoaderState(epoch: self.epoch, cursor: self.cursor, rng_state: self.epoch_rng_state)
+  }
+
+  /// Restore cursor and epoch permutation state identically from a checkpointed `DataLoaderState`.
+  pub fn restore_state(inout self, st: DataLoaderState) fails String -> Unit {
+    if st.cursor > self.items.len() {
+      fail "GrpoDataLoader.restore_state: cursor ({st.cursor}) exceeds num_examples ({self.items.len()})"
+    }
+    let (ord, next_st) = sft_epoch_order(self.items.len(), self.shuffle, st.rng_state)
+    self.epoch = st.epoch
+    self.cursor = st.cursor
+    self.epoch_rng_state = st.rng_state
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  /// Reset back to epoch 0, cursor 0 with the initial seed.
+  pub fn reset(inout self) -> Unit {
+    let (ord, next_st) = sft_epoch_order(self.items.len(), self.shuffle, self.seed)
+    self.epoch = 0usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.seed
+    self.next_epoch_rng_state = next_st
+    self.order = ord
+  }
+
+  fn advance_epoch(inout self) -> Unit {
+    self.epoch += 1usize
+    self.cursor = 0usize
+    self.epoch_rng_state = self.next_epoch_rng_state
+    let (ord, next_st) = sft_epoch_order(self.items.len(), self.shuffle, self.epoch_rng_state)
+    self.order = ord
+    self.next_epoch_rng_state = next_st
+  }
+
+  /// Emit the next `GrpoBatch` containing tokenized prompt IDs, group size, and expected answer.
+  pub fn next_batch(inout self) -> GrpoBatch {
+    if self.cursor >= self.items.len() {
+      self.advance_epoch()
+    }
+    let idx = self.order[self.cursor]
+    self.cursor += 1usize
+    let item = self.items[idx]
+    GrpoBatch(
+      prompt_ids: item.prompt_ids,
+      prompt_len: item.prompt_ids.len(),
+      group_size: self.group_size,
+      expected_answer: item.expected_answer
+    )
+  }
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+fn make_sft_test_tokenizer() -> Tokenizer {
+  let corpus: List[String] = List.from([
+      "You are a helpful coding assistant. Answer concisely and accurately.",
+      "What is 2 + 2? The answer is 4. What is 3 * 5? The answer is 15.",
+      "Instruction Response prompt completion chosen rejected"
+  ])
+  let specials: List[String] = List.from([
+      "<|bos|>",
+      "<|eos|>",
+      "<|pad|>",
+      "<|im_start|>",
+      "<|im_end|>",
+      "<|begin_of_text|>",
+      "<|start_header_id|>",
+      "<|end_header_id|>",
+      "<|eot_id|>"
+  ])
+  train_bpe(corpus, 300usize, specials) else panic("sft test tok")
+}
+
+fn collect_unmasked_label_ids(ref labels: List[I64]) -> List[USize] {
+  var out: List[USize] = List.empty()
+  var i = 0usize
+  while i < labels.len() {
+    if labels[i] != IGNORE_INDEX {
+      out.push(to_usize(labels[i]))
+    }
+    i += 1usize
+  }
+  out
+}
+
+test "ChatML, Llama3, Alpaca, and Custom multi-turn templates mask ALL prompt tokens to -100 and train ALL assistant tokens + EOS" {
+  let tok = make_sft_test_tokenizer()
+  let msgs: List[ChatMessage] = List.from([
+      ChatMessage(role: "system", content: "Be concise."),
+      ChatMessage(role: "user", content: "What is 2+2?"),
+      ChatMessage(role: "assistant", content: "4"),
+      ChatMessage(role: "user", content: "And 3*5?"),
+      ChatMessage(role: "assistant", content: "15")
+  ])
+  let dummy_custom = CustomChatTemplate.chatml()
+
+  // 1) ChatML multi-turn
+  let cml = render_chat_example(tok, msgs, ChatTemplateKind.chatml, dummy_custom) else panic("chatml")
+  assert cml.text == "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3*5?<|im_end|>\n<|im_start|>assistant\n15<|im_end|>\n"
+  let cml_trained = collect_unmasked_label_ids(cml.labels)
+  assert cml_trained.len() == cml.active_tokens
+  // Unmasked labels decoded (keeping special tokens) must be EXACTLY "4<|im_end|>15<|im_end|>"!
+  assert tok.decode(cml_trained, false) == "4<|im_end|>15<|im_end|>"
+  // Verify every single masked position is IGNORE_INDEX (-100) and zero prompt tokens leaked
+  var cml_masked = 0usize
+  for l in cml.labels { if l == IGNORE_INDEX { cml_masked += 1usize } }
+  assert cml_masked + cml.active_tokens == cml.labels.len()
+  assert cml_masked > 0usize
+
+  // 2) Llama-3 multi-turn
+  let l3 = render_chat_example(tok, msgs, ChatTemplateKind.llama3, dummy_custom) else panic("llama3")
+  assert l3.text == "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe concise.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nWhat is 2+2?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n4<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nAnd 3*5?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n15<|eot_id|>"
+  let l3_trained = collect_unmasked_label_ids(l3.labels)
+  assert l3_trained.len() == l3.active_tokens
+  assert tok.decode(l3_trained, false) == "4<|eot_id|>15<|eot_id|>"
+
+  // 3) Alpaca multi-turn (trains on assistant content + tokenizer EOS)
+  let alp = render_chat_example(tok, msgs, ChatTemplateKind.alpaca, dummy_custom) else panic("alpaca")
+  let alp_trained = collect_unmasked_label_ids(alp.labels)
+  assert alp_trained.len() == alp.active_tokens
+  assert tok.decode(alp_trained, false) == "4<|eos|>15<|eos|>"
+
+  // 4) Custom template multi-turn
+  let cust = CustomChatTemplate.new(
+    "",
+    "[SYS]",
+    "[/SYS]\n",
+    "[USR]",
+    "[/USR]\n",
+    "[AST]",
+    "[/AST]",
+    "\n",
+    false
+  )
+  let cr = render_chat_example(tok, msgs, ChatTemplateKind.custom, cust) else panic("custom")
+  let cr_trained = collect_unmasked_label_ids(cr.labels)
+  assert cr_trained.len() == cr.active_tokens
+  assert tok.decode(cr_trained, false) == "4[/AST]15[/AST]"
+
+  // 5) Convenience render_chat_builtin matches render_chat_example and rejects custom
+  let cml_bi = render_chat_builtin(tok, msgs, ChatTemplateKind.chatml) else panic("builtin")
+  assert cml_bi.text == cml.text && cml_bi.active_tokens == cml.active_tokens
+  assert render_chat_builtin(tok, msgs, ChatTemplateKind.custom).is_err()
+}
+
+test "JSONL parsers handle all 3 SFT schemas, Preference JSONL, and GRPO JSONL (memory and disk)" {
+  let sft_jsonl = "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"},{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello\"}]}\n\n"
+    + "{\"instruction\":\"Double it\",\"input\":\"7\",\"output\":\"14\"}\n"
+    + "{\"prompt\":\"Capital of France?\",\"completion\":\"Paris\"}\n"
+
+  let tmp = TempDir.new("sweat_sft_jsonl_") else panic("tempdir")
+  let p_sft = tmp.path() + "/sft.jsonl"
+  atomic_write(p_sft, sft_jsonl) else panic("write sft")
+  let sft_exs = parse_sft_jsonl_file(p_sft) else panic("parse sft file")
+  assert sft_exs.len() == 3usize
+  assert sft_exs[0usize].messages.len() == 3usize && sft_exs[0usize].messages[2usize].content == "Hello"
+  assert sft_exs[1usize].messages.len() == 2usize && sft_exs[1usize].messages[0usize].content == "Double it\n\n### Input:\n7"
+  assert sft_exs[1usize].messages[1usize].content == "14"
+  assert sft_exs[2usize].messages.len() == 2usize && sft_exs[2usize].messages[0usize].content == "Capital of France?"
+  assert sft_exs[2usize].messages[1usize].content == "Paris"
+
+  // Duplicate JSON key rejected via parse_unique_bounded
+  assert parse_sft_jsonl("{\"prompt\":\"a\",\"prompt\":\"b\",\"completion\":\"c\"}").is_err()
+
+  let pref_jsonl = "{\"prompt\":\"Explain Rust\",\"chosen\":\"Fast and safe.\",\"rejected\":\"No idea.\"}\n{\"prompt\":\"2+2?\",\"chosen\":\"4\",\"rejected\":\"5\"}"
+  let p_pref = tmp.path() + "/pref.jsonl"
+  atomic_write(p_pref, pref_jsonl) else panic("write pref")
+  let pref_exs = parse_preference_jsonl_file(p_pref) else panic("parse pref")
+  assert pref_exs.len() == 2usize
+  assert pref_exs[0usize].chosen == "Fast and safe." && pref_exs[1usize].rejected == "5"
+
+  let grpo_jsonl = "{\"prompt\":\"Compute 6*7\",\"expected_answer\":\"42\"}\n{\"prompt\":\"Compute 9+8\",\"expected_answer\":\"17\"}"
+  let p_grpo = tmp.path() + "/grpo.jsonl"
+  atomic_write(p_grpo, grpo_jsonl) else panic("write grpo")
+  let grpo_exs = parse_grpo_jsonl_file(p_grpo) else panic("parse grpo")
+  assert grpo_exs.len() == 2usize
+  assert grpo_exs[0usize].expected_answer == "42" && grpo_exs[1usize].expected_answer == "17"
+}
+
+test "pack_sft_examples packs multiple docs with block-diagonal doc_ids and reset position_ids, and Sft/Preference/Grpo DataLoaders resume deterministically" {
+  let tok = make_sft_test_tokenizer()
+
+  // 1) Explicit first-fit bin packing verification
+  // Three synthetic tokenized examples of lengths 5, 4, 3 into seq_len = 10:
+  // Bin 0 gets item 0 (len 5, doc_id=0, pos=0..4) + item 1 (len 4, doc_id=1, pos=0..3) + 1 pad (doc_id=0, pos=0, label=-100)
+  // Bin 1 gets item 2 (len 3, doc_id=0, pos=0..2) + 7 pads
+  let e0 = SftTokenized(
+    input_ids: List.from([10usize, 11usize, 12usize, 13usize, 14usize]),
+    labels: List.from([IGNORE_INDEX, IGNORE_INDEX, 13i64, 14i64, 15i64]),
+    active_tokens: 3usize
+  )
+  let e1 = SftTokenized(
+    input_ids: List.from([20usize, 21usize, 22usize, 23usize]),
+    labels: List.from([IGNORE_INDEX, 22i64, 23i64, 24i64]),
+    active_tokens: 3usize
+  )
+  let e2 = SftTokenized(
+    input_ids: List.from([30usize, 31usize, 32usize]),
+    labels: List.from([IGNORE_INDEX, 32i64, 33i64]),
+    active_tokens: 2usize
+  )
+  let pad_id = 99usize
+  let packed = pack_sft_examples(List.from([e0, e1, e2]), 10usize, pad_id) else panic("pack")
+  assert packed.len() == 2usize
+
+  let b0 = packed[0usize]
+  assert b0.num_docs == 2usize && b0.active_tokens == 6usize
+  // Check doc_ids: [0,0,0,0,0, 1,1,1,1, 0(pad)]
+  for i in 0usize..5usize { assert b0.doc_ids[i] == 0usize && b0.position_ids[i] == i }
+  for i in 0usize..4usize { assert b0.doc_ids[5usize + i] == 1usize && b0.position_ids[5usize + i] == i }
+  assert b0.doc_ids[9usize] == 0usize && b0.position_ids[9usize] == 0usize
+  assert b0.input_ids[9usize] == pad_id && b0.labels[9usize] == IGNORE_INDEX
+
+  let b1 = packed[1usize]
+  assert b1.num_docs == 1usize && b1.active_tokens == 2usize
+  for i in 0usize..3usize { assert b1.doc_ids[i] == 0usize && b1.position_ids[i] == i }
+  for i in 3usize..10usize {
+    assert b1.doc_ids[i] == 0usize && b1.position_ids[i] == 0usize && b1.labels[i] == IGNORE_INDEX
+  }
+
+  // Long example exceeding seq_len is truncated cleanly without panic
+  let e_long = SftTokenized(
+    input_ids: List.from([1usize, 2usize, 3usize, 4usize, 5usize, 6usize]),
+    labels: List.from([IGNORE_INDEX, 3i64, 4i64, 5i64, 6i64, 7i64]),
+    active_tokens: 5usize
+  )
+  let trunc_packed = pack_sft_examples(List.from([e_long]), 4usize, pad_id) else panic("trunc pack")
+  assert trunc_packed.len() == 1usize && trunc_packed[0usize].input_ids.len() == 4usize
+  assert trunc_packed[0usize].active_tokens == 3usize
+  for i in 0usize..4usize {
+    assert trunc_packed[0usize].position_ids[i] == i && trunc_packed[0usize].doc_ids[i] == 0usize
+  }
+
+  // SftDataLoader.from_packed rejects sequences with mismatched position_ids or doc_ids lengths
+  let bad_pos_seq = PackedSftSequence(
+    input_ids: List.from([1usize, 2usize, 3usize, 4usize]),
+    labels: List.from([IGNORE_INDEX, 2i64, 3i64, 4i64]),
+    position_ids: List.from([0usize, 1usize]),
+    doc_ids: List.from([0usize, 0usize, 0usize, 0usize]),
+    active_tokens: 3usize,
+    num_docs: 1usize
+  )
+  assert SftDataLoader.from_packed(List.from([bad_pos_seq]), 1usize, 4usize, 1u64, false).is_err()
+  let bad_doc_seq = PackedSftSequence(
+    input_ids: List.from([1usize, 2usize, 3usize, 4usize]),
+    labels: List.from([IGNORE_INDEX, 2i64, 3i64, 4i64]),
+    position_ids: List.from([0usize, 1usize, 2usize, 3usize]),
+    doc_ids: List.from([0usize]),
+    active_tokens: 3usize,
+    num_docs: 1usize
+  )
+  assert SftDataLoader.from_packed(List.from([bad_doc_seq]), 1usize, 4usize, 1u64, false).is_err()
+
+  // 2) SftDataLoader from SftExample JSONL + packing + exact state/restore_state parity
+  let raw_sft = "{\"prompt\":\"Q1\",\"completion\":\"A1\"}\n{\"prompt\":\"Q2\",\"completion\":\"A2\"}\n{\"prompt\":\"Q3\",\"completion\":\"A3\"}\n{\"prompt\":\"Q4\",\"completion\":\"A4\"}\n{\"prompt\":\"Q5\",\"completion\":\"A5\"}\n{\"prompt\":\"Q6\",\"completion\":\"A6\"}"
+  let exs = parse_sft_jsonl(raw_sft) else panic("sft parse")
+  let cust = CustomChatTemplate.chatml()
+  var sft_dl1 = SftDataLoader.new(exs, tok, ChatTemplateKind.chatml, cust, 2usize, 48usize, true, 42u64, true) else panic("sft dl1")
+  assert sft_dl1.num_sequences() < exs.len() // proved bin packing compressed multiple examples per sequence!
+  let _ = sft_dl1.next_batch() else panic("sft step0")
+  let sft_st = sft_dl1.state()
+
+  var sft_dl2 = SftDataLoader.new(exs, tok, ChatTemplateKind.chatml, cust, 2usize, 48usize, true, 777u64, true) else panic("sft dl2")
+  sft_dl2.restore_state(sft_st) else panic("sft restore")
+  for _ in 0usize..4usize {
+    let ba = sft_dl1.next_batch() else panic("ba")
+    let bb = sft_dl2.next_batch() else panic("bb")
+    assert ba.active_tokens == bb.active_tokens && ba.active_tokens > 0usize
+    for i in 0usize..ba.input_ids.len() {
+      assert ba.input_ids[i] == bb.input_ids[i]
+      assert ba.labels[i] == bb.labels[i]
+      assert ba.position_ids[i] == bb.position_ids[i]
+      assert ba.doc_ids[i] == bb.doc_ids[i]
+    }
+  }
+
+  // 3) PreferenceDataLoader prompt masking + deterministic resume
+  let pref_exs = parse_preference_jsonl(
+    "{\"prompt\":\"Q1: \",\"chosen\":\"good1\",\"rejected\":\"bad1\"}\n{\"prompt\":\"Q2: \",\"chosen\":\"good2\",\"rejected\":\"bad2\"}\n{\"prompt\":\"Q3: \",\"chosen\":\"good3\",\"rejected\":\"bad3\"}"
+  ) else panic("pref")
+  // Verify exact prompt masking on a single PreferenceExample: ZERO prompt tokens unmasked, ALL completion + EOS trained!
+  let tp0 = tokenize_preference_example(tok, pref_exs[0usize], 64usize) else panic("tp0")
+  let tp0_c = collect_unmasked_label_ids(tp0.chosen_labels)
+  let tp0_r = collect_unmasked_label_ids(tp0.rejected_labels)
+  assert tok.decode(tp0_c, false) == "good1<|eos|>"
+  assert tok.decode(tp0_r, false) == "bad1<|eos|>"
+  assert tp0.chosen_labels[0usize] == IGNORE_INDEX && tp0.rejected_labels[0usize] == IGNORE_INDEX
+
+  var pdl1 = PreferenceDataLoader.new(pref_exs, tok, 2usize, 64usize, 123u64, true) else panic("pdl1")
+  let pb0 = pdl1.next_batch() else panic("pb0")
+  assert pb0.batch_size == 2usize
+  // Verify prompt tokens are masked to -100 while completion + EOS tokens are unmasked!
+  let c_unmasked = collect_unmasked_label_ids(pb0.chosen_labels)
+  let r_unmasked = collect_unmasked_label_ids(pb0.rejected_labels)
+  assert c_unmasked.len() > 0usize && r_unmasked.len() > 0usize
+  assert pb0.chosen_labels[0usize] == IGNORE_INDEX && pb0.rejected_labels[0usize] == IGNORE_INDEX
+  let pst = pdl1.state()
+  var pdl2 = PreferenceDataLoader.new(pref_exs, tok, 2usize, 64usize, 999u64, true) else panic("pdl2")
+  pdl2.restore_state(pst) else panic("pdl restore")
+  let px = pdl1.next_batch() else panic("px")
+  let py = pdl2.next_batch() else panic("py")
+  assert px.chosen_ids.len() == py.chosen_ids.len() && px.rejected_ids.len() == py.rejected_ids.len()
+  for i in 0usize..px.chosen_ids.len() {
+    assert px.chosen_ids[i] == py.chosen_ids[i] && px.chosen_labels[i] == py.chosen_labels[i]
+  }
+  for i in 0usize..px.rejected_ids.len() {
+    assert px.rejected_ids[i] == py.rejected_ids[i] && px.rejected_labels[i] == py.rejected_labels[i]
+  }
+
+  // 4) GrpoDataLoader deterministic resume
+  let grpo_exs = parse_grpo_jsonl(
+    "{\"prompt\":\"1+1\",\"expected_answer\":\"2\"}\n{\"prompt\":\"2+2\",\"expected_answer\":\"4\"}\n{\"prompt\":\"3+3\",\"expected_answer\":\"6\"}"
+  ) else panic("grpo")
+  var gdl1 = GrpoDataLoader.new(grpo_exs, tok, 4usize, 64usize, 55u64, true) else panic("gdl1")
+  let gb0 = gdl1.next_batch()
+  assert gb0.group_size == 4usize && gb0.prompt_len == gb0.prompt_ids.len() && gb0.prompt_len > 0usize
+  let gst = gdl1.state()
+  var gdl2 = GrpoDataLoader.new(grpo_exs, tok, 4usize, 64usize, 888u64, true) else panic("gdl2")
+  gdl2.restore_state(gst) else panic("gdl restore")
+  for _ in 0usize..5usize {
+    let gx = gdl1.next_batch()
+    let gy = gdl2.next_batch()
+    assert gx.expected_answer == gy.expected_answer && gx.prompt_len == gy.prompt_len
+    for i in 0usize..gx.prompt_len { assert gx.prompt_ids[i] == gy.prompt_ids[i] }
+  }
+}

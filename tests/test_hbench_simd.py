@@ -15,6 +15,7 @@ Usage:
   python3 tests/test_hbench_simd.py [--compiler ./build/sweat-stage2]
 """
 import argparse
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,47 @@ from pathlib import Path
 from elf_checks import assert_zero_libc_pie
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _find_sym_file_offset(exe: Path, sym_name: str) -> int | None:
+    nm = subprocess.run(["nm", str(exe)], capture_output=True, text=True)
+    if nm.returncode != 0:
+        return None
+    vaddr = None
+    for line in nm.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == sym_name:
+            vaddr = int(parts[0], 16)
+            break
+    if vaddr is None:
+        return None
+    ph = subprocess.check_output(["readelf", "-lW", str(exe)], text=True)
+    for line in ph.splitlines():
+        if line.strip().startswith("LOAD"):
+            cols = line.split()
+            off = int(cols[1], 16)
+            va = int(cols[2], 16)
+            fsz = int(cols[4], 16)
+            if va <= vaddr < va + fsz:
+                return off + (vaddr - va)
+    return None
+
+
+def _run_patched_cpu(exe: Path, work: Path, name: str, label: str, patch: bytes, expect_rc: int = 0) -> str | None:
+    foff = _find_sym_file_offset(exe, "_SW_has_avx2")
+    if foff is None:
+        return None
+    dst = work / f"{name}_{label}"
+    shutil.copy2(exe, dst)
+    data = bytearray(dst.read_bytes())
+    data[foff : foff + len(patch)] = patch
+    dst.write_bytes(data)
+    r = subprocess.run([str(dst)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == expect_rc, (
+        f"run {name} ({label}) rc={r.returncode} != {expect_rc}:\n"
+        f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    )
+    return r.stdout
 
 
 def build_and_run(
@@ -70,6 +112,17 @@ def check_simd_parity(
     assert out_simd == out_noopt, (
         f"{name} --release (SIMD) vs --no-opt mismatch:\nno-opt:\n{out_noopt}\nsimd:\n{out_simd}"
     )
+    # Also verify AVX2-only (_SW_has_avx2 -> 1) and pure SSE2 (_SW_has_avx2 -> 0) bit-exact parity!
+    out_avx2 = _run_patched_cpu(exe_simd, work, name, "avx2_only", b"\xb8\x01\x00\x00\x00\xc3")
+    if out_avx2 is not None:
+        assert out_avx2 == out_noopt, (
+            f"{name} AVX2-only vs --no-opt mismatch:\nno-opt:\n{out_noopt}\navx2:\n{out_avx2}"
+        )
+    out_sse2 = _run_patched_cpu(exe_simd, work, name, "sse2_only", b"\x31\xc0\xc3")
+    if out_sse2 is not None:
+        assert out_sse2 == out_noopt, (
+            f"{name} SSE2-only vs --no-opt mismatch:\nno-opt:\n{out_noopt}\nsse2:\n{out_sse2}"
+        )
     if expected is not None:
         assert out_simd.strip() == expected.strip(), (
             f"{name} output mismatch:\ngot:\n{out_simd.strip()}\nexpected:\n{expected.strip()}"
@@ -654,6 +707,7 @@ fn run_sieve(limit: USize) -> (U64, U64) {
   (count, xsum)
 }
 
+@inline(never)
 fn test_cmov_ops(n: U64) -> (U64, U64, U64, U64) {
   var a: U64 = 0u64
   var b: U64 = 0x5555555555555555u64
@@ -912,15 +966,82 @@ fn chacha20_unpermuted(seed: U32) -> U64 {
   to_u64(s0 ^ s4 ^ s8 ^ s12) | (to_u64(s3 ^ s7 ^ s11 ^ s15) << 32u64)
 }
 
+fn arx_7r_post_clos(seed: U32) -> U32 {
+  var s0 = 1u32 ^ seed; var s1 = 2u32; var s2 = 3u32; var s3 = 4u32
+  var s4 = 5u32; var s5 = 6u32; var s6 = 7u32; var s7 = 8u32
+  var s8 = 9u32; var s9 = 10u32; var s10 = 11u32; var s11 = 12u32
+  var s12 = 13u32; var s13 = 14u32; var s14 = 15u32; var s15 = 16u32
+  var m0 = 10u32; var m1 = 20u32; var m2 = 30u32; var m3 = 40u32
+  var m4 = 50u32; var m5 = 60u32; var m6 = 70u32; var m7 = 80u32
+  var r = 0
+  while r < 7 {
+    s0 = wrapping_add(wrapping_add(s0, s4), m0); s12 = rotr(s12 ^ s0, 16u32); s8 = wrapping_add(s8, s12); s4 = rotr(s4 ^ s8, 12u32)
+    s1 = wrapping_add(wrapping_add(s1, s5), m1); s13 = rotr(s13 ^ s1, 16u32); s9 = wrapping_add(s9, s13); s5 = rotr(s5 ^ s9, 12u32)
+    s2 = wrapping_add(wrapping_add(s2, s6), m2); s14 = rotr(s14 ^ s2, 16u32); s10 = wrapping_add(s10, s14); s6 = rotr(s6 ^ s10, 12u32)
+    s3 = wrapping_add(wrapping_add(s3, s7), m3); s15 = rotr(s15 ^ s3, 16u32); s11 = wrapping_add(s11, s15); s7 = rotr(s7 ^ s11, 12u32)
+
+    s0 = wrapping_add(wrapping_add(s0, s5), m4); s15 = rotr(s15 ^ s0, 8u32); s10 = wrapping_add(s10, s15); s5 = rotr(s5 ^ s10, 7u32)
+    s1 = wrapping_add(wrapping_add(s1, s6), m5); s12 = rotr(s12 ^ s1, 8u32); s11 = wrapping_add(s11, s12); s6 = rotr(s6 ^ s11, 7u32)
+    s2 = wrapping_add(wrapping_add(s2, s7), m6); s13 = rotr(s13 ^ s2, 8u32); s8 = wrapping_add(s8, s13); s7 = rotr(s7 ^ s8, 7u32)
+    s3 = wrapping_add(wrapping_add(s3, s4), m7); s14 = rotr(s14 ^ s3, 8u32); s9 = wrapping_add(s9, s14); s4 = rotr(s4 ^ s9, 7u32)
+
+    if r < 6 {
+      let t0 = m1; let t1 = m2; let t2 = m3; let t3 = m4
+      let t4 = m5; let t5 = m6; let t6 = m7; let t7 = m0
+      m0 = t0; m1 = t1; m2 = t2; m3 = t3
+      m4 = t4; m5 = t5; m6 = t6; m7 = t7
+    }
+    r += 1
+  }
+  // Post-loop by-value closure capture: must NOT treat permuted m0/m1 as dead!
+  let cl = fn() -> U32 { wrapping_add(m0, m1) }
+  s0 ^ cl()
+}
+
+fn arx_14r_post_clos(seed: U32) -> U32 {
+  var s0 = 1u32 ^ seed; var s1 = 2u32; var s2 = 3u32; var s3 = 4u32
+  var s4 = 5u32; var s5 = 6u32; var s6 = 7u32; var s7 = 8u32
+  var s8 = 9u32; var s9 = 10u32; var s10 = 11u32; var s11 = 12u32
+  var s12 = 13u32; var s13 = 14u32; var s14 = 15u32; var s15 = 16u32
+  var m0 = 10u32; var m1 = 20u32; var m2 = 30u32; var m3 = 40u32
+  var m4 = 50u32; var m5 = 60u32; var m6 = 70u32; var m7 = 80u32
+  var r = 0
+  while r < 14 {
+    s0 = wrapping_add(wrapping_add(s0, s4), m0); s12 = rotr(s12 ^ s0, 16u32); s8 = wrapping_add(s8, s12); s4 = rotr(s4 ^ s8, 12u32)
+    s1 = wrapping_add(wrapping_add(s1, s5), m1); s13 = rotr(s13 ^ s1, 16u32); s9 = wrapping_add(s9, s13); s5 = rotr(s5 ^ s9, 12u32)
+    s2 = wrapping_add(wrapping_add(s2, s6), m2); s14 = rotr(s14 ^ s2, 16u32); s10 = wrapping_add(s10, s14); s6 = rotr(s6 ^ s10, 12u32)
+    s3 = wrapping_add(wrapping_add(s3, s7), m3); s15 = rotr(s15 ^ s3, 16u32); s11 = wrapping_add(s11, s15); s7 = rotr(s7 ^ s11, 12u32)
+
+    s0 = wrapping_add(wrapping_add(s0, s5), m4); s15 = rotr(s15 ^ s0, 8u32); s10 = wrapping_add(s10, s15); s5 = rotr(s5 ^ s10, 7u32)
+    s1 = wrapping_add(wrapping_add(s1, s6), m5); s12 = rotr(s12 ^ s1, 8u32); s11 = wrapping_add(s11, s12); s6 = rotr(s6 ^ s11, 7u32)
+    s2 = wrapping_add(wrapping_add(s2, s7), m6); s13 = rotr(s13 ^ s2, 8u32); s8 = wrapping_add(s8, s13); s7 = rotr(s7 ^ s8, 7u32)
+    s3 = wrapping_add(wrapping_add(s3, s4), m7); s14 = rotr(s14 ^ s3, 8u32); s9 = wrapping_add(s9, s14); s4 = rotr(s4 ^ s9, 7u32)
+
+    if r < 13 {
+      let t0 = m1; let t1 = m2; let t2 = m3; let t3 = m4
+      let t4 = m5; let t5 = m6; let t6 = m7; let t7 = m0
+      m0 = t0; m1 = t1; m2 = t2; m3 = t3
+      m4 = t4; m5 = t5; m6 = t6; m7 = t7
+    }
+    r += 1
+  }
+  // Post-loop by-value closure capture on AVX-512F ZMM (>12r) path too!
+  let cl = fn() -> U32 { wrapping_add(m0, m1) }
+  s0 ^ cl()
+}
+
 fn main() io {
   let (h1, m1) = blake3_7r(0xdeadbeefu32, 0)
   let (h2, m2) = blake3_7r(0x00000000u32, 0)
   let (h3, m3) = blake3_7r(0xffffffffu32, 3)
   let (p1, pm1) = permuted_14r_avx512(0x12345678u32)
   let cc = chacha20_unpermuted(0x9e3779b9u32)
+  let c7 = arx_7r_post_clos(7u32)
+  let c14 = arx_14r_post_clos(7u32)
   println("b3: {h1} {m1} | {h2} {m2} | partial={h3} {m3}")
   println("p14: {p1} {pm1}")
   println("chacha: {cc}")
+  println("post_clos: {c7} {c14}")
 }
 '''
     exe = check_simd_parity(compiler, work, "t_arx4", src)
@@ -928,7 +1049,7 @@ fn main() io {
     assert "vpinsrd" in dis and "vpextrd" in dis and "vpshufb" in dis, (
         f"Expected VEX-128 vpinsrd/vpextrd/vpshufb in blake3_7r:\n{dis[:1500]}"
     )
-    print("  [PASS] 04 4-lane U32 ARX SLP (VEX-128 7r, AVX-512F 14r, ChaCha20 rotl, partial fallback)")
+    print("  [PASS] 04 4-lane U32 ARX SLP (VEX-128 7r, AVX-512F 14r, ChaCha20 rotl, post-loop closures, partial fallback)")
 
 
 # =============================================================================
@@ -1189,6 +1310,7 @@ struct Chunk {
   bytes: Bytes
 }
 
+@inline(never)
 fn copy_f64(inout dst: List[F64], base: USize, ref src: List[F64], n: USize) {
   var i = 0usize
   while i < n {
@@ -1360,6 +1482,650 @@ fn main() {
     print("  [PASS] 06 slice-copy fusion (1/2/4/8B PODs, struct fields, CoW, self-overlap, OOB)")
 
 
+# =============================================================================
+# 7. Safe List[U64] / [U64; N] BlockQuicksort + Insertion Sort + Small Array Copy Guard
+# =============================================================================
+def test_07_safe_quicksort_and_small_copy(compiler: str, work: Path) -> None:
+    src = r'''module t_safe_qsort
+use std.io (println)
+use std.rt (to_u64, to_usize, wrapping_add, wrapping_mul)
+
+fn hash_u64(ref a: List[U64]) -> U64 {
+  var h: U64 = 14695981039346656037u64
+  var i = 0usize
+  while i < #a {
+    h = wrapping_mul(h ^ a[i], 1099511628211u64)
+    i += 1usize
+  }
+  h
+}
+
+@inline(never)
+fn hoare_part_8stmt(inout a: List[U64], lo: USize, hi: USize, pivot: U64) -> (USize, USize) {
+  var i = lo
+  var j = hi
+  loop {
+    while a[i] < pivot { i += 1usize }
+    while a[j] > pivot { j -= 1usize }
+    if i >= j { break }
+    let t = a[i]
+    a[i] = a[j]
+    a[j] = t
+    i += 1usize
+    j -= 1usize
+  }
+  (i, j)
+}
+
+fn hoare_part_9stmt(inout a: List[U64], lo: USize, hi: USize, pivot: U64) -> (USize, USize) {
+  var i = lo
+  var j = hi
+  loop {
+    while a[i] < pivot { i += 1usize }
+    while a[j] > pivot { j -= 1usize }
+    if i >= j { break }
+    let ti = a[i]
+    let tj = a[j]
+    a[i] = tj
+    a[j] = ti
+    i += 1usize
+    j -= 1usize
+  }
+  (i, j)
+}
+
+fn insertion_sort_safe(inout a: List[U64], lo: USize, hi: USize) {
+  var i = lo + 1usize
+  while i <= hi {
+    let key = a[i]
+    var j = i
+    while j > lo && a[j - 1usize] > key {
+      a[j] = a[j - 1usize]
+      j -= 1usize
+    }
+    a[j] = key
+    i += 1usize
+  }
+}
+
+@inline(never)
+fn copy_small_fixed(inout dst: [USize; 29], ref src: [USize; 29], n: USize) {
+  var i = 0usize
+  while i < n {
+    dst[i] = src[i]
+    i += 1usize
+  }
+}
+
+fn main() io {
+  // 1. Random 300-elem with median-of-three sentinel (8-stmt & 9-stmt)
+  var a1 = List.filled(300usize, 0u64)
+  var s: U64 = 0x123456789abcdef0u64
+  var k = 0usize
+  while k < 300usize {
+    s = wrapping_add(wrapping_mul(s, 6364136223846793005u64), 1442695040888963407u64)
+    a1[k] = s
+    k += 1usize
+  }
+  a1[0] = 10u64
+  a1[299] = 0xfffffffffffffffe u64
+  let piv1 = a1[150]
+  var a2 = a1
+  let snap = a1
+  let (i1, j1) = hoare_part_8stmt(inout a1, 0usize, 299usize, piv1)
+  let (i2, j2) = hoare_part_9stmt(inout a2, 0usize, 299usize, piv1)
+  println("rand: {i1} {j1} {hash_u64(a1)} | {i2} {j2} {hash_u64(a2)} | snap={hash_u64(snap)}")
+
+  // 2. All-equal 200 elements (triggers repeated full-block swaps + tail)
+  var eq = List.filled(200usize, 777u64)
+  let (ie, je) = hoare_part_8stmt(inout eq, 0usize, 199usize, 777u64)
+  println("eq: {ie} {je} {hash_u64(eq)}")
+
+  // 3. Adversarial partial-block edge cases: [0, 200..200], [100, 0..0, 100], [25, 100..100, 25]
+  var e1 = List.filled(201usize, 200u64); e1[0] = 0u64
+  let (ei1, ej1) = hoare_part_8stmt(inout e1, 0usize, 200usize, 100u64)
+  var e2 = List.filled(201usize, 0u64); e2[0] = 100u64; e2[200] = 100u64
+  let (ei2, ej2) = hoare_part_8stmt(inout e2, 0usize, 200usize, 100u64)
+  var e3 = List.filled(200usize, 100u64); e3[0] = 25u64; e3[199] = 25u64
+  let (ei3, ej3) = hoare_part_8stmt(inout e3, 0usize, 199usize, 25u64)
+  println("edge: {ei1},{ej1},{hash_u64(e1)} | {ei2},{ej2},{hash_u64(e2)} | {ei3},{ej3},{hash_u64(e3)}")
+
+  // 4. Non-sentinel fallback (a[0] > pivot, must match scalar cleanly!)
+  var ns = List.filled(200usize, 50u64)
+  ns[0] = 999u64
+  ns[199] = 1u64
+  let (ni, nj) = hoare_part_8stmt(inout ns, 0usize, 199usize, 50u64)
+  println("nosent: {ni} {nj} {hash_u64(ns)}")
+
+  // 5. Safe insertion sort (reverse + duplicates + CoW)
+  var ins = List.filled(40usize, 0u64)
+  k = 0usize
+  while k < 40usize { ins[k] = to_u64((40usize - k) % 13usize); k += 1usize }
+  let ins_snap = ins
+  insertion_sort_safe(inout ins, 2usize, 37usize)
+  println("ins: {hash_u64(ins)} snap={hash_u64(ins_snap)}")
+
+  // 6. Small fixed array [USize; 29] copy (must stay inline, no _SW_copy_bytes!)
+  var dst29: [USize; 29] = [0usize; 29]
+  var src29: [USize; 29] = [0usize; 29]
+  k = 0usize
+  while k < 29usize { src29[k] = k * 3usize + 1usize; k += 1usize }
+  copy_small_fixed(inout dst29, src29, 29usize)
+  var h29: U64 = 0u64
+  k = 0usize
+  while k < 29usize { h29 = wrapping_add(wrapping_mul(h29, 131u64), to_u64(dst29[k])); k += 1usize }
+  println("small29: {h29}")
+}
+'''
+    src = src.replace("0xfffffffffffffffe u64", "0xfffffffffffffffeu64")
+    exe = check_simd_parity(compiler, work, "t_safe_qsort", src)
+    dis_h8 = objdump_fn(exe, "hoare_part_8stmt")
+    assert "cmovb" in dis_h8 or "setae" in dis_h8, (
+        f"Expected branchless BlockQuicksort in hoare_part_8stmt:\n{dis_h8[:1500]}"
+    )
+    dis_sm = objdump_fn(exe, "copy_small_fixed")
+    assert "_SW_copy_bytes" not in dis_sm, (
+        f"Small fixed array [USize; 29] must NOT call _SW_copy_bytes:\n{dis_sm}"
+    )
+
+    hoare_oob = r'''module t_hoare_oob
+fn main() {
+  var a = List.filled(16usize, 5u64)
+  var i = 0usize
+  var j = 20usize
+  let pivot = 5u64
+  loop {
+    while a[i] < pivot { i += 1usize }
+    while a[j] > pivot { j -= 1usize }
+    if i >= j { break }
+    let t = a[i]; a[i] = a[j]; a[j] = t
+    i += 1usize; j -= 1usize
+  }
+}
+'''
+    check_trap_both(compiler, work, "t_hoare_oob", hoare_oob, expect_rc=101)
+
+    ins_oob = r'''module t_ins_oob
+fn main() {
+  var a = List.filled(8usize, 5u64)
+  let lo = 0usize
+  let hi = 12usize
+  var i = 1usize
+  while i <= hi {
+    let key = a[i]
+    var j = i
+    while j > lo && a[j - 1usize] > key {
+      a[j] = a[j - 1usize]
+      j -= 1usize
+    }
+    a[j] = key
+    i += 1usize
+  }
+}
+'''
+    check_trap_both(compiler, work, "t_ins_oob", ins_oob, expect_rc=101)
+    print("  [PASS] 07 safe List[U64] BlockQuicksort (8/9-stmt, edge/CoW/OOB) + insertion sort + small fixed-array copy guard")
+
+
+def test_08_12xmm_simd_seam(compiler: str, work: Path) -> None:
+    """Combined 12-XMM (XMM3..6) + SIMD loop seam: slice_copy (_SW_copy_bytes) + nested SAXPY."""
+    src = r'''module t_12xmm_simd
+use std.io (println)
+use std.rt (f64_bits, to_f64, to_u64)
+
+@inline(never)
+fn slice_copy_12xmm(
+  inout dst: List[U64], ref src: List[U64], n: USize,
+  a0: F64, a1: F64, a2: F64, a3: F64,
+  a4: F64, a5: F64, a6: F64, a7: F64,
+  a8: F64, a9: F64, a10: F64, a11: F64
+) -> F64 {
+  var x0 = a0 * 1.125 + a1
+  var x1 = a1 * 1.25 + a2
+  var x2 = a2 * 1.375 + a3
+  var x3 = a3 * 1.5 + a4
+  var x4 = a4 * 1.625 + a5
+  var x5 = a5 * 1.75 + a6
+  var x6 = a6 * 1.875 + a7
+  var x7 = a7 * 2.125 + a8
+  var x8 = a8 * 2.25 + a9
+  var x9 = a9 * 2.375 + a10
+  var x10 = a10 * 2.5 + a11
+  var x11 = a11 * 2.625 + a0
+  x0 = x0 + 0.5; x1 = x1 + 0.5; x2 = x2 + 0.5; x3 = x3 + 0.5
+  x4 = x4 + 0.5; x5 = x5 + 0.5; x6 = x6 + 0.5; x7 = x7 + 0.5
+  x8 = x8 + 0.5; x9 = x9 + 0.5; x10 = x10 + 0.5; x11 = x11 + 0.5
+  var i: USize = 0usize
+  while i < n {
+    dst[i] = src[i]
+    i += 1usize
+  }
+  x0 + x1 * 2.0 + x2 * 3.0 + x3 * 4.0 + x4 * 5.0 + x5 * 6.0 + x6 * 7.0 + x7 * 8.0 + x8 * 9.0 + x9 * 10.0 + x10 * 11.0 + x11 * 12.0 +
+    x0 * 0.25 + x1 * 0.25 + x2 * 0.25 + x3 * 0.25 + x4 * 0.25 + x5 * 0.25 + x6 * 0.25 + x7 * 0.25 + x8 * 0.25 + x9 * 0.25 + x10 * 0.25 + x11 * 0.25 +
+    to_f64(dst[0usize] + dst[n - 1usize])
+}
+
+@inline(never)
+fn saxpy_12xmm(
+  inout c: List[F64], ref a: List[F64], ref b: List[F64], n: USize,
+  a0: F64, a1: F64, a2: F64, a3: F64,
+  a4: F64, a5: F64, a6: F64, a7: F64,
+  a8: F64, a9: F64, a10: F64, a11: F64
+) -> F64 {
+  var x0 = a0 + 0.125
+  var x1 = a1 + 0.25
+  var x2 = a2 + 0.375
+  var x3 = a3 + 0.5
+  var x4 = a4 + 0.625
+  var x5 = a5 + 0.75
+  var x6 = a6 + 0.875
+  var x7 = a7 + 1.125
+  var x8 = a8 + 1.25
+  var x9 = a9 + 1.375
+  var x10 = a10 + 1.5
+  var x11 = a11 + 1.625
+  x0 = x0 * 1.5; x1 = x1 * 1.5; x2 = x2 * 1.5; x3 = x3 * 1.5
+  x4 = x4 * 1.5; x5 = x5 * 1.5; x6 = x6 * 1.5; x7 = x7 * 1.5
+  x8 = x8 * 1.5; x9 = x9 * 1.5; x10 = x10 * 1.5; x11 = x11 * 1.5
+  for i in 0usize..n {
+    let crow = i * n
+    for k in 0usize..n {
+      let aik = a[crow + k]
+      let brow = k * n
+      for j in 0usize..n {
+        c[crow + j] = c[crow + j] + aik * b[brow + j]
+      }
+    }
+  }
+  x0 + x1 * 2.0 + x2 * 3.0 + x3 * 4.0 + x4 * 5.0 + x5 * 6.0 + x6 * 7.0 + x7 * 8.0 + x8 * 9.0 + x9 * 10.0 + x10 * 11.0 + x11 * 12.0 +
+    x0 * 0.25 + x1 * 0.25 + x2 * 0.25 + x3 * 0.25 + x4 * 0.25 + x5 * 0.25 + x6 * 0.25 + x7 * 0.25 + x8 * 0.25 + x9 * 0.25 + x10 * 0.25 + x11 * 0.25 +
+    c[0usize] + c[n * n - 1usize]
+}
+
+fn main() io {
+  var dst: List[U64] = List.with_capacity(64usize)
+  var src: List[U64] = List.with_capacity(64usize)
+  var i: USize = 0usize
+  while i < 64usize {
+    dst.push(0u64)
+    src.push(to_u64(i * 17usize + 3usize))
+    i += 1usize
+  }
+  let r1 = slice_copy_12xmm(inout dst, src, 64usize, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0)
+  let n: USize = 16usize
+  var c: List[F64] = List.with_capacity(n * n)
+  var a: List[F64] = List.with_capacity(n * n)
+  var b: List[F64] = List.with_capacity(n * n)
+  i = 0usize
+  while i < n * n {
+    c.push(0.0)
+    a.push(to_f64(i % 13usize) * 0.25 + 1.0)
+    b.push(to_f64(i % 11usize) * 0.5 - 1.0)
+    i += 1usize
+  }
+  let r2 = saxpy_12xmm(inout c, a, b, n, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0)
+  println("{f64_bits(r1)} {f64_bits(r2)}")
+}
+'''
+    exe = check_simd_parity(compiler, work, "t_12xmm_simd", src)
+    for fn_name in ("slice_copy_12xmm", "saxpy_12xmm"):
+        dis = objdump_fn(exe, fn_name)
+        assert any(r in dis for r in ("%xmm3", "%xmm4", "%xmm5", "%xmm6")), f"{fn_name} missing XMM3..6:\n{dis[:1200]}"
+        assert "movsd  %xmm3," in dis and ",%xmm3" in dis, f"{fn_name} missing XMM3..6 save/restore:\n{dis[:1200]}"
+    print("  [PASS] 08 combined 12-XMM (XMM3..6) + SIMD (slice_copy _SW_copy_bytes + nested SAXPY) bit-exact across ISAs")
+
+
+# =============================================================================
+# 9. Round-4 Speed T1: KC=64 L1-packed SAXPY, Contiguous ARX4 (xmm8..11 +
+#    EVEX.128 vprord + vpshufb + inlined), and General Affine Byte-Fill SIMD
+# =============================================================================
+def test_09_r4_t1_matmul_pack_blake3_affine_fill(compiler: str, work: Path) -> None:
+    # --- 9a: KC=64 L1-packed F64 nested SAXPY (nk > 256 & nk > 512, non-multiple tails, 0 FMA) ---
+    src_mm = r'''module t_r4_mm_pack
+use std.io (println)
+use std.rt (f64_bits, to_f64, wrapping_mul)
+
+@inline(never)
+fn mm_pack_while(
+  inout c: List[F64], ref a: List[F64], ref b: List[F64],
+  r0: USize, r1: USize, nk: USize, nj: USize
+) {
+  var i = r0
+  while i < r1 {
+    let ai = i * nk
+    let ci = i * nj
+    var k = 0usize
+    while k < nk {
+      let aik = a[ai + k]
+      let bk = k * nj
+      var j = 0usize
+      while j < nj {
+        c[ci + j] = c[ci + j] + aik * b[bk + j]
+        j += 1usize
+      }
+      k += 1usize
+    }
+    i += 1usize
+  }
+}
+
+@inline(never)
+fn mm_pack_for(inout c: List[F64], ref a: List[F64], ref b: List[F64], rows: USize, nk: USize, nj: USize) {
+  for i in 0usize..rows {
+    let ai = i * nk
+    let ci = i * nj
+    for k in 0usize..nk {
+      let aik = a[ai + k]
+      let bk = k * nj
+      for j in 0usize..nj {
+        c[ci + j] = c[ci + j] + aik * b[bk + j]
+      }
+    }
+  }
+}
+
+fn hash_f64(ref xs: List[F64]) -> U64 {
+  var h: U64 = 14695981039346656037u64
+  var i = 0usize
+  while i < #xs {
+    h = wrapping_mul(h ^ f64_bits(xs[i]), 1099511628211u64)
+    i += 1usize
+  }
+  h
+}
+
+fn run_case(rows: USize, nk: USize, nj: USize, use_for: Bool) -> U64 {
+  var a = List.filled(rows * nk, 0.0)
+  var b = List.filled(nk * nj, 0.0)
+  var c = List.filled(rows * nj, 0.0)
+  var idx = 0usize
+  while idx < rows * nk {
+    a[idx] = to_f64((idx * 17usize + 5usize) % 29usize) * 0.0625 - 0.875
+    idx += 1usize
+  }
+  idx = 0usize
+  while idx < nk * nj {
+    b[idx] = to_f64((idx * 13usize + 3usize) % 23usize) * 0.0625 - 0.6875
+    idx += 1usize
+  }
+  if use_for {
+    mm_pack_for(inout c, a, b, rows, nk, nj)
+  } else {
+    mm_pack_while(inout c, a, b, 0usize, rows, nk, nj)
+  }
+  hash_f64(c)
+}
+
+fn main() io {
+  // 1) nk=300 (>256, non-mult-64), rows=16 (<=256), nj=68 (2x32 + 4 tail)
+  let h1 = run_case(16usize, 300usize, 68usize, false)
+  // 2) nk=520 (>512), rows=4, nj=37 (1x32 + 5 tail; AVX2 2x16 + 5 tail)
+  let h2 = run_case(4usize, 520usize, 37usize, true)
+  // 3) nk=270 (>256), rows=260 (>256 -> unpacked cache-fit gate), nj=16
+  let h3 = run_case(260usize, 270usize, 16usize, false)
+  // 4) nk=300, rows=2, nj=19 (AVX2 packed >=16, AVX-512 <32 unpacked)
+  let h4 = run_case(2usize, 300usize, 19usize, false)
+  println("mm_pack: {h1} {h2} {h3} {h4}")
+}
+'''
+    exe_mm = check_simd_parity(compiler, work, "t_r4_mm_pack", src_mm)
+    dis_mm = objdump_fn(exe_mm, "mm_pack_while")
+    assert "vfmadd" not in dis_mm and "vfmsub" not in dis_mm, f"Forbidden FMA in mm_pack_while:\n{dis_mm[:1500]}"
+    assert "$0x1000" in dis_mm and "vmulpd" in dis_mm and "vaddpd" in dis_mm, (
+        f"Expected KC=64 guard-page stack probe ($0x1000) + vmulpd/vaddpd in mm_pack_while:\n{dis_mm[:1800]}"
+    )
+
+    # --- 9b: General Affine Byte-Fill SIMD (Bytes/List[U8]/[U8;N], USize/I64, K=1..4/7/13, no-XOR, CoW, XMM, traps) ---
+    src_af = r'''module t_r4_affine_fill
+use std.io (println)
+use std.rt (f64_bits, to_u8, to_u64, wrapping_add, wrapping_mul)
+
+@inline(never)
+fn fill_xor_k7(inout buf: Bytes, n: USize) {
+  var i = 0usize
+  while i < n {
+    buf[i] = to_u8(((i * 31usize + 17usize) ^ (i >> 7usize)) & 255usize)
+    i += 1usize
+  }
+}
+
+@inline(never)
+fn fill_xor_k1(inout buf: Bytes, n: USize) {
+  var i = 0usize
+  while i < n {
+    buf[i] = to_u8(((i * 19usize + 3usize) ^ (i >> 1usize)) & 255usize)
+    i += 1usize
+  }
+}
+
+@inline(never)
+fn fill_xor_k4_list(inout buf: List[U8], n: USize) {
+  var i = 0usize
+  while i < n {
+    buf[i] = to_u8((i >> 4usize) ^ (i * 7usize + 250usize))
+    i += 1usize
+  }
+}
+
+@inline(never)
+fn fill_no_xor_unaligned(inout buf: Bytes, start: USize, n: USize, f0: F64, f1: F64, f2: F64, f3: F64) -> F64 {
+  let g0 = f0 * 1.25 + f1
+  let g1 = f2 * 1.5 + f3
+  var i = start
+  while i < n {
+    buf[i] = to_u8(i * 13usize + 5usize)
+    i += 1usize
+  }
+  g0 * 3.0 + g1 * 5.0
+}
+
+@inline(never)
+fn fill_i64_k13(inout buf: Bytes, n: Int) {
+  var i = 0
+  while i < n {
+    buf[i] = to_u8(((i * 29 + 11) ^ (i >> 13)) & 255)
+    i += 1
+  }
+}
+
+@inline(never)
+fn fill_fixed99(inout arr: [U8; 99]) {
+  var i = 0usize
+  while i < 99usize {
+    arr[i] = to_u8(((i * 37usize + 9usize) ^ (i >> 3usize)) & 255usize)
+    i += 1usize
+  }
+}
+
+fn hash_bytes(ref b: Bytes) -> U64 {
+  var h: U64 = 14695981039346656037u64
+  var i = 0usize
+  while i < b.len() {
+    h = wrapping_mul(h ^ to_u64(b[i]), 1099511628211u64)
+    i += 1usize
+  }
+  h
+}
+
+fn main() io {
+  let sizes: [USize; 8] = [0usize, 1usize, 31usize, 32usize, 33usize, 64usize, 97usize, 1024usize]
+  var si = 0usize
+  while si < 8usize {
+    let n = sizes[si]
+    var b7 = Bytes.filled(n, 0u8)
+    fill_xor_k7(inout b7, n)
+    var b1 = Bytes.filled(n, 0u8)
+    fill_xor_k1(inout b1, n)
+    println("sz {n}: {hash_bytes(b7)} {hash_bytes(b1)}")
+    si += 1usize
+  }
+  var lst = List.filled(131usize, 0u8)
+  fill_xor_k4_list(inout lst, 131usize)
+  var hl: U64 = 0u64
+  var k = 0usize
+  while k < 131usize {
+    hl = wrapping_add(wrapping_mul(hl, 131u64), to_u64(lst[k]))
+    k += 1usize
+  }
+
+  // CoW shared Bytes + unaligned start + live XMM floats
+  var cow_b = Bytes.filled(105usize, 0x5au8)
+  let snap = cow_b
+  let fg = fill_no_xor_unaligned(inout cow_b, 7usize, 103usize, 1.5, 2.25, -3.5, 4.75)
+
+  // I64 index + K=13
+  var b13 = Bytes.filled(10000usize, 0u8)
+  fill_i64_k13(inout b13, 10000)
+
+  // Fixed [U8; 99] + K=3 shift-ramp
+  var a99: [U8; 99] = [0u8; 99]
+  fill_fixed99(inout a99)
+  var h99: U64 = 0u64
+  k = 0usize
+  while k < 99usize {
+    h99 = wrapping_add(wrapping_mul(h99, 131u64), to_u64(a99[k]))
+    k += 1usize
+  }
+  println("extra: {hl} {hash_bytes(cow_b)} snap={hash_bytes(snap)} fg={f64_bits(fg)} b13={hash_bytes(b13)} a99={h99}")
+}
+'''
+    exe_af = check_simd_parity(compiler, work, "t_r4_affine_fill", src_af)
+    dis_af = objdump_fn(exe_af, "fill_xor_k7")
+    assert "vpbroadcastb" in dis_af and "vpaddb" in dis_af and "vpxor" in dis_af, (
+        f"Expected AVX2 affine byte-fill (vpbroadcastb/vpaddb/vpxor) in fill_xor_k7:\n{dis_af[:1500]}"
+    )
+
+    # OOB trap test for affine byte-fill
+    af_oob = r'''module t_r4_af_oob
+use std.rt (to_u8)
+fn main() {
+  var b = Bytes.filled(40usize, 0u8)
+  var i = 0usize
+  while i < 64usize {
+    b[i] = to_u8(((i * 31usize + 17usize) ^ (i >> 7usize)) & 255usize)
+    i += 1usize
+  }
+}
+'''
+    check_trap_both(compiler, work, "t_r4_af_oob", af_oob, expect_rc=101)
+
+    # --- 9c: BLAKE3 ARX4 contiguous [U32;16] -> xmm8..11 + vpshufb/vprord + inlined helper + live perm ---
+    src_b3 = r'''module t_r4_arx4_contig
+use std.io (println)
+use std.rt (rotr, to_u32, to_u64, wrapping_add, wrapping_mul)
+
+fn arx_contig_body(ref w: [U32; 16], seed: U32, live_m: Bool) -> (U64, U64) {
+  var s0 = 0x6A09E667u32 ^ seed; var s1 = 0xBB67AE85u32; var s2 = 0x3C6EF372u32; var s3 = 0xA54FF53Au32
+  var s4 = 0x510E527Fu32; var s5 = 0x9B05688Cu32; var s6 = 0x1F83D9ABu32; var s7 = 0x5BE0CD19u32
+  var s8 = 0x6A09E667u32; var s9 = 0xBB67AE85u32; var s10 = 0x3C6EF372u32; var s11 = 0xA54FF53Au32
+  var s12 = 1u32; var s13 = 0u32; var s14 = 64u32; var s15 = 11u32
+  var m0 = w[0]; var m1 = w[1]; var m2 = w[2]; var m3 = w[3]
+  var m4 = w[4]; var m5 = w[5]; var m6 = w[6]; var m7 = w[7]
+  var m8 = w[8]; var m9 = w[9]; var m10 = w[10]; var m11 = w[11]
+  var m12 = w[12]; var m13 = w[13]; var m14 = w[14]; var m15 = w[15]
+  var r = 0
+  while r < 7 {
+    s0 = wrapping_add(wrapping_add(s0, s4), m0); s12 = rotr(s12 ^ s0, 16u32); s8 = wrapping_add(s8, s12); s4 = rotr(s4 ^ s8, 12u32)
+    s0 = wrapping_add(wrapping_add(s0, s4), m1); s12 = rotr(s12 ^ s0, 8u32);  s8 = wrapping_add(s8, s12); s4 = rotr(s4 ^ s8, 7u32)
+    s1 = wrapping_add(wrapping_add(s1, s5), m2); s13 = rotr(s13 ^ s1, 16u32); s9 = wrapping_add(s9, s13); s5 = rotr(s5 ^ s9, 12u32)
+    s1 = wrapping_add(wrapping_add(s1, s5), m3); s13 = rotr(s13 ^ s1, 8u32);  s9 = wrapping_add(s9, s13); s5 = rotr(s5 ^ s9, 7u32)
+    s2 = wrapping_add(wrapping_add(s2, s6), m4); s14 = rotr(s14 ^ s2, 16u32); s10 = wrapping_add(s10, s14); s6 = rotr(s6 ^ s10, 12u32)
+    s2 = wrapping_add(wrapping_add(s2, s6), m5); s14 = rotr(s14 ^ s2, 8u32);  s10 = wrapping_add(s10, s14); s6 = rotr(s6 ^ s10, 7u32)
+    s3 = wrapping_add(wrapping_add(s3, s7), m6); s15 = rotr(s15 ^ s3, 16u32); s11 = wrapping_add(s11, s15); s7 = rotr(s7 ^ s11, 12u32)
+    s3 = wrapping_add(wrapping_add(s3, s7), m7); s15 = rotr(s15 ^ s3, 8u32);  s11 = wrapping_add(s11, s15); s7 = rotr(s7 ^ s11, 7u32)
+
+    s0 = wrapping_add(wrapping_add(s0, s5), m8);  s15 = rotr(s15 ^ s0, 16u32); s10 = wrapping_add(s10, s15); s5 = rotr(s5 ^ s10, 12u32)
+    s0 = wrapping_add(wrapping_add(s0, s5), m9);  s15 = rotr(s15 ^ s0, 8u32);  s10 = wrapping_add(s10, s15); s5 = rotr(s5 ^ s10, 7u32)
+    s1 = wrapping_add(wrapping_add(s1, s6), m10); s12 = rotr(s12 ^ s1, 16u32); s11 = wrapping_add(s11, s12); s6 = rotr(s6 ^ s11, 12u32)
+    s1 = wrapping_add(wrapping_add(s1, s6), m11); s12 = rotr(s12 ^ s1, 8u32);  s11 = wrapping_add(s11, s12); s6 = rotr(s6 ^ s11, 7u32)
+    s2 = wrapping_add(wrapping_add(s2, s7), m12); s13 = rotr(s13 ^ s2, 16u32); s8 = wrapping_add(s8, s13);  s7 = rotr(s7 ^ s8, 12u32)
+    s2 = wrapping_add(wrapping_add(s2, s7), m13); s13 = rotr(s13 ^ s2, 8u32);  s8 = wrapping_add(s8, s13);  s7 = rotr(s7 ^ s8, 7u32)
+    s3 = wrapping_add(wrapping_add(s3, s4), m14); s14 = rotr(s14 ^ s3, 16u32); s9 = wrapping_add(s9, s14);  s4 = rotr(s4 ^ s9, 12u32)
+    s3 = wrapping_add(wrapping_add(s3, s4), m15); s14 = rotr(s14 ^ s3, 8u32);  s9 = wrapping_add(s9, s14);  s4 = rotr(s4 ^ s9, 7u32)
+
+    if r < 6 {
+      let t0 = m2; let t1 = m6; let t2 = m3; let t3 = m10
+      let t4 = m7; let t5 = m0; let t6 = m4; let t7 = m13
+      let t8 = m1; let t9 = m11; let t10 = m12; let t11 = m5
+      let t12 = m9; let t13 = m14; let t14 = m15; let t15 = m8
+      m0 = t0; m1 = t1; m2 = t2; m3 = t3
+      m4 = t4; m5 = t5; m6 = t6; m7 = t7
+      m8 = t8; m9 = t9; m10 = t10; m11 = t11
+      m12 = t12; m13 = t13; m14 = t14; m15 = t15
+    }
+    r += 1
+  }
+  let hs = to_u64(s0 ^ s8) | (to_u64(s7 ^ s15) << 32u64)
+  let hm = if live_m { to_u64(m0 ^ m5 ^ m10 ^ m15) } else { 0u64 }
+  (hs, hm)
+}
+
+@inline(never)
+fn arx_contig_dead_perm(ref w: [U32; 16], seed: U32) -> U64 {
+  var s0 = 0x6A09E667u32 ^ seed; var s1 = 0xBB67AE85u32; var s2 = 0x3C6EF372u32; var s3 = 0xA54FF53Au32
+  var s4 = 0x510E527Fu32; var s5 = 0x9B05688Cu32; var s6 = 0x1F83D9ABu32; var s7 = 0x5BE0CD19u32
+  var s8 = 0x6A09E667u32; var s9 = 0xBB67AE85u32; var s10 = 0x3C6EF372u32; var s11 = 0xA54FF53Au32
+  var s12 = 1u32; var s13 = 0u32; var s14 = 64u32; var s15 = 11u32
+  var m0 = w[0]; var m1 = w[1]; var m2 = w[2]; var m3 = w[3]
+  var m4 = w[4]; var m5 = w[5]; var m6 = w[6]; var m7 = w[7]
+  var m8 = w[8]; var m9 = w[9]; var m10 = w[10]; var m11 = w[11]
+  var m12 = w[12]; var m13 = w[13]; var m14 = w[14]; var m15 = w[15]
+  var r = 0
+  while r < 7 {
+    s0 = wrapping_add(wrapping_add(s0, s4), m0); s12 = rotr(s12 ^ s0, 16u32); s8 = wrapping_add(s8, s12); s4 = rotr(s4 ^ s8, 12u32)
+    s0 = wrapping_add(wrapping_add(s0, s4), m1); s12 = rotr(s12 ^ s0, 8u32);  s8 = wrapping_add(s8, s12); s4 = rotr(s4 ^ s8, 7u32)
+    s1 = wrapping_add(wrapping_add(s1, s5), m2); s13 = rotr(s13 ^ s1, 16u32); s9 = wrapping_add(s9, s13); s5 = rotr(s5 ^ s9, 12u32)
+    s1 = wrapping_add(wrapping_add(s1, s5), m3); s13 = rotr(s13 ^ s1, 8u32);  s9 = wrapping_add(s9, s13); s5 = rotr(s5 ^ s9, 7u32)
+    s2 = wrapping_add(wrapping_add(s2, s6), m4); s14 = rotr(s14 ^ s2, 16u32); s10 = wrapping_add(s10, s14); s6 = rotr(s6 ^ s10, 12u32)
+    s2 = wrapping_add(wrapping_add(s2, s6), m5); s14 = rotr(s14 ^ s2, 8u32);  s10 = wrapping_add(s10, s14); s6 = rotr(s6 ^ s10, 7u32)
+    s3 = wrapping_add(wrapping_add(s3, s7), m6); s15 = rotr(s15 ^ s3, 16u32); s11 = wrapping_add(s11, s15); s7 = rotr(s7 ^ s11, 12u32)
+    s3 = wrapping_add(wrapping_add(s3, s7), m7); s15 = rotr(s15 ^ s3, 8u32);  s11 = wrapping_add(s11, s15); s7 = rotr(s7 ^ s11, 7u32)
+
+    s0 = wrapping_add(wrapping_add(s0, s5), m8);  s15 = rotr(s15 ^ s0, 16u32); s10 = wrapping_add(s10, s15); s5 = rotr(s5 ^ s10, 12u32)
+    s0 = wrapping_add(wrapping_add(s0, s5), m9);  s15 = rotr(s15 ^ s0, 8u32);  s10 = wrapping_add(s10, s15); s5 = rotr(s5 ^ s10, 7u32)
+    s1 = wrapping_add(wrapping_add(s1, s6), m10); s12 = rotr(s12 ^ s1, 16u32); s11 = wrapping_add(s11, s12); s6 = rotr(s6 ^ s11, 12u32)
+    s1 = wrapping_add(wrapping_add(s1, s6), m11); s12 = rotr(s12 ^ s1, 8u32);  s11 = wrapping_add(s11, s12); s6 = rotr(s6 ^ s11, 7u32)
+    s2 = wrapping_add(wrapping_add(s2, s7), m12); s13 = rotr(s13 ^ s2, 16u32); s8 = wrapping_add(s8, s13);  s7 = rotr(s7 ^ s8, 12u32)
+    s2 = wrapping_add(wrapping_add(s2, s7), m13); s13 = rotr(s13 ^ s2, 8u32);  s8 = wrapping_add(s8, s13);  s7 = rotr(s7 ^ s8, 7u32)
+    s3 = wrapping_add(wrapping_add(s3, s4), m14); s14 = rotr(s14 ^ s3, 16u32); s9 = wrapping_add(s9, s14);  s4 = rotr(s4 ^ s9, 12u32)
+    s3 = wrapping_add(wrapping_add(s3, s4), m15); s14 = rotr(s14 ^ s3, 8u32);  s9 = wrapping_add(s9, s14);  s4 = rotr(s4 ^ s9, 7u32)
+
+    if r < 6 {
+      let t0 = m2; let t1 = m6; let t2 = m3; let t3 = m10
+      let t4 = m7; let t5 = m0; let t6 = m4; let t7 = m13
+      let t8 = m1; let t9 = m11; let t10 = m12; let t11 = m5
+      let t12 = m9; let t13 = m14; let t14 = m15; let t15 = m8
+      m0 = t0; m1 = t1; m2 = t2; m3 = t3
+      m4 = t4; m5 = t5; m6 = t6; m7 = t7
+      m8 = t8; m9 = t9; m10 = t10; m11 = t11
+      m12 = t12; m13 = t13; m14 = t14; m15 = t15
+    }
+    r += 1
+  }
+  to_u64(s0 ^ s8) | (to_u64(s3 ^ s11) << 32u64)
+}
+
+fn main() io {
+  var w: [U32; 16] = [0u32; 16]
+  var i = 0usize
+  while i < 16usize {
+    w[i] = wrapping_add(wrapping_mul(to_u32(i), 0x9e3779b9u32), 0x12345678u32)
+    i += 1usize
+  }
+  let d1 = arx_contig_dead_perm(w, 0xdeadbeefu32)
+  let (l1, lm1) = arx_contig_body(w, 0xdeadbeefu32, true)
+  let (l2, lm2) = arx_contig_body(w, 0x00000001u32, false)
+  println("b3_contig: {d1} | {l1} {lm1} | {l2} {lm2}")
+}
+'''
+    exe_b3 = check_simd_parity(compiler, work, "t_r4_arx4_contig", src_b3)
+    dis_b3 = objdump_fn(exe_b3, "arx_contig_dead_perm")
+    assert "%xmm8" in dis_b3 and "vshufps" in dis_b3 and "vpshufb" in dis_b3 and "vprord" in dis_b3, (
+        f"Expected xmm8..11 contiguous in-reg perm + vshufps + vpshufb + EVEX.128 vprord in arx_contig_dead_perm:\n{dis_b3[:2000]}"
+    )
+    print("  [PASS] 09 Round-4 T1 (KC=64 L1-packed SAXPY, affine byte-fill SIMD, contiguous ARX4 xmm8..11 + vprord/vpshufb)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "sweat-stage2"))
@@ -1373,7 +2139,10 @@ def main() -> int:
         test_04_arx4_u32_slp(compiler, work)
         test_05_nbody_and_fft(compiler, work)
         test_06_slice_copy_fusion(compiler, work)
-    print("ALL 6 Phase-2 SIMD/SLP soundness & codegen test suites PASSED!")
+        test_07_safe_quicksort_and_small_copy(compiler, work)
+        test_08_12xmm_simd_seam(compiler, work)
+        test_09_r4_t1_matmul_pack_blake3_affine_fill(compiler, work)
+    print("ALL 9 Phase-2 + Round-4 SIMD/SLP soundness & multi-ISA (AVX-512VL/AVX2/SSE2) codegen test suites PASSED!")
     return 0
 
 

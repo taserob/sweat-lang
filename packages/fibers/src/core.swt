@@ -359,6 +359,13 @@ impl WorkerWakeTarget {
     self.remote_wakes.unlock()
   }
 
+  pub(pkg) fn has_remote_wakes(ref self) -> Bool {
+    self.remote_wakes.lock()
+    let has = self.remote_wakes.get().len() > 0usize
+    self.remote_wakes.unlock()
+    has
+  }
+
   pub(pkg) fn drain_remote_wakes(ref self) -> List[WakeItem] {
     if self.pending_wakes.load() == 0 { return List.empty() }
     self.remote_wakes.lock()
@@ -530,8 +537,19 @@ impl WorkerShared {
     self.wake.push_remote_wake(slot_idx, wait_gen)
   }
 
+  pub(pkg) fn has_remote_wakes(ref self) -> Bool {
+    self.wake.has_remote_wakes()
+  }
+
   pub(pkg) fn drain_remote_wakes(ref self) -> List[WakeItem] {
     self.wake.drain_remote_wakes()
+  }
+
+  pub(pkg) fn has_timer_reqs(ref self) -> Bool {
+    self.timer_reqs.lock()
+    let has = self.timer_reqs.get().len() > 0usize
+    self.timer_reqs.unlock()
+    has
   }
 
   pub(pkg) fn push_timer_req(ref self, req: TimerReq) -> Unit {
@@ -567,6 +585,13 @@ impl WorkerShared {
     self.io_submit_q.set(q)
     let _ = self.pending_io.fetch_add(1)
     self.io_submit_q.unlock()
+  }
+
+  pub(pkg) fn has_io_reqs(ref self) -> Bool {
+    self.io_submit_q.lock()
+    let has = self.io_submit_q.get().len() > 0usize
+    self.io_submit_q.unlock()
+    has
   }
 
   pub(pkg) fn drain_io_reqs(ref self) -> List[IoSubmitReq] {
@@ -645,6 +670,26 @@ impl WorkerShared {
     (inout s).free_slot(idx)
     self.slab.set(s)
     self.slab.unlock()
+  }
+
+  pub(pkg) fn slab_slot_count(ref self) -> USize {
+    self.slab.lock()
+    let n = self.slab.get().next_new
+    self.slab.unlock()
+    n
+  }
+
+  pub(pkg) fn snapshot_slab_chunks(ref self) -> List[SlotChunk] {
+    var chunks: List[SlotChunk] = List.empty()
+    self.slab.lock()
+    let s = self.slab.get()
+    var ci: USize = 0usize
+    while ci < s.chunks.len() {
+      (inout chunks).push(s.chunks[ci])
+      ci += 1usize
+    }
+    self.slab.unlock()
+    chunks
   }
 
   pub(pkg) fn sync_local_chunks(ref self, inout local_chunks: List[SlotChunk], needed_slot: USize) -> SlotCell {
@@ -728,22 +773,34 @@ impl Waker {
     self.wake_with_reason(WAKE_WAKER)
   }
 
-  /// Fast-path wake from an async fiber: directly unparks on the same worker
-  /// with zero mutexes and zero syscalls, or enqueues cross-core remotely.
-  pub fn wake_async(ref self) async io -> Bool {
+  /// Atomically claim the wakeup transition (`WS_ARMED -> WAKE_WAKER`) without
+  /// performing unpark or remote-queue I/O. Intended for short critical sections
+  /// that decide waiter ownership before releasing a lock, paired with
+  /// `finish_wake_async()` outside the lock.
+  pub(pkg) fn try_claim_wake(ref self) -> Bool {
     if !self.cell.is_valid() { return false }
     let expected = (to_int(self.wait_gen) << 4) | WS_ARMED
     let desired = (to_int(self.wait_gen) << 4) | WAKE_WAKER
-    if !self.cell.cas_atomic(OFF_WAIT_STATE, expected, desired) {
-      return false
-    }
+    self.cell.cas_atomic(OFF_WAIT_STATE, expected, desired)
+  }
+
+  /// Complete a wakeup previously claimed by `try_claim_wake()`, unparking
+  /// directly on the current worker or enqueuing a remote wake.
+  pub(pkg) fn finish_wake_async(ref self) async io -> Unit {
     let cur_tid = to_int(current_thread_id())
     if self.target.worker_tid.load() == cur_tid {
       let _ = self.cell.unpark()
-      return true
+      return
     }
     self.target.push_remote_wake(self.slot_idx, self.wait_gen)
     self.target.notify_wake()
+  }
+
+  /// Fast-path wake from an async fiber: directly unparks on the same worker
+  /// with zero mutexes and zero syscalls, or enqueues cross-core remotely.
+  pub fn wake_async(ref self) async io -> Bool {
+    if !self.try_claim_wake() { return false }
+    self.finish_wake_async()
     true
   }
 }
@@ -1740,15 +1797,24 @@ pub fn fiber_spawn_blocking[T](ref fiber: Fiber, f: fn() drops(io) io -> T) io f
 // Worker Thread Driver (io_uring + automatic epoll fallback + deterministic)
 // ============================================================================
 
-struct FiberPoolState {
+struct FiberPoolMeta {
   idle_slots: List[USize]
-  assigned: List[Option[SpawnReq]]
   live_runners: USize
 }
 
-impl FiberPoolState {
-  fn new() -> FiberPoolState {
-    FiberPoolState(idle_slots: List.empty(), assigned: List.empty(), live_runners: 0usize)
+impl FiberPoolMeta {
+  fn new() -> FiberPoolMeta {
+    FiberPoolMeta(idle_slots: List.empty(), live_runners: 0usize)
+  }
+}
+
+struct FiberPoolAssigned {
+  assigned: List[Option[SpawnReq]]
+}
+
+impl FiberPoolAssigned {
+  fn new() -> FiberPoolAssigned {
+    FiberPoolAssigned(assigned: List.empty())
   }
 
   fn set_assigned(inout self, slot_idx: USize, req: Option[SpawnReq]) io -> Unit {
@@ -1768,20 +1834,34 @@ impl FiberPoolState {
   }
 }
 
-fn pool_take_assigned(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize) io -> Option[SpawnReq] {
-  pool_m.lock()
-  var st = pool_m.get()
-  pool_m.set(FiberPoolState.new())
+struct FiberPool {
+  meta: SyncMutex[FiberPoolMeta]
+  assigned: SyncMutex[FiberPoolAssigned]
+}
+
+impl FiberPool {
+  fn new() -> FiberPool {
+    FiberPool(
+      meta: SyncMutex.new(FiberPoolMeta.new()),
+      assigned: SyncMutex.new(FiberPoolAssigned.new())
+    )
+  }
+}
+
+fn pool_take_assigned(ref pool: FiberPool, slot_idx: USize) io -> Option[SpawnReq] {
+  pool.assigned.lock()
+  var st = pool.assigned.get()
+  pool.assigned.set(FiberPoolAssigned.new())
   let r = (inout st).take_assigned(slot_idx)
-  pool_m.set(st)
-  pool_m.unlock()
+  pool.assigned.set(st)
+  pool.assigned.unlock()
   r
 }
 
-fn pool_try_park_idle(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize, max_idle: USize, shutting_down: Bool) io -> Bool {
-  pool_m.lock()
-  var st = pool_m.get()
-  pool_m.set(FiberPoolState.new())
+fn pool_try_park_idle(ref pool: FiberPool, slot_idx: USize, max_idle: USize, shutting_down: Bool) -> Bool {
+  pool.meta.lock()
+  var st = pool.meta.get()
+  pool.meta.set(FiberPoolMeta.new())
   var keep = false
   if !shutting_down && st.idle_slots.len() < max_idle {
     (inout st.idle_slots).push(slot_idx)
@@ -1789,65 +1869,75 @@ fn pool_try_park_idle(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize, ma
   } else {
     if st.live_runners > 0usize { st.live_runners -= 1usize }
   }
-  pool_m.set(st)
-  pool_m.unlock()
+  pool.meta.set(st)
+  pool.meta.unlock()
   keep
 }
 
-fn pool_dec_runner(ref pool_m: SyncMutex[FiberPoolState]) io -> Unit {
-  pool_m.lock()
-  var st = pool_m.get()
-  pool_m.set(FiberPoolState.new())
+fn pool_dec_runner(ref pool: FiberPool) -> Unit {
+  pool.meta.lock()
+  var st = pool.meta.get()
+  pool.meta.set(FiberPoolMeta.new())
   if st.live_runners > 0usize { st.live_runners -= 1usize }
-  pool_m.set(st)
-  pool_m.unlock()
+  pool.meta.set(st)
+  pool.meta.unlock()
 }
 
-fn pool_live_runners(ref pool_m: SyncMutex[FiberPoolState]) io -> USize {
-  pool_m.lock()
-  let n = pool_m.get().live_runners
-  pool_m.unlock()
+fn pool_live_runners(ref pool: FiberPool) -> USize {
+  pool.meta.lock()
+  let n = pool.meta.get().live_runners
+  pool.meta.unlock()
   n
 }
 
-fn pool_pop_idle(ref pool_m: SyncMutex[FiberPoolState], req: SpawnReq) io -> Option[USize] {
-  pool_m.lock()
-  var st = pool_m.get()
-  pool_m.set(FiberPoolState.new())
+fn pool_pop_idle(ref pool: FiberPool, req: SpawnReq) io -> Option[USize] {
+  pool.meta.lock()
+  var st = pool.meta.get()
+  pool.meta.set(FiberPoolMeta.new())
   var out: Option[USize] = Option.none
   if st.idle_slots.len() > 0usize {
-    if let sidx = (inout st.idle_slots).pop() {
-      (inout st).set_assigned(sidx, Option.some(req))
-      out = Option.some(sidx)
-    }
+    out = (inout st.idle_slots).pop()
   }
-  pool_m.set(st)
-  pool_m.unlock()
+  pool.meta.set(st)
+  pool.meta.unlock()
+  if let sidx = out {
+    pool.assigned.lock()
+    var ast = pool.assigned.get()
+    pool.assigned.set(FiberPoolAssigned.new())
+    (inout ast).set_assigned(sidx, Option.some(req))
+    pool.assigned.set(ast)
+    pool.assigned.unlock()
+  }
   out
 }
 
-fn pool_register_new_runner(ref pool_m: SyncMutex[FiberPoolState], slot_idx: USize, req: SpawnReq) io -> Unit {
-  pool_m.lock()
-  var st = pool_m.get()
-  pool_m.set(FiberPoolState.new())
-  (inout st).set_assigned(slot_idx, Option.some(req))
+fn pool_register_new_runner(ref pool: FiberPool, slot_idx: USize, req: SpawnReq) io -> Unit {
+  pool.assigned.lock()
+  var ast = pool.assigned.get()
+  pool.assigned.set(FiberPoolAssigned.new())
+  (inout ast).set_assigned(slot_idx, Option.some(req))
+  pool.assigned.set(ast)
+  pool.assigned.unlock()
+  pool.meta.lock()
+  var st = pool.meta.get()
+  pool.meta.set(FiberPoolMeta.new())
   st.live_runners += 1usize
-  pool_m.set(st)
-  pool_m.unlock()
+  pool.meta.set(st)
+  pool.meta.unlock()
 }
 
-fn pool_drain_idle_slots(ref pool_m: SyncMutex[FiberPoolState]) io -> List[USize] {
-  pool_m.lock()
-  var st = pool_m.get()
-  pool_m.set(FiberPoolState.new())
+fn pool_drain_idle_slots(ref pool: FiberPool) -> List[USize] {
+  pool.meta.lock()
+  var st = pool.meta.get()
+  pool.meta.set(FiberPoolMeta.new())
   let drained = st.idle_slots
   st.idle_slots = List.empty()
-  pool_m.set(st)
-  pool_m.unlock()
+  pool.meta.set(st)
+  pool.meta.unlock()
   drained
 }
 
-fn fiber_runner(w: WorkerShared, pool_m: SyncMutex[FiberPoolState], slot_idx: USize, cell: SlotCell) async io -> Unit {
+fn fiber_runner(w: WorkerShared, pool_m: FiberPool, slot_idx: USize, cell: SlotCell) async io -> Unit {
   let task_ptr = fiber_task_id()
   let no_tok: Option[CancelToken] = Option.none
   loop {
@@ -2009,9 +2099,7 @@ fn driver_try_steal(ref w: WorkerShared) io -> Option[SpawnReq] {
 
 fn driver_cancel_all_active(ref w: WorkerShared, inout local_chunks: List[SlotChunk]) async io -> Unit {
   w.cancel_all_active_srcs()
-  w.slab.lock()
-  let total_slots = w.slab.get().next_new
-  w.slab.unlock()
+  let total_slots = w.slab_slot_count()
   var s: USize = 0usize
   while s < total_slots {
     let cell = w.sync_local_chunks(inout local_chunks, s)
@@ -2034,7 +2122,7 @@ fn driver_cancel_all_active(ref w: WorkerShared, inout local_chunks: List[SlotCh
   }
 }
 
-fn driver_wake_all_idle(ref w: WorkerShared, ref pool_m: SyncMutex[FiberPoolState], inout local_chunks: List[SlotChunk]) async io -> Unit {
+fn driver_wake_all_idle(ref w: WorkerShared, ref pool_m: FiberPool, inout local_chunks: List[SlotChunk]) async io -> Unit {
   let idles = pool_drain_idle_slots(ref pool_m)
   var i: USize = 0usize
   while i < idles.len() {
@@ -2067,7 +2155,7 @@ fn run_worker_epoll(w: WorkerShared, wake_efd: EventFd, ep: Epoll) async io -> U
   w.ready_flag.store(1)
   w.ready_flag.futex_wake(2147483647)
 
-  let pool_m = SyncMutex.new(FiberPoolState.new())
+  let pool_m = FiberPool.new()
   var local_chunks: List[SlotChunk] = List.empty()
   var wheel = TimerWheel.new(w.now_ms())
   var exp_slots: List[USize] = List.empty()
@@ -2157,17 +2245,11 @@ fn run_worker_epoll(w: WorkerShared, wake_efd: EventFd, ep: Epoll) async io -> U
           w.sleeping.store(0)
           continue
         }
-        w.remote_wakes.lock()
-        let has_rw = w.remote_wakes.get().len() > 0usize
-        w.remote_wakes.unlock()
-        if has_rw {
+        if w.has_remote_wakes() {
           w.sleeping.store(0)
           continue
         }
-        w.timer_reqs.lock()
-        let has_tr = w.timer_reqs.get().len() > 0usize
-        w.timer_reqs.unlock()
-        if has_tr {
+        if w.has_timer_reqs() {
           w.sleeping.store(0)
           continue
         }
@@ -2242,7 +2324,7 @@ fn run_worker_uring(w: WorkerShared, wake_efd: EventFd, timer_tfd: TimerFd, mut_
   w.ready_flag.store(1)
   w.ready_flag.futex_wake(2147483647)
 
-  let pool_m = SyncMutex.new(FiberPoolState.new())
+  let pool_m = FiberPool.new()
   var local_chunks: List[SlotChunk] = List.empty()
   var wheel = TimerWheel.new(w.now_ms())
   var exp_slots: List[USize] = List.empty()
@@ -2411,24 +2493,15 @@ fn run_worker_uring(w: WorkerShared, wake_efd: EventFd, timer_tfd: TimerFd, mut_
           w.sleeping.store(0)
           continue
         }
-        w.remote_wakes.lock()
-        let has_rw = w.remote_wakes.get().len() > 0usize
-        w.remote_wakes.unlock()
-        if has_rw {
+        if w.has_remote_wakes() {
           w.sleeping.store(0)
           continue
         }
-        w.timer_reqs.lock()
-        let has_tr = w.timer_reqs.get().len() > 0usize
-        w.timer_reqs.unlock()
-        if has_tr {
+        if w.has_timer_reqs() {
           w.sleeping.store(0)
           continue
         }
-        w.io_submit_q.lock()
-        let has_io = w.io_submit_q.get().len() > 0usize
-        w.io_submit_q.unlock()
-        if has_io {
+        if w.has_io_reqs() {
           w.sleeping.store(0)
           continue
         }
@@ -2575,15 +2648,7 @@ pub(pkg) fn drive_legacy(
   ref remaining: AtomicInt,
   deadline: U64
 ) async io fails IoError -> Unit {
-  var local_chunks: List[SlotChunk] = List.empty()
-  w.slab.lock()
-  let s = w.slab.get()
-  var ci: USize = 0usize
-  while ci < s.chunks.len() {
-    (inout local_chunks).push(s.chunks[ci])
-    ci += 1usize
-  }
-  w.slab.unlock()
+  var local_chunks = w.snapshot_slab_chunks()
 
   var wheel = TimerWheel.new(monotonic_ms())
   var exp_slots: List[USize] = List.empty()

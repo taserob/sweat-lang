@@ -1,0 +1,2523 @@
+module sweat_train.align
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (
+  abs, abs_f32, exp, expm1, is_finite, ln, ln1p, parse_f64, sqrt
+)
+use std.rt (checked_mul, f32_from_bits, to_f32, to_f64, to_usize)
+use sweat_train.types (
+  IGNORE_INDEX, Rng, all_finite_f32, approx_eq_f32, f32_is_finite, vec_zeros_f32
+)
+
+// =========================================================================
+// Numerically Stable Scalar Primitives
+// =========================================================================
+
+/// Numerically stable sigmoid `1 / (1 + exp(-x))` in `F64` across all finite inputs.
+pub fn sigmoid_f64(x: F64) -> F64 {
+  if x >= 0.0 {
+    let e = exp(-x)
+    1.0 / (1.0 + e)
+  } else {
+    let e = exp(x)
+    e / (1.0 + e)
+  }
+}
+
+/// Numerically stable `log(sigmoid(x)) = -log(1 + exp(-x))` in `F64` without overflow.
+pub fn log_sigmoid_f64(x: F64) -> F64 {
+  if x >= 0.0 {
+    -ln1p(exp(-x))
+  } else {
+    x - ln1p(exp(x))
+  }
+}
+
+/// Numerically stable `log(1 - exp(a))` for `a <= 0` using Machler's branch threshold `-ln(2)`.
+/// Guards `a >= 0` with a `1e-30` floor so extreme saturation stays finite.
+pub fn log1mexp_f64(a: F64) -> F64 {
+  log1mexp_eps_f64(a, 0.0)
+}
+
+fn log1mexp_eps_f64(a: F64, eps: F64) -> F64 {
+  // Threshold: -ln(2) ~= -0.6931471805599453
+  let neg_ln2 = -0.6931471805599453
+  if a <= neg_ln2 {
+    let delta = eps - exp(a)
+    if delta <= -1.0 {
+      return ln(1.0e-30)
+    }
+    ln1p(delta)
+  } else {
+    let one_minus_p = -expm1(a)
+    let denom = one_minus_p + eps
+    if denom <= 1.0e-30 {
+      return ln(1.0e-30)
+    }
+    ln(denom)
+  }
+}
+
+// C1 linear-extension threshold for positive exponents in GRPO ratios and Schulman k3 KL.
+// Below 40.0 (exp(40) ~= 2.35e17), forward & backward are bit-identical to exact exp/expm1;
+// above 40.0, linear extension preserves C1 smoothness and exact finite gradients in F32.
+const EXP_LINEAR_THRESHOLD: F64 = 40.0
+
+fn exp_c1_f64(u: F64) -> (F64, F64) {
+  if u <= EXP_LINEAR_THRESHOLD {
+    let e = exp(u)
+    (e, e)
+  } else {
+    let em = exp(EXP_LINEAR_THRESHOLD)
+    (em * (1.0 + (u - EXP_LINEAR_THRESHOLD)), em)
+  }
+}
+
+/// Compute the unbiased Schulman k3 KL estimator `exp(ref_logp - logp) - (ref_logp - logp) - 1`.
+/// Uses `expm1(delta) - delta` to preserve accuracy near `logp == ref_logp`, stays >= 0, and
+/// applies a C1 linear extension for `delta > 40.0` so extreme logit divergences stay F32-finite.
+pub fn schulman_kl_k3_f64(logp: F64, ref_logp: F64) -> F64 {
+  let delta = ref_logp - logp
+  if delta <= EXP_LINEAR_THRESHOLD {
+    let kl = expm1(delta) - delta
+    if kl < 0.0 { 0.0 } else { kl }
+  } else {
+    let em1 = expm1(EXP_LINEAR_THRESHOLD)
+    (em1 - EXP_LINEAR_THRESHOLD) + em1 * (delta - EXP_LINEAR_THRESHOLD)
+  }
+}
+
+fn schulman_kl_k3_grad_f64(logp: F64, ref_logp: F64) -> F64 {
+  let delta = ref_logp - logp
+  if delta <= EXP_LINEAR_THRESHOLD {
+    -expm1(delta)
+  } else {
+    -expm1(EXP_LINEAR_THRESHOLD)
+  }
+}
+
+// =========================================================================
+// Shared Sequence Log-Probability Primitives (Exact Forward & Backward)
+// =========================================================================
+
+/// Per-sequence and per-token log-probabilities over a batch of logits and target labels.
+/// Positions where `label == IGNORE_INDEX` (`-100`) are masked with `0.0` token log-prob.
+pub struct SeqLogProbs {
+  pub sum_logp: List[F32]
+  pub avg_logp: List[F32]
+  pub active_counts: List[USize]
+  pub token_logps: List[F32]
+}
+
+fn validate_seq_dims(
+  logits_len: USize,
+  labels_len: USize,
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize,
+  ctx: String
+) fails String -> USize {
+  if batch_size == 0usize {
+    fail "{ctx}: batch_size must be > 0"
+  }
+  if seq_len == 0usize {
+    fail "{ctx}: seq_len must be > 0"
+  }
+  if vocab_size == 0usize {
+    fail "{ctx}: vocab_size must be > 0"
+  }
+  let bt = checked_mul(batch_size, seq_len) else {
+    fail "{ctx}: batch_size * seq_len overflow"
+  }
+  let total = checked_mul(bt, vocab_size) else {
+    fail "{ctx}: batch_size * seq_len * vocab_size overflow"
+  }
+  if labels_len != bt {
+    fail "{ctx}: labels length ({labels_len}) != batch_size * seq_len ({bt})"
+  }
+  if logits_len != total {
+    fail "{ctx}: logits length ({logits_len}) != batch_size * seq_len * vocab_size ({total})"
+  }
+  bt
+}
+
+fn validate_label_target(lbl: I64, vocab_size: USize, ctx: String) fails String -> USize {
+  if lbl < 0i64 {
+    fail "{ctx}: invalid negative label {lbl} (expected IGNORE_INDEX={IGNORE_INDEX} or 0..{vocab_size})"
+  }
+  let target = to_usize(lbl)
+  if target >= vocab_size {
+    fail "{ctx}: label {target} out of bounds for vocab_size {vocab_size}"
+  }
+  target
+}
+
+// Compute log_softmax(logits[row..row+V])[target] in F64 using max-shift + ln1p(sum_other)
+// so that even p_target -> 1 retains full 53-bit precision without cancellation.
+fn row_target_logprob_f64(ref logits: List[F32], row: USize, vocab_size: USize, target: USize) -> F64 {
+  var max_idx = 0usize
+  var max_val = to_f64(logits[row])
+  var v = 1usize
+  while v < vocab_size {
+    let val = to_f64(logits[row + v])
+    if val > max_val {
+      max_val = val
+      max_idx = v
+    }
+    v += 1usize
+  }
+  var sum_other = 0.0
+  v = 0usize
+  while v < vocab_size {
+    if v != max_idx {
+      sum_other += exp(to_f64(logits[row + v]) - max_val)
+    }
+    v += 1usize
+  }
+  let ln_sum = ln1p(sum_other)
+  if target == max_idx {
+    -ln_sum
+  } else {
+    (to_f64(logits[row + target]) - max_val) - ln_sum
+  }
+}
+
+// Write exact gradient d(L)/d(z_v) = g * (1[v == target] - p_v) for one active token row.
+// Uses 1 - p_max = sum_other / (1 + sum_other) to avoid cancellation when p_max -> 1.
+fn write_row_logprob_grad_f64(
+  ref logits: List[F32],
+  row: USize,
+  vocab_size: USize,
+  target: USize,
+  g: F64,
+  inout d_logits: List[F32]
+) -> Unit {
+  if g == 0.0 {
+    return
+  }
+  var max_idx = 0usize
+  var max_val = to_f64(logits[row])
+  var v = 1usize
+  while v < vocab_size {
+    let val = to_f64(logits[row + v])
+    if val > max_val {
+      max_val = val
+      max_idx = v
+    }
+    v += 1usize
+  }
+  var sum_other = 0.0
+  v = 0usize
+  while v < vocab_size {
+    if v != max_idx {
+      sum_other += exp(to_f64(logits[row + v]) - max_val)
+    }
+    v += 1usize
+  }
+  let denom = 1.0 + sum_other
+  let inv_denom = 1.0 / denom
+  v = 0usize
+  while v < vocab_size {
+    let grad_v = if v == target {
+      if v == max_idx {
+        g * (sum_other * inv_denom)
+      } else {
+        let pv = exp(to_f64(logits[row + v]) - max_val) * inv_denom
+        g * (1.0 - pv)
+      }
+    } else {
+      let pv = if v == max_idx {
+        inv_denom
+      } else {
+        exp(to_f64(logits[row + v]) - max_val) * inv_denom
+      }
+      -g * pv
+    }
+    d_logits[row + v] = to_f32(grad_v)
+    v += 1usize
+  }
+}
+
+struct SeqLogProbsF64 {
+  sum_logp: List[F64]
+  avg_logp: List[F64]
+  active_counts: List[USize]
+  token_logps: List[F64]
+}
+
+fn all_finite_f64(ref xs: List[F64]) -> Bool {
+  var i = 0usize
+  while i < xs.len() {
+    if !is_finite(xs[i]) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn sequence_logprobs_fwd_f64(
+  ref logits: List[F32],
+  ref labels: List[I64],
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize,
+  ctx: String
+) fails String -> SeqLogProbsF64 {
+  let bt = validate_seq_dims(logits.len(), labels.len(), batch_size, seq_len, vocab_size, ctx)?
+  if !all_finite_f32(logits) {
+    fail "{ctx}: logits must be finite"
+  }
+  var sum_logp: List[F64] = List.with_capacity(batch_size)
+  var avg_logp: List[F64] = List.with_capacity(batch_size)
+  var active_counts: List[USize] = List.with_capacity(batch_size)
+  var token_logps: List[F64] = List.filled(bt, 0.0)
+
+  var b = 0usize
+  while b < batch_size {
+    var seq_sum = 0.0
+    var active = 0usize
+    var t = 0usize
+    while t < seq_len {
+      let pos = b * seq_len + t
+      let lbl = labels[pos]
+      if lbl != IGNORE_INDEX {
+        let target = validate_label_target(lbl, vocab_size, ctx)?
+        let lp = row_target_logprob_f64(logits, pos * vocab_size, vocab_size, target)
+        token_logps[pos] = lp
+        seq_sum += lp
+        active += 1usize
+      }
+      t += 1usize
+    }
+    sum_logp.push(seq_sum)
+    active_counts.push(active)
+    if active > 0usize {
+      avg_logp.push(seq_sum / to_f64(active))
+    } else {
+      avg_logp.push(0.0)
+    }
+    b += 1usize
+  }
+
+  SeqLogProbsF64(
+    sum_logp: sum_logp,
+    avg_logp: avg_logp,
+    active_counts: active_counts,
+    token_logps: token_logps
+  )
+}
+
+fn sequence_logprobs_bwd_f64(
+  ref logits: List[F32],
+  ref labels: List[I64],
+  ref d_seq_logp: List[F64],
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize,
+  average: Bool,
+  ctx: String
+) fails String -> List[F32] {
+  let bt = validate_seq_dims(logits.len(), labels.len(), batch_size, seq_len, vocab_size, ctx)?
+  if !all_finite_f32(logits) {
+    fail "{ctx}: logits must be finite"
+  }
+  if d_seq_logp.len() != batch_size {
+    fail "{ctx}: d_seq_logp length ({d_seq_logp.len()}) != batch_size ({batch_size})"
+  }
+  if !all_finite_f64(d_seq_logp) {
+    fail "{ctx}: d_seq_logp must be finite"
+  }
+  var d_logits = vec_zeros_f32(bt * vocab_size)
+  var b = 0usize
+  while b < batch_size {
+    var active = 0usize
+    var t = 0usize
+    while t < seq_len {
+      let pos = b * seq_len + t
+      let lbl = labels[pos]
+      if lbl != IGNORE_INDEX {
+        let _ = validate_label_target(lbl, vocab_size, ctx)?
+        active += 1usize
+      }
+      t += 1usize
+    }
+    if active > 0usize {
+      let g = if average {
+        d_seq_logp[b] / to_f64(active)
+      } else {
+        d_seq_logp[b]
+      }
+      if g != 0.0 {
+        t = 0usize
+        while t < seq_len {
+          let pos = b * seq_len + t
+          let lbl = labels[pos]
+          if lbl != IGNORE_INDEX {
+            let target = to_usize(lbl)
+            write_row_logprob_grad_f64(logits, pos * vocab_size, vocab_size, target, g, inout d_logits)
+          }
+          t += 1usize
+        }
+      }
+    }
+    b += 1usize
+  }
+  d_logits
+}
+
+fn token_logprobs_bwd_f64(
+  ref logits: List[F32],
+  ref labels: List[I64],
+  ref d_token_logp: List[F64],
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize,
+  ctx: String
+) fails String -> List[F32] {
+  let bt = validate_seq_dims(logits.len(), labels.len(), batch_size, seq_len, vocab_size, ctx)?
+  if !all_finite_f32(logits) {
+    fail "{ctx}: logits must be finite"
+  }
+  if d_token_logp.len() != bt {
+    fail "{ctx}: d_token_logp length ({d_token_logp.len()}) != batch_size * seq_len ({bt})"
+  }
+  if !all_finite_f64(d_token_logp) {
+    fail "{ctx}: d_token_logp must be finite"
+  }
+  var d_logits = vec_zeros_f32(bt * vocab_size)
+  var pos = 0usize
+  while pos < bt {
+    let lbl = labels[pos]
+    if lbl != IGNORE_INDEX {
+      let target = validate_label_target(lbl, vocab_size, ctx)?
+      let g = d_token_logp[pos]
+      if g != 0.0 {
+        write_row_logprob_grad_f64(logits, pos * vocab_size, vocab_size, target, g, inout d_logits)
+      }
+    }
+    pos += 1usize
+  }
+  d_logits
+}
+
+/// Compute per-sequence summed log-prob, mean log-prob, active token count, and per-token log-probs.
+/// Ignores masked positions where `labels[i] == IGNORE_INDEX` (`-100`).
+pub fn sequence_logprobs_fwd(
+  ref logits: List[F32],
+  ref labels: List[I64],
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize
+) fails String -> SeqLogProbs {
+  let raw = sequence_logprobs_fwd_f64(logits, labels, batch_size, seq_len, vocab_size, "sequence_logprobs_fwd")?
+  var sum_f32: List[F32] = List.with_capacity(batch_size)
+  var avg_f32: List[F32] = List.with_capacity(batch_size)
+  var i = 0usize
+  while i < batch_size {
+    sum_f32.push(to_f32(raw.sum_logp[i]))
+    avg_f32.push(to_f32(raw.avg_logp[i]))
+    i += 1usize
+  }
+  let bt = raw.token_logps.len()
+  var tok_f32: List[F32] = List.with_capacity(bt)
+  i = 0usize
+  while i < bt {
+    tok_f32.push(to_f32(raw.token_logps[i]))
+    i += 1usize
+  }
+  SeqLogProbs(
+    sum_logp: sum_f32,
+    avg_logp: avg_f32,
+    active_counts: raw.active_counts,
+    token_logps: tok_f32
+  )
+}
+
+/// Compute exact analytical gradient `d_logits` for `sequence_logprobs_fwd`.
+/// Set `average = false` when differentiating w.r.t. `sum_logp`, or `average = true` for `avg_logp`.
+pub fn sequence_logprobs_bwd(
+  ref logits: List[F32],
+  ref labels: List[I64],
+  ref d_seq_logp: List[F32],
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize,
+  average: Bool
+) fails String -> List[F32] {
+  if d_seq_logp.len() != batch_size {
+    fail "sequence_logprobs_bwd: d_seq_logp length ({d_seq_logp.len()}) != batch_size ({batch_size})"
+  }
+  if !all_finite_f32(d_seq_logp) {
+    fail "sequence_logprobs_bwd: d_seq_logp must be finite"
+  }
+  var d64: List[F64] = List.with_capacity(batch_size)
+  var i = 0usize
+  while i < batch_size {
+    d64.push(to_f64(d_seq_logp[i]))
+    i += 1usize
+  }
+  sequence_logprobs_bwd_f64(logits, labels, d64, batch_size, seq_len, vocab_size, average, "sequence_logprobs_bwd")?
+}
+
+/// Compute exact analytical gradient `d_logits` given per-token upstream gradients `d_token_logp`.
+/// Masked positions (`labels[i] == IGNORE_INDEX`) receive exact zero gradients.
+pub fn token_logprobs_bwd(
+  ref logits: List[F32],
+  ref labels: List[I64],
+  ref d_token_logp: List[F32],
+  batch_size: USize,
+  seq_len: USize,
+  vocab_size: USize
+) fails String -> List[F32] {
+  let bt = validate_seq_dims(logits.len(), labels.len(), batch_size, seq_len, vocab_size, "token_logprobs_bwd")?
+  if d_token_logp.len() != bt {
+    fail "token_logprobs_bwd: d_token_logp length ({d_token_logp.len()}) != batch_size * seq_len ({bt})"
+  }
+  if !all_finite_f32(d_token_logp) {
+    fail "token_logprobs_bwd: d_token_logp must be finite"
+  }
+  var d64: List[F64] = List.with_capacity(bt)
+  var i = 0usize
+  while i < bt {
+    d64.push(to_f64(d_token_logp[i]))
+    i += 1usize
+  }
+  token_logprobs_bwd_f64(logits, labels, d64, batch_size, seq_len, vocab_size, "token_logprobs_bwd")?
+}
+
+// =========================================================================
+// DPO (Direct Preference Optimization) & IPO
+// =========================================================================
+
+/// Configuration for Direct Preference Optimization (DPO, Rafailov et al.) and IPO (Azar et al.).
+pub struct DpoConfig {
+  pub beta: F32
+  pub label_smoothing: F32
+  pub use_ipo: Bool
+  pub reference_free: Bool
+}
+
+impl DpoConfig {
+  /// Create a standard DPO configuration (`beta = 0.1`, no label smoothing, reference-backed sigmoid).
+  pub fn default() -> DpoConfig {
+    DpoConfig(beta: 0.1f32, label_smoothing: 0.0f32, use_ipo: false, reference_free: false)
+  }
+
+  /// Create a standard sigmoid DPO configuration with the specified KL temperature `beta`.
+  pub fn new(beta: F32) -> DpoConfig {
+    DpoConfig(beta: beta, label_smoothing: 0.0f32, use_ipo: false, reference_free: false)
+  }
+
+  /// Create an Identity Preference Optimization (IPO) configuration with regularization `beta`.
+  pub fn ipo(beta: F32) -> DpoConfig {
+    DpoConfig(beta: beta, label_smoothing: 0.0f32, use_ipo: true, reference_free: false)
+  }
+
+  /// Validate DPO/IPO hyperparameters (`beta > 0`, `0 <= label_smoothing <= 0.5`).
+  pub fn validate(ref self) fails String -> Unit {
+    if self.beta <= 0.0f32 || !f32_is_finite(self.beta) {
+      fail "DpoConfig: beta must be finite and > 0 (got {self.beta})"
+    }
+    if self.label_smoothing < 0.0f32 || self.label_smoothing > 0.5f32 || !f32_is_finite(self.label_smoothing) {
+      fail "DpoConfig: label_smoothing must be finite in [0, 0.5] (got {self.label_smoothing})"
+    }
+  }
+}
+
+/// Output of a single DPO or IPO alignment step, with reward telemetry and exact logit gradients.
+pub struct DpoStepOutput {
+  pub loss: F32
+  pub chosen_reward: F32
+  pub rejected_reward: F32
+  pub reward_margin: F32
+  pub reward_accuracy: F32
+  pub d_chosen_logits: List[F32]
+  pub d_rejected_logits: List[F32]
+}
+
+/// Compute DPO (sigmoid / cDPO label-smoothed) or IPO loss, reward telemetry, and exact analytical gradients.
+///
+/// For each valid pair `b` with `delta = (logp_c - ref_c) - (logp_r - ref_r)` and `h = beta * delta`:
+/// - Standard / cDPO (`use_ipo == false`): `L_b = -(1 - eps) * log_sigmoid(h) - eps * log_sigmoid(-h)`.
+/// - IPO (`use_ipo == true`, Azar et al. Eq. 17): `L_b = (delta - 1 / (2 * beta))^2`, whose optimum
+///   sets the implicit reward margin `h = beta * delta = 0.5`.
+/// - When `reference_free == true`, `ref_c = ref_r = 0` and empty reference lists are accepted.
+/// - Pairs where either chosen or rejected has zero active tokens are excluded (matching ORPO);
+///   an all-masked or half-masked batch yields zero loss and zero gradients.
+pub fn dpo_loss_and_grad(
+  ref chosen_logits: List[F32],
+  ref rejected_logits: List[F32],
+  ref chosen_labels: List[I64],
+  ref rejected_labels: List[I64],
+  ref ref_chosen_logps: List[F32],
+  ref ref_rejected_logps: List[F32],
+  batch_size: USize,
+  chosen_len: USize,
+  rejected_len: USize,
+  vocab_size: USize,
+  ref cfg: DpoConfig
+) fails String -> DpoStepOutput {
+  cfg.validate()?
+  let chosen_slp = sequence_logprobs_fwd_f64(
+    chosen_logits, chosen_labels, batch_size, chosen_len, vocab_size, "dpo_loss_and_grad(chosen)"
+  )?
+  let rejected_slp = sequence_logprobs_fwd_f64(
+    rejected_logits, rejected_labels, batch_size, rejected_len, vocab_size, "dpo_loss_and_grad(rejected)"
+  )?
+
+  if !cfg.reference_free {
+    if ref_chosen_logps.len() != batch_size {
+      fail "dpo_loss_and_grad: ref_chosen_logps length ({ref_chosen_logps.len()}) != batch_size ({batch_size})"
+    }
+    if ref_rejected_logps.len() != batch_size {
+      fail "dpo_loss_and_grad: ref_rejected_logps length ({ref_rejected_logps.len()}) != batch_size ({batch_size})"
+    }
+    if !all_finite_f32(ref_chosen_logps) || !all_finite_f32(ref_rejected_logps) {
+      fail "dpo_loss_and_grad: reference log-probs must be finite"
+    }
+  } else {
+    if ref_chosen_logps.len() != 0usize && ref_chosen_logps.len() != batch_size {
+      fail "dpo_loss_and_grad: ref_chosen_logps length ({ref_chosen_logps.len()}) must be 0 or batch_size ({batch_size})"
+    }
+    if ref_rejected_logps.len() != 0usize && ref_rejected_logps.len() != batch_size {
+      fail "dpo_loss_and_grad: ref_rejected_logps length ({ref_rejected_logps.len()}) must be 0 or batch_size ({batch_size})"
+    }
+  }
+
+  let beta = to_f64(cfg.beta)
+  let eps = to_f64(cfg.label_smoothing)
+  let ipo_target = 1.0 / (2.0 * beta)
+
+  var valid_pairs = 0usize
+  var b = 0usize
+  while b < batch_size {
+    if chosen_slp.active_counts[b] > 0usize && rejected_slp.active_counts[b] > 0usize {
+      valid_pairs += 1usize
+    }
+    b += 1usize
+  }
+
+  if valid_pairs == 0usize {
+    return DpoStepOutput(
+      loss: 0.0f32,
+      chosen_reward: 0.0f32,
+      rejected_reward: 0.0f32,
+      reward_margin: 0.0f32,
+      reward_accuracy: 0.0f32,
+      d_chosen_logits: vec_zeros_f32(chosen_logits.len()),
+      d_rejected_logits: vec_zeros_f32(rejected_logits.len())
+    )
+  }
+
+  let inv_n = 1.0 / to_f64(valid_pairs)
+  var d_logp_c: List[F64] = List.filled(batch_size, 0.0)
+  var d_logp_r: List[F64] = List.filled(batch_size, 0.0)
+
+  var total_loss = 0.0
+  var total_chosen_rew = 0.0
+  var total_rejected_rew = 0.0
+  var total_margin = 0.0
+  var total_acc = 0.0
+
+  b = 0usize
+  while b < batch_size {
+    if chosen_slp.active_counts[b] > 0usize && rejected_slp.active_counts[b] > 0usize {
+      let ref_c = if cfg.reference_free { 0.0 } else { to_f64(ref_chosen_logps[b]) }
+      let ref_r = if cfg.reference_free { 0.0 } else { to_f64(ref_rejected_logps[b]) }
+      let diff_c = chosen_slp.sum_logp[b] - ref_c
+      let diff_r = rejected_slp.sum_logp[b] - ref_r
+      let delta = diff_c - diff_r
+      let rew_c = beta * diff_c
+      let rew_r = beta * diff_r
+      let h = rew_c - rew_r
+
+      var pair_loss = 0.0
+      var d_delta = 0.0
+      if cfg.use_ipo {
+        let err = delta - ipo_target
+        pair_loss = err * err
+        d_delta = 2.0 * err
+      } else {
+        pair_loss = -(1.0 - eps) * log_sigmoid_f64(h) - eps * log_sigmoid_f64(-h)
+        // dL/dh = eps - sigmoid(-h) = sigmoid(h) - (1 - eps)
+        let d_h = eps - sigmoid_f64(-h)
+        d_delta = beta * d_h
+      }
+
+      total_loss += pair_loss
+      total_chosen_rew += rew_c
+      total_rejected_rew += rew_r
+      total_margin += h
+      if h > 0.0 {
+        total_acc += 1.0
+      }
+
+      d_logp_c[b] = inv_n * d_delta
+      d_logp_r[b] = -inv_n * d_delta
+    }
+    b += 1usize
+  }
+
+  let d_chosen = sequence_logprobs_bwd_f64(
+    chosen_logits, chosen_labels, d_logp_c, batch_size, chosen_len, vocab_size, false, "dpo_loss_and_grad(chosen)"
+  )?
+  let d_rejected = sequence_logprobs_bwd_f64(
+    rejected_logits, rejected_labels, d_logp_r, batch_size, rejected_len, vocab_size, false, "dpo_loss_and_grad(rejected)"
+  )?
+
+  DpoStepOutput(
+    loss: to_f32(total_loss * inv_n),
+    chosen_reward: to_f32(total_chosen_rew * inv_n),
+    rejected_reward: to_f32(total_rejected_rew * inv_n),
+    reward_margin: to_f32(total_margin * inv_n),
+    reward_accuracy: to_f32(total_acc * inv_n),
+    d_chosen_logits: d_chosen,
+    d_rejected_logits: d_rejected
+  )
+}
+
+// =========================================================================
+// ORPO (Odds-Ratio Preference Optimization — Reference-Free)
+// =========================================================================
+
+/// Configuration for reference-free Odds-Ratio Preference Optimization (ORPO, Hong et al.).
+pub struct OrpoConfig {
+  pub lambda_or: F32
+  pub eps: F32
+}
+
+impl OrpoConfig {
+  /// Create a standard ORPO configuration (`lambda_or = 0.1`, `eps = 1e-7`).
+  pub fn default() -> OrpoConfig {
+    OrpoConfig(lambda_or: 0.1f32, eps: 1.0e-7f32)
+  }
+
+  /// Create an ORPO configuration with the specified odds-ratio weight `lambda_or`.
+  pub fn new(lambda_or: F32) -> OrpoConfig {
+    OrpoConfig(lambda_or: lambda_or, eps: 1.0e-7f32)
+  }
+
+  /// Validate ORPO hyperparameters (`lambda_or >= 0`, `eps >= 0`).
+  pub fn validate(ref self) fails String -> Unit {
+    if self.lambda_or < 0.0f32 || !f32_is_finite(self.lambda_or) {
+      fail "OrpoConfig: lambda_or must be finite and >= 0 (got {self.lambda_or})"
+    }
+    if self.eps < 0.0f32 || !f32_is_finite(self.eps) {
+      fail "OrpoConfig: eps must be finite and >= 0 (got {self.eps})"
+    }
+  }
+}
+
+/// Output of a single ORPO step (`loss == sft_loss + or_loss`), with exact analytical logit gradients.
+pub struct OrpoStepOutput {
+  pub loss: F32
+  pub sft_loss: F32
+  pub or_loss: F32
+  pub log_odds_ratio: F32
+  pub reward_accuracy: F32
+  pub d_chosen_logits: List[F32]
+  pub d_rejected_logits: List[F32]
+}
+
+/// Compute reference-free ORPO loss and exact analytical gradients on chosen and rejected logits.
+///
+/// For each valid pair `b` with active chosen and rejected tokens:
+/// - `sft_loss_b = -avg_logp_c`
+/// - `log_odds(a) = a - log(1 - exp(a) + eps)` via numerically stable `log1mexp`
+/// - `lor_b = log_odds(avg_logp_c) - log_odds(avg_logp_r)`
+/// - `or_loss_b = -lambda_or * log_sigmoid(lor_b)`
+/// - `loss = mean(sft_loss_b + or_loss_b)`
+/// An all-masked batch yields zero loss and zero gradients.
+pub fn orpo_loss_and_grad(
+  ref chosen_logits: List[F32],
+  ref rejected_logits: List[F32],
+  ref chosen_labels: List[I64],
+  ref rejected_labels: List[I64],
+  batch_size: USize,
+  chosen_len: USize,
+  rejected_len: USize,
+  vocab_size: USize,
+  ref cfg: OrpoConfig
+) fails String -> OrpoStepOutput {
+  cfg.validate()?
+  let chosen_slp = sequence_logprobs_fwd_f64(
+    chosen_logits, chosen_labels, batch_size, chosen_len, vocab_size, "orpo_loss_and_grad(chosen)"
+  )?
+  let rejected_slp = sequence_logprobs_fwd_f64(
+    rejected_logits, rejected_labels, batch_size, rejected_len, vocab_size, "orpo_loss_and_grad(rejected)"
+  )?
+
+  var valid_pairs = 0usize
+  var b = 0usize
+  while b < batch_size {
+    if chosen_slp.active_counts[b] > 0usize && rejected_slp.active_counts[b] > 0usize {
+      valid_pairs += 1usize
+    }
+    b += 1usize
+  }
+
+  if valid_pairs == 0usize {
+    return OrpoStepOutput(
+      loss: 0.0f32,
+      sft_loss: 0.0f32,
+      or_loss: 0.0f32,
+      log_odds_ratio: 0.0f32,
+      reward_accuracy: 0.0f32,
+      d_chosen_logits: vec_zeros_f32(chosen_logits.len()),
+      d_rejected_logits: vec_zeros_f32(rejected_logits.len())
+    )
+  }
+
+  let lambda_or = to_f64(cfg.lambda_or)
+  let eps = to_f64(cfg.eps)
+  let inv_n = 1.0 / to_f64(valid_pairs)
+
+  var d_avg_c: List[F64] = List.filled(batch_size, 0.0)
+  var d_avg_r: List[F64] = List.filled(batch_size, 0.0)
+
+  var total_sft = 0.0
+  var total_or = 0.0
+  var total_lor = 0.0
+  var total_acc = 0.0
+
+  b = 0usize
+  while b < batch_size {
+    if chosen_slp.active_counts[b] > 0usize && rejected_slp.active_counts[b] > 0usize {
+      let ac = chosen_slp.avg_logp[b]
+      let ar = rejected_slp.avg_logp[b]
+
+      let lo_c = ac - log1mexp_eps_f64(ac, eps)
+      let lo_r = ar - log1mexp_eps_f64(ar, eps)
+      let lor = lo_c - lo_r
+
+      let sft_b = -ac
+      let or_b = -lambda_or * log_sigmoid_f64(lor)
+
+      total_sft += sft_b
+      total_or += or_b
+      total_lor += lor
+      if lor > 0.0 {
+        total_acc += 1.0
+      }
+
+      // d(or_b)/d(lor) = -lambda_or * sigmoid(-lor)
+      let d_lor = -lambda_or * sigmoid_f64(-lor)
+
+      // d(log_odds(a))/da = (1 + eps) / (1 - exp(a) + eps) = (1 + eps) / (-expm1(a) + eps)
+      let denom_c = -expm1(ac) + eps
+      let d_lo_c_dac = if denom_c > 1.0e-30 { (1.0 + eps) / denom_c } else { 0.0 }
+
+      let denom_r = -expm1(ar) + eps
+      let d_lo_r_dar = if denom_r > 1.0e-30 { (1.0 + eps) / denom_r } else { 0.0 }
+
+      d_avg_c[b] = inv_n * (-1.0 + d_lor * d_lo_c_dac)
+      d_avg_r[b] = inv_n * (-d_lor * d_lo_r_dar)
+    }
+    b += 1usize
+  }
+
+  let d_chosen = sequence_logprobs_bwd_f64(
+    chosen_logits, chosen_labels, d_avg_c, batch_size, chosen_len, vocab_size, true, "orpo_loss_and_grad(chosen)"
+  )?
+  let d_rejected = sequence_logprobs_bwd_f64(
+    rejected_logits, rejected_labels, d_avg_r, batch_size, rejected_len, vocab_size, true, "orpo_loss_and_grad(rejected)"
+  )?
+
+  let sft_mean = total_sft * inv_n
+  let or_mean = total_or * inv_n
+  OrpoStepOutput(
+    loss: to_f32(sft_mean + or_mean),
+    sft_loss: to_f32(sft_mean),
+    or_loss: to_f32(or_mean),
+    log_odds_ratio: to_f32(total_lor * inv_n),
+    reward_accuracy: to_f32(total_acc * inv_n),
+    d_chosen_logits: d_chosen,
+    d_rejected_logits: d_rejected
+  )
+}
+
+// =========================================================================
+// Verifiable Reward Scorers for RLVR / GRPO
+// =========================================================================
+
+/// Extract the content of the last balanced `\boxed{...}` expression in `text`, if present.
+pub fn extract_boxed_answer(ref text: String) -> Option[String] {
+  let needle = "\\boxed{"
+  let nlen = needle.len()
+  let slen = text.len()
+  var search_pos = 0usize
+  var found: Option[String] = Option.none
+
+  while search_pos < slen {
+    match text.index_of_from(needle, search_pos) {
+      .some(idx) {
+        let start = idx + nlen
+        var pos = start
+        var depth = 1usize
+        while pos < slen && depth > 0usize {
+          let ch = text.byte_at(pos)
+          if ch == 123u8 {
+            depth += 1usize
+          } else if ch == 125u8 {
+            depth -= 1usize
+          }
+          if depth > 0usize {
+            pos += 1usize
+          }
+        }
+        if depth == 0usize {
+          found = Option.some(text.slice(start, pos))
+          search_pos = pos + 1usize
+        } else {
+          search_pos = start
+        }
+      }
+      .none {
+        return found
+      }
+    }
+  }
+  found
+}
+
+fn extract_tag_inner(ref text: String, ref open_tag: String, ref close_tag: String, start_at: USize) -> Option[(String, USize)] {
+  let open_idx = text.index_of_from(open_tag, start_at) else { return Option.none }
+  let inner_start = open_idx + open_tag.len()
+  let close_idx = text.index_of_from(close_tag, inner_start) else { return Option.none }
+  let inner = text.slice(inner_start, close_idx)
+  Option.some((inner, close_idx + close_tag.len()))
+}
+
+fn extract_last_tag_inner(ref text: String, ref open_tag: String, ref close_tag: String) -> Option[String] {
+  var pos = 0usize
+  var found: Option[String] = Option.none
+  while pos < text.len() {
+    match extract_tag_inner(text, open_tag, close_tag, pos) {
+      .some((inner, next_pos)) {
+        found = Option.some(inner)
+        pos = next_pos
+      }
+      .none {
+        return found
+      }
+    }
+  }
+  found
+}
+
+fn unwrap_expected_boxed(ref expected: String) -> String {
+  match extract_boxed_answer(expected) {
+    .some(inner) { inner.trim() }
+    .none { expected.trim() }
+  }
+}
+
+/// Verifiable exact-match reward: returns `1.0` if trimmed `completion` equals trimmed `expected`, else `0.0`.
+pub fn reward_exact_match(ref completion: String, ref expected: String) -> F32 {
+  if completion.trim() == expected.trim() { 1.0f32 } else { 0.0f32 }
+}
+
+/// Verifiable LaTeX boxed-answer reward: extracts the last balanced `\boxed{...}` from `completion`
+/// and returns `1.0` if its trimmed content matches `expected` (unwrapping `\boxed{...}` on `expected` if present).
+pub fn reward_boxed_answer(ref completion: String, ref expected: String) -> F32 {
+  let got = extract_boxed_answer(completion) else { return 0.0f32 }
+  let target = unwrap_expected_boxed(expected)
+  if got.trim() == target { 1.0f32 } else { 0.0f32 }
+}
+
+/// Verifiable reasoning-format + answer reward (DeepSeek-R1 style):
+/// - Awards `0.25` when `completion` contains exactly one `<think>`, one `</think>`, one `<answer>`,
+///   and one `</answer>` tag in strict order `<think>...</think><answer>...</answer>` with non-empty answer body.
+/// - Awards `0.75` when a unique `<answer>...</answer>` body (or a `\boxed{...}` inside it) matches `expected`.
+/// Returns a composite score in `{0.0, 0.25, 0.75, 1.0}`.
+pub fn reward_format_and_answer(ref completion: String, ref expected: String) -> F32 {
+  let open_think = "<think>"
+  let close_think = "</think>"
+  let open_ans = "<answer>"
+  let close_ans = "</answer>"
+
+  let n_ot = completion.count_matches(open_think)
+  let n_ct = completion.count_matches(close_think)
+  let n_oa = completion.count_matches(open_ans)
+  let n_ca = completion.count_matches(close_ans)
+
+  var format_ok = false
+  var ans_text: Option[String] = Option.none
+
+  if n_oa == 1usize && n_ca == 1usize {
+    if let oa_idx = completion.index_of_from(open_ans, 0usize) {
+      if let ca_idx = completion.index_of_from(close_ans, 0usize) {
+        let ans_start = oa_idx + open_ans.len()
+        if ans_start <= ca_idx {
+          let ans_body = completion.slice(ans_start, ca_idx)
+          ans_text = Option.some(ans_body)
+          if n_ot == 1usize && n_ct == 1usize && !ans_body.trim().is_empty() {
+            if let ot_idx = completion.index_of_from(open_think, 0usize) {
+              if let ct_idx = completion.index_of_from(close_think, 0usize) {
+                let think_start = ot_idx + open_think.len()
+                let think_end = ct_idx + close_think.len()
+                if think_start <= ct_idx && think_end <= oa_idx {
+                  format_ok = true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  var score = if format_ok { 0.25f32 } else { 0.0f32 }
+  match ans_text {
+    .some(body) {
+      let target = unwrap_expected_boxed(expected)
+      let trimmed = body.trim()
+      let matched = if trimmed == target {
+        true
+      } else {
+        match extract_boxed_answer(body) {
+          .some(boxed) { boxed.trim() == target }
+          .none { false }
+        }
+      }
+      if matched {
+        score += 0.75f32
+      }
+    }
+    .none {}
+  }
+  score
+}
+
+fn is_ascii_digit(b: U8) -> Bool {
+  b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_space(b: U8) -> Bool {
+  b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn skip_ascii_spaces(ref text: String, start: USize) -> USize {
+  var p = start
+  let n = text.len()
+  while p < n && is_ascii_space(text.byte_at(p)) {
+    p += 1usize
+  }
+  p
+}
+
+// Scan one signed/unsigned numeric literal starting at `start`, supporting standard decimals,
+// scientific notation, and strict thousands grouping `\d{1,3}(,\d{3})+(\.\d+)?([eE][+-]?\d+)?`.
+// Returns `Option.none` if no numeric token starts at `start`, or `Option.some((value_opt, end_pos))`
+// where `value_opt` is `Option.none` if a syntactically valid literal overflows `F64` (still consuming `[start, end_pos)`).
+fn scan_number_token(ref text: String, start: USize) -> Option[(Option[F64], USize)] {
+  let n = text.len()
+  if start >= n {
+    return Option.none
+  }
+  var p = start
+  let first = text.byte_at(p)
+  let is_sign = first == 43u8 || first == 45u8
+  if is_sign {
+    if p + 1usize >= n {
+      return Option.none
+    }
+    let nxt = text.byte_at(p + 1usize)
+    let ok_after_sign = is_ascii_digit(nxt) || (nxt == 46u8 && p + 2usize < n && is_ascii_digit(text.byte_at(p + 2usize)))
+    if !ok_after_sign {
+      return Option.none
+    }
+    p += 1usize
+  } else if !is_ascii_digit(first) && !(first == 46u8 && p + 1usize < n && is_ascii_digit(text.byte_at(p + 1usize))) {
+    return Option.none
+  }
+
+  let d_start = p
+  while p < n && is_ascii_digit(text.byte_at(p)) {
+    p += 1usize
+  }
+  let lead_len = p - d_start
+  var has_digits = lead_len > 0usize
+  var used_commas = false
+
+  // Valid thousands grouping: 1..=3 leading digits followed by one or more `,\d{3}` groups
+  // not immediately followed by a 4th digit.
+  if lead_len >= 1usize && lead_len <= 3usize && p < n && text.byte_at(p) == 44u8 {
+    var cp = p
+    while cp < n && text.byte_at(cp) == 44u8 {
+      let has_three = cp + 3usize < n
+        && is_ascii_digit(text.byte_at(cp + 1usize))
+        && is_ascii_digit(text.byte_at(cp + 2usize))
+        && is_ascii_digit(text.byte_at(cp + 3usize))
+      let not_four = cp + 4usize >= n || !is_ascii_digit(text.byte_at(cp + 4usize))
+      if has_three && not_four {
+        cp += 4usize
+        used_commas = true
+      } else {
+        break
+      }
+    }
+    if used_commas {
+      p = cp
+    }
+  }
+
+  // Optional fractional digits `.digits`
+  if p < n && text.byte_at(p) == 46u8 {
+    if p + 1usize < n && is_ascii_digit(text.byte_at(p + 1usize)) {
+      p += 1usize
+      while p < n && is_ascii_digit(text.byte_at(p)) {
+        has_digits = true
+        p += 1usize
+      }
+    }
+  }
+
+  if !has_digits {
+    return Option.none
+  }
+
+  // Optional scientific exponent `[eE][+-]?digits`
+  if p < n && (text.byte_at(p) == 101u8 || text.byte_at(p) == 69u8) {
+    var ep = p + 1usize
+    if ep < n && (text.byte_at(ep) == 43u8 || text.byte_at(ep) == 45u8) {
+      ep += 1usize
+    }
+    var exp_digits = false
+    while ep < n && is_ascii_digit(text.byte_at(ep)) {
+      exp_digits = true
+      ep += 1usize
+    }
+    if exp_digits {
+      p = ep
+    }
+  }
+
+  let raw_tok = text.slice(start, p)
+  let comma = ","
+  let empty = ""
+  let clean_tok = if used_commas { raw_tok.replace(comma, empty) } else { raw_tok }
+  match parse_f64(clean_tok) {
+    .some(val) {
+      if is_finite(val) {
+        Option.some((Option.some(val), p))
+      } else {
+        Option.some((Option.none, p))
+      }
+    }
+    .none {
+      Option.some((Option.none, p))
+    }
+  }
+}
+
+fn parse_plain_or_grouped_f64(ref raw: String) -> Option[F64] {
+  let t = raw.trim()
+  if t.is_empty() {
+    return Option.none
+  }
+  let (opt_val, end_pos) = scan_number_token(t, 0usize) else { return Option.none }
+  if end_pos != t.len() {
+    return Option.none
+  }
+  opt_val
+}
+
+// Scan a balanced `[+-]?\frac{num}{den}` starting at `start`.
+// Returns `Option.none` if no balanced `\frac` starts at `start`, or `Option.some((value_opt, end_pos))`
+// where `value_opt` is `Option.none` when the fraction is invalid (e.g. division by zero).
+fn scan_latex_frac_at(ref text: String, start: USize) -> Option[(Option[F64], USize)] {
+  let n = text.len()
+  if start >= n {
+    return Option.none
+  }
+  var p = start
+  var sign = 1.0
+  let ch0 = text.byte_at(p)
+  if ch0 == 45u8 {
+    sign = -1.0
+    p = skip_ascii_spaces(text, p + 1usize)
+  } else if ch0 == 43u8 {
+    p = skip_ascii_spaces(text, p + 1usize)
+  }
+  let prefix = "\\frac{"
+  if !text.starts_with_at(prefix, p) {
+    return Option.none
+  }
+  let num_start = p + prefix.len()
+  p = num_start
+  var depth = 1usize
+  while p < n && depth > 0usize {
+    let ch = text.byte_at(p)
+    if ch == 123u8 { depth += 1usize } else if ch == 125u8 { depth -= 1usize }
+    if depth > 0usize { p += 1usize }
+  }
+  if depth != 0usize {
+    return Option.none
+  }
+  let num_str = text.slice(num_start, p).trim()
+  p = skip_ascii_spaces(text, p + 1usize)
+  if p >= n || text.byte_at(p) != 123u8 {
+    return Option.none
+  }
+  let den_start = p + 1usize
+  p = den_start
+  depth = 1usize
+  while p < n && depth > 0usize {
+    let ch = text.byte_at(p)
+    if ch == 123u8 { depth += 1usize } else if ch == 125u8 { depth -= 1usize }
+    if depth > 0usize { p += 1usize }
+  }
+  if depth != 0usize {
+    return Option.none
+  }
+  let den_str = text.slice(den_start, p).trim()
+  let end_pos = p + 1usize
+
+  let num_opt = parse_plain_or_grouped_f64(num_str)
+  let den_opt = parse_plain_or_grouped_f64(den_str)
+  match (num_opt, den_opt) {
+    (.some(num), .some(den)) {
+      if den != 0.0 {
+        let q = sign * (num / den)
+        if is_finite(q) {
+          return Option.some((Option.some(q), end_pos))
+        }
+      }
+      Option.some((Option.none, end_pos))
+    }
+    _ {
+      Option.some((Option.none, end_pos))
+    }
+  }
+}
+
+fn parse_numeric_str(ref raw: String) -> Option[F64] {
+  var t = raw.trim()
+  if t.is_empty() {
+    return Option.none
+  }
+  // Strip one pair of surrounding '$' math delimiters if present.
+  if t.len() >= 2usize && t.byte_at(0usize) == 36u8 && t.byte_at(t.len() - 1usize) == 36u8 {
+    t = t.slice(1usize, t.len() - 1usize).trim()
+  }
+  if t.is_empty() {
+    return Option.none
+  }
+  if let v = parse_plain_or_grouped_f64(t) {
+    return Option.some(v)
+  }
+  if let (opt_v, end_pos) = scan_latex_frac_at(t, 0usize) {
+    if end_pos == t.len() {
+      return opt_v
+    }
+  }
+  // Simple rational `a/b`
+  let slash = "/"
+  if let (lhs, rhs) = t.split_once(slash) {
+    if !rhs.contains(slash) {
+      let num = parse_plain_or_grouped_f64(lhs) else { return Option.none }
+      let den = parse_plain_or_grouped_f64(rhs) else { return Option.none }
+      if den != 0.0 {
+        let q = num / den
+        if is_finite(q) { return Option.some(q) }
+      }
+    }
+  }
+  Option.none
+}
+
+fn extract_last_number_or_frac(ref text: String) -> Option[F64] {
+  let n = text.len()
+  var i = 0usize
+  var last_val: Option[F64] = Option.none
+
+  while i < n {
+    if let (frac_opt, end_pos) = scan_latex_frac_at(text, i) {
+      last_val = frac_opt
+      i = end_pos
+    } else if let (num_opt, after_num) = scan_number_token(text, i) {
+      let slash_pos = skip_ascii_spaces(text, after_num)
+      var consumed_frac = false
+      if slash_pos < n && text.byte_at(slash_pos) == 47u8 {
+        let den_start = skip_ascii_spaces(text, slash_pos + 1usize)
+        if let (den_opt, after_den) = scan_number_token(text, den_start) {
+          consumed_frac = true
+          // Reject chained slash expressions (e.g. dates `2026/01/02`) as invalid fractions.
+          let next_p = skip_ascii_spaces(text, after_den)
+          if next_p < n && text.byte_at(next_p) == 47u8 {
+            var cur = next_p
+            while cur < n && text.byte_at(cur) == 47u8 {
+              let seg_start = skip_ascii_spaces(text, cur + 1usize)
+              if let (_seg_v, after_seg) = scan_number_token(text, seg_start) {
+                cur = skip_ascii_spaces(text, after_seg)
+              } else {
+                cur += 1usize
+                break
+              }
+            }
+            last_val = Option.none
+            i = cur
+          } else {
+            match (num_opt, den_opt) {
+              (.some(num_val), .some(den_val)) {
+                if den_val != 0.0 {
+                  let q = num_val / den_val
+                  last_val = if is_finite(q) { Option.some(q) } else { Option.none }
+                } else {
+                  last_val = Option.none
+                }
+              }
+              _ {
+                last_val = Option.none
+              }
+            }
+            i = after_den
+          }
+        }
+      }
+      if !consumed_frac {
+        last_val = num_opt
+        i = after_num
+      }
+    } else {
+      i += 1usize
+    }
+  }
+  last_val
+}
+
+fn extract_numeric_from_completion(ref completion: String) -> Option[F64] {
+  // Explicit `<answer>...</answer>` commits to its body (never falls back to outside prose).
+  let open_ans = "<answer>"
+  let close_ans = "</answer>"
+  if let ans_body = extract_last_tag_inner(completion, open_ans, close_ans) {
+    if let boxed = extract_boxed_answer(ans_body) {
+      return parse_numeric_str(boxed)
+    }
+    if let v = parse_numeric_str(ans_body) {
+      return Option.some(v)
+    }
+    return extract_last_number_or_frac(ans_body)
+  }
+  // Explicit `\boxed{...}` commits to its content (never falls back to outside prose).
+  if let boxed = extract_boxed_answer(completion) {
+    return parse_numeric_str(boxed)
+  }
+  if let v = parse_numeric_str(completion) {
+    return Option.some(v)
+  }
+  extract_last_number_or_frac(completion)
+}
+
+/// Verifiable numeric-tolerance reward: parses numbers (including decimals, scientific notation,
+/// simple `a/b` fractions, LaTeX `\frac{a}{b}`, `\boxed{...}`, and `<answer>...</answer>`) from
+/// `completion` and `expected`, returning `1.0` iff `|val_c - val_e| <= tol`.
+pub fn reward_numeric_tolerance(ref completion: String, ref expected: String, tol: F64) -> F32 {
+  if tol < 0.0 || !is_finite(tol) {
+    return 0.0f32
+  }
+  let exp_val = match extract_boxed_answer(expected) {
+    .some(b) {
+      parse_numeric_str(b) else { return 0.0f32 }
+    }
+    .none {
+      parse_numeric_str(expected) else { return 0.0f32 }
+    }
+  }
+  let got_val = extract_numeric_from_completion(completion) else { return 0.0f32 }
+  if abs(got_val - exp_val) <= tol { 1.0f32 } else { 0.0f32 }
+}
+
+// =========================================================================
+// GRPO (Group Relative Policy Optimization — DeepSeekMath / R1)
+// =========================================================================
+
+/// Configuration for Group Relative Policy Optimization (GRPO).
+pub struct GrpoConfig {
+  pub clip_eps: F32
+  pub kl_beta: F32
+  pub adv_eps: F32
+  pub normalize_by_std: Bool
+}
+
+impl GrpoConfig {
+  /// Create a standard GRPO configuration (`clip_eps = 0.2`, `kl_beta = 0.04`, `adv_eps = 1e-6`, std-normalized).
+  pub fn default() -> GrpoConfig {
+    GrpoConfig(
+      clip_eps: 0.2f32,
+      kl_beta: 0.04f32,
+      adv_eps: 1.0e-6f32,
+      normalize_by_std: true
+    )
+  }
+
+  /// Create a GRPO configuration with the specified clipping epsilon and Schulman KL penalty weight.
+  pub fn new(clip_eps: F32, kl_beta: F32) -> GrpoConfig {
+    GrpoConfig(
+      clip_eps: clip_eps,
+      kl_beta: kl_beta,
+      adv_eps: 1.0e-6f32,
+      normalize_by_std: true
+    )
+  }
+
+  /// Validate GRPO hyperparameters (`0 < clip_eps < 1`, `kl_beta >= 0`, `adv_eps > 0`).
+  pub fn validate(ref self) fails String -> Unit {
+    if self.clip_eps <= 0.0f32 || self.clip_eps >= 1.0f32 || !f32_is_finite(self.clip_eps) {
+      fail "GrpoConfig: clip_eps must be finite in (0, 1) (got {self.clip_eps})"
+    }
+    if self.kl_beta < 0.0f32 || !f32_is_finite(self.kl_beta) {
+      fail "GrpoConfig: kl_beta must be finite and >= 0 (got {self.kl_beta})"
+    }
+    if self.adv_eps <= 0.0f32 || !f32_is_finite(self.adv_eps) {
+      fail "GrpoConfig: adv_eps must be finite and > 0 (got {self.adv_eps})"
+    }
+  }
+}
+
+/// Output of a single GRPO forward+backward step (`loss == pg_loss + kl_loss`, `kl_loss == kl_beta * mean_kl`).
+pub struct GrpoStepOutput {
+  pub loss: F32
+  pub pg_loss: F32
+  pub kl_loss: F32
+  pub mean_reward: F32
+  pub mean_kl: F32
+  pub clip_fraction: F32
+  pub d_policy_logits: List[F32]
+}
+
+/// Compute group-relative advantages from scalar rollout rewards:
+/// - When `normalize_by_std == true`: `(r_i - mean) / (std + adv_eps)`.
+/// - When `normalize_by_std == false`: `r_i - mean`.
+/// Identical rewards or any non-finite reward within a group yield exact `0.0` advantages.
+pub fn compute_group_advantages(
+  ref rewards: List[F32],
+  adv_eps: F32,
+  normalize_by_std: Bool
+) -> List[F32] {
+  let g = rewards.len()
+  if g == 0usize {
+    return List.empty()
+  }
+  if !all_finite_f32(rewards) {
+    return vec_zeros_f32(g)
+  }
+  var min_r = rewards[0usize]
+  var max_r = rewards[0usize]
+  var sum = 0.0
+  var i = 0usize
+  while i < g {
+    let r = rewards[i]
+    if r < min_r { min_r = r }
+    if r > max_r { max_r = r }
+    sum += to_f64(r)
+    i += 1usize
+  }
+  if min_r == max_r {
+    return vec_zeros_f32(g)
+  }
+
+  let mean = sum / to_f64(g)
+  if !is_finite(mean) {
+    return vec_zeros_f32(g)
+  }
+  var out: List[F32] = List.with_capacity(g)
+  if !normalize_by_std {
+    i = 0usize
+    while i < g {
+      out.push(to_f32(to_f64(rewards[i]) - mean))
+      i += 1usize
+    }
+    return out
+  }
+
+  var var_sum = 0.0
+  i = 0usize
+  while i < g {
+    let d = to_f64(rewards[i]) - mean
+    var_sum += d * d
+    i += 1usize
+  }
+  let eps = if adv_eps > 0.0f32 && f32_is_finite(adv_eps) { to_f64(adv_eps) } else { 1.0e-8 }
+  let denom = sqrt(var_sum / to_f64(g)) + eps
+  if !is_finite(denom) || denom <= 0.0 {
+    return vec_zeros_f32(g)
+  }
+  i = 0usize
+  while i < g {
+    out.push(to_f32((to_f64(rewards[i]) - mean) / denom))
+    i += 1usize
+  }
+  out
+}
+
+/// Compute GRPO clipped policy-gradient loss, unbiased Schulman k3 KL penalty, telemetry, and exact `d_policy_logits`.
+///
+/// For each active completion token `(g, t)` (`labels[g, t] != IGNORE_INDEX`):
+/// - Importance ratio `r = exp(logp - old_logp)`
+/// - PPO clipped surrogate `L_pg = -min(r * A_g, clamp(r, 1 - clip_eps, 1 + clip_eps) * A_g)`
+///   with exact zero PG gradient when clipped in the pessimistic direction
+///   (`(A_g > 0 && r > 1 + clip_eps)` or `(A_g < 0 && r < 1 - clip_eps)`).
+/// - Unbiased Schulman k3 KL penalty `kl = exp(ref_logp - logp) - (ref_logp - logp) - 1`,
+///   with exact derivative `d(kl)/d(logp) = 1 - exp(ref_logp - logp) = -expm1(ref_logp - logp)`.
+/// - Losses are averaged per-sequence over active tokens and then averaged over active rollouts
+///   (DeepSeekMath / DeepSeek-R1 Eq. 3). When `kl_beta == 0.0`, `ref_token_logps` may be empty.
+pub fn grpo_loss_and_grad(
+  ref policy_logits: List[F32],
+  ref old_token_logps: List[F32],
+  ref ref_token_logps: List[F32],
+  ref labels: List[I64],
+  ref group_rewards: List[F32],
+  group_size: USize,
+  seq_len: USize,
+  vocab_size: USize,
+  ref cfg: GrpoConfig
+) fails String -> GrpoStepOutput {
+  cfg.validate()?
+  let bt = validate_seq_dims(
+    policy_logits.len(), labels.len(), group_size, seq_len, vocab_size, "grpo_loss_and_grad"
+  )?
+  if old_token_logps.len() != bt {
+    fail "grpo_loss_and_grad: old_token_logps length ({old_token_logps.len()}) != group_size * seq_len ({bt})"
+  }
+  if !all_finite_f32(old_token_logps) {
+    fail "grpo_loss_and_grad: old_token_logps must be finite"
+  }
+  let has_ref = ref_token_logps.len() > 0usize
+  if cfg.kl_beta > 0.0f32 {
+    if ref_token_logps.len() != bt {
+      fail "grpo_loss_and_grad: ref_token_logps length ({ref_token_logps.len()}) != group_size * seq_len ({bt})"
+    }
+    if !all_finite_f32(ref_token_logps) {
+      fail "grpo_loss_and_grad: ref_token_logps must be finite"
+    }
+  } else if has_ref {
+    if ref_token_logps.len() != bt {
+      fail "grpo_loss_and_grad: ref_token_logps length ({ref_token_logps.len()}) must be 0 or {bt}"
+    }
+    if !all_finite_f32(ref_token_logps) {
+      fail "grpo_loss_and_grad: ref_token_logps must be finite"
+    }
+  }
+  if group_rewards.len() != group_size {
+    fail "grpo_loss_and_grad: group_rewards length ({group_rewards.len()}) != group_size ({group_size})"
+  }
+  if !all_finite_f32(group_rewards) {
+    fail "grpo_loss_and_grad: group_rewards must be finite"
+  }
+
+  let policy_slp = sequence_logprobs_fwd_f64(
+    policy_logits, labels, group_size, seq_len, vocab_size, "grpo_loss_and_grad"
+  )?
+  let advs = compute_group_advantages(group_rewards, cfg.adv_eps, cfg.normalize_by_std)
+
+  var reward_sum = 0.0
+  var valid_groups = 0usize
+  var g = 0usize
+  while g < group_size {
+    reward_sum += to_f64(group_rewards[g])
+    if policy_slp.active_counts[g] > 0usize {
+      valid_groups += 1usize
+    }
+    g += 1usize
+  }
+  let mean_reward = to_f32(reward_sum / to_f64(group_size))
+
+  if valid_groups == 0usize {
+    return GrpoStepOutput(
+      loss: 0.0f32,
+      pg_loss: 0.0f32,
+      kl_loss: 0.0f32,
+      mean_reward: mean_reward,
+      mean_kl: 0.0f32,
+      clip_fraction: 0.0f32,
+      d_policy_logits: vec_zeros_f32(policy_logits.len())
+    )
+  }
+
+  let clip_eps = to_f64(cfg.clip_eps)
+  let lo = 1.0 - clip_eps
+  let hi = 1.0 + clip_eps
+  let kl_beta = to_f64(cfg.kl_beta)
+  let inv_valid_groups = 1.0 / to_f64(valid_groups)
+
+  var d_tok_logp: List[F64] = List.filled(bt, 0.0)
+  var total_pg_seq = 0.0
+  var total_kl_seq = 0.0
+  var total_active_tokens = 0usize
+  var total_clipped_tokens = 0usize
+
+  g = 0usize
+  while g < group_size {
+    let active = policy_slp.active_counts[g]
+    if active > 0usize {
+      let adv = to_f64(advs[g])
+      let inv_seq = 1.0 / to_f64(active)
+      let tok_weight = inv_valid_groups * inv_seq
+      var seq_pg = 0.0
+      var seq_kl = 0.0
+
+      var t = 0usize
+      while t < seq_len {
+        let pos = g * seq_len + t
+        if labels[pos] != IGNORE_INDEX {
+          total_active_tokens += 1usize
+          let lp = policy_slp.token_logps[pos]
+          let old_lp = to_f64(old_token_logps[pos])
+
+          var tok_pg_loss = 0.0
+          var d_pg_dlp = 0.0
+          if adv != 0.0 {
+            let (ratio, d_ratio_dlp) = exp_c1_f64(lp - old_lp)
+            let r_clip = if ratio < lo { lo } else if ratio > hi { hi } else { ratio }
+            let clipped_pessimistic = (adv > 0.0 && ratio > hi) || (adv < 0.0 && ratio < lo)
+
+            if clipped_pessimistic {
+              total_clipped_tokens += 1usize
+              tok_pg_loss = -(r_clip * adv)
+              d_pg_dlp = 0.0
+            } else {
+              tok_pg_loss = -(ratio * adv)
+              d_pg_dlp = -(d_ratio_dlp * adv)
+            }
+          }
+          seq_pg += tok_pg_loss
+
+          var d_kl_dlp = 0.0
+          if has_ref {
+            let ref_lp = to_f64(ref_token_logps[pos])
+            let kl_tok = schulman_kl_k3_f64(lp, ref_lp)
+            seq_kl += kl_tok
+            if kl_beta > 0.0 {
+              d_kl_dlp = schulman_kl_k3_grad_f64(lp, ref_lp)
+            }
+          }
+
+          d_tok_logp[pos] = tok_weight * (d_pg_dlp + kl_beta * d_kl_dlp)
+        }
+        t += 1usize
+      }
+
+      total_pg_seq += seq_pg * inv_seq
+      total_kl_seq += seq_kl * inv_seq
+    }
+    g += 1usize
+  }
+
+  let d_policy = token_logprobs_bwd_f64(
+    policy_logits, labels, d_tok_logp, group_size, seq_len, vocab_size, "grpo_loss_and_grad"
+  )?
+
+  let pg_mean = total_pg_seq * inv_valid_groups
+  let kl_mean = total_kl_seq * inv_valid_groups
+  let kl_loss_mean = kl_beta * kl_mean
+  let clip_frac = if total_active_tokens > 0usize {
+    to_f64(total_clipped_tokens) / to_f64(total_active_tokens)
+  } else {
+    0.0
+  }
+
+  GrpoStepOutput(
+    loss: to_f32(pg_mean + kl_loss_mean),
+    pg_loss: to_f32(pg_mean),
+    kl_loss: to_f32(kl_loss_mean),
+    mean_reward: mean_reward,
+    mean_kl: to_f32(kl_mean),
+    clip_fraction: to_f32(clip_frac),
+    d_policy_logits: d_policy
+  )
+}
+
+// =========================================================================
+// Unit Tests & Central Finite-Difference Gradcheck Suite
+// =========================================================================
+
+fn make_random_logits(inout rng: Rng, n: USize, scale: F32) -> List[F32] {
+  var xs: List[F32] = List.with_capacity(n)
+  var i = 0usize
+  while i < n {
+    xs.push(rng.next_normal_f32() * scale)
+    i += 1usize
+  }
+  xs
+}
+
+fn dot_f32_f64(ref a: List[F32], ref b: List[F32]) -> F64 {
+  var acc = 0.0
+  var i = 0usize
+  while i < a.len() {
+    acc += to_f64(a[i]) * to_f64(b[i])
+    i += 1usize
+  }
+  acc
+}
+
+test "sequence_logprobs fwd/bwd exactness, prompt masking, stability, and gradcheck" {
+  var rng = Rng.seed(101u64)
+  let bsz = 2usize
+  let slen = 4usize
+  let vocab = 5usize
+  var logits = make_random_logits(inout rng, bsz * slen * vocab, 0.8f32)
+  // Sequence 0: 2 prompt tokens masked, 2 active; Sequence 1: 1 prompt masked, 3 active
+  let labels: List[I64] = List.from([
+      IGNORE_INDEX, IGNORE_INDEX, 2i64, 4i64,
+      IGNORE_INDEX, 0i64, 3i64, 1i64
+  ])
+
+  let slp = sequence_logprobs_fwd(logits, labels, bsz, slen, vocab) else panic("slp fwd")
+  assert slp.active_counts[0usize] == 2usize
+  assert slp.active_counts[1usize] == 3usize
+  assert slp.token_logps[0usize] == 0.0f32 && slp.token_logps[1usize] == 0.0f32
+  assert slp.token_logps[4usize] == 0.0f32
+  assert slp.sum_logp[0usize] < 0.0f32 && slp.sum_logp[1usize] < 0.0f32
+  assert approx_eq_f32(slp.avg_logp[0usize], slp.sum_logp[0usize] / 2.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(slp.avg_logp[1usize], slp.sum_logp[1usize] / 3.0f32, 1.0e-6f32, 1.0e-6f32)
+
+  // Gradcheck for sum_logp (average = false) AND avg_logp (average = true)
+  let weights: List[F32] = List.from([1.35f32, -0.75f32])
+  let h = 1.0f32 / 512.0f32
+
+  var mode = 0usize
+  while mode < 2usize {
+    let avg = mode == 1usize
+    let grad = sequence_logprobs_bwd(logits, labels, weights, bsz, slen, vocab, avg) else panic("slp bwd")
+    assert grad.len() == logits.len()
+    assert all_finite_f32(grad)
+
+    // Verify masked rows have exact zero gradient
+    var v = 0usize
+    while v < vocab {
+      assert grad[v] == 0.0f32
+      assert grad[vocab + v] == 0.0f32
+      assert grad[4usize * vocab + v] == 0.0f32
+      v += 1usize
+    }
+
+    var idx = 0usize
+    while idx < logits.len() {
+      let orig = logits[idx]
+      let x_plus = orig + h
+      let x_minus = orig - h
+      let dx = to_f64(x_plus) - to_f64(x_minus)
+
+      logits[idx] = x_plus
+      let fp = sequence_logprobs_fwd(logits, labels, bsz, slen, vocab) else panic("fp")
+      let lp_p = if avg { dot_f32_f64(fp.avg_logp, weights) } else { dot_f32_f64(fp.sum_logp, weights) }
+
+      logits[idx] = x_minus
+      let fm = sequence_logprobs_fwd(logits, labels, bsz, slen, vocab) else panic("fm")
+      let lp_m = if avg { dot_f32_f64(fm.avg_logp, weights) } else { dot_f32_f64(fm.sum_logp, weights) }
+
+      logits[idx] = orig
+      let num_g = to_f32((lp_p - lp_m) / dx)
+      assert approx_eq_f32(grad[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+      idx += 1usize
+    }
+    mode += 1usize
+  }
+
+  // Numerical stability with extreme logit magnitudes (+/- 1000)
+  let huge_logits: List[F32] = List.from([1000.0f32, 1001.0f32, 1002.0f32, -1000.0f32, -999.0f32, -998.0f32])
+  let huge_labels: List[I64] = List.from([2i64, 0i64])
+  let huge_slp = sequence_logprobs_fwd(huge_logits, huge_labels, 1usize, 2usize, 3usize) else panic("huge")
+  assert all_finite_f32(huge_slp.sum_logp) && all_finite_f32(huge_slp.token_logps)
+  let huge_g = sequence_logprobs_bwd(huge_logits, huge_labels, List.from([1.0f32]), 1usize, 2usize, 3usize, false) else panic("huge g")
+  assert all_finite_f32(huge_g)
+
+  // All-masked batch yields exact zero log-probs and zero gradients
+  let all_masked: List[I64] = List.filled(bsz * slen, IGNORE_INDEX)
+  let m_slp = sequence_logprobs_fwd(logits, all_masked, bsz, slen, vocab) else panic("masked")
+  assert m_slp.active_counts[0usize] == 0usize && m_slp.active_counts[1usize] == 0usize
+  assert m_slp.sum_logp[0usize] == 0.0f32 && m_slp.avg_logp[1usize] == 0.0f32
+  let m_grad = sequence_logprobs_bwd(logits, all_masked, weights, bsz, slen, vocab, true) else panic("masked bwd")
+  for g in m_grad { assert g == 0.0f32 }
+
+  // Direct gradcheck on public token_logprobs_bwd
+  let tok_weights: List[F32] = List.from([0.5f32, -0.4f32, 1.2f32, -0.9f32, 0.3f32, 0.7f32, -1.1f32, 0.8f32])
+  let tok_grad = token_logprobs_bwd(logits, labels, tok_weights, bsz, slen, vocab) else panic("tok bwd")
+  assert tok_grad.len() == logits.len() && all_finite_f32(tok_grad)
+  var tidx = 0usize
+  while tidx < logits.len() {
+    let orig = logits[tidx]
+    let xp = orig + h
+    let xm = orig - h
+    let dx = to_f64(xp) - to_f64(xm)
+    logits[tidx] = xp
+    let fp = sequence_logprobs_fwd(logits, labels, bsz, slen, vocab) else panic("fp")
+    logits[tidx] = xm
+    let fm = sequence_logprobs_fwd(logits, labels, bsz, slen, vocab) else panic("fm")
+    logits[tidx] = orig
+    let num_g = to_f32((dot_f32_f64(fp.token_logps, tok_weights) - dot_f32_f64(fm.token_logps, tok_weights)) / dx)
+    assert approx_eq_f32(tok_grad[tidx], num_g, 1.0e-3f32, 1.0e-3f32)
+    tidx += 1usize
+  }
+
+  // Scalar stability checks across extreme ranges
+  assert is_finite(sigmoid_f64(1000.0)) && abs(sigmoid_f64(1000.0) - 1.0) < 1.0e-12
+  assert is_finite(sigmoid_f64(-1000.0)) && sigmoid_f64(-1000.0) == 0.0
+  assert is_finite(log_sigmoid_f64(1000.0)) && abs(log_sigmoid_f64(1000.0)) < 1.0e-12
+  assert is_finite(log_sigmoid_f64(-1000.0)) && abs(log_sigmoid_f64(-1000.0) + 1000.0) < 1.0e-9
+  assert is_finite(log1mexp_f64(-50.0)) && abs(log1mexp_f64(-50.0)) < 1.0e-15
+  assert is_finite(log1mexp_f64(-1.0e-8)) && abs(log1mexp_f64(-1.0e-8) - ln(1.0e-8)) < 1.0e-6
+  assert is_finite(log1mexp_f64(0.0))
+}
+
+test "dpo_loss_and_grad central finite-diff gradcheck: sigmoid, label-smoothed, ref-free, and IPO" {
+  var rng = Rng.seed(202u64)
+  let bsz = 2usize
+  let c_len = 4usize
+  let r_len = 3usize
+  let vocab = 5usize
+
+  var chosen_logits = make_random_logits(inout rng, bsz * c_len * vocab, 0.7f32)
+  var rejected_logits = make_random_logits(inout rng, bsz * r_len * vocab, 0.7f32)
+  let chosen_labels: List[I64] = List.from([
+      IGNORE_INDEX, 1i64, 3i64, 0i64,
+      IGNORE_INDEX, IGNORE_INDEX, 4i64, 2i64
+  ])
+  let rejected_labels: List[I64] = List.from([
+      IGNORE_INDEX, 2i64, 0i64,
+      IGNORE_INDEX, 3i64, 1i64
+  ])
+  let ref_c: List[F32] = List.from([-4.2f32, -2.9f32])
+  let ref_r: List[F32] = List.from([-3.5f32, -3.1f32])
+
+  let configs: List[DpoConfig] = List.from([
+      DpoConfig(beta: 0.2f32, label_smoothing: 0.0f32, use_ipo: false, reference_free: false),
+      DpoConfig(beta: 0.25f32, label_smoothing: 0.15f32, use_ipo: false, reference_free: false),
+      DpoConfig(beta: 0.3f32, label_smoothing: 0.0f32, use_ipo: false, reference_free: true),
+      DpoConfig(beta: 0.5f32, label_smoothing: 0.0f32, use_ipo: true, reference_free: false)
+  ])
+  let empty_refs: List[F32] = List.empty()
+  let h = 1.0f32 / 512.0f32
+
+  var ci = 0usize
+  while ci < configs.len() {
+    let cfg = configs[ci]
+    let out = if cfg.reference_free {
+      dpo_loss_and_grad(
+        chosen_logits, rejected_logits, chosen_labels, rejected_labels,
+        empty_refs, empty_refs, bsz, c_len, r_len, vocab, cfg
+      ) else panic("dpo ref-free")
+    } else {
+      dpo_loss_and_grad(
+        chosen_logits, rejected_logits, chosen_labels, rejected_labels,
+        ref_c, ref_r, bsz, c_len, r_len, vocab, cfg
+      ) else panic("dpo")
+    }
+
+    assert f32_is_finite(out.loss) && out.loss >= 0.0f32
+    assert approx_eq_f32(out.reward_margin, out.chosen_reward - out.rejected_reward, 1.0e-5f32, 1.0e-5f32)
+    assert out.reward_accuracy >= 0.0f32 && out.reward_accuracy <= 1.0f32
+    assert all_finite_f32(out.d_chosen_logits) && all_finite_f32(out.d_rejected_logits)
+
+    // Verify masked positions have exact zero gradients
+    var v = 0usize
+    while v < vocab {
+      assert out.d_chosen_logits[v] == 0.0f32
+      assert out.d_chosen_logits[4usize * vocab + v] == 0.0f32
+      assert out.d_chosen_logits[5usize * vocab + v] == 0.0f32
+      assert out.d_rejected_logits[v] == 0.0f32
+      assert out.d_rejected_logits[3usize * vocab + v] == 0.0f32
+      v += 1usize
+    }
+
+    // Central finite-difference check on EVERY chosen logit
+    var idx = 0usize
+    while idx < chosen_logits.len() {
+      let orig = chosen_logits[idx]
+      let xp = orig + h
+      let xm = orig - h
+      let dx = to_f64(xp) - to_f64(xm)
+
+      chosen_logits[idx] = xp
+      let fp = if cfg.reference_free {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, empty_refs, empty_refs, bsz, c_len, r_len, vocab, cfg) else panic("fp")
+      } else {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, ref_c, ref_r, bsz, c_len, r_len, vocab, cfg) else panic("fp")
+      }
+      chosen_logits[idx] = xm
+      let fm = if cfg.reference_free {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, empty_refs, empty_refs, bsz, c_len, r_len, vocab, cfg) else panic("fm")
+      } else {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, ref_c, ref_r, bsz, c_len, r_len, vocab, cfg) else panic("fm")
+      }
+      chosen_logits[idx] = orig
+
+      let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+      assert approx_eq_f32(out.d_chosen_logits[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+      idx += 1usize
+    }
+
+    // Central finite-difference check on EVERY rejected logit
+    idx = 0usize
+    while idx < rejected_logits.len() {
+      let orig = rejected_logits[idx]
+      let xp = orig + h
+      let xm = orig - h
+      let dx = to_f64(xp) - to_f64(xm)
+
+      rejected_logits[idx] = xp
+      let fp = if cfg.reference_free {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, empty_refs, empty_refs, bsz, c_len, r_len, vocab, cfg) else panic("fp")
+      } else {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, ref_c, ref_r, bsz, c_len, r_len, vocab, cfg) else panic("fp")
+      }
+      rejected_logits[idx] = xm
+      let fm = if cfg.reference_free {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, empty_refs, empty_refs, bsz, c_len, r_len, vocab, cfg) else panic("fm")
+      } else {
+        dpo_loss_and_grad(chosen_logits, rejected_logits, chosen_labels, rejected_labels, ref_c, ref_r, bsz, c_len, r_len, vocab, cfg) else panic("fm")
+      }
+      rejected_logits[idx] = orig
+
+      let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+      assert approx_eq_f32(out.d_rejected_logits[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+      idx += 1usize
+    }
+    ci += 1usize
+  }
+
+  // One gradient descent step strictly decreases DPO loss and increases reward margin
+  let std_cfg = DpoConfig.new(0.2f32)
+  let before = dpo_loss_and_grad(
+    chosen_logits, rejected_logits, chosen_labels, rejected_labels,
+    ref_c, ref_r, bsz, c_len, r_len, vocab, std_cfg
+  ) else panic("before")
+  var step_c = chosen_logits
+  var step_r = rejected_logits
+  var i = 0usize
+  while i < step_c.len() {
+    step_c[i] -= 0.5f32 * before.d_chosen_logits[i]
+    i += 1usize
+  }
+  i = 0usize
+  while i < step_r.len() {
+    step_r[i] -= 0.5f32 * before.d_rejected_logits[i]
+    i += 1usize
+  }
+  let after = dpo_loss_and_grad(
+    step_c, step_r, chosen_labels, rejected_labels,
+    ref_c, ref_r, bsz, c_len, r_len, vocab, std_cfg
+  ) else panic("after")
+  assert after.loss < before.loss
+  assert after.reward_margin > before.reward_margin
+
+  // Verify IPO exact optimum: when delta == 1 / (2 * beta), loss == 0 and gradients == 0
+  let ipo_cfg = DpoConfig.ipo(0.5f32)
+  let cur_c_slp = sequence_logprobs_fwd(chosen_logits, chosen_labels, bsz, c_len, vocab) else panic("cur c")
+  let cur_r_slp = sequence_logprobs_fwd(rejected_logits, rejected_labels, bsz, r_len, vocab) else panic("cur r")
+  // Target delta = 1 / (2 * 0.5) = 1.0 => set ref_c = logp_c - 1.0, ref_r = logp_r
+  let opt_ref_c: List[F32] = List.from([cur_c_slp.sum_logp[0usize] - 1.0f32, cur_c_slp.sum_logp[1usize] - 1.0f32])
+  let opt_ref_r = cur_r_slp.sum_logp
+  let ipo_opt = dpo_loss_and_grad(
+    chosen_logits, rejected_logits, chosen_labels, rejected_labels,
+    opt_ref_c, opt_ref_r, bsz, c_len, r_len, vocab, ipo_cfg
+  ) else panic("ipo opt")
+  assert ipo_opt.loss < 1.0e-10f32
+  assert approx_eq_f32(ipo_opt.reward_margin, 0.5f32, 1.0e-5f32, 1.0e-5f32)
+  for g in ipo_opt.d_chosen_logits { assert abs_f32(g) < 1.0e-5f32 }
+  for g in ipo_opt.d_rejected_logits { assert abs_f32(g) < 1.0e-5f32 }
+
+  // All-masked DPO batch returns zero loss and zero gradients
+  let mask_c: List[I64] = List.filled(bsz * c_len, IGNORE_INDEX)
+  let mask_r: List[I64] = List.filled(bsz * r_len, IGNORE_INDEX)
+  let masked = dpo_loss_and_grad(
+    chosen_logits, rejected_logits, mask_c, mask_r,
+    ref_c, ref_r, bsz, c_len, r_len, vocab, std_cfg
+  ) else panic("dpo masked")
+  assert masked.loss == 0.0f32 && masked.reward_margin == 0.0f32 && masked.reward_accuracy == 0.0f32
+  for g in masked.d_chosen_logits { assert g == 0.0f32 }
+  for g in masked.d_rejected_logits { assert g == 0.0f32 }
+}
+
+test "orpo_loss_and_grad central finite-diff gradcheck across normal, near-0, and near-1 probability regimes" {
+  var rng = Rng.seed(303u64)
+  let bsz = 2usize
+  let c_len = 4usize
+  let r_len = 3usize
+  let vocab = 5usize
+  let chosen_labels: List[I64] = List.from([
+      IGNORE_INDEX, 1i64, 3i64, 0i64,
+      IGNORE_INDEX, IGNORE_INDEX, 4i64, 2i64
+  ])
+  let rejected_labels: List[I64] = List.from([
+      IGNORE_INDEX, 2i64, 0i64,
+      IGNORE_INDEX, 3i64, 1i64
+  ])
+  let cfg = OrpoConfig(lambda_or: 0.25f32, eps: 1.0e-7f32)
+  let h = 1.0f32 / 512.0f32
+
+  // Regime 0: normal logits; Regime 1: near-0 prob (p ~ 1e-5); Regime 2: near-1 prob (p ~ 0.995)
+  var regime = 0usize
+  while regime < 3usize {
+    var c_logits = make_random_logits(inout rng, bsz * c_len * vocab, 0.5f32)
+    var r_logits = make_random_logits(inout rng, bsz * r_len * vocab, 0.5f32)
+
+    if regime == 1usize {
+      // Push target logits strongly negative so p_target ~ 1e-5 (avg_logp ~ -11)
+      var pos = 0usize
+      while pos < bsz * c_len {
+        let lbl = chosen_labels[pos]
+        if lbl != IGNORE_INDEX {
+          c_logits[pos * vocab + to_usize(lbl)] = -10.5f32
+        }
+        pos += 1usize
+      }
+      pos = 0usize
+      while pos < bsz * r_len {
+        let lbl = rejected_labels[pos]
+        if lbl != IGNORE_INDEX {
+          r_logits[pos * vocab + to_usize(lbl)] = -11.5f32
+        }
+        pos += 1usize
+      }
+    } else if regime == 2usize {
+      // Push target logits strongly positive so p_target ~ 0.995 (avg_logp ~ -0.005)
+      var pos = 0usize
+      while pos < bsz * c_len {
+        let lbl = chosen_labels[pos]
+        if lbl != IGNORE_INDEX {
+          c_logits[pos * vocab + to_usize(lbl)] = 6.5f32
+        }
+        pos += 1usize
+      }
+      pos = 0usize
+      while pos < bsz * r_len {
+        let lbl = rejected_labels[pos]
+        if lbl != IGNORE_INDEX {
+          r_logits[pos * vocab + to_usize(lbl)] = 5.5f32
+        }
+        pos += 1usize
+      }
+    }
+
+    let out = orpo_loss_and_grad(c_logits, r_logits, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("orpo")
+    assert f32_is_finite(out.loss) && f32_is_finite(out.sft_loss) && f32_is_finite(out.or_loss)
+    assert f32_is_finite(out.log_odds_ratio)
+    assert approx_eq_f32(out.loss, out.sft_loss + out.or_loss, 1.0e-5f32, 1.0e-5f32)
+    assert all_finite_f32(out.d_chosen_logits) && all_finite_f32(out.d_rejected_logits)
+
+    // Check every chosen logit against central finite difference
+    var idx = 0usize
+    while idx < c_logits.len() {
+      let orig = c_logits[idx]
+      let xp = orig + h
+      let xm = orig - h
+      let dx = to_f64(xp) - to_f64(xm)
+
+      c_logits[idx] = xp
+      let fp = orpo_loss_and_grad(c_logits, r_logits, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("fp")
+      c_logits[idx] = xm
+      let fm = orpo_loss_and_grad(c_logits, r_logits, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("fm")
+      c_logits[idx] = orig
+
+      let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+      assert approx_eq_f32(out.d_chosen_logits[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+      idx += 1usize
+    }
+
+    // Check every rejected logit against central finite difference
+    idx = 0usize
+    while idx < r_logits.len() {
+      let orig = r_logits[idx]
+      let xp = orig + h
+      let xm = orig - h
+      let dx = to_f64(xp) - to_f64(xm)
+
+      r_logits[idx] = xp
+      let fp = orpo_loss_and_grad(c_logits, r_logits, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("fp")
+      r_logits[idx] = xm
+      let fm = orpo_loss_and_grad(c_logits, r_logits, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("fm")
+      r_logits[idx] = orig
+
+      let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+      assert approx_eq_f32(out.d_rejected_logits[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+      idx += 1usize
+    }
+    regime += 1usize
+  }
+
+  // Extreme p -> 1 saturation (target logit +50 vs -50): must stay finite without NaN/Inf
+  let sat_c: List[F32] = List.from([50.0f32, -50.0f32, -50.0f32])
+  let sat_r: List[F32] = List.from([-50.0f32, 50.0f32, -50.0f32])
+  let sat_lbl: List[I64] = List.from([0i64])
+  let sat_out = orpo_loss_and_grad(sat_c, sat_r, sat_lbl, sat_lbl, 1usize, 1usize, 1usize, 3usize, cfg) else panic("sat")
+  assert f32_is_finite(sat_out.loss) && f32_is_finite(sat_out.log_odds_ratio)
+  assert all_finite_f32(sat_out.d_chosen_logits) && all_finite_f32(sat_out.d_rejected_logits)
+
+  // Pure SFT mode (lambda_or == 0.0) produces zero or_loss and zero rejected gradients
+  let sft_only_cfg = OrpoConfig(lambda_or: 0.0f32, eps: 1.0e-7f32)
+  let sft_c = make_random_logits(inout rng, bsz * c_len * vocab, 0.5f32)
+  let sft_r = make_random_logits(inout rng, bsz * r_len * vocab, 0.5f32)
+  let sft_out = orpo_loss_and_grad(sft_c, sft_r, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, sft_only_cfg) else panic("orpo sft")
+  assert sft_out.or_loss == 0.0f32 && approx_eq_f32(sft_out.loss, sft_out.sft_loss, 1.0e-6f32, 1.0e-6f32)
+  for g in sft_out.d_rejected_logits { assert g == 0.0f32 }
+
+  // One gradient descent step strictly decreases ORPO loss
+  let orpo_before = orpo_loss_and_grad(sft_c, sft_r, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("orpo before")
+  var step_oc = sft_c
+  var step_or = sft_r
+  var oi = 0usize
+  while oi < step_oc.len() {
+    step_oc[oi] -= 0.25f32 * orpo_before.d_chosen_logits[oi]
+    oi += 1usize
+  }
+  oi = 0usize
+  while oi < step_or.len() {
+    step_or[oi] -= 0.25f32 * orpo_before.d_rejected_logits[oi]
+    oi += 1usize
+  }
+  let orpo_after = orpo_loss_and_grad(step_oc, step_or, chosen_labels, rejected_labels, bsz, c_len, r_len, vocab, cfg) else panic("orpo after")
+  assert orpo_after.loss < orpo_before.loss
+
+  // All-masked ORPO batch returns exact zero loss and gradients
+  let mask_c: List[I64] = List.filled(bsz * c_len, IGNORE_INDEX)
+  let mask_r: List[I64] = List.filled(bsz * r_len, IGNORE_INDEX)
+  let zero_c = vec_zeros_f32(bsz * c_len * vocab)
+  let zero_r = vec_zeros_f32(bsz * r_len * vocab)
+  let m_out = orpo_loss_and_grad(zero_c, zero_r, mask_c, mask_r, bsz, c_len, r_len, vocab, cfg) else panic("orpo masked")
+  assert m_out.loss == 0.0f32 && m_out.sft_loss == 0.0f32 && m_out.or_loss == 0.0f32
+  for g in m_out.d_chosen_logits { assert g == 0.0f32 }
+  for g in m_out.d_rejected_logits { assert g == 0.0f32 }
+}
+
+test "grpo_loss_and_grad central finite-diff gradcheck: unclipped, clipped, Schulman KL, and zero clipped grad" {
+  var rng = Rng.seed(404u64)
+  let gsz = 4usize
+  let slen = 3usize
+  let vocab = 5usize
+
+  var policy_logits = make_random_logits(inout rng, gsz * slen * vocab, 0.7f32)
+  // Vary active completion lengths across rollouts (2, 2, 1, 3 active tokens)
+  let labels: List[I64] = List.from([
+      IGNORE_INDEX, 0i64, 2i64,
+      IGNORE_INDEX, 1i64, 4i64,
+      IGNORE_INDEX, IGNORE_INDEX, 3i64,
+      2i64, 0i64, 1i64
+  ])
+  let rewards: List[F32] = List.from([1.0f32, 0.25f32, 0.0f32, 0.75f32])
+
+  let cur_slp = sequence_logprobs_fwd(policy_logits, labels, gsz, slen, vocab) else panic("cur slp")
+  let h = 1.0f32 / 512.0f32
+
+  // 1) Unclipped regime: old_logps close to current logps (|logp - old_logp| <= 0.05 => r in [0.95, 1.05])
+  var old_unclipped: List[F32] = List.with_capacity(gsz * slen)
+  var ref_logps: List[F32] = List.with_capacity(gsz * slen)
+  var i = 0usize
+  while i < gsz * slen {
+    old_unclipped.push(cur_slp.token_logps[i] + rng.next_normal_f32() * 0.03f32)
+    ref_logps.push(cur_slp.token_logps[i] + rng.next_normal_f32() * 0.35f32)
+    i += 1usize
+  }
+
+  let cfg_unclipped = GrpoConfig(clip_eps: 0.2f32, kl_beta: 0.08f32, adv_eps: 1.0e-6f32, normalize_by_std: true)
+  let out_u = grpo_loss_and_grad(
+    policy_logits, old_unclipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_unclipped
+  ) else panic("grpo unclipped")
+  assert out_u.clip_fraction == 0.0f32
+  assert out_u.mean_kl > 0.0f32
+  assert approx_eq_f32(out_u.mean_reward, 0.5f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(out_u.kl_loss, cfg_unclipped.kl_beta * out_u.mean_kl, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(out_u.loss, out_u.pg_loss + out_u.kl_loss, 1.0e-6f32, 1.0e-6f32)
+  assert all_finite_f32(out_u.d_policy_logits)
+
+  var idx = 0usize
+  while idx < policy_logits.len() {
+    let orig = policy_logits[idx]
+    let xp = orig + h
+    let xm = orig - h
+    let dx = to_f64(xp) - to_f64(xm)
+
+    policy_logits[idx] = xp
+    let fp = grpo_loss_and_grad(policy_logits, old_unclipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_unclipped) else panic("fp")
+    policy_logits[idx] = xm
+    let fm = grpo_loss_and_grad(policy_logits, old_unclipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_unclipped) else panic("fm")
+    policy_logits[idx] = orig
+
+    let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+    assert approx_eq_f32(out_u.d_policy_logits[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+    idx += 1usize
+  }
+
+  // 2) Clipped regime with non-zero Schulman KL:
+  //    Rollout 0 has A > 0: token 1 -> r = exp(+0.5) ~= 1.65 > 1.2 (pessimistically clipped!),
+  //                         token 2 -> r = exp(-0.5) ~= 0.61 < 0.8 (NOT pessimistically clipped!).
+  //    Rollout 1 has A < 0: token 4 -> r = exp(-0.5) ~= 0.61 < 0.8 (pessimistically clipped!),
+  //                         token 5 -> r = exp(+0.5) ~= 1.65 > 1.2 (NOT pessimistically clipped!).
+  //    Rollout 2 has A < 0: token 8 -> r = exp(-0.4) ~= 0.67 < 0.8 (pessimistically clipped!).
+  //    Rollout 3 has A > 0: tokens 9,10,11 -> unclipped (r ~= 1.0).
+  var old_clipped = cur_slp.token_logps
+  old_clipped[1usize] = cur_slp.token_logps[1usize] - 0.5f32
+  old_clipped[2usize] = cur_slp.token_logps[2usize] + 0.5f32
+  old_clipped[4usize] = cur_slp.token_logps[4usize] + 0.5f32
+  old_clipped[5usize] = cur_slp.token_logps[5usize] - 0.5f32
+  old_clipped[8usize] = cur_slp.token_logps[8usize] + 0.4f32
+
+  let cfg_clipped = GrpoConfig(clip_eps: 0.2f32, kl_beta: 0.1f32, adv_eps: 1.0e-6f32, normalize_by_std: true)
+  let out_c = grpo_loss_and_grad(
+    policy_logits, old_clipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_clipped
+  ) else panic("grpo clipped")
+  // 3 of 8 active tokens are pessimistically clipped -> clip_fraction == 0.375
+  assert approx_eq_f32(out_c.clip_fraction, 3.0f32 / 8.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert out_c.mean_kl > 0.0f32
+
+  idx = 0usize
+  while idx < policy_logits.len() {
+    let orig = policy_logits[idx]
+    let xp = orig + h
+    let xm = orig - h
+    let dx = to_f64(xp) - to_f64(xm)
+
+    policy_logits[idx] = xp
+    let fp = grpo_loss_and_grad(policy_logits, old_clipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_clipped) else panic("fp")
+    policy_logits[idx] = xm
+    let fm = grpo_loss_and_grad(policy_logits, old_clipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_clipped) else panic("fm")
+    policy_logits[idx] = orig
+
+    let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+    assert approx_eq_f32(out_c.d_policy_logits[idx], num_g, 1.0e-3f32, 1.0e-3f32)
+    idx += 1usize
+  }
+
+  // 3) Exact zero gradient check when kl_beta == 0 and clipped in pessimistic direction
+  let empty_ref: List[F32] = List.empty()
+  let cfg_nokl = GrpoConfig(clip_eps: 0.2f32, kl_beta: 0.0f32, adv_eps: 1.0e-6f32, normalize_by_std: false)
+  let out_nokl = grpo_loss_and_grad(
+    policy_logits, old_clipped, empty_ref, labels, rewards, gsz, slen, vocab, cfg_nokl
+  ) else panic("grpo nokl")
+  assert out_nokl.kl_loss == 0.0f32 && out_nokl.mean_kl == 0.0f32
+  assert approx_eq_f32(out_nokl.clip_fraction, 3.0f32 / 8.0f32, 1.0e-6f32, 1.0e-6f32)
+  // Tokens 1, 4, 8 are pessimistically clipped -> exact bit-for-bit zero gradient across all vocab entries
+  var v = 0usize
+  while v < vocab {
+    assert out_nokl.d_policy_logits[1usize * vocab + v] == 0.0f32
+    assert out_nokl.d_policy_logits[4usize * vocab + v] == 0.0f32
+    assert out_nokl.d_policy_logits[8usize * vocab + v] == 0.0f32
+    v += 1usize
+  }
+  // Token 2 (A > 0, r < 0.8) and token 5 (A < 0, r > 1.2) are NOT clipped -> non-zero gradient!
+  var norm_tok2 = 0.0f32
+  var norm_tok5 = 0.0f32
+  v = 0usize
+  while v < vocab {
+    norm_tok2 += abs_f32(out_nokl.d_policy_logits[2usize * vocab + v])
+    norm_tok5 += abs_f32(out_nokl.d_policy_logits[5usize * vocab + v])
+    v += 1usize
+  }
+  assert norm_tok2 > 1.0e-4f32 && norm_tok5 > 1.0e-4f32
+
+  // 4) One gradient descent step strictly decreases GRPO loss
+  var step_p = policy_logits
+  var pi = 0usize
+  while pi < step_p.len() {
+    step_p[pi] -= 0.1f32 * out_u.d_policy_logits[pi]
+    pi += 1usize
+  }
+  let out_u_after = grpo_loss_and_grad(
+    step_p, old_unclipped, ref_logps, labels, rewards, gsz, slen, vocab, cfg_unclipped
+  ) else panic("grpo after")
+  assert out_u_after.loss < out_u.loss
+
+  // 5) All-masked GRPO batch & equal group rewards -> zero advantage
+  let mask_all: List[I64] = List.filled(gsz * slen, IGNORE_INDEX)
+  let out_m = grpo_loss_and_grad(
+    policy_logits, old_unclipped, ref_logps, mask_all, rewards, gsz, slen, vocab, cfg_unclipped
+  ) else panic("grpo masked")
+  assert out_m.loss == 0.0f32 && out_m.pg_loss == 0.0f32 && out_m.kl_loss == 0.0f32
+  assert out_m.mean_kl == 0.0f32 && out_m.clip_fraction == 0.0f32
+  assert approx_eq_f32(out_m.mean_reward, 0.5f32, 1.0e-6f32, 1.0e-6f32)
+  for g in out_m.d_policy_logits { assert g == 0.0f32 }
+
+  // Equal group rewards -> exact zero advantages
+  let eq_adv_1 = compute_group_advantages(List.from([1.0f32, 1.0f32, 1.0f32, 1.0f32]), 1.0e-6f32, true)
+  for a in eq_adv_1 { assert a == 0.0f32 }
+  let eq_adv_2 = compute_group_advantages(List.from([0.3f32, 0.3f32, 0.3f32]), 1.0e-6f32, true)
+  for a in eq_adv_2 { assert a == 0.0f32 }
+  let eq_adv_3 = compute_group_advantages(List.from([5.0f32]), 1.0e-6f32, true)
+  assert eq_adv_3.len() == 1usize && eq_adv_3[0usize] == 0.0f32
+  let empty_adv = compute_group_advantages(List.empty(), 1.0e-6f32, true)
+  assert empty_adv.len() == 0usize
+
+  // Schulman k3 KL properties: non-negative and zero at equality
+  assert schulman_kl_k3_f64(-2.0, -2.0) == 0.0
+  assert schulman_kl_k3_f64(-2.0, -1.5) > 0.0
+  assert schulman_kl_k3_f64(-1.5, -2.0) > 0.0
+}
+
+test "RLVR verifiable reward scorers and configuration validation" {
+  // Exact match
+  assert reward_exact_match("  42 \n", "42") == 1.0f32
+  assert reward_exact_match("42", "43") == 0.0f32
+  assert reward_exact_match("", "  ") == 1.0f32
+
+  // Boxed answer (simple, nested braces, multiple boxes, malformed)
+  assert reward_boxed_answer("Step 1... Therefore \\boxed{42}.", "42") == 1.0f32
+  assert reward_boxed_answer("Compute \\boxed{\\frac{1}{2}}!", "\\frac{1}{2}") == 1.0f32
+  assert reward_boxed_answer("Draft \\boxed{10}, corrected \\boxed{42}", "\\boxed{42}") == 1.0f32
+  assert reward_boxed_answer("No box here 42", "42") == 0.0f32
+  assert reward_boxed_answer("Unclosed \\boxed{42", "42") == 0.0f32
+
+  // Format + answer (DeepSeek-R1 style)
+  assert reward_format_and_answer("<think>2+2=4</think><answer>4</answer>", "4") == 1.0f32
+  assert reward_format_and_answer("<think>work</think>\n<answer>\\boxed{42}</answer>", "42") == 1.0f32
+  assert reward_format_and_answer("<think>wrong math</think><answer>5</answer>", "4") == 0.25f32
+  assert reward_format_and_answer("<answer>4</answer>", "4") == 0.75f32
+  assert reward_format_and_answer("<answer>4</answer><think>reversed</think>", "4") == 0.75f32
+  assert reward_format_and_answer("Just 4 without tags", "4") == 0.0f32
+
+  // Numeric tolerance (decimals, scientific notation, fractions, LaTeX frac, prose extraction)
+  assert reward_numeric_tolerance("3.14159", "3.1416", 1.0e-3) == 1.0f32
+  assert reward_numeric_tolerance("3.14159", "3.1416", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("Therefore \\boxed{1.5e-2}.", "0.015", 1.0e-9) == 1.0f32
+  assert reward_numeric_tolerance("\\boxed{\\frac{3}{4}}", "0.75", 1.0e-9) == 1.0f32
+  assert reward_numeric_tolerance("\\boxed{-\\frac{1}{2}}", "-0.5", 1.0e-9) == 1.0f32
+  assert reward_numeric_tolerance("3/8", "0.375", 1.0e-9) == 1.0f32
+  assert reward_numeric_tolerance("First 10, then final result is -2.5.", "-2.5", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance("<think>calc</think><answer>2.718</answer>", "2.71828", 1.0e-3) == 1.0f32
+  assert reward_numeric_tolerance("not a number", "42", 1.0) == 0.0f32
+  assert reward_numeric_tolerance("42", "42", -0.1) == 0.0f32
+
+  // Config & dimension validation rejects invalid inputs cleanly
+  assert DpoConfig(beta: 0.0f32, label_smoothing: 0.0f32, use_ipo: false, reference_free: false).validate().is_err()
+  assert DpoConfig(beta: 0.1f32, label_smoothing: 0.6f32, use_ipo: false, reference_free: false).validate().is_err()
+  assert DpoConfig.default().validate().is_ok()
+  assert DpoConfig.ipo(0.2f32).validate().is_ok()
+
+  assert OrpoConfig(lambda_or: -0.1f32, eps: 1.0e-7f32).validate().is_err()
+  assert OrpoConfig(lambda_or: 0.1f32, eps: -1.0f32).validate().is_err()
+  assert OrpoConfig.default().validate().is_ok()
+
+  assert GrpoConfig(clip_eps: -0.1f32, kl_beta: 0.04f32, adv_eps: 1.0e-6f32, normalize_by_std: true).validate().is_err()
+  assert GrpoConfig(clip_eps: 0.0f32, kl_beta: 0.04f32, adv_eps: 1.0e-6f32, normalize_by_std: true).validate().is_err()
+  assert GrpoConfig(clip_eps: 1.0f32, kl_beta: 0.04f32, adv_eps: 1.0e-6f32, normalize_by_std: true).validate().is_err()
+  assert GrpoConfig(clip_eps: 0.2f32, kl_beta: -0.01f32, adv_eps: 1.0e-6f32, normalize_by_std: true).validate().is_err()
+  assert GrpoConfig(clip_eps: 0.2f32, kl_beta: 0.04f32, adv_eps: 0.0f32, normalize_by_std: true).validate().is_err()
+  assert GrpoConfig.default().validate().is_ok()
+
+  // Invalid label values rejected
+  assert sequence_logprobs_fwd(List.from([0.1f32, 0.2f32]), List.from([2i64]), 1usize, 1usize, 2usize).is_err()
+  assert sequence_logprobs_fwd(List.from([0.1f32, 0.2f32]), List.from([-1i64]), 1usize, 1usize, 2usize).is_err()
+  assert sequence_logprobs_fwd(List.from([0.1f32]), List.from([0i64]), 1usize, 1usize, 2usize).is_err()
+}
+
+test "adversarial audit regressions: NaN/Inf guards, GRPO extreme logits, half-masked DPO, strict tags, numeric parsing" {
+  let nan = f32_from_bits(0x7fc00000u32)
+  let pos_inf = f32_from_bits(0x7f800000u32)
+  let neg_inf = f32_from_bits(0xff800000u32)
+
+  // 1) NaN/Inf validation on logits, upstream grads, and group advantages
+  let lbl1: List[I64] = List.from([0i64])
+  let ok_logits: List[F32] = List.from([0.5f32, -0.5f32])
+  let ok_d: List[F32] = List.from([1.0f32])
+  assert sequence_logprobs_fwd(List.from([nan, 1.0f32]), lbl1, 1usize, 1usize, 2usize).is_err()
+  assert sequence_logprobs_fwd(List.from([pos_inf, pos_inf]), lbl1, 1usize, 1usize, 2usize).is_err()
+  assert sequence_logprobs_fwd(List.from([neg_inf, neg_inf]), lbl1, 1usize, 1usize, 2usize).is_err()
+  assert sequence_logprobs_bwd(List.from([nan, 1.0f32]), lbl1, ok_d, 1usize, 1usize, 2usize, false).is_err()
+  assert sequence_logprobs_bwd(ok_logits, lbl1, List.from([nan]), 1usize, 1usize, 2usize, false).is_err()
+  assert sequence_logprobs_bwd(ok_logits, lbl1, List.from([pos_inf]), 1usize, 1usize, 2usize, true).is_err()
+  assert token_logprobs_bwd(List.from([pos_inf, 1.0f32]), lbl1, ok_d, 1usize, 1usize, 2usize).is_err()
+  assert token_logprobs_bwd(ok_logits, lbl1, List.from([pos_inf]), 1usize, 1usize, 2usize).is_err()
+  assert token_logprobs_bwd(ok_logits, lbl1, List.from([nan]), 1usize, 1usize, 2usize).is_err()
+
+  let dpo_cfg = DpoConfig.default()
+  assert dpo_loss_and_grad(
+    List.from([nan, 1.0f32]), ok_logits, lbl1, lbl1, List.from([-0.5f32]), List.from([-0.5f32]),
+    1usize, 1usize, 1usize, 2usize, dpo_cfg
+  ).is_err()
+  let orpo_cfg = OrpoConfig.default()
+  assert orpo_loss_and_grad(
+    ok_logits, List.from([neg_inf, 1.0f32]), lbl1, lbl1,
+    1usize, 1usize, 1usize, 2usize, orpo_cfg
+  ).is_err()
+
+  // Order-independent NaN/Inf handling in compute_group_advantages
+  let adv_nan1 = compute_group_advantages(List.from([1.0f32, nan]), 1.0e-6f32, true)
+  let adv_nan2 = compute_group_advantages(List.from([nan, 1.0f32]), 1.0e-6f32, true)
+  let adv_inf = compute_group_advantages(List.from([pos_inf, 1.0f32]), 1.0e-6f32, true)
+  assert adv_nan1[0usize] == 0.0f32 && adv_nan1[1usize] == 0.0f32
+  assert adv_nan2[0usize] == 0.0f32 && adv_nan2[1usize] == 0.0f32
+  assert adv_inf[0usize] == 0.0f32 && adv_inf[1usize] == 0.0f32
+
+  // 2) GRPO extreme logits & adv == 0 finiteness + C1 linear-extension gradcheck
+  let grpo_cfg = GrpoConfig.default()
+  // adv == 0.0 with old_lp = -800 (ratio = +Inf if unguarded)
+  let out_adv0 = grpo_loss_and_grad(
+    List.from([0.0f32, 0.0f32]),
+    List.from([-800.0f32]),
+    List.from([-0.693147f32]),
+    List.from([0i64]),
+    List.from([1.0f32]),
+    1usize, 1usize, 2usize, grpo_cfg
+  ) else panic("grpo adv0")
+  assert f32_is_finite(out_adv0.loss) && out_adv0.pg_loss == 0.0f32 && all_finite_f32(out_adv0.d_policy_logits)
+
+  // Extreme logits +/- 80 with ref_lp = -1 (delta = 159)
+  let out_80 = grpo_loss_and_grad(
+    List.from([-80.0f32, 80.0f32, 80.0f32, -80.0f32]),
+    List.from([-1.0f32, -1.0f32]),
+    List.from([-1.0f32, -1.0f32]),
+    List.from([0i64, 0i64]),
+    List.from([1.0f32, 0.0f32]),
+    2usize, 1usize, 2usize, grpo_cfg
+  ) else panic("grpo 80")
+  assert f32_is_finite(out_80.loss) && f32_is_finite(out_80.kl_loss) && f32_is_finite(out_80.mean_kl)
+  assert all_finite_f32(out_80.d_policy_logits)
+
+  // Extreme logits +/- 400 (vocab=3, target=0, p[2]==0.0 -> must NOT produce -Inf * 0.0 = NaN)
+  let out_400 = grpo_loss_and_grad(
+    List.from([-400.0f32, 400.0f32, -400.0f32]),
+    List.from([-1.0f32]),
+    List.from([-1.0f32]),
+    List.from([0i64]),
+    List.from([1.0f32]),
+    1usize, 1usize, 3usize, grpo_cfg
+  ) else panic("grpo 400")
+  assert f32_is_finite(out_400.loss) && f32_is_finite(out_400.kl_loss) && f32_is_finite(out_400.mean_kl)
+  assert all_finite_f32(out_400.d_policy_logits)
+  assert out_400.d_policy_logits[2usize] == 0.0f32
+
+  // Negative advantage with old_lp = -100 (unclipped large ratio)
+  let out_neg_adv = grpo_loss_and_grad(
+    List.from([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    List.from([-100.0f32, -0.7f32]),
+    List.from([-0.7f32, -0.7f32]),
+    List.from([0i64, 0i64]),
+    List.from([0.0f32, 1.0f32]),
+    2usize, 1usize, 2usize, grpo_cfg
+  ) else panic("grpo neg adv")
+  assert f32_is_finite(out_neg_adv.loss) && f32_is_finite(out_neg_adv.pg_loss)
+  assert all_finite_f32(out_neg_adv.d_policy_logits)
+
+  // Verify C1 linear extension analytical grad matches central finite diff in delta > 40 & log_r > 40 regime.
+  // Check sequence 0 logits (ei = 0, 1) which dominate total F32 loss at O(exp(40)).
+  var ext_logits: List[F32] = List.from([0.2f32, 0.8f32, -0.3f32, 0.5f32])
+  let ext_old: List[F32] = List.from([-50.0f32, -0.9f32])
+  let ext_ref: List[F32] = List.from([50.0f32, -0.9f32])
+  let ext_lbl: List[I64] = List.from([0i64, 1i64])
+  let ext_rew: List[F32] = List.from([0.0f32, 1.0f32])
+  let ext_cfg = GrpoConfig(clip_eps: 0.2f32, kl_beta: 0.05f32, adv_eps: 1.0e-6f32, normalize_by_std: true)
+  let ext_out = grpo_loss_and_grad(ext_logits, ext_old, ext_ref, ext_lbl, ext_rew, 2usize, 1usize, 2usize, ext_cfg) else panic("ext")
+  assert f32_is_finite(ext_out.loss) && all_finite_f32(ext_out.d_policy_logits)
+  let eh = 1.0f32 / 64.0f32
+  var ei = 0usize
+  while ei < 2usize {
+    let orig = ext_logits[ei]
+    let xp = orig + eh
+    let xm = orig - eh
+    let dx = to_f64(xp) - to_f64(xm)
+    ext_logits[ei] = xp
+    let fp = grpo_loss_and_grad(ext_logits, ext_old, ext_ref, ext_lbl, ext_rew, 2usize, 1usize, 2usize, ext_cfg) else panic("efp")
+    ext_logits[ei] = xm
+    let fm = grpo_loss_and_grad(ext_logits, ext_old, ext_ref, ext_lbl, ext_rew, 2usize, 1usize, 2usize, ext_cfg) else panic("efm")
+    ext_logits[ei] = orig
+    let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+    assert approx_eq_f32(ext_out.d_policy_logits[ei], num_g, 1.0e-3f32, 2.0e-3f32)
+    ei += 1usize
+  }
+  // Also verify single-group KL-only C1 linear extension across all vocab logits
+  var kl_ext_logits: List[F32] = List.from([0.3f32, -0.4f32, 0.7f32])
+  let kl_ext_old: List[F32] = List.from([-1.0f32])
+  let kl_ext_ref: List[F32] = List.from([45.0f32])
+  let kl_ext_lbl: List[I64] = List.from([1i64])
+  let kl_ext_rew: List[F32] = List.from([1.0f32])
+  let kl_ext_out = grpo_loss_and_grad(kl_ext_logits, kl_ext_old, kl_ext_ref, kl_ext_lbl, kl_ext_rew, 1usize, 1usize, 3usize, ext_cfg) else panic("kl ext")
+  assert f32_is_finite(kl_ext_out.loss) && all_finite_f32(kl_ext_out.d_policy_logits)
+  ei = 0usize
+  while ei < kl_ext_logits.len() {
+    let orig = kl_ext_logits[ei]
+    let xp = orig + eh
+    let xm = orig - eh
+    let dx = to_f64(xp) - to_f64(xm)
+    kl_ext_logits[ei] = xp
+    let fp = grpo_loss_and_grad(kl_ext_logits, kl_ext_old, kl_ext_ref, kl_ext_lbl, kl_ext_rew, 1usize, 1usize, 3usize, ext_cfg) else panic("kfp")
+    kl_ext_logits[ei] = xm
+    let fm = grpo_loss_and_grad(kl_ext_logits, kl_ext_old, kl_ext_ref, kl_ext_lbl, kl_ext_rew, 1usize, 1usize, 3usize, ext_cfg) else panic("kfm")
+    kl_ext_logits[ei] = orig
+    let num_g = to_f32((to_f64(fp.loss) - to_f64(fm.loss)) / dx)
+    assert approx_eq_f32(kl_ext_out.d_policy_logits[ei], num_g, 1.0e-3f32, 2.0e-3f32)
+    ei += 1usize
+  }
+
+  // 3) DPO half-masked pair exclusion (parity with ORPO; no phantom P=1 reward)
+  let c2: List[F32] = List.from([0.8f32, -0.4f32, 0.2f32, 0.9f32])
+  let r2: List[F32] = List.from([-0.2f32, 0.7f32, 0.4f32, -0.3f32])
+  let ref_c2: List[F32] = List.from([-1.1f32, -2.5f32])
+  let ref_r2: List[F32] = List.from([-1.4f32, -1.8f32])
+  // Pure half-masked: chosen active, rejected masked
+  let half_only = dpo_loss_and_grad(
+    c2, r2, List.from([0i64, 1i64]), List.from([IGNORE_INDEX, IGNORE_INDEX]),
+    ref_c2, ref_r2, 2usize, 1usize, 1usize, 2usize, dpo_cfg
+  ) else panic("dpo half only")
+  assert half_only.loss == 0.0f32 && half_only.chosen_reward == 0.0f32 && half_only.rejected_reward == 0.0f32
+  for g in half_only.d_chosen_logits { assert g == 0.0f32 }
+  for g in half_only.d_rejected_logits { assert g == 0.0f32 }
+
+  // Mixed: pair 0 active on both sides, pair 1 half-masked -> must match pair 0 alone exactly
+  let mixed = dpo_loss_and_grad(
+    c2, r2, List.from([0i64, 1i64]), List.from([1i64, IGNORE_INDEX]),
+    ref_c2, ref_r2, 2usize, 1usize, 1usize, 2usize, dpo_cfg
+  ) else panic("dpo mixed")
+  let pair0_only = dpo_loss_and_grad(
+    List.from([0.8f32, -0.4f32]), List.from([-0.2f32, 0.7f32]),
+    List.from([0i64]), List.from([1i64]),
+    List.from([-1.1f32]), List.from([-1.4f32]),
+    1usize, 1usize, 1usize, 2usize, dpo_cfg
+  ) else panic("dpo pair0")
+  assert approx_eq_f32(mixed.loss, pair0_only.loss, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(mixed.chosen_reward, pair0_only.chosen_reward, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(mixed.rejected_reward, pair0_only.rejected_reward, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(mixed.reward_margin, pair0_only.reward_margin, 1.0e-6f32, 1.0e-6f32)
+  assert mixed.d_chosen_logits[2usize] == 0.0f32 && mixed.d_chosen_logits[3usize] == 0.0f32
+  assert mixed.d_rejected_logits[2usize] == 0.0f32 && mixed.d_rejected_logits[3usize] == 0.0f32
+
+  // 4) Strict unique tag count & ordering in reward_format_and_answer
+  assert reward_format_and_answer("<think>a</think><think>b</think><answer>4</answer>", "4") == 0.75f32
+  assert reward_format_and_answer("<think>a</think><answer>4</answer><answer>5</answer>", "4") == 0.0f32
+  assert reward_format_and_answer("<think>a<think>b</think><answer>4</answer>", "4") == 0.75f32
+  assert reward_format_and_answer("</think><think>a</think><answer>4</answer></answer>", "4") == 0.0f32
+  assert reward_format_and_answer("<answer>4</answer><think>a</think><answer>4</answer>", "4") == 0.0f32
+  assert reward_format_and_answer("<think>a<answer>4</think></answer>", "4") == 0.0f32
+
+  // 5) reward_numeric_tolerance: div-by-zero, no delimiter fallthrough, thousands commas, prose fractions
+  assert reward_numeric_tolerance("1/0", "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"\boxed{1/0}", "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"\boxed{\frac{1}{0}}", "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("<answer>1/0</answer>", "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("Step 1: 0. Final: 1/0", "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"The answer is \frac{1}{0}.", "0", 1.0e-6) == 0.0f32
+
+  assert reward_numeric_tolerance(r"Step 1: 10. \boxed{NaN}", "10", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"Step 1: 10. \boxed{Inf}", "10", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"Step 1: 10. \boxed{}", "10", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("<think>10</think><answer>NaN</answer>", "10", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("<think>10</think><answer></answer>", "10", 1.0e-6) == 0.0f32
+
+  assert reward_numeric_tolerance("1,000", "1000", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance("1,000", "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("1000", "1,000", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance(r"\boxed{1,000}", "1000", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance("Total is -12,345,678.5.", "-12345678.5", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance("1, 2", "12", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("1,2", "12", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"\boxed{1,2}", "12", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance(r"\boxed{1234,567}", "1234567", 1.0e-6) == 0.0f32
+
+  assert reward_numeric_tolerance("The answer is 1/2", "0.5", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance("The answer is 1/2", "2", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("The answer is -3 / 4.", "-0.75", 1.0e-6) == 1.0f32
+  assert reward_numeric_tolerance(r"The answer is \frac{3}{4}.", "0.75", 1.0e-6) == 1.0f32
+
+  // F64-overflowing literals must consume full token span (never re-scan suffix/exponent)
+  let huge_zeros = "0".repeat(310usize)
+  let huge_10_310 = "1{huge_zeros}"
+  assert reward_numeric_tolerance(huge_10_310, "0", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("1e1000", "1000", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("-1e1000", "1000", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("1/1e1000", "1000", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("1e1000/1", "1", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("Step 1: 42. Result: 1e1000", "42", 1.0e-6) == 0.0f32
+  assert reward_numeric_tolerance("Step 1: 42. Result: 1e1000", "1000", 1.0e-6) == 0.0f32
+}

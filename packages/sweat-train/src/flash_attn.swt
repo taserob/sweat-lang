@@ -1,0 +1,915 @@
+module sweat_train.flash_attn
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (dot_f32, exp, ln, sqrt_f32)
+use std.par (MutChunk, ParPool, par_chunks_mut)
+use std.rt (to_f32, to_f64, to_int)
+use std.simd (F32x8)
+use tensor.core (Tensor)
+use sweat_train.types (Rng, approx_eq_f32, f32_is_finite, shapes_equal)
+
+// =========================================================================
+// FlashAttention-2 Configuration & Results
+// =========================================================================
+
+/// Configuration for tiled FlashAttention-2 forward and backward kernels.
+pub struct FlashAttnConfig {
+  pub causal: Bool
+  pub scale: F32
+  pub block_q: USize
+  pub block_k: USize
+}
+
+impl FlashAttnConfig {
+  /// Default causal FlashAttention-2 config (`scale = 1/sqrt(head_dim)`, `block_q = 32`, `block_k = 32`).
+  pub fn default_causal() -> FlashAttnConfig {
+    FlashAttnConfig(causal: true, scale: 0.0f32, block_q: 32usize, block_k: 32usize)
+  }
+
+  /// Default bidirectional (non-causal) FlashAttention-2 config (`scale = 1/sqrt(head_dim)`, 32x32 tiles).
+  pub fn default_full() -> FlashAttnConfig {
+    FlashAttnConfig(causal: false, scale: 0.0f32, block_q: 32usize, block_k: 32usize)
+  }
+
+  /// Construct a custom FlashAttention-2 configuration.
+  pub fn new(causal: Bool, scale: F32, block_q: USize, block_k: USize) -> FlashAttnConfig {
+    FlashAttnConfig(causal: causal, scale: scale, block_q: block_q, block_k: block_k)
+  }
+
+  /// Return the effective attention softmax scale (`1 / sqrt(head_dim)` when `scale <= 0`).
+  pub fn effective_scale(ref self, head_dim: USize) -> F32 {
+    if self.scale > 0.0f32 {
+      self.scale
+    } else {
+      1.0f32 / sqrt_f32(to_f32(to_int(head_dim)))
+    }
+  }
+}
+
+/// Forward output of FlashAttention-2, saving only output `out: [B, H_q, S_q, D]`
+/// and per-query logsumexp `lse: [B, H_q, S_q]` (never materializing the `S_q x S_k` matrix).
+pub struct FlashAttnFwd {
+  pub out: Tensor
+  pub lse: Tensor
+}
+
+/// Analytical gradients `(dq, dk, dv)` produced by FlashAttention-2 memory-efficient recompute backward.
+/// For GQA (`H_q > H_kv`), `dk` and `dv` carry exact head-group summed gradients of shape `[B, H_kv, S_k, D]`.
+pub struct FlashAttnGrad {
+  pub dq: Tensor
+  pub dk: Tensor
+  pub dv: Tensor
+}
+
+// =========================================================================
+// Internal Validation & Masking Helpers
+// =========================================================================
+
+struct AttnDims {
+  b: USize
+  h_q: USize
+  h_kv: USize
+  s_q: USize
+  s_k: USize
+  d: USize
+  group_size: USize
+  scale: F64
+  bq: USize
+  bk: USize
+  doc_mode: USize // 0 = none, 1 = shared [S], 2 = per-batch [B * S]
+}
+
+fn validate_attn_inputs(
+  ref q: Tensor,
+  ref k: Tensor,
+  ref v: Tensor,
+  ref doc_ids: List[USize],
+  ref cfg: FlashAttnConfig
+) fails String -> AttnDims {
+  if q.rank() != 4usize || k.rank() != 4usize || v.rank() != 4usize {
+    fail "flash_attention requires 4D Q/K/V tensors [B, H, S, D]"
+  }
+  let b = q.shape[0usize]
+  let h_q = q.shape[1usize]
+  let s_q = q.shape[2usize]
+  let d = q.shape[3usize]
+  let h_kv = k.shape[1usize]
+  let s_k = k.shape[2usize]
+  if b == 0usize || h_q == 0usize || h_kv == 0usize || s_q == 0usize || s_k == 0usize || d == 0usize {
+    fail "flash_attention requires all dimensions > 0"
+  }
+  if k.shape[0usize] != b || v.shape[0usize] != b {
+    fail "flash_attention batch size mismatch across Q/K/V"
+  }
+  if k.shape[3usize] != d || v.shape[1usize] != h_kv || v.shape[2usize] != s_k || v.shape[3usize] != d {
+    fail "flash_attention K/V shape mismatch"
+  }
+  if (h_q % h_kv) != 0usize {
+    fail "flash_attention: n_heads ({h_q}) must be divisible by n_kv_heads ({h_kv})"
+  }
+  if !f32_is_finite(cfg.scale) || cfg.scale < 0.0f32 {
+    fail "flash_attention: scale must be finite and >= 0"
+  }
+  let doc_mode = if doc_ids.len() == 0usize {
+    0usize
+  } else {
+    if s_q != s_k {
+      fail "flash_attention: packed doc_ids masking requires S_q ({s_q}) == S_k ({s_k})"
+    }
+    if doc_ids.len() == b * s_q {
+      2usize
+    } else if doc_ids.len() == s_q {
+      1usize
+    } else {
+      fail "flash_attention: doc_ids length ({doc_ids.len()}) must be 0, S ({s_q}), or B*S ({b * s_q})"
+    }
+  }
+  let bq_raw = if cfg.block_q == 0usize { 32usize } else { cfg.block_q }
+  let bk_raw = if cfg.block_k == 0usize { 32usize } else { cfg.block_k }
+  let bq = if bq_raw > s_q { s_q } else { bq_raw }
+  let bk = if bk_raw > s_k { s_k } else { bk_raw }
+  let eff_scale = to_f64(cfg.effective_scale(d))
+  AttnDims(
+    b: b,
+    h_q: h_q,
+    h_kv: h_kv,
+    s_q: s_q,
+    s_k: s_k,
+    d: d,
+    group_size: h_q / h_kv,
+    scale: eff_scale,
+    bq: bq,
+    bk: bk,
+    doc_mode: doc_mode
+  )
+}
+
+fn token_allowed(
+  causal: Bool,
+  doc_mode: USize,
+  ref doc_ids: List[USize],
+  b: USize,
+  s_q: USize,
+  q_pos: USize,
+  k_pos: USize
+) -> Bool {
+  if causal && k_pos > q_pos { return false }
+  if doc_mode == 1usize {
+    return doc_ids[q_pos] == doc_ids[k_pos]
+  }
+  if doc_mode == 2usize {
+    let base = b * s_q
+    return doc_ids[base + q_pos] == doc_ids[base + k_pos]
+  }
+  true
+}
+
+fn saxpy_f64_from_f32(
+  inout acc: List[F64],
+  acc_off: USize,
+  weight: F64,
+  ref src: List[F32],
+  src_off: USize,
+  d: USize
+) -> Unit {
+  var c = 0usize
+  while c < d {
+    acc[acc_off + c] += weight * to_f64(src[src_off + c])
+    c += 1usize
+  }
+}
+
+fn simd_saxpy_f32_row(
+  inout dst: List[F32],
+  d_off: USize,
+  alpha: F32,
+  ref src: List[F32],
+  s_off: USize,
+  d: USize
+) -> Unit {
+  let av = F32x8.splat(alpha)
+  var c = 0usize
+  while c + 8usize <= d {
+    let dv = F32x8.load(dst, d_off + c)
+    let sv = F32x8.load(src, s_off + c)
+    av.fma(sv, dv).store(inout dst, d_off + c)
+    c += 8usize
+  }
+  while c < d {
+    dst[d_off + c] += alpha * src[s_off + c]
+    c += 1usize
+  }
+}
+
+fn flash_fwd_head(
+  ref qd: List[F32],
+  ref kd: List[F32],
+  ref vd: List[F32],
+  ref doc_ids: List[USize],
+  ref dims: AttnDims,
+  causal: Bool,
+  b: USize,
+  hq: USize,
+  inout out_buf: List[F32],
+  o_head_off: USize,
+  inout lse_buf: List[F32],
+  lse_head_off: USize
+) -> Unit {
+  let hkv = hq / dims.group_size
+  let q_head_off = (b * dims.h_q + hq) * dims.s_q * dims.d
+  let kv_head_off = (b * dims.h_kv + hkv) * dims.s_k * dims.d
+  let d = dims.d
+  let s_q = dims.s_q
+  let s_k = dims.s_k
+  let bq = dims.bq
+  let bk = dims.bk
+  let scale = dims.scale
+
+  var m_tile: List[F64] = List.filled(bq, -1.0e300)
+  var l_tile: List[F64] = List.filled(bq, 0.0)
+  var acc_tile: List[F64] = List.filled(bq * d, 0.0)
+  var scores: List[F64] = List.filled(bk, 0.0)
+  var valid: List[Bool] = List.filled(bk, false)
+
+  var q0 = 0usize
+  while q0 < s_q {
+    let q1 = if q0 + bq < s_q { q0 + bq } else { s_q }
+    let q_len = q1 - q0
+
+    // Reset online softmax state for query tile [q0, q1)
+    var r = 0usize
+    while r < q_len {
+      m_tile[r] = -1.0e300
+      l_tile[r] = 0.0
+      let a_off = r * d
+      var c = 0usize
+      while c < d {
+        acc_tile[a_off + c] = 0.0
+        c += 1usize
+      }
+      r += 1usize
+    }
+
+    // Stream over KV tiles [k0, k1)
+    var k0 = 0usize
+    while k0 < s_k {
+      // Exact FlashAttention-2 causal tile skip
+      if causal && k0 >= q1 { break }
+      let k1 = if k0 + bk < s_k { k0 + bk } else { s_k }
+      let k_len = k1 - k0
+
+      r = 0usize
+      while r < q_len {
+        let i = q0 + r
+        let q_off = q_head_off + i * d
+        var row_has_valid = false
+        var m_tilde = -1.0e300
+
+        var c = 0usize
+        while c < k_len {
+          let j = k0 + c
+          if token_allowed(causal, dims.doc_mode, doc_ids, b, s_q, i, j) {
+            let s_val = to_f64(dot_f32(qd, q_off, kd, kv_head_off + j * d, d)) * scale
+            scores[c] = s_val
+            valid[c] = true
+            if !row_has_valid || s_val > m_tilde {
+              m_tilde = s_val
+            }
+            row_has_valid = true
+          } else {
+            valid[c] = false
+          }
+          c += 1usize
+        }
+
+        if row_has_valid {
+          let m_old = m_tile[r]
+          let l_old = l_tile[r]
+          let m_new = if l_old == 0.0 || m_tilde > m_old { m_tilde } else { m_old }
+          let alpha = if l_old == 0.0 { 0.0 } else { exp(m_old - m_new) }
+          let a_off = r * d
+          if l_old > 0.0 && alpha != 1.0 {
+            var cc = 0usize
+            while cc < d {
+              acc_tile[a_off + cc] *= alpha
+              cc += 1usize
+            }
+          }
+          var l_new = l_old * alpha
+          c = 0usize
+          while c < k_len {
+            if valid[c] {
+              let p = exp(scores[c] - m_new)
+              l_new += p
+              let j = k0 + c
+              saxpy_f64_from_f32(inout acc_tile, a_off, p, vd, kv_head_off + j * d, d)
+            }
+            c += 1usize
+          }
+          m_tile[r] = m_new
+          l_tile[r] = l_new
+        }
+        r += 1usize
+      }
+      k0 += bk
+    }
+
+    // Write normalized output tile O and logsumexp L = m + ln(l)
+    r = 0usize
+    while r < q_len {
+      let i = q0 + r
+      let o_off = o_head_off + i * d
+      let a_off = r * d
+      let l_val = l_tile[r]
+      if l_val > 0.0 {
+        let inv_l = 1.0 / l_val
+        var cc = 0usize
+        while cc < d {
+          out_buf[o_off + cc] = to_f32(acc_tile[a_off + cc] * inv_l)
+          cc += 1usize
+        }
+        lse_buf[lse_head_off + i] = to_f32(m_tile[r] + ln(l_val))
+      } else {
+        var cc = 0usize
+        while cc < d {
+          out_buf[o_off + cc] = 0.0f32
+          cc += 1usize
+        }
+        lse_buf[lse_head_off + i] = 0.0f32
+      }
+      r += 1usize
+    }
+    q0 += bq
+  }
+}
+
+fn flash_bwd_head(
+  ref dd: List[F32],
+  ref qd: List[F32],
+  ref kd: List[F32],
+  ref vd: List[F32],
+  ref od: List[F32],
+  ref lsed: List[F32],
+  ref doc_ids: List[USize],
+  ref dims: AttnDims,
+  causal: Bool,
+  b: USize,
+  hq: USize,
+  inout dq_buf: List[F32],
+  dq_head_off: USize,
+  inout dk_buf: List[F32],
+  dk_head_off: USize,
+  inout dv_buf: List[F32],
+  dv_head_off: USize
+) -> Unit {
+  let hkv = hq / dims.group_size
+  let q_head_off = (b * dims.h_q + hq) * dims.s_q * dims.d
+  let kv_head_off = (b * dims.h_kv + hkv) * dims.s_k * dims.d
+  let lse_head_off = (b * dims.h_q + hq) * dims.s_q
+  let d = dims.d
+  let s_q = dims.s_q
+  let s_k = dims.s_k
+  let bq = dims.bq
+  let bk = dims.bk
+  let scale = dims.scale
+
+  // Precompute D_i = <dO_i, O_i> in F64 for every query position
+  var d_row: List[F64] = List.with_capacity(s_q)
+  var i = 0usize
+  while i < s_q {
+    let off = q_head_off + i * d
+    var acc = 0.0
+    var c = 0usize
+    while c < d {
+      acc += to_f64(dd[off + c]) * to_f64(od[off + c])
+      c += 1usize
+    }
+    d_row.push(acc)
+    i += 1usize
+  }
+
+  var dk_tile: List[F64] = List.filled(bk * d, 0.0)
+  var dv_tile: List[F64] = List.filled(bk * d, 0.0)
+
+  var k0 = 0usize
+  while k0 < s_k {
+    let k1 = if k0 + bk < s_k { k0 + bk } else { s_k }
+    let k_len = k1 - k0
+    var t_idx = 0usize
+    while t_idx < k_len * d {
+      dk_tile[t_idx] = 0.0
+      dv_tile[t_idx] = 0.0
+      t_idx += 1usize
+    }
+
+    var q0 = 0usize
+    while q0 < s_q {
+      let q1 = if q0 + bq < s_q { q0 + bq } else { s_q }
+      // Causal tile skip: all queries in [q0, q1) are strictly before k0
+      if !(causal && q1 <= k0) {
+        var r = 0usize
+        while r < (q1 - q0) {
+          let qi = q0 + r
+          let q_off = q_head_off + qi * d
+          let dq_off = dq_head_off + qi * d
+          let lse_i = to_f64(lsed[lse_head_off + qi])
+          let di = d_row[qi]
+
+          var c = 0usize
+          while c < k_len {
+            let kj = k0 + c
+            if token_allowed(causal, dims.doc_mode, doc_ids, b, s_q, qi, kj) {
+              let kv_off = kv_head_off + kj * d
+              let s_ij = to_f64(dot_f32(qd, q_off, kd, kv_off, d)) * scale
+              let p_ij = exp(s_ij - lse_i)
+              // dV_j += p_ij * dO_i
+              saxpy_f64_from_f32(inout dv_tile, c * d, p_ij, dd, q_off, d)
+              // dP_ij = <dO_i, V_j>, dS_ij = p_ij * (dP_ij - D_i) * scale
+              var dp_ij = 0.0
+              var cc = 0usize
+              while cc < d {
+                dp_ij += to_f64(dd[q_off + cc]) * to_f64(vd[kv_off + cc])
+                cc += 1usize
+              }
+              let ds_ij = p_ij * (dp_ij - di) * scale
+              // dQ_i += ds_ij * K_j
+              simd_saxpy_f32_row(inout dq_buf, dq_off, to_f32(ds_ij), kd, kv_off, d)
+              // dK_j += ds_ij * Q_i
+              saxpy_f64_from_f32(inout dk_tile, c * d, ds_ij, qd, q_off, d)
+            }
+            c += 1usize
+          }
+          r += 1usize
+        }
+      }
+      q0 += bq
+    }
+
+    // Accumulate dK_tile & dV_tile into dK[b, h_kv] & dV[b, h_kv] (performs GQA head-group reduction!)
+    var c = 0usize
+    while c < k_len {
+      let dst_off = (k0 + c) * d
+      let src_off = c * d
+      var cc = 0usize
+      while cc < d {
+        dk_buf[dk_head_off + dst_off + cc] += to_f32(dk_tile[src_off + cc])
+        dv_buf[dv_head_off + dst_off + cc] += to_f32(dv_tile[src_off + cc])
+        cc += 1usize
+      }
+      c += 1usize
+    }
+    k0 += bk
+  }
+}
+
+// =========================================================================
+// Public FlashAttention-2 Forward, Backward, Parallel & Reference APIs
+// =========================================================================
+
+/// Tiled FlashAttention-2 forward pass supporting causal masking, GQA (`H_q % H_kv == 0`),
+/// and packed block-diagonal `doc_ids`. Saves only `O: [B, H_q, S_q, D]` and `L = logsumexp: [B, H_q, S_q]`.
+pub fn flash_attention_fwd(
+  ref q: Tensor,
+  ref k: Tensor,
+  ref v: Tensor,
+  ref doc_ids: List[USize],
+  ref cfg: FlashAttnConfig
+) fails String -> FlashAttnFwd {
+  let dims = validate_attn_inputs(q, k, v, doc_ids, cfg)?
+  let qf = q.to_f32()?
+  let kf = k.to_f32()?
+  let vf = v.to_f32()?
+
+  var out_buf: List[F32] = List.filled(q.numel, 0.0f32)
+  let lse_shape = List.from([dims.b, dims.h_q, dims.s_q])
+  var lse_buf: List[F32] = List.filled(dims.b * dims.h_q * dims.s_q, 0.0f32)
+
+  var b = 0usize
+  while b < dims.b {
+    var hq = 0usize
+    while hq < dims.h_q {
+      let head_idx = b * dims.h_q + hq
+      flash_fwd_head(
+        qf.f32_data, kf.f32_data, vf.f32_data, doc_ids,
+        dims, cfg.causal, b, hq,
+        inout out_buf, head_idx * dims.s_q * dims.d,
+        inout lse_buf, head_idx * dims.s_q
+      )
+      hq += 1usize
+    }
+    b += 1usize
+  }
+  FlashAttnFwd(
+    out: Tensor.from_f32(q.shape, out_buf)?,
+    lse: Tensor.from_f32(lse_shape, lse_buf)?
+  )
+}
+
+/// Memory-efficient FlashAttention-2 recompute backward pass yielding exact `(dQ, dK, dV)`
+/// with automatic GQA head-group gradient reduction across query heads sharing each KV head.
+pub fn flash_attention_bwd(
+  ref dout: Tensor,
+  ref q: Tensor,
+  ref k: Tensor,
+  ref v: Tensor,
+  ref out: Tensor,
+  ref lse: Tensor,
+  ref doc_ids: List[USize],
+  ref cfg: FlashAttnConfig
+) fails String -> FlashAttnGrad {
+  let dims = validate_attn_inputs(q, k, v, doc_ids, cfg)?
+  if !shapes_equal(dout.shape, q.shape) || !shapes_equal(out.shape, q.shape) {
+    fail "flash_attention_bwd: dout/out shapes must match Q"
+  }
+  if lse.rank() != 3usize || lse.shape[0usize] != dims.b || lse.shape[1usize] != dims.h_q || lse.shape[2usize] != dims.s_q {
+    fail "flash_attention_bwd: lse must have shape [B, H_q, S_q]"
+  }
+  let df = dout.to_f32()?
+  let qf = q.to_f32()?
+  let kf = k.to_f32()?
+  let vf = v.to_f32()?
+  let of = out.to_f32()?
+  let lf = lse.to_f32()?
+
+  var dq_buf: List[F32] = List.filled(q.numel, 0.0f32)
+  var dk_buf: List[F32] = List.filled(k.numel, 0.0f32)
+  var dv_buf: List[F32] = List.filled(v.numel, 0.0f32)
+
+  var b = 0usize
+  while b < dims.b {
+    var hq = 0usize
+    while hq < dims.h_q {
+      let hkv = hq / dims.group_size
+      let q_off = (b * dims.h_q + hq) * dims.s_q * dims.d
+      let kv_off = (b * dims.h_kv + hkv) * dims.s_k * dims.d
+      flash_bwd_head(
+        df.f32_data, qf.f32_data, kf.f32_data, vf.f32_data, of.f32_data, lf.f32_data,
+        doc_ids, dims, cfg.causal, b, hq,
+        inout dq_buf, q_off,
+        inout dk_buf, kv_off,
+        inout dv_buf, kv_off
+      )
+      hq += 1usize
+    }
+    b += 1usize
+  }
+  FlashAttnGrad(
+    dq: Tensor.from_f32(q.shape, dq_buf)?,
+    dk: Tensor.from_f32(k.shape, dk_buf)?,
+    dv: Tensor.from_f32(v.shape, dv_buf)?
+  )
+}
+
+/// Multi-threaded `ParPool` FlashAttention-2 forward pass parallelized across `(batch, head)` slices.
+pub fn flash_attention_fwd_par(
+  ref q: Tensor,
+  ref k: Tensor,
+  ref v: Tensor,
+  ref doc_ids: List[USize],
+  ref cfg: FlashAttnConfig,
+  ref pool: ParPool
+) io fails String -> FlashAttnFwd {
+  let dims = validate_attn_inputs(q, k, v, doc_ids, cfg)?
+  let total_heads = dims.b * dims.h_q
+  if total_heads <= 1usize {
+    return flash_attention_fwd(q, k, v, doc_ids, cfg)?
+  }
+  let qf = q.to_f32()?
+  let kf = k.to_f32()?
+  let vf = v.to_f32()?
+  let qd = qf.f32_data
+  let kd = kf.f32_data
+  let vd = vf.f32_data
+  let docs = doc_ids
+  let causal = cfg.causal
+  let head_elems = dims.s_q * dims.d
+  let packed_per_head = head_elems + dims.s_q
+
+  // Pack [O_head (s_q*d), L_head (s_q)] per head so par_chunks_mut computes both lock-free in one pass
+  var packed: List[F32] = List.filled(total_heads * packed_per_head, 0.0f32)
+  par_chunks_mut(ref pool, inout packed, packed_per_head, fn(chunk: MutChunk[F32]) -> Unit {
+      let head_idx = chunk.start() / packed_per_head
+      let b = head_idx / dims.h_q
+      let hq = head_idx % dims.h_q
+      var local_o: List[F32] = List.filled(head_elems, 0.0f32)
+      var local_l: List[F32] = List.filled(dims.s_q, 0.0f32)
+      flash_fwd_head(
+        qd, kd, vd, docs, dims, causal, b, hq,
+        inout local_o, 0usize,
+        inout local_l, 0usize
+      )
+      var i = 0usize
+      while i < head_elems {
+        chunk.set(i, local_o[i])
+        i += 1usize
+      }
+      i = 0usize
+      while i < dims.s_q {
+        chunk.set(head_elems + i, local_l[i])
+        i += 1usize
+      }
+  })
+
+  var out_buf: List[F32] = List.with_capacity(q.numel)
+  var lse_buf: List[F32] = List.with_capacity(total_heads * dims.s_q)
+  var hi = 0usize
+  while hi < total_heads {
+    let base = hi * packed_per_head
+    var i = 0usize
+    while i < head_elems {
+      out_buf.push(packed[base + i])
+      i += 1usize
+    }
+    i = 0usize
+    while i < dims.s_q {
+      lse_buf.push(packed[base + head_elems + i])
+      i += 1usize
+    }
+    hi += 1usize
+  }
+  FlashAttnFwd(
+    out: Tensor.from_f32(q.shape, out_buf)?,
+    lse: Tensor.from_f32(List.from([dims.b, dims.h_q, dims.s_q]), lse_buf)?
+  )
+}
+
+/// Multi-threaded `ParPool` FlashAttention-2 backward pass parallelized over `(batch, kv_head)` groups
+/// so each worker owns its GQA head-group reduction with zero contention.
+pub fn flash_attention_bwd_par(
+  ref dout: Tensor,
+  ref q: Tensor,
+  ref k: Tensor,
+  ref v: Tensor,
+  ref out: Tensor,
+  ref lse: Tensor,
+  ref doc_ids: List[USize],
+  ref cfg: FlashAttnConfig,
+  ref pool: ParPool
+) io fails String -> FlashAttnGrad {
+  let dims = validate_attn_inputs(q, k, v, doc_ids, cfg)?
+  if !shapes_equal(dout.shape, q.shape) || !shapes_equal(out.shape, q.shape) {
+    fail "flash_attention_bwd_par: dout/out shape mismatch"
+  }
+  if lse.rank() != 3usize || lse.shape[0usize] != dims.b || lse.shape[1usize] != dims.h_q || lse.shape[2usize] != dims.s_q {
+    fail "flash_attention_bwd_par: lse must have shape [B, H_q, S_q]"
+  }
+  let total_kv = dims.b * dims.h_kv
+  if total_kv <= 1usize {
+    return flash_attention_bwd(dout, q, k, v, out, lse, doc_ids, cfg)?
+  }
+  let df = dout.to_f32()?
+  let qf = q.to_f32()?
+  let kf = k.to_f32()?
+  let vf = v.to_f32()?
+  let of = out.to_f32()?
+  let lf = lse.to_f32()?
+  let dd = df.f32_data
+  let qd = qf.f32_data
+  let kd = kf.f32_data
+  let vd = vf.f32_data
+  let od = of.f32_data
+  let lsed = lf.f32_data
+  let docs = doc_ids
+  let causal = cfg.causal
+
+  let dq_group_elems = dims.group_size * dims.s_q * dims.d
+  let kv_elems = dims.s_k * dims.d
+  let packed_per_kv = dq_group_elems + kv_elems + kv_elems
+  var packed: List[F32] = List.filled(total_kv * packed_per_kv, 0.0f32)
+
+  par_chunks_mut(ref pool, inout packed, packed_per_kv, fn(chunk: MutChunk[F32]) -> Unit {
+      let kv_idx = chunk.start() / packed_per_kv
+      let b = kv_idx / dims.h_kv
+      let hkv = kv_idx % dims.h_kv
+      var local_dq: List[F32] = List.filled(dq_group_elems, 0.0f32)
+      var local_dk: List[F32] = List.filled(kv_elems, 0.0f32)
+      var local_dv: List[F32] = List.filled(kv_elems, 0.0f32)
+      var g = 0usize
+      while g < dims.group_size {
+        let hq = hkv * dims.group_size + g
+        flash_bwd_head(
+          dd, qd, kd, vd, od, lsed, docs, dims, causal, b, hq,
+          inout local_dq, g * dims.s_q * dims.d,
+          inout local_dk, 0usize,
+          inout local_dv, 0usize
+        )
+        g += 1usize
+      }
+      var i = 0usize
+      while i < dq_group_elems {
+        chunk.set(i, local_dq[i])
+        i += 1usize
+      }
+      i = 0usize
+      while i < kv_elems {
+        chunk.set(dq_group_elems + i, local_dk[i])
+        chunk.set(dq_group_elems + kv_elems + i, local_dv[i])
+        i += 1usize
+      }
+  })
+
+  var dq_buf: List[F32] = List.with_capacity(q.numel)
+  var dk_buf: List[F32] = List.with_capacity(k.numel)
+  var dv_buf: List[F32] = List.with_capacity(v.numel)
+  var ki = 0usize
+  while ki < total_kv {
+    let base = ki * packed_per_kv
+    var i = 0usize
+    while i < dq_group_elems {
+      dq_buf.push(packed[base + i])
+      i += 1usize
+    }
+    i = 0usize
+    while i < kv_elems {
+      dk_buf.push(packed[base + dq_group_elems + i])
+      dv_buf.push(packed[base + dq_group_elems + kv_elems + i])
+      i += 1usize
+    }
+    ki += 1usize
+  }
+  FlashAttnGrad(
+    dq: Tensor.from_f32(q.shape, dq_buf)?,
+    dk: Tensor.from_f32(k.shape, dk_buf)?,
+    dv: Tensor.from_f32(v.shape, dv_buf)?
+  )
+}
+
+/// Naive materialized `O(S_q * S_k)` reference attention with identical causal + GQA + packed `doc_ids`
+/// semantics, used to verify exact numerical equivalence against tiled `flash_attention_fwd`.
+pub fn naive_attention_fwd(
+  ref q: Tensor,
+  ref k: Tensor,
+  ref v: Tensor,
+  ref doc_ids: List[USize],
+  causal: Bool,
+  scale: F32
+) fails String -> Tensor {
+  let cfg = FlashAttnConfig.new(causal, scale, 32usize, 32usize)
+  let dims = validate_attn_inputs(q, k, v, doc_ids, cfg)?
+  let qf = q.to_f32()?
+  let kf = k.to_f32()?
+  let vf = v.to_f32()?
+
+  var out_buf: List[F32] = List.filled(q.numel, 0.0f32)
+  var scores: List[F64] = List.filled(dims.s_k, 0.0)
+  var allowed: List[Bool] = List.filled(dims.s_k, false)
+
+  var b = 0usize
+  while b < dims.b {
+    var hq = 0usize
+    while hq < dims.h_q {
+      let hkv = hq / dims.group_size
+      let q_head = (b * dims.h_q + hq) * dims.s_q * dims.d
+      let kv_head = (b * dims.h_kv + hkv) * dims.s_k * dims.d
+      var i = 0usize
+      while i < dims.s_q {
+        let q_off = q_head + i * dims.d
+        var rmax = -1.0e300
+        var any_ok = false
+        var j = 0usize
+        while j < dims.s_k {
+          if token_allowed(causal, dims.doc_mode, doc_ids, b, dims.s_q, i, j) {
+            let s = to_f64(dot_f32(qf.f32_data, q_off, kf.f32_data, kv_head + j * dims.d, dims.d)) * dims.scale
+            scores[j] = s
+            allowed[j] = true
+            if !any_ok || s > rmax { rmax = s }
+            any_ok = true
+          } else {
+            allowed[j] = false
+          }
+          j += 1usize
+        }
+        if any_ok {
+          var sum = 0.0
+          j = 0usize
+          while j < dims.s_k {
+            if allowed[j] {
+              let e = exp(scores[j] - rmax)
+              scores[j] = e
+              sum += e
+            }
+            j += 1usize
+          }
+          let inv = 1.0 / sum
+          var acc: List[F64] = List.filled(dims.d, 0.0)
+          j = 0usize
+          while j < dims.s_k {
+            if allowed[j] {
+              saxpy_f64_from_f32(inout acc, 0usize, scores[j] * inv, vf.f32_data, kv_head + j * dims.d, dims.d)
+            }
+            j += 1usize
+          }
+          var c = 0usize
+          while c < dims.d {
+            out_buf[q_off + c] = to_f32(acc[c])
+            c += 1usize
+          }
+        }
+        i += 1usize
+      }
+      hq += 1usize
+    }
+    b += 1usize
+  }
+  Tensor.from_f32(q.shape, out_buf)?
+}
+
+// =========================================================================
+// Unit Tests: FlashAttention-2 Exact Match vs Naive + GQA + Packed doc_ids + ParPool
+// =========================================================================
+
+test "flash_attn: exact numerical parity vs naive attention across GQA, causal, non-causal, packed doc_ids, and small tiles" {
+  var rng = Rng.seed(2027u64)
+  // B=2, H_q=4, H_kv=2 (GQA group=2), S=11, D=10 with tiny tile sizes (bq=3, bk=4) forcing multi-tile rescaling!
+  let q = rng.init_normal(List.from([2usize, 4usize, 11usize, 10usize]), 0.0f32, 0.7f32) else panic("q")
+  let k = rng.init_normal(List.from([2usize, 2usize, 11usize, 10usize]), 0.0f32, 0.7f32) else panic("k")
+  let v = rng.init_normal(List.from([2usize, 2usize, 11usize, 10usize]), 0.0f32, 0.7f32) else panic("v")
+  // Packed block-diagonal doc_ids: batch 0 has 3 docs [0,0,0,0, 1,1,1, 2,2,2,2], batch 1 has 2 docs
+  let doc_ids: List[USize] = List.from([
+      0usize, 0usize, 0usize, 0usize, 1usize, 1usize, 1usize, 2usize, 2usize, 2usize, 2usize,
+      10usize, 10usize, 10usize, 10usize, 10usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize
+  ])
+  let no_docs: List[USize] = List.empty()
+
+  // 1. Causal + GQA + packed doc_ids with non-divisible tile sizes (3x4)
+  let cfg_packed = FlashAttnConfig.new(true, 0.0f32, 3usize, 4usize)
+  let f_packed = flash_attention_fwd(q, k, v, doc_ids, cfg_packed) else panic("f_packed")
+  let n_packed = naive_attention_fwd(q, k, v, doc_ids, true, 0.0f32) else panic("n_packed")
+  assert f_packed.lse.shape[0usize] == 2usize && f_packed.lse.shape[1usize] == 4usize && f_packed.lse.shape[2usize] == 11usize
+  var i = 0usize
+  while i < n_packed.numel {
+    assert approx_eq_f32(f_packed.out.f32_data[i], n_packed.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+
+  // 2. Non-causal + GQA + no doc_ids
+  let cfg_full = FlashAttnConfig.new(false, 0.0f32, 4usize, 3usize)
+  let f_full = flash_attention_fwd(q, k, v, no_docs, cfg_full) else panic("f_full")
+  let n_full = naive_attention_fwd(q, k, v, no_docs, false, 0.0f32) else panic("n_full")
+  i = 0usize
+  while i < n_full.numel {
+    assert approx_eq_f32(f_full.out.f32_data[i], n_full.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+
+  // 3. Verify strict document isolation: perturbing doc 1 K/V must NOT affect doc 0 or doc 2 outputs!
+  var k_mod_buf = k.f32_data
+  // Batch 0, all kv heads, pos 5 (doc 1)
+  var d = 0usize
+  while d < 10usize {
+    k_mod_buf[5usize * 10usize + d] += 50.0f32
+    d += 1usize
+  }
+  let k_mod = Tensor.from_f32(k.shape, k_mod_buf) else panic("k_mod")
+  let f_mod = flash_attention_fwd(q, k_mod, v, doc_ids, cfg_packed) else panic("f_mod")
+  // Check batch 0, head 0, pos 0..3 (doc 0) and pos 7..10 (doc 2) are bit-identical!
+  var pos = 0usize
+  while pos < 4usize {
+    d = 0usize
+    while d < 10usize {
+      assert f_mod.out.f32_data[pos * 10usize + d] == f_packed.out.f32_data[pos * 10usize + d]
+      d += 1usize
+    }
+    pos += 1usize
+  }
+  pos = 7usize
+  while pos < 11usize {
+    d = 0usize
+    while d < 10usize {
+      assert f_mod.out.f32_data[pos * 10usize + d] == f_packed.out.f32_data[pos * 10usize + d]
+      d += 1usize
+    }
+    pos += 1usize
+  }
+
+  // 4. ParPool fwd/bwd exact parity vs sequential FlashAttention-2
+  let dout = rng.init_normal(q.shape, 0.0f32, 0.5f32) else panic("dout")
+  let pool = ParPool.with_workers(2usize)
+  let fp_par = flash_attention_fwd_par(q, k, v, doc_ids, cfg_packed, ref pool) else panic("fwd par")
+  let gb_seq = flash_attention_bwd(dout, q, k, v, f_packed.out, f_packed.lse, doc_ids, cfg_packed) else panic("bwd seq")
+  let gb_par = flash_attention_bwd_par(dout, q, k, v, fp_par.out, fp_par.lse, doc_ids, cfg_packed, ref pool) else panic("bwd par")
+  pool.shutdown()
+
+  i = 0usize
+  while i < q.numel {
+    assert approx_eq_f32(fp_par.out.f32_data[i], f_packed.out.f32_data[i], 1.0e-6f32, 1.0e-6f32)
+    assert approx_eq_f32(gb_par.dq.f32_data[i], gb_seq.dq.f32_data[i], 1.0e-6f32, 1.0e-6f32)
+    i += 1usize
+  }
+  i = 0usize
+  while i < k.numel {
+    assert approx_eq_f32(gb_par.dk.f32_data[i], gb_seq.dk.f32_data[i], 1.0e-6f32, 1.0e-6f32)
+    assert approx_eq_f32(gb_par.dv.f32_data[i], gb_seq.dv.f32_data[i], 1.0e-6f32, 1.0e-6f32)
+    i += 1usize
+  }
+
+  // 5. flash_attention_bwd_par strictly rejects mismatched lse shapes (oversized & undersized)
+  let pool2 = ParPool.with_workers(2usize)
+  let lse_big = Tensor.zeros(List.from([2usize, 4usize, 99usize])) else panic("lse_big")
+  let lse_small = Tensor.zeros(List.from([2usize, 4usize, 2usize])) else panic("lse_small")
+  assert flash_attention_bwd_par(dout, q, k, v, f_packed.out, lse_big, doc_ids, cfg_packed, ref pool2).is_err()
+  assert flash_attention_bwd_par(dout, q, k, v, f_packed.out, lse_small, doc_ids, cfg_packed, ref pool2).is_err()
+  pool2.shutdown()
+}

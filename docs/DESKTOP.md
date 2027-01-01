@@ -22,14 +22,14 @@ ad hoc signatures. Apple has not notarized this preview.
 
 ## Windows x64
 
-Choose `sweat-1.3.0-windows-x64-authenticode.zip` and follow the
+Choose `sweat-1.3.1-windows-x64-authenticode.zip` and follow the
 [verification guide](https://sweat.sh/downloads/#verify) before extracting.
 All 71 executables have timestamped Authenticode signatures. The Sweat
 certificate is self-signed. Windows can report an untrusted root or unknown
 publisher. Verify the OpenSSH release signature and leave your system trust
 settings unchanged.
 
-The original `sweat-1.3.0-windows-x64.zip` contains the reproducible binaries
+The original `sweat-1.3.1-windows-x64.zip` contains the reproducible binaries
 before Authenticode signing. It has a detached OpenSSH signature. Both ZIPs
 use the same folder name. Extract them separately and start PowerShell in
 the folder you want to use.
@@ -91,7 +91,7 @@ Explicit placement overrides that default:
 
 ## Tools and compatibility
 
-The [SDK command index](../tools/README.md#sdk-command-index) lists all 70
+The [SDK command index](../tools/README.md#sdk-command-index) lists all 71
 executables on each of the four hosts. All SDKs include the full release source.
 
 Desktop test timeouts stop the individual test process. A test that starts
@@ -103,7 +103,7 @@ specific libraries your program needs on your target host.
 ### SDK parity
 
 The [standalone MCP server](../tools/sweat-mcp/README.md#set-up-the-standalone-server)
-exposes 66 tools and five resources. Call `sweat_onboarding` with `{}` for
+exposes 69 tools and five resources. Call `sweat_onboarding` with `{}` for
 local setup checks. The deprecated compiler server exposes ten legacy tools.
 Use `sweat_tools` with `available_only=true` to check your installation.
 The compiler runs `sweat test --doc` and `sweat bench` locally on both

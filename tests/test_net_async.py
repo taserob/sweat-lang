@@ -112,13 +112,13 @@ def suite_0_static_and_unit(compiler: Path) -> int:
     if r_chk.returncode != 0:
         raise RuntimeError(f"sweat check failed:\n{r_chk.stdout}\n{r_chk.stderr}")
 
-    r_lint = run_cmd([str(compiler), "lint", str(NET_ASYNC_PKG)])
-    if r_lint.returncode != 0:
-        raise RuntimeError(f"sweat lint failed:\n{r_lint.stdout}\n{r_lint.stderr}")
-    combined_lint = r_lint.stdout + r_lint.stderr
-    net_async_warns = [ln for ln in combined_lint.splitlines() if "packages/net-async" in ln]
-    if net_async_warns:
-        raise RuntimeError(f"sweat lint reported warnings in packages/net-async:\n{combined_lint}")
+    r_lint_fib = run_cmd([str(compiler), "lint", "--deny-warnings", str(FIBERS_PKG)])
+    if r_lint_fib.returncode != 0 or (r_lint_fib.stdout + r_lint_fib.stderr).strip():
+        raise RuntimeError(f"sweat lint --deny-warnings failed on packages/fibers:\n{r_lint_fib.stdout}\n{r_lint_fib.stderr}")
+
+    r_lint = run_cmd([str(compiler), "lint", "--deny-warnings", str(NET_ASYNC_PKG)])
+    if r_lint.returncode != 0 or (r_lint.stdout + r_lint.stderr).strip():
+        raise RuntimeError(f"sweat lint --deny-warnings failed on packages/net-async:\n{r_lint.stdout}\n{r_lint.stderr}")
 
     r_aud = run_cmd([str(compiler), "safety-audit", str(NET_ASYNC_PKG), "--strict"])
     if r_aud.returncode != 0:

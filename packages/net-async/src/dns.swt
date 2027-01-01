@@ -20,7 +20,7 @@ use std.dns (
   lookup_hosts_file, lookup_hosts_file_ipv6,
   parse_ipv4, parse_ipv6, system_nameservers
 )
-use std.net (IpAddr, UdpSocket, set_nonblocking)
+use std.net (IpAddr, UdpPacket, UdpSocket, set_nonblocking)
 use std.pqc (random_bytes)
 use std.rt (to_u8, to_u32, to_u64, to_usize)
 use std.thread (AtomicInt, SyncMutex)
@@ -468,6 +468,69 @@ impl Drop for AsyncUdpGuard {
   }
 }
 
+impl AsyncUdpGuard {
+  /// Bind an ephemeral IPv4 or IPv6 UDP socket and immediately put it into
+  /// `O_NONBLOCK` mode. If `set_nonblocking` fails, `Drop` closes the fd.
+  fn bind_ephemeral(is_ipv6: Bool) io fails IoError -> AsyncUdpGuard {
+    let raw_sock = if is_ipv6 {
+      UdpSocket.bind_ipv6("::", 0u32, true)?
+    } else {
+      UdpSocket.bind_ipv4(0u8, 0u8, 0u8, 0u8, 0u32)?
+    }
+    let guard = AsyncUdpGuard(sock: raw_sock)
+    set_nonblocking(guard.sock.fd)?
+    guard
+  }
+
+  /// Single nonblocking `sendto` on the guaranteed `O_NONBLOCK` UDP socket.
+  /// Returns `Option.none` on `EAGAIN` (11).
+  fn try_send_to(ref self, ref data: Bytes, ref peer_ip: IpAddr, peer_port: U16) io fails IoError -> Option[USize] {
+    match self.sock.send_to_bytes(ref data, ref peer_ip, peer_port) {
+      .ok(n) { Option.some(n) }
+      .err(e) {
+        if e.code == 11 { return Option.none }
+        fail e
+      }
+    }
+  }
+
+  /// Single nonblocking `recvfrom` on the guaranteed `O_NONBLOCK` UDP socket.
+  /// Returns `Option.none` on `EAGAIN` (11).
+  fn try_recv_from(ref self, max_bytes: USize) io fails IoError -> Option[UdpPacket] {
+    match self.sock.recv_from_bytes(max_bytes) {
+      .ok(pkt) { Option.some(pkt) }
+      .err(e) {
+        if e.code == 11 { return Option.none }
+        fail e
+      }
+    }
+  }
+
+  /// Nonblocking fiber-aware UDP send; yields via `fiber.writable(fd)` on `EAGAIN`.
+  fn send_to(ref self, ref fiber: Fiber, ref data: Bytes, ref peer_ip: IpAddr, peer_port: U16) async io fails IoError -> USize {
+    loop {
+      match self.try_send_to(ref data, ref peer_ip, peer_port)? {
+        .some(n) { return n }
+        .none {
+          let _ = fiber.writable(self.sock.fd)?
+        }
+      }
+    }
+  }
+
+  /// Nonblocking fiber-aware UDP recv; yields via `fiber.readable(fd)` on `EAGAIN`.
+  fn recv_from(ref self, ref fiber: Fiber, max_bytes: USize) async io fails IoError -> UdpPacket {
+    loop {
+      match self.try_recv_from(max_bytes)? {
+        .some(pkt) { return pkt }
+        .none {
+          let _ = fiber.readable(self.sock.fd)?
+        }
+      }
+    }
+  }
+}
+
 fn ip_addr_matches(ref a: IpAddr, ref b: IpAddr) -> Bool {
   match a {
     .v4(oa) {
@@ -812,16 +875,6 @@ impl AsyncDnsResolver {
     if q.len() == 0usize {
       fail IoError(code: 22, message: "dns invalid domain name")
     }
-    let raw_sock = if srv.is_ipv6 {
-      UdpSocket.bind_ipv6("::", 0u32, true)?
-    } else {
-      UdpSocket.bind_ipv4(0u8, 0u8, 0u8, 0u8, 0u32)?
-    }
-    let guard = AsyncUdpGuard(sock: raw_sock)
-    set_nonblocking(guard.sock.fd)?
-    let _ = guard.sock.send_to_bytes(q, srv.ip, srv.port)?
-    let _ = self.queries_sent.fetch_add(1)
-
     var eff_to = self.cfg.timeout_ms
     let scope_dl = current_deadline_ns()
     if scope_dl != 0u64 {
@@ -833,6 +886,10 @@ impl AsyncDnsResolver {
       if eff_to == 0u64 || rem_ms < eff_to { eff_to = rem_ms }
     }
     let scoped = if eff_to > 0u64 { fiber.with_timeout_ms(eff_to) } else { fiber }
+    let guard = AsyncUdpGuard.bind_ephemeral(srv.is_ipv6)?
+    let _ = guard.send_to(ref scoped, ref q, ref srv.ip, srv.port)?
+    let _ = self.queries_sent.fetch_add(1)
+
     let deadline_ms = if eff_to > 0u64 { monotonic_ms() + eff_to } else { 0u64 }
     var bad_pkts: USize = 0usize
     loop {
@@ -845,28 +902,21 @@ impl AsyncDnsResolver {
       if bad_pkts >= 64usize {
         fail IoError(code: 71, message: "dns excessive spoofed or malformed packets")
       }
-      match guard.sock.recv_from_bytes(1500usize) {
-        .ok(pkt) {
-          if pkt.peer_port != srv.port || !ip_addr_matches(ref pkt.peer_ip, ref srv.ip) {
-            let _ = self.spoofed_dropped.fetch_add(1)
-            bad_pkts += 1usize
-            continue
-          }
-          match parse_dns_response_a(ref pkt.data, txid, domain) {
-            .ok(resp) { return resp }
-            .txid_or_question_mismatch {
-              let _ = self.spoofed_dropped.fetch_add(1)
-              bad_pkts += 1usize
-            }
-            .malformed {
-              let _ = self.malformed_dropped.fetch_add(1)
-              bad_pkts += 1usize
-            }
-          }
+      let pkt = guard.recv_from(ref scoped, 1500usize)?
+      if pkt.peer_port != srv.port || !ip_addr_matches(ref pkt.peer_ip, ref srv.ip) {
+        let _ = self.spoofed_dropped.fetch_add(1)
+        bad_pkts += 1usize
+        continue
+      }
+      match parse_dns_response_a(ref pkt.data, txid, domain) {
+        .ok(resp) { return resp }
+        .txid_or_question_mismatch {
+          let _ = self.spoofed_dropped.fetch_add(1)
+          bad_pkts += 1usize
         }
-        .err(e) {
-          if e.code != 11 { fail e }
-          let _ = scoped.readable(guard.sock.fd)?
+        .malformed {
+          let _ = self.malformed_dropped.fetch_add(1)
+          bad_pkts += 1usize
         }
       }
     }
@@ -884,16 +934,6 @@ impl AsyncDnsResolver {
     if q.len() == 0usize {
       fail IoError(code: 22, message: "dns invalid domain name")
     }
-    let raw_sock = if srv.is_ipv6 {
-      UdpSocket.bind_ipv6("::", 0u32, true)?
-    } else {
-      UdpSocket.bind_ipv4(0u8, 0u8, 0u8, 0u8, 0u32)?
-    }
-    let guard = AsyncUdpGuard(sock: raw_sock)
-    set_nonblocking(guard.sock.fd)?
-    let _ = guard.sock.send_to_bytes(q, srv.ip, srv.port)?
-    let _ = self.queries_sent.fetch_add(1)
-
     var eff_to = self.cfg.timeout_ms
     let scope_dl = current_deadline_ns()
     if scope_dl != 0u64 {
@@ -905,6 +945,10 @@ impl AsyncDnsResolver {
       if eff_to == 0u64 || rem_ms < eff_to { eff_to = rem_ms }
     }
     let scoped = if eff_to > 0u64 { fiber.with_timeout_ms(eff_to) } else { fiber }
+    let guard = AsyncUdpGuard.bind_ephemeral(srv.is_ipv6)?
+    let _ = guard.send_to(ref scoped, ref q, ref srv.ip, srv.port)?
+    let _ = self.queries_sent.fetch_add(1)
+
     let deadline_ms = if eff_to > 0u64 { monotonic_ms() + eff_to } else { 0u64 }
     var bad_pkts: USize = 0usize
     loop {
@@ -917,28 +961,21 @@ impl AsyncDnsResolver {
       if bad_pkts >= 64usize {
         fail IoError(code: 71, message: "dns excessive spoofed or malformed packets")
       }
-      match guard.sock.recv_from_bytes(1500usize) {
-        .ok(pkt) {
-          if pkt.peer_port != srv.port || !ip_addr_matches(ref pkt.peer_ip, ref srv.ip) {
-            let _ = self.spoofed_dropped.fetch_add(1)
-            bad_pkts += 1usize
-            continue
-          }
-          match parse_dns_response_aaaa(ref pkt.data, txid, domain) {
-            .ok(resp) { return resp }
-            .txid_or_question_mismatch {
-              let _ = self.spoofed_dropped.fetch_add(1)
-              bad_pkts += 1usize
-            }
-            .malformed {
-              let _ = self.malformed_dropped.fetch_add(1)
-              bad_pkts += 1usize
-            }
-          }
+      let pkt = guard.recv_from(ref scoped, 1500usize)?
+      if pkt.peer_port != srv.port || !ip_addr_matches(ref pkt.peer_ip, ref srv.ip) {
+        let _ = self.spoofed_dropped.fetch_add(1)
+        bad_pkts += 1usize
+        continue
+      }
+      match parse_dns_response_aaaa(ref pkt.data, txid, domain) {
+        .ok(resp) { return resp }
+        .txid_or_question_mismatch {
+          let _ = self.spoofed_dropped.fetch_add(1)
+          bad_pkts += 1usize
         }
-        .err(e) {
-          if e.code != 11 { fail e }
-          let _ = scoped.readable(guard.sock.fd)?
+        .malformed {
+          let _ = self.malformed_dropped.fetch_add(1)
+          bad_pkts += 1usize
         }
       }
     }

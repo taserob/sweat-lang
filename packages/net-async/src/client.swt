@@ -982,6 +982,40 @@ fn h1_exchange_streaming(
   (head.status, head.headers, false)
 }
 
+// Single-fiber response body accumulator for `AsyncHttpClient.send` under `@forbid(unsafe)`.
+// Accessed sequentially by `on_chunk` on the request fiber (zero cross-fiber contention).
+struct BodyAccumulator {
+  buf: SyncMutex[Bytes]
+}
+
+impl BodyAccumulator {
+  fn new() -> BodyAccumulator {
+    BodyAccumulator(buf: SyncMutex.new(Bytes.empty()))
+  }
+
+  fn append_capped(ref self, ch: Bytes, max_bytes: USize) fails IoError -> Unit {
+    self.buf.lock()
+    var acc = self.buf.get()
+    self.buf.set(Bytes.empty())
+    if acc.len() + ch.len() > max_bytes {
+      self.buf.set(acc)
+      self.buf.unlock()
+      fail IoError(code: 27, message: "http client: response body exceeds max_response_bytes")
+    }
+    (inout acc).extend(ch)
+    self.buf.set(acc)
+    self.buf.unlock()
+  }
+
+  fn take(ref self) -> Bytes {
+    self.buf.lock()
+    let b = self.buf.get()
+    self.buf.set(Bytes.empty())
+    self.buf.unlock()
+    b
+  }
+}
+
 // ============================================================================
 // AsyncHttpClient
 // ============================================================================
@@ -1031,12 +1065,17 @@ impl AsyncHttpClient {
     )
   }
 
-  /// Close all idle HTTP/1.1 sockets and active HTTP/2 connections cleanly (0 leaks).
-  pub fn close(ref self, ref fiber: Fiber) async io -> Unit {
+  fn pool_drain_all(ref self) -> PoolState {
     self.pool.lock()
     let st = self.pool.get()
     self.pool.set(PoolState.new())
     self.pool.unlock()
+    st
+  }
+
+  /// Close all idle HTTP/1.1 sockets and active HTTP/2 connections cleanly (0 leaks).
+  pub fn close(ref self, ref fiber: Fiber) async io -> Unit {
+    let st = self.pool_drain_all()
     var i: USize = 0usize
     while i < st.h1_idle.len() {
       if let s = st.h1_idle[i].slot.try_recv() {
@@ -1075,8 +1114,7 @@ impl AsyncHttpClient {
     found
   }
 
-  fn register_h2(ref self, ref fiber: Fiber, origin: String, client: H2Client) async io -> Unit {
-    if self.cfg.max_total_conns == 0usize { return }
+  fn pool_register_h2(ref self, origin: String, client: H2Client) io -> List[H2Client] {
     var evicted: List[H2Client] = List.empty()
     self.pool.lock()
     var st = self.pool.get()
@@ -1103,7 +1141,12 @@ impl AsyncHttpClient {
     st.h2_active = kept
     self.pool.set(st)
     self.pool.unlock()
+    evicted
+  }
 
+  fn register_h2(ref self, ref fiber: Fiber, origin: String, client: H2Client) async io -> Unit {
+    if self.cfg.max_total_conns == 0usize { return }
+    let evicted = self.pool_register_h2(origin, client)
     var ei: USize = 0usize
     while ei < evicted.len() {
       evicted[ei].close(ref fiber)
@@ -1111,7 +1154,7 @@ impl AsyncHttpClient {
     }
   }
 
-  fn checkout_h1(ref self, ref fiber: Fiber, ref origin: String) async io -> Option[AsyncStream] {
+  fn pool_checkout_h1(ref self, ref origin: String) io -> (Option[SyncChannel[AsyncStream]], List[SyncChannel[AsyncStream]]) {
     let now = monotonic_ms()
     self.pool.lock()
     var st = self.pool.get()
@@ -1144,6 +1187,11 @@ impl AsyncHttpClient {
     st.h1_idle = ordered
     self.pool.set(st)
     self.pool.unlock()
+    (picked, expired)
+  }
+
+  fn checkout_h1(ref self, ref fiber: Fiber, ref origin: String) async io -> Option[AsyncStream] {
+    let (picked, expired) = self.pool_checkout_h1(ref origin)
 
     var ei: USize = 0usize
     while ei < expired.len() {
@@ -1160,17 +1208,9 @@ impl AsyncHttpClient {
     Option.none
   }
 
-  fn checkin_h1(ref self, ref fiber: Fiber, origin: String, stream: AsyncStream) async io -> Unit {
-    if self.cfg.max_conns_per_host == 0usize || self.cfg.max_total_conns == 0usize {
-      var sm = stream
-      (inout sm).close(ref fiber)
-      return
-    }
-    let ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
-    let _ = ch.try_send(stream)
+  fn pool_checkin_h1(ref self, origin: String, ch: SyncChannel[AsyncStream]) io -> List[SyncChannel[AsyncStream]] {
     let now = monotonic_ms()
     var evicted: List[SyncChannel[AsyncStream]] = List.empty()
-
     self.pool.lock()
     var st = self.pool.get()
     self.pool.set(PoolState.new())
@@ -1222,6 +1262,18 @@ impl AsyncHttpClient {
     st.h1_idle = live
     self.pool.set(st)
     self.pool.unlock()
+    evicted
+  }
+
+  fn checkin_h1(ref self, ref fiber: Fiber, origin: String, stream: AsyncStream) async io -> Unit {
+    if self.cfg.max_conns_per_host == 0usize || self.cfg.max_total_conns == 0usize {
+      var sm = stream
+      (inout sm).close(ref fiber)
+      return
+    }
+    let ch: SyncChannel[AsyncStream] = SyncChannel.new(1usize)
+    let _ = ch.try_send(stream)
+    let evicted = self.pool_checkin_h1(origin, ch)
 
     var ei: USize = 0usize
     while ei < evicted.len() {
@@ -1616,7 +1668,7 @@ impl AsyncHttpClient {
       let suppress_redir_body = self.cfg.max_redirects > 0usize && redirects < self.cfg.max_redirects
 
       loop {
-        let collected = SyncMutex.new(Bytes.empty())
+        let collected = BodyAccumulator.new()
         let res = self.execute_single_hop_streaming(
           ref scoped,
           ref cur_method,
@@ -1627,17 +1679,7 @@ impl AsyncHttpClient {
           redirects > 0usize,
           suppress_redir_body,
           fn(ch: Bytes) fails IoError -> Unit {
-            collected.lock()
-            var acc = collected.get()
-            collected.set(Bytes.empty())
-            if acc.len() + ch.len() > max_bytes {
-              collected.set(acc)
-              collected.unlock()
-              fail IoError(code: 27, message: "http client: response body exceeds max_response_bytes")
-            }
-            (inout acc).extend(ch)
-            collected.set(acc)
-            collected.unlock()
+            collected.append_capped(ch, max_bytes)?
           }
         )
         match res {
@@ -1652,10 +1694,7 @@ impl AsyncHttpClient {
               attempt += 1usize
               continue
             }
-            collected.lock()
-            hop_body = collected.get()
-            collected.set(Bytes.empty())
-            collected.unlock()
+            hop_body = collected.take()
             hop_status = st
             hop_ver = ver
             hop_headers = hs

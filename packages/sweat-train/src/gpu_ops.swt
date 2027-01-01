@@ -1,0 +1,2667 @@
+module sweat_train.gpu_ops
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (abs_f32, exp_f32, ln_f32, sqrt_f32)
+use std.rt (
+  checked_mul, f32_from_bits, to_f32, to_f64, to_i32, to_int, to_u8, to_u32,
+  to_usize, zeroed_bytes
+)
+use sweat_gpu (
+  BufferAccess, BufferBinding, BufferId, ComputeContext, ComputeGraph,
+  ComputeGraphReport, MAX_COMPUTE_BUFFER_BYTES, PipelineHandle, PushFieldSpec,
+  SpirvBuilder, SpvType,
+  ceil_div_u32, f32_list_to_bytes, pack_push_u32s, push_f32_le, push_u32_le,
+  reflect_spirv, spv_kernel_gemm_tiled, spv_kernel_rmsnorm,
+  validate_shader_module
+)
+use sweat_train.types (
+  ComputeBackend, IGNORE_INDEX, all_finite_f32, approx_eq_f32, f32_is_finite,
+  softmax_slice_stats
+)
+
+// =========================================================================
+// Pure-Sweat SPIR-V 1.3 Training Compute Shaders & GpuTrainEngine
+//
+// Emits 9 Khronos-valid SPIR-V 1.3 compute kernels with zero external tools
+// (no glslc, no float atomics — deterministic workgroup tree reductions):
+//   1. spv_gemm_nt                — tiled/batched C = A @ B^T
+//   2. spv_gemm_tn                — tiled/batched dW = dY^T @ X
+//   3. spv_rmsnorm_bwd_dx         — RMSNorm input gradient (+ inv_rms)
+//   4. spv_rmsnorm_bwd_dw         — RMSNorm weight gradient (tree reduction)
+//   5. spv_swiglu_fwd             — fused silu(gate) * up
+//   6. spv_swiglu_bwd             — exact analytical dGate, dUp
+//   7. spv_cross_entropy_fwd_bwd  — masked IGNORE_INDEX (-100) loss + dLogits
+//   8. spv_adamw_step             — fused AdamW param + m + v update
+//   9. spv_axpy_scale             — y = a * x + b * y
+// =========================================================================
+
+/// Default square tile dimension for GEMM shaders on GPU hardware (8x8 = 64 threads).
+pub const DEFAULT_GEMM_TILE: U32 = 8u32
+
+/// Default workgroup X dimension for reduction shaders (power of two).
+pub const DEFAULT_REDUCE_LOCAL_X: U32 = 64u32
+
+/// Default workgroup X dimension for 1D elementwise shaders.
+pub const DEFAULT_ELEM_LOCAL_X: U32 = 64u32
+
+/// 32-bit signed ignore-index sentinel used inside SPIR-V cross-entropy shaders.
+pub const IGNORE_INDEX_I32: I32 = -100i32
+
+/// Named SPIR-V 1.3 binary shader artifact returned by `build_all_training_shaders`.
+pub struct NamedShaderSpv {
+  pub name: String
+  pub spv: Bytes
+}
+
+/// Workgroup tile and local-size configuration for `GpuTrainEngine`.
+pub struct GpuTrainConfig {
+  pub gemm_tile: U32
+  pub reduce_local_x: U32
+  pub elem_local_x: U32
+}
+
+impl GpuTrainConfig {
+  /// Return the default GPU configuration (8x8 GEMM tiles, 64-lane reductions and elementwise groups).
+  pub fn default_gpu() -> GpuTrainConfig {
+    GpuTrainConfig(
+      gemm_tile: DEFAULT_GEMM_TILE,
+      reduce_local_x: DEFAULT_REDUCE_LOCAL_X,
+      elem_local_x: DEFAULT_ELEM_LOCAL_X
+    )
+  }
+
+  /// Return a compact configuration tuned for fast deterministic SPIR-V CPU VM execution.
+  pub fn fast_vm() -> GpuTrainConfig {
+    GpuTrainConfig(
+      gemm_tile: 4u32,
+      reduce_local_x: 16u32,
+      elem_local_x: 32u32
+    )
+  }
+
+  /// Validate tile and workgroup dimensions against SPIR-V 1.3 and Vulkan 1.3 limits.
+  pub fn validate(ref self) fails String -> Unit {
+    if self.gemm_tile == 0u32 || self.gemm_tile > 32u32 {
+      fail "GpuTrainConfig: gemm_tile ({self.gemm_tile}) must be in 1..=32"
+    }
+    if self.reduce_local_x == 0u32 || self.reduce_local_x > 1024u32 || (self.reduce_local_x & (self.reduce_local_x - 1u32)) != 0u32 {
+      fail "GpuTrainConfig: reduce_local_x ({self.reduce_local_x}) must be a power of two in 1..=1024"
+    }
+    if self.elem_local_x == 0u32 || self.elem_local_x > 1024u32 {
+      fail "GpuTrainConfig: elem_local_x ({self.elem_local_x}) must be in 1..=1024"
+    }
+  }
+}
+
+fn push_i32_le(inout out: Bytes, v: I32) -> Unit {
+  push_u32_le(inout out, to_u32(v))
+}
+
+fn i32_list_to_bytes(ref vals: List[I32]) -> Bytes {
+  var out = zeroed_bytes(vals.len() * 4usize)
+  var i = 0usize
+  while i < vals.len() {
+    let w = to_u32(vals[i])
+    let off = i * 4usize
+    out[off] = to_u8(w & 255u32)
+    out[off + 1usize] = to_u8((w >> 8u32) & 255u32)
+    out[off + 2usize] = to_u8((w >> 16u32) & 255u32)
+    out[off + 3usize] = to_u8((w >> 24u32) & 255u32)
+    i += 1usize
+  }
+  out
+}
+
+fn pow_f64_u64(base: F64, exp: U64) -> F64 {
+  var res = 1.0
+  var b = base
+  var e = exp
+  while e > 0u64 {
+    if (e & 1u64) != 0u64 {
+      res *= b
+    }
+    b *= b
+    e = e >> 1u64
+  }
+  res
+}
+
+fn checked_u32_dim(v: USize, name: String) fails String -> U32 {
+  if v == 0usize {
+    fail "gpu_ops: {name} must be > 0"
+  }
+  if v > 2147483647usize {
+    fail "gpu_ops: {name} ({v}) exceeds 32-bit GPU shader index limit"
+  }
+  to_u32(v)
+}
+
+fn checked_mul2(a: USize, b: USize, ctx: String) fails String -> USize {
+  checked_mul(a, b) else { fail "gpu_ops: {ctx} size overflow" }
+}
+
+fn checked_mul3(a: USize, b: USize, c: USize, ctx: String) fails String -> USize {
+  let ab = checked_mul2(a, b, ctx)?
+  checked_mul2(ab, c, ctx)?
+}
+
+// =========================================================================
+// 1. spv_gemm_nt — Tiled/Batched C[b, M, N] = A[b, M, K] @ B[b?, N, K]^T
+// =========================================================================
+
+/// Build a SPIR-V 1.3 tiled/batched GEMM-NT compute shader: `C[b, m, n] = sum_k A[b, m, k] * B[b_eff, n, k]`.
+///
+/// Uses `LocalSize(tile, tile, 1)` with coalesced shared-memory loads (`tile_a`, `tile_b`) and `FMA`.
+/// Bindings: `0 = mat_a` (ro `F32[]`), `1 = mat_b` (ro `F32[]`), `2 = mat_c` (rw `F32[]`).
+/// Push constants: `{ m: U32, n: U32, k: U32, batch: U32, b_batched: U32 }` (20 bytes).
+/// Dispatch: `gx = ceil_div(n, tile)`, `gy = ceil_div(m, tile)`, `gz = batch`.
+pub fn spv_gemm_nt(tile: U32) fails String -> Bytes {
+  if tile == 0u32 || tile > 32u32 {
+    fail "spv_gemm_nt: tile ({tile}) must be in 1..=32"
+  }
+  var b = SpirvBuilder.new("main", tile, tile, 1u32)
+  let buf_a = b.add_storage_buffer("mat_a", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_b = b.add_storage_buffer("mat_b", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_c = b.add_storage_buffer("mat_c", 0u32, 2u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("GemmNtParams", "pc", List.from([
+        PushFieldSpec(name: "m", ty: SpvType.t_u32),
+        PushFieldSpec(name: "n", ty: SpvType.t_u32),
+        PushFieldSpec(name: "k", ty: SpvType.t_u32),
+        PushFieldSpec(name: "batch", ty: SpvType.t_u32),
+        PushFieldSpec(name: "b_batched", ty: SpvType.t_u32)
+  ]))
+
+  let tile_area = tile * tile
+  let sh_a = b.add_workgroup_array("tile_a", SpvType.t_f32, tile_area)
+  let sh_b = b.add_workgroup_array("tile_b", SpvType.t_f32, tile_area)
+
+  let col = b.global_id_x()
+  let row = b.global_id_y()
+  let bi = b.global_id_z()
+  let lx = b.local_id_x()
+  let ly = b.local_id_y()
+  let wg_x = b.workgroup_id_x()
+
+  let m = b.load_push(pc, 0u32)
+  let n = b.load_push(pc, 1u32)
+  let k = b.load_push(pc, 2u32)
+  let batch = b.load_push(pc, 3u32)
+  let b_batched = b.load_push(pc, 4u32)
+
+  let c_tile = b.const_u32(tile)
+  let c0u = b.const_u32(0u32)
+  let c1u = b.const_u32(1u32)
+  let c0f = b.const_f32(0.0f32)
+
+  // Workgroup-uniform batch guard (local_z == 1)
+  let if_batch = b.begin_if(b.ult(bi, batch))
+  let a_batch_base = b.imul(bi, b.imul(m, k))
+  let b_stride = b.imul(n, k)
+  let b_batch_base = b.select_val(b.ine(b_batched, c0u), b.imul(bi, b_stride), c0u)
+  let c_batch_base = b.imul(bi, b.imul(m, n))
+
+  let tile_slot = b.iadd(b.imul(ly, c_tile), lx)
+  let acc_var = b.local_var(SpvType.t_f32, c0f)
+  let num_tiles = b.udiv(b.iadd(k, b.const_u32(tile - 1u32)), c_tile)
+  let b_row_base = b.imul(wg_x, c_tile)
+
+  let outer = b.begin_for_u32(c0u, num_tiles, c1u)
+  let t = b.load_var(outer.counter)
+  let t_base = b.imul(t, c_tile)
+
+  // Coalesced load of A[bi, row, t_base + lx] -> tile_a[ly, lx]
+  let a_col = b.iadd(t_base, lx)
+  let a_ok = b.land(b.ult(row, m), b.ult(a_col, k))
+  var if_a = b.begin_if_else(a_ok)
+  let a_idx = b.iadd(a_batch_base, b.iadd(b.imul(row, k), a_col))
+  b.store_shared(sh_a, tile_slot, b.load_buf(buf_a, a_idx))
+  b.start_else(inout if_a)
+  b.store_shared(sh_a, tile_slot, c0f)
+  b.end_if(if_a)
+
+  // Coalesced load of B[b_eff, wg_x*tile + ly, t_base + lx] -> tile_b[ly, lx]
+  let b_n = b.iadd(b_row_base, ly)
+  let b_k = b.iadd(t_base, lx)
+  let b_ok = b.land(b.ult(b_n, n), b.ult(b_k, k))
+  var if_b = b.begin_if_else(b_ok)
+  let b_idx = b.iadd(b_batch_base, b.iadd(b.imul(b_n, k), b_k))
+  b.store_shared(sh_b, tile_slot, b.load_buf(buf_b, b_idx))
+  b.start_else(inout if_b)
+  b.store_shared(sh_b, tile_slot, c0f)
+  b.end_if(if_b)
+
+  b.workgroup_barrier()
+
+  // Dot product across shared tile: A[row, t_base + p] * B[col, t_base + p]
+  let inner = b.begin_for_u32(c0u, c_tile, c1u)
+  let p = b.load_var(inner.counter)
+  let sa = b.load_shared(sh_a, b.iadd(b.imul(ly, c_tile), p))
+  let sb = b.load_shared(sh_b, b.iadd(b.imul(lx, c_tile), p))
+  b.store_var(acc_var, b.fma(sa, sb, b.load_var(acc_var)))
+  b.end_for_u32(inner)
+
+  b.workgroup_barrier()
+  b.end_for_u32(outer)
+
+  let out_ok = b.land(b.ult(row, m), b.ult(col, n))
+  let if_out = b.begin_if(out_ok)
+  let c_idx = b.iadd(c_batch_base, b.iadd(b.imul(row, n), col))
+  b.store_buf(buf_c, c_idx, b.load_var(acc_var))
+  b.end_if(if_out)
+  b.end_if(if_batch)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 2. spv_gemm_tn — Tiled/Batched dW[b, M, N] = A[b, K, M]^T @ B[b, K, N]
+// =========================================================================
+
+/// Build a SPIR-V 1.3 tiled/batched GEMM-TN compute shader: `C[b, m, n] = sum_k A[b, k, m] * B[b, k, n]`.
+///
+/// Computes linear weight gradients `dW[out, in] = dY[T, out]^T @ X[T, in]` with coalesced loads.
+/// Bindings: `0 = mat_a` (ro `F32[]`), `1 = mat_b` (ro `F32[]`), `2 = mat_c` (rw `F32[]`).
+/// Push constants: `{ m: U32, n: U32, k: U32, batch: U32 }` (16 bytes).
+/// Dispatch: `gx = ceil_div(n, tile)`, `gy = ceil_div(m, tile)`, `gz = batch`.
+pub fn spv_gemm_tn(tile: U32) fails String -> Bytes {
+  if tile == 0u32 || tile > 32u32 {
+    fail "spv_gemm_tn: tile ({tile}) must be in 1..=32"
+  }
+  var b = SpirvBuilder.new("main", tile, tile, 1u32)
+  let buf_a = b.add_storage_buffer("mat_a", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_b = b.add_storage_buffer("mat_b", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_c = b.add_storage_buffer("mat_c", 0u32, 2u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("GemmTnParams", "pc", List.from([
+        PushFieldSpec(name: "m", ty: SpvType.t_u32),
+        PushFieldSpec(name: "n", ty: SpvType.t_u32),
+        PushFieldSpec(name: "k", ty: SpvType.t_u32),
+        PushFieldSpec(name: "batch", ty: SpvType.t_u32)
+  ]))
+
+  let tile_area = tile * tile
+  let sh_a = b.add_workgroup_array("tile_a", SpvType.t_f32, tile_area)
+  let sh_b = b.add_workgroup_array("tile_b", SpvType.t_f32, tile_area)
+
+  let col = b.global_id_x()
+  let row = b.global_id_y()
+  let bi = b.global_id_z()
+  let lx = b.local_id_x()
+  let ly = b.local_id_y()
+  let wg_y = b.workgroup_id_y()
+
+  let m = b.load_push(pc, 0u32)
+  let n = b.load_push(pc, 1u32)
+  let k = b.load_push(pc, 2u32)
+  let batch = b.load_push(pc, 3u32)
+
+  let c_tile = b.const_u32(tile)
+  let c0u = b.const_u32(0u32)
+  let c1u = b.const_u32(1u32)
+  let c0f = b.const_f32(0.0f32)
+
+  let if_batch = b.begin_if(b.ult(bi, batch))
+  let a_batch_base = b.imul(bi, b.imul(k, m))
+  let b_batch_base = b.imul(bi, b.imul(k, n))
+  let c_batch_base = b.imul(bi, b.imul(m, n))
+
+  let tile_slot = b.iadd(b.imul(ly, c_tile), lx)
+  let acc_var = b.local_var(SpvType.t_f32, c0f)
+  let num_tiles = b.udiv(b.iadd(k, b.const_u32(tile - 1u32)), c_tile)
+  let row_base = b.imul(wg_y, c_tile)
+
+  let outer = b.begin_for_u32(c0u, num_tiles, c1u)
+  let t = b.load_var(outer.counter)
+  let t_base = b.imul(t, c_tile)
+
+  // Coalesced load of A[bi, t_base + ly, wg_y*tile + lx] -> tile_a[ly, lx]
+  let a_k = b.iadd(t_base, ly)
+  let a_m = b.iadd(row_base, lx)
+  let a_ok = b.land(b.ult(a_k, k), b.ult(a_m, m))
+  var if_a = b.begin_if_else(a_ok)
+  let a_idx = b.iadd(a_batch_base, b.iadd(b.imul(a_k, m), a_m))
+  b.store_shared(sh_a, tile_slot, b.load_buf(buf_a, a_idx))
+  b.start_else(inout if_a)
+  b.store_shared(sh_a, tile_slot, c0f)
+  b.end_if(if_a)
+
+  // Coalesced load of B[bi, t_base + ly, col] -> tile_b[ly, lx]
+  let b_k = b.iadd(t_base, ly)
+  let b_ok = b.land(b.ult(b_k, k), b.ult(col, n))
+  var if_b = b.begin_if_else(b_ok)
+  let b_idx = b.iadd(b_batch_base, b.iadd(b.imul(b_k, n), col))
+  b.store_shared(sh_b, tile_slot, b.load_buf(buf_b, b_idx))
+  b.start_else(inout if_b)
+  b.store_shared(sh_b, tile_slot, c0f)
+  b.end_if(if_b)
+
+  b.workgroup_barrier()
+
+  // Accumulate dot: A[bi, t_base + p, row] * B[bi, t_base + p, col]
+  let inner = b.begin_for_u32(c0u, c_tile, c1u)
+  let p = b.load_var(inner.counter)
+  let sa = b.load_shared(sh_a, b.iadd(b.imul(p, c_tile), ly))
+  let sb = b.load_shared(sh_b, b.iadd(b.imul(p, c_tile), lx))
+  b.store_var(acc_var, b.fma(sa, sb, b.load_var(acc_var)))
+  b.end_for_u32(inner)
+
+  b.workgroup_barrier()
+  b.end_for_u32(outer)
+
+  let out_ok = b.land(b.ult(row, m), b.ult(col, n))
+  let if_out = b.begin_if(out_ok)
+  let c_idx = b.iadd(c_batch_base, b.iadd(b.imul(row, n), col))
+  b.store_buf(buf_c, c_idx, b.load_var(acc_var))
+  b.end_if(if_out)
+  b.end_if(if_batch)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 3. spv_rmsnorm_bwd_dx — RMSNorm Input Gradient (+ per-row inv_rms)
+// =========================================================================
+
+/// Build a SPIR-V 1.3 RMSNorm backward input-gradient shader (`dX` and per-row `inv_rms`).
+///
+/// One workgroup per row (`gx = rows, gy = 1, gz = 1`, `local_x` power of two).
+/// Computes deterministic workgroup tree reductions for `sum(x^2)` and `sum(dy * w * x)` without atomics.
+/// Bindings: `0 = x` (ro), `1 = weight` (ro), `2 = dy` (ro), `3 = dx` (rw), `4 = inv_rms` (rw).
+/// Push constants: `{ rows: U32, cols: U32, eps: F32 }` (12 bytes).
+pub fn spv_rmsnorm_bwd_dx(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 || (local_x & (local_x - 1u32)) != 0u32 {
+    fail "spv_rmsnorm_bwd_dx: local_x ({local_x}) must be a power of two in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_x = b.add_storage_buffer("x", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_w = b.add_storage_buffer("weight", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_dy = b.add_storage_buffer("dy", 0u32, 2u32, SpvType.t_f32, true)
+  let buf_dx = b.add_storage_buffer("dx", 0u32, 3u32, SpvType.t_f32, false)
+  let buf_inv = b.add_storage_buffer("inv_rms", 0u32, 4u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("RmsNormBwdDxParams", "pc", List.from([
+        PushFieldSpec(name: "rows", ty: SpvType.t_u32),
+        PushFieldSpec(name: "cols", ty: SpvType.t_u32),
+        PushFieldSpec(name: "eps", ty: SpvType.t_f32)
+  ]))
+
+  let sh_sq = b.add_workgroup_array("sh_sq", SpvType.t_f32, local_x)
+  let sh_dot = b.add_workgroup_array("sh_dot", SpvType.t_f32, local_x)
+
+  let row = b.workgroup_id_x()
+  let tid = b.local_id_x()
+  let rows = b.load_push(pc, 0u32)
+  let cols = b.load_push(pc, 1u32)
+  let eps = b.load_push(pc, 2u32)
+
+  let if_row = b.begin_if(b.ult(row, rows))
+  let row_base = b.imul(row, cols)
+  let c_lx = b.const_u32(local_x)
+  let c0u = b.const_u32(0u32)
+  let c1u = b.const_u32(1u32)
+  let c0f = b.const_f32(0.0f32)
+
+  let sq_var = b.local_var(SpvType.t_f32, c0f)
+  let dot_var = b.local_var(SpvType.t_f32, c0f)
+
+  // Pass 1: accumulate thread-local sum(x^2) and sum(dy * w * x)
+  let l1 = b.begin_for_u32(tid, cols, c_lx)
+  let ci = b.load_var(l1.counter)
+  let pos = b.iadd(row_base, ci)
+  let xv = b.load_buf(buf_x, pos)
+  let wv = b.load_buf(buf_w, ci)
+  let gv = b.load_buf(buf_dy, pos)
+  b.store_var(sq_var, b.fma(xv, xv, b.load_var(sq_var)))
+  let gw = b.fmul(gv, wv)
+  b.store_var(dot_var, b.fma(gw, xv, b.load_var(dot_var)))
+  b.end_for_u32(l1)
+
+  b.store_shared(sh_sq, tid, b.load_var(sq_var))
+  b.store_shared(sh_dot, tid, b.load_var(dot_var))
+  b.workgroup_barrier()
+
+  // Deterministic binary tree reduction across workgroup
+  let stride_var = b.local_var(SpvType.t_u32, b.const_u32(local_x >> 1u32))
+  let red = b.begin_loop()
+  let s = b.load_var(stride_var)
+  b.loop_cond(red, b.ugt(s, c0u))
+  let if_r = b.begin_if(b.ult(tid, s))
+  let partner = b.iadd(tid, s)
+  b.store_shared(sh_sq, tid, b.fadd(b.load_shared(sh_sq, tid), b.load_shared(sh_sq, partner)))
+  b.store_shared(sh_dot, tid, b.fadd(b.load_shared(sh_dot, tid), b.load_shared(sh_dot, partner)))
+  b.end_if(if_r)
+  b.workgroup_barrier()
+  b.loop_start_continue(red)
+  b.store_var(stride_var, b.shr_u(b.load_var(stride_var), c1u))
+  b.end_loop(red)
+
+  let cols_f = b.u32_to_f32(cols)
+  let mean_sq = b.fdiv(b.load_shared(sh_sq, c0u), cols_f)
+  let inv_rms = b.inv_sqrt(b.fadd(mean_sq, eps))
+  let inv_rms_sq = b.fmul(inv_rms, inv_rms)
+  let c_coeff = b.fdiv(b.fmul(b.load_shared(sh_dot, c0u), inv_rms_sq), cols_f)
+
+  let if_t0 = b.begin_if(b.ieq(tid, c0u))
+  b.store_buf(buf_inv, row, inv_rms)
+  b.end_if(if_t0)
+
+  // Pass 2: dX[r, c] = inv_rms * (dy[r, c] * w[c] - x[r, c] * c_coeff)
+  let l2 = b.begin_for_u32(tid, cols, c_lx)
+  let ci2 = b.load_var(l2.counter)
+  let pos2 = b.iadd(row_base, ci2)
+  let xv2 = b.load_buf(buf_x, pos2)
+  let wv2 = b.load_buf(buf_w, ci2)
+  let gv2 = b.load_buf(buf_dy, pos2)
+  let gw2 = b.fmul(gv2, wv2)
+  let term = b.fsub(gw2, b.fmul(xv2, c_coeff))
+  b.store_buf(buf_dx, pos2, b.fmul(inv_rms, term))
+  b.end_for_u32(l2)
+
+  b.end_if(if_row)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 4. spv_rmsnorm_bwd_dw — RMSNorm Weight Gradient (Deterministic Reduction)
+// =========================================================================
+
+/// Build a SPIR-V 1.3 RMSNorm backward weight-gradient shader (`dW[c] = sum_r dy[r, c] * x[r, c] * inv_rms[r]`).
+///
+/// One workgroup per feature column (`gx = cols, gy = 1, gz = 1`, `local_x` power of two).
+/// Uses a deterministic workgroup binary tree reduction with zero float atomics.
+/// Bindings: `0 = x` (ro), `1 = dy` (ro), `2 = inv_rms` (ro), `3 = dw` (rw).
+/// Push constants: `{ rows: U32, cols: U32 }` (8 bytes).
+pub fn spv_rmsnorm_bwd_dw(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 || (local_x & (local_x - 1u32)) != 0u32 {
+    fail "spv_rmsnorm_bwd_dw: local_x ({local_x}) must be a power of two in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_x = b.add_storage_buffer("x", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_dy = b.add_storage_buffer("dy", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_inv = b.add_storage_buffer("inv_rms", 0u32, 2u32, SpvType.t_f32, true)
+  let buf_dw = b.add_storage_buffer("dw", 0u32, 3u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("RmsNormBwdDwParams", "pc", List.from([
+        PushFieldSpec(name: "rows", ty: SpvType.t_u32),
+        PushFieldSpec(name: "cols", ty: SpvType.t_u32)
+  ]))
+
+  let sh_red = b.add_workgroup_array("sh_dw", SpvType.t_f32, local_x)
+
+  let col = b.workgroup_id_x()
+  let tid = b.local_id_x()
+  let rows = b.load_push(pc, 0u32)
+  let cols = b.load_push(pc, 1u32)
+
+  let if_col = b.begin_if(b.ult(col, cols))
+  let c_lx = b.const_u32(local_x)
+  let c0u = b.const_u32(0u32)
+  let c1u = b.const_u32(1u32)
+  let c0f = b.const_f32(0.0f32)
+
+  let acc_var = b.local_var(SpvType.t_f32, c0f)
+  let l1 = b.begin_for_u32(tid, rows, c_lx)
+  let r = b.load_var(l1.counter)
+  let idx = b.iadd(b.imul(r, cols), col)
+  let xv = b.load_buf(buf_x, idx)
+  let gv = b.load_buf(buf_dy, idx)
+  let inv_r = b.load_buf(buf_inv, r)
+  b.store_var(acc_var, b.fma(b.fmul(gv, xv), inv_r, b.load_var(acc_var)))
+  b.end_for_u32(l1)
+
+  b.store_shared(sh_red, tid, b.load_var(acc_var))
+  b.workgroup_barrier()
+
+  let stride_var = b.local_var(SpvType.t_u32, b.const_u32(local_x >> 1u32))
+  let red = b.begin_loop()
+  let s = b.load_var(stride_var)
+  b.loop_cond(red, b.ugt(s, c0u))
+  let if_r = b.begin_if(b.ult(tid, s))
+  let a = b.load_shared(sh_red, tid)
+  let bval = b.load_shared(sh_red, b.iadd(tid, s))
+  b.store_shared(sh_red, tid, b.fadd(a, bval))
+  b.end_if(if_r)
+  b.workgroup_barrier()
+  b.loop_start_continue(red)
+  b.store_var(stride_var, b.shr_u(b.load_var(stride_var), c1u))
+  b.end_loop(red)
+
+  let if_t0 = b.begin_if(b.ieq(tid, c0u))
+  b.store_buf(buf_dw, col, b.load_shared(sh_red, c0u))
+  b.end_if(if_t0)
+
+  b.end_if(if_col)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 5. spv_swiglu_fwd — Fused SwiGLU Forward: silu(gate) * up
+// =========================================================================
+
+/// Build a SPIR-V 1.3 fused SwiGLU forward shader: `out[i] = silu(gate[i]) * up[i]`.
+///
+/// Uses an overflow-proof sigmoid formulation `exp(-|g|)` so large negative/positive gates never produce NaN.
+/// Bindings: `0 = gate` (ro `F32[]`), `1 = up` (ro `F32[]`), `2 = out` (rw `F32[]`).
+/// Push constants: `{ n: U32 }` (4 bytes).
+/// Dispatch: `gx = ceil_div(n, local_x), gy = 1, gz = 1`.
+pub fn spv_swiglu_fwd(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 {
+    fail "spv_swiglu_fwd: local_x ({local_x}) must be in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_g = b.add_storage_buffer("gate", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_u = b.add_storage_buffer("up", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_o = b.add_storage_buffer("out", 0u32, 2u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("SwigluFwdParams", "pc", List.from([
+        PushFieldSpec(name: "n", ty: SpvType.t_u32)
+  ]))
+
+  let gid = b.global_id_x()
+  let n = b.load_push(pc, 0u32)
+  let sc = b.begin_if(b.ult(gid, n))
+  let g = b.load_buf(buf_g, gid)
+  let u = b.load_buf(buf_u, gid)
+  let c0f = b.const_f32(0.0f32)
+  let c1f = b.const_f32(1.0f32)
+
+  // Stable sigmoid: e = exp(-|g|) in [0, 1]; sig = (g >= 0 ? 1 : e) / (1 + e)
+  let e = b.exp(b.fneg(b.fabs(g)))
+  let denom = b.fadd(c1f, e)
+  let num = b.select_val(b.fge(g, c0f), c1f, e)
+  let sig = b.fdiv(num, denom)
+  let silu_g = b.fmul(g, sig)
+  b.store_buf(buf_o, gid, b.fmul(silu_g, u))
+  b.end_if(sc)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 6. spv_swiglu_bwd — Exact Analytical SwiGLU Backward (dGate, dUp)
+// =========================================================================
+
+/// Build a SPIR-V 1.3 fused SwiGLU backward shader computing exact `dGate` and `dUp`.
+///
+/// Formulas:
+/// - `dUp = dy * silu(gate)`
+/// - `dGate = dy * up * sig(gate) * (1 + gate * (1 - sig(gate)))`
+/// Bindings: `0 = gate` (ro), `1 = up` (ro), `2 = dy` (ro), `3 = dgate` (rw), `4 = dup` (rw).
+/// Push constants: `{ n: U32 }` (4 bytes).
+/// Dispatch: `gx = ceil_div(n, local_x), gy = 1, gz = 1`.
+pub fn spv_swiglu_bwd(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 {
+    fail "spv_swiglu_bwd: local_x ({local_x}) must be in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_g = b.add_storage_buffer("gate", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_u = b.add_storage_buffer("up", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_dy = b.add_storage_buffer("dy", 0u32, 2u32, SpvType.t_f32, true)
+  let buf_dg = b.add_storage_buffer("dgate", 0u32, 3u32, SpvType.t_f32, false)
+  let buf_du = b.add_storage_buffer("dup", 0u32, 4u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("SwigluBwdParams", "pc", List.from([
+        PushFieldSpec(name: "n", ty: SpvType.t_u32)
+  ]))
+
+  let gid = b.global_id_x()
+  let n = b.load_push(pc, 0u32)
+  let sc = b.begin_if(b.ult(gid, n))
+  let g = b.load_buf(buf_g, gid)
+  let u = b.load_buf(buf_u, gid)
+  let dy = b.load_buf(buf_dy, gid)
+  let c0f = b.const_f32(0.0f32)
+  let c1f = b.const_f32(1.0f32)
+
+  let e = b.exp(b.fneg(b.fabs(g)))
+  let denom = b.fadd(c1f, e)
+  let num = b.select_val(b.fge(g, c0f), c1f, e)
+  let sig = b.fdiv(num, denom)
+  let silu_g = b.fmul(g, sig)
+  let dsilu = b.fmul(sig, b.fma(g, b.fsub(c1f, sig), c1f))
+
+  b.store_buf(buf_du, gid, b.fmul(dy, silu_g))
+  b.store_buf(buf_dg, gid, b.fmul(b.fmul(dy, u), dsilu))
+  b.end_if(sc)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 7. spv_cross_entropy_fwd_bwd — Masked IGNORE_INDEX (-100) Loss + dLogits
+// =========================================================================
+
+/// Build a SPIR-V 1.3 fused masked cross-entropy forward + backward compute shader.
+///
+/// One workgroup per row (`gx = rows, gy = 1, gz = 1`, `local_x` power of two).
+/// Rows with `targets[r] == ignore_index` (default `-100`) or out-of-range targets emit `0.0` loss and `0.0` gradients.
+/// Valid rows compute numerically stable log-softmax loss and `dLogits = (softmax - one_hot) * grad_scale`.
+/// Bindings: `0 = logits` (ro `F32[]`), `1 = targets` (ro `I32[]`), `2 = losses` (rw `F32[]`), `3 = dlogits` (rw `F32[]`).
+/// Push constants: `{ rows: U32, vocab: U32, ignore_index: I32, grad_scale: F32 }` (16 bytes).
+pub fn spv_cross_entropy_fwd_bwd(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 || (local_x & (local_x - 1u32)) != 0u32 {
+    fail "spv_cross_entropy_fwd_bwd: local_x ({local_x}) must be a power of two in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_logits = b.add_storage_buffer("logits", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_targets = b.add_storage_buffer("targets", 0u32, 1u32, SpvType.t_i32, true)
+  let buf_losses = b.add_storage_buffer("losses", 0u32, 2u32, SpvType.t_f32, false)
+  let buf_dlogits = b.add_storage_buffer("dlogits", 0u32, 3u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("CrossEntropyParams", "pc", List.from([
+        PushFieldSpec(name: "rows", ty: SpvType.t_u32),
+        PushFieldSpec(name: "vocab", ty: SpvType.t_u32),
+        PushFieldSpec(name: "ignore_index", ty: SpvType.t_i32),
+        PushFieldSpec(name: "grad_scale", ty: SpvType.t_f32)
+  ]))
+
+  let sh_red = b.add_workgroup_array("sh_ce", SpvType.t_f32, local_x)
+
+  let row = b.workgroup_id_x()
+  let tid = b.local_id_x()
+  let rows = b.load_push(pc, 0u32)
+  let vocab = b.load_push(pc, 1u32)
+  let ignore_idx = b.load_push(pc, 2u32)
+  let grad_scale = b.load_push(pc, 3u32)
+
+  let if_row = b.begin_if(b.ult(row, rows))
+  let row_base = b.imul(row, vocab)
+  let c_lx = b.const_u32(local_x)
+  let c0u = b.const_u32(0u32)
+  let c1u = b.const_u32(1u32)
+  let c0i = b.const_i32(0i32)
+  let c0f = b.const_f32(0.0f32)
+  let c1f = b.const_f32(1.0f32)
+  let c_neg_inf = b.const_f32(f32_from_bits(0xff7fffffu32))
+
+  // Workgroup-uniform target check
+  let tgt_i = b.load_buf(buf_targets, row)
+  let tgt_u = b.bitcast_i32_to_u32(tgt_i)
+  let not_ign = b.ine(tgt_i, ignore_idx)
+  let non_neg = b.sge(tgt_i, c0i)
+  let in_vocab = b.ult(tgt_u, vocab)
+  let is_valid = b.land(not_ign, b.land(non_neg, in_vocab))
+
+  var if_valid = b.begin_if_else(is_valid)
+
+  // Phase 1: row max reduction
+  let tmax_var = b.local_var(SpvType.t_f32, c_neg_inf)
+  let l1 = b.begin_for_u32(tid, vocab, c_lx)
+  let c1 = b.load_var(l1.counter)
+  let v1 = b.load_buf(buf_logits, b.iadd(row_base, c1))
+  b.store_var(tmax_var, b.fmax(b.load_var(tmax_var), v1))
+  b.end_for_u32(l1)
+
+  b.store_shared(sh_red, tid, b.load_var(tmax_var))
+  b.workgroup_barrier()
+
+  let stride_var = b.local_var(SpvType.t_u32, b.const_u32(local_x >> 1u32))
+  let red1 = b.begin_loop()
+  let s1 = b.load_var(stride_var)
+  b.loop_cond(red1, b.ugt(s1, c0u))
+  let if_r1 = b.begin_if(b.ult(tid, s1))
+  let a1 = b.load_shared(sh_red, tid)
+  let b1 = b.load_shared(sh_red, b.iadd(tid, s1))
+  b.store_shared(sh_red, tid, b.fmax(a1, b1))
+  b.end_if(if_r1)
+  b.workgroup_barrier()
+  b.loop_start_continue(red1)
+  b.store_var(stride_var, b.shr_u(b.load_var(stride_var), c1u))
+  b.end_loop(red1)
+
+  let row_max = b.load_shared(sh_red, c0u)
+  b.workgroup_barrier()
+
+  // Phase 2: sum(exp(logit - row_max)) reduction
+  let tsum_var = b.local_var(SpvType.t_f32, c0f)
+  let l2 = b.begin_for_u32(tid, vocab, c_lx)
+  let c2 = b.load_var(l2.counter)
+  let ev2 = b.exp(b.fsub(b.load_buf(buf_logits, b.iadd(row_base, c2)), row_max))
+  b.store_var(tsum_var, b.fadd(b.load_var(tsum_var), ev2))
+  b.end_for_u32(l2)
+
+  b.store_shared(sh_red, tid, b.load_var(tsum_var))
+  b.workgroup_barrier()
+
+  b.store_var(stride_var, b.const_u32(local_x >> 1u32))
+  let red2 = b.begin_loop()
+  let s2 = b.load_var(stride_var)
+  b.loop_cond(red2, b.ugt(s2, c0u))
+  let if_r2 = b.begin_if(b.ult(tid, s2))
+  let a2 = b.load_shared(sh_red, tid)
+  let b2 = b.load_shared(sh_red, b.iadd(tid, s2))
+  b.store_shared(sh_red, tid, b.fadd(a2, b2))
+  b.end_if(if_r2)
+  b.workgroup_barrier()
+  b.loop_start_continue(red2)
+  b.store_var(stride_var, b.shr_u(b.load_var(stride_var), c1u))
+  b.end_loop(red2)
+
+  let sum_exp = b.load_shared(sh_red, c0u)
+  let inv_sum = b.fdiv(c1f, sum_exp)
+
+  // Write per-row cross-entropy loss from thread 0: (row_max - tgt_logit) + log(sum_exp)
+  // Cancels arbitrary uniform logit shifts before adding log(sum_exp) to avoid F32 cancellation.
+  let if_t0_v = b.begin_if(b.ieq(tid, c0u))
+  let tgt_logit = b.load_buf(buf_logits, b.iadd(row_base, tgt_u))
+  let row_loss = b.fadd(b.fsub(row_max, tgt_logit), b.log(sum_exp))
+  b.store_buf(buf_losses, row, row_loss)
+  b.end_if(if_t0_v)
+
+  // Phase 3: write fused gradient dLogits = (softmax - one_hot(target)) * grad_scale
+  let l3 = b.begin_for_u32(tid, vocab, c_lx)
+  let c3 = b.load_var(l3.counter)
+  let pos3 = b.iadd(row_base, c3)
+  let prob = b.fmul(b.exp(b.fsub(b.load_buf(buf_logits, pos3), row_max)), inv_sum)
+  let one_hot = b.select_val(b.ieq(c3, tgt_u), c1f, c0f)
+  b.store_buf(buf_dlogits, pos3, b.fmul(b.fsub(prob, one_hot), grad_scale))
+  b.end_for_u32(l3)
+
+  b.start_else(inout if_valid)
+
+  // Masked row: zero loss and zero dLogits
+  let if_t0_m = b.begin_if(b.ieq(tid, c0u))
+  b.store_buf(buf_losses, row, c0f)
+  b.end_if(if_t0_m)
+
+  let lm = b.begin_for_u32(tid, vocab, c_lx)
+  let cm = b.load_var(lm.counter)
+  b.store_buf(buf_dlogits, b.iadd(row_base, cm), c0f)
+  b.end_for_u32(lm)
+
+  b.end_if(if_valid)
+  b.end_if(if_row)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 8. spv_adamw_step — Fused AdamW Parameter + First/Second Moment Update
+// =========================================================================
+
+/// Build a SPIR-V 1.3 fused AdamW optimizer step compute shader.
+///
+/// Updates `param`, `m`, and `v` in-place with decoupled weight decay and bias correction:
+/// - `m = beta1 * m + (1 - beta1) * grad`
+/// - `v = beta2 * v + (1 - beta2) * grad^2`
+/// - `param = param - lr * weight_decay * param - lr * (m / bc1) / (sqrt(v / bc2) + eps)`
+/// Bindings: `0 = param` (rw), `1 = grad` (ro), `2 = m` (rw), `3 = v` (rw).
+/// Push constants: `{ n: U32, lr: F32, beta1: F32, beta2: F32, eps: F32, weight_decay: F32, bc1: F32, bc2: F32 }` (32 bytes).
+/// Dispatch: `gx = ceil_div(n, local_x), gy = 1, gz = 1`.
+pub fn spv_adamw_step(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 {
+    fail "spv_adamw_step: local_x ({local_x}) must be in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_p = b.add_storage_buffer("param", 0u32, 0u32, SpvType.t_f32, false)
+  let buf_g = b.add_storage_buffer("grad", 0u32, 1u32, SpvType.t_f32, true)
+  let buf_m = b.add_storage_buffer("m_buf", 0u32, 2u32, SpvType.t_f32, false)
+  let buf_v = b.add_storage_buffer("v_buf", 0u32, 3u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("AdamWParams", "pc", List.from([
+        PushFieldSpec(name: "n", ty: SpvType.t_u32),
+        PushFieldSpec(name: "lr", ty: SpvType.t_f32),
+        PushFieldSpec(name: "beta1", ty: SpvType.t_f32),
+        PushFieldSpec(name: "beta2", ty: SpvType.t_f32),
+        PushFieldSpec(name: "eps", ty: SpvType.t_f32),
+        PushFieldSpec(name: "weight_decay", ty: SpvType.t_f32),
+        PushFieldSpec(name: "bc1", ty: SpvType.t_f32),
+        PushFieldSpec(name: "bc2", ty: SpvType.t_f32)
+  ]))
+
+  let gid = b.global_id_x()
+  let n = b.load_push(pc, 0u32)
+  let sc = b.begin_if(b.ult(gid, n))
+  let lr = b.load_push(pc, 1u32)
+  let beta1 = b.load_push(pc, 2u32)
+  let beta2 = b.load_push(pc, 3u32)
+  let eps = b.load_push(pc, 4u32)
+  let wd = b.load_push(pc, 5u32)
+  let bc1 = b.load_push(pc, 6u32)
+  let bc2 = b.load_push(pc, 7u32)
+  let c1f = b.const_f32(1.0f32)
+
+  let p = b.load_buf(buf_p, gid)
+  let g = b.load_buf(buf_g, gid)
+  let m_old = b.load_buf(buf_m, gid)
+  let v_old = b.load_buf(buf_v, gid)
+
+  let one_minus_b1 = b.fsub(c1f, beta1)
+  let one_minus_b2 = b.fsub(c1f, beta2)
+  let m_new = b.fma(one_minus_b1, g, b.fmul(beta1, m_old))
+  let g2 = b.fmul(g, g)
+  let v_new = b.fma(one_minus_b2, g2, b.fmul(beta2, v_old))
+
+  let m_hat = b.fdiv(m_new, bc1)
+  let v_hat = b.fdiv(v_new, bc2)
+  let denom = b.fadd(b.sqrt(v_hat), eps)
+  let p_decayed = b.fsub(p, b.fmul(b.fmul(lr, wd), p))
+  let p_new = b.fsub(p_decayed, b.fmul(lr, b.fdiv(m_hat, denom)))
+
+  b.store_buf(buf_p, gid, p_new)
+  b.store_buf(buf_m, gid, m_new)
+  b.store_buf(buf_v, gid, v_new)
+  b.end_if(sc)
+  b.build_bytes()?
+}
+
+// =========================================================================
+// 9. spv_axpy_scale — In-Place Vector Combination: y[i] = a * x[i] + b * y[i]
+// =========================================================================
+
+/// Build a SPIR-V 1.3 in-place AXPY + scale shader: `y[i] = a * x[i] + b * y[i]`.
+///
+/// Supports gradient accumulation (`a = 1, b = 1`), gradient clipping/unscaling (`a = 0, b = scale`),
+/// buffer copy (`a = 1, b = 0`), and NaN-safe zeroing (`a = 0, b = 0`) without touching unused operands.
+/// Bindings: `0 = x` (ro `F32[]`), `1 = y` (rw `F32[]`).
+/// Push constants: `{ n: U32, a: F32, b: F32 }` (12 bytes).
+/// Dispatch: `gx = ceil_div(n, local_x), gy = 1, gz = 1`.
+pub fn spv_axpy_scale(local_x: U32) fails String -> Bytes {
+  if local_x == 0u32 || local_x > 1024u32 {
+    fail "spv_axpy_scale: local_x ({local_x}) must be in 1..=1024"
+  }
+  var b = SpirvBuilder.new("main", local_x, 1u32, 1u32)
+  let buf_x = b.add_storage_buffer("x", 0u32, 0u32, SpvType.t_f32, true)
+  let buf_y = b.add_storage_buffer("y", 0u32, 1u32, SpvType.t_f32, false)
+  let pc = b.add_push_constants("AxpyScaleParams", "pc", List.from([
+        PushFieldSpec(name: "n", ty: SpvType.t_u32),
+        PushFieldSpec(name: "a", ty: SpvType.t_f32),
+        PushFieldSpec(name: "b", ty: SpvType.t_f32)
+  ]))
+
+  let gid = b.global_id_x()
+  let n = b.load_push(pc, 0u32)
+  let sc = b.begin_if(b.ult(gid, n))
+  let a = b.load_push(pc, 1u32)
+  let bv = b.load_push(pc, 2u32)
+  let c0f = b.const_f32(0.0f32)
+
+  let acc_var = b.local_var(SpvType.t_f32, c0f)
+  let if_b = b.begin_if(b.fne(bv, c0f))
+  b.store_var(acc_var, b.fmul(bv, b.load_buf(buf_y, gid)))
+  b.end_if(if_b)
+
+  let if_a = b.begin_if(b.fne(a, c0f))
+  b.store_var(acc_var, b.fma(a, b.load_buf(buf_x, gid), b.load_var(acc_var)))
+  b.end_if(if_a)
+
+  b.store_buf(buf_y, gid, b.load_var(acc_var))
+  b.end_if(sc)
+  b.build_bytes()?
+}
+
+/// Build all 9 pure-Sweat SPIR-V 1.3 training compute shaders using `cfg`.
+pub fn build_all_training_shaders(ref cfg: GpuTrainConfig) fails String -> List[NamedShaderSpv] {
+  cfg.validate()?
+  List.from([
+      NamedShaderSpv(name: "spv_gemm_nt", spv: spv_gemm_nt(cfg.gemm_tile)?),
+      NamedShaderSpv(name: "spv_gemm_tn", spv: spv_gemm_tn(cfg.gemm_tile)?),
+      NamedShaderSpv(name: "spv_rmsnorm_bwd_dx", spv: spv_rmsnorm_bwd_dx(cfg.reduce_local_x)?),
+      NamedShaderSpv(name: "spv_rmsnorm_bwd_dw", spv: spv_rmsnorm_bwd_dw(cfg.reduce_local_x)?),
+      NamedShaderSpv(name: "spv_swiglu_fwd", spv: spv_swiglu_fwd(cfg.elem_local_x)?),
+      NamedShaderSpv(name: "spv_swiglu_bwd", spv: spv_swiglu_bwd(cfg.elem_local_x)?),
+      NamedShaderSpv(name: "spv_cross_entropy_fwd_bwd", spv: spv_cross_entropy_fwd_bwd(cfg.reduce_local_x)?),
+      NamedShaderSpv(name: "spv_adamw_step", spv: spv_adamw_step(cfg.elem_local_x)?),
+      NamedShaderSpv(name: "spv_axpy_scale", spv: spv_axpy_scale(cfg.elem_local_x)?)
+  ])
+}
+
+// =========================================================================
+// High-Level GpuTrainEngine Result Types
+// =========================================================================
+
+/// Output of `GpuTrainEngine.rmsnorm_bwd` (`dX`, `dW`, per-row `inv_rms`, and DAG telemetry).
+pub struct RmsNormBwdResult {
+  pub dx: List[F32]
+  pub dw: List[F32]
+  pub inv_rms: List[F32]
+  pub report: ComputeGraphReport
+}
+
+/// Output of `GpuTrainEngine.swiglu_bwd` (`dGate`, `dUp`, and execution telemetry).
+pub struct SwigluBwdResult {
+  pub dgate: List[F32]
+  pub dup: List[F32]
+  pub report: ComputeGraphReport
+}
+
+/// Output of `GpuTrainEngine.cross_entropy_fwd_bwd` (mean scalar loss, per-row loss, `dLogits`, and telemetry).
+pub struct CrossEntropyResult {
+  pub loss: F32
+  pub per_row_loss: List[F32]
+  pub dlogits: List[F32]
+  pub valid_tokens: USize
+  pub report: ComputeGraphReport
+}
+
+/// Output of `GpuTrainEngine.adamw_step` (updated `param`, `m`, `v`, and execution telemetry).
+pub struct AdamWStepResult {
+  pub param: List[F32]
+  pub m: List[F32]
+  pub v: List[F32]
+  pub report: ComputeGraphReport
+}
+
+/// Output of `GpuTrainEngine.swiglu_linear_step` (9-pass fused forward+backward SwiGLU FFN DAG).
+pub struct SwigluLinearStepResult {
+  pub out: List[F32]
+  pub dw_gate: List[F32]
+  pub dw_up: List[F32]
+  pub dw_down: List[F32]
+  pub report: ComputeGraphReport
+}
+
+/// Output of `GpuTrainEngine.fused_loss_and_adamw` (5-pass LM-head forward + CE + dW + scale + AdamW DAG).
+pub struct FusedLossAdamWResult {
+  pub loss: F32
+  pub valid_tokens: USize
+  pub logits: List[F32]
+  pub dlogits: List[F32]
+  pub dw: List[F32]
+  pub param: List[F32]
+  pub m: List[F32]
+  pub v: List[F32]
+  pub report: ComputeGraphReport
+}
+
+// =========================================================================
+// GpuTrainEngine — Cached SPIR-V 1.3 Training Runtime (Mock VM + Vulkan 1.3)
+// =========================================================================
+
+/// High-level GPU training engine wrapping `sweat_gpu.ComputeContext` & `ComputeGraph`.
+///
+/// Pre-builds and BLAKE3-caches all 9 pure-Sweat SPIR-V 1.3 training compute pipelines,
+/// manages a bounded reusable scratch buffer pool, schedules multi-op DAG passes with
+/// automatic RAW/WAR/WAW hazard barriers, and executes identically on the deterministic
+/// zero-libc SPIR-V 1.3 CPU VM (`init_mock`) or live Vulkan 1.3 hardware (`init_vulkan`/`init_auto`).
+pub struct GpuTrainEngine {
+  ctx: ComputeContext
+  cfg: GpuTrainConfig
+  p_gemm_nt: PipelineHandle
+  p_gemm_tn: PipelineHandle
+  p_gemm_nn: PipelineHandle
+  p_rmsnorm_fwd: PipelineHandle
+  p_rmsnorm_bwd_dx: PipelineHandle
+  p_rmsnorm_bwd_dw: PipelineHandle
+  p_swiglu_fwd: PipelineHandle
+  p_swiglu_bwd: PipelineHandle
+  p_cross_entropy: PipelineHandle
+  p_adamw: PipelineHandle
+  p_axpy_scale: PipelineHandle
+  scratch_slots: List[BufferId]
+}
+
+fn prepare_targets_i32(ref targets: List[I64], rows: USize, vocab: USize) fails String -> (List[I32], USize) {
+  if targets.len() != rows {
+    fail "cross_entropy_fwd_bwd: targets length ({targets.len()}) != rows ({rows})"
+  }
+  let vocab_i64 = to_int(vocab)
+  var out: List[I32] = List.with_capacity(rows)
+  var valid_count = 0usize
+  var i = 0usize
+  while i < rows {
+    let t = targets[i]
+    if t == IGNORE_INDEX {
+      out.push(IGNORE_INDEX_I32)
+    } else if t < 0i64 || t >= vocab_i64 {
+      fail "cross_entropy_fwd_bwd: target[{i}] = {t} out of range [0, {vocab}) (or IGNORE_INDEX={IGNORE_INDEX})"
+    } else {
+      out.push(to_i32(t))
+      valid_count += 1usize
+    }
+    i += 1usize
+  }
+  (out, valid_count)
+}
+
+fn pack_adamw_push(
+  n: U32,
+  lr: F32,
+  beta1: F32,
+  beta2: F32,
+  eps: F32,
+  weight_decay: F32,
+  step: U64
+) fails String -> Bytes {
+  if step == 0u64 {
+    fail "adamw_step: step must be >= 1"
+  }
+  if !f32_is_finite(lr) || lr < 0.0f32 {
+    fail "adamw_step: lr must be finite and >= 0"
+  }
+  if !f32_is_finite(beta1) || beta1 < 0.0f32 || beta1 >= 1.0f32 {
+    fail "adamw_step: beta1 must be finite in [0, 1)"
+  }
+  if !f32_is_finite(beta2) || beta2 < 0.0f32 || beta2 >= 1.0f32 {
+    fail "adamw_step: beta2 must be finite in [0, 1)"
+  }
+  if !f32_is_finite(eps) || eps <= 0.0f32 {
+    fail "adamw_step: eps must be finite and > 0"
+  }
+  if !f32_is_finite(weight_decay) || weight_decay < 0.0f32 {
+    fail "adamw_step: weight_decay must be finite and >= 0"
+  }
+  let bc1_f64 = 1.0 - pow_f64_u64(to_f64(beta1), step)
+  let bc2_f64 = 1.0 - pow_f64_u64(to_f64(beta2), step)
+  let bc1 = to_f32(bc1_f64)
+  let bc2 = to_f32(bc2_f64)
+  if !f32_is_finite(bc1) || bc1 <= 0.0f32 || !f32_is_finite(bc2) || bc2 <= 0.0f32 {
+    fail "adamw_step: bias correction underflowed"
+  }
+  var pc = Bytes.with_capacity(32usize)
+  push_u32_le(inout pc, n)
+  push_f32_le(inout pc, lr)
+  push_f32_le(inout pc, beta1)
+  push_f32_le(inout pc, beta2)
+  push_f32_le(inout pc, eps)
+  push_f32_le(inout pc, weight_decay)
+  push_f32_le(inout pc, bc1)
+  push_f32_le(inout pc, bc2)
+  pc
+}
+
+impl GpuTrainEngine {
+  fn from_context(mut_ctx: ComputeContext, cfg: GpuTrainConfig) fails String -> GpuTrainEngine {
+    cfg.validate()?
+    var ctx = mut_ctx
+    let p_gemm_nt = ctx.register_pipeline(spv_gemm_nt(cfg.gemm_tile)?)?
+    let p_gemm_tn = ctx.register_pipeline(spv_gemm_tn(cfg.gemm_tile)?)?
+    let p_gemm_nn = ctx.register_pipeline(spv_kernel_gemm_tiled(cfg.gemm_tile)?)?
+    let p_rmsnorm_fwd = ctx.register_pipeline(spv_kernel_rmsnorm(cfg.reduce_local_x)?)?
+    let p_rmsnorm_bwd_dx = ctx.register_pipeline(spv_rmsnorm_bwd_dx(cfg.reduce_local_x)?)?
+    let p_rmsnorm_bwd_dw = ctx.register_pipeline(spv_rmsnorm_bwd_dw(cfg.reduce_local_x)?)?
+    let p_swiglu_fwd = ctx.register_pipeline(spv_swiglu_fwd(cfg.elem_local_x)?)?
+    let p_swiglu_bwd = ctx.register_pipeline(spv_swiglu_bwd(cfg.elem_local_x)?)?
+    let p_cross_entropy = ctx.register_pipeline(spv_cross_entropy_fwd_bwd(cfg.reduce_local_x)?)?
+    let p_adamw = ctx.register_pipeline(spv_adamw_step(cfg.elem_local_x)?)?
+    let p_axpy_scale = ctx.register_pipeline(spv_axpy_scale(cfg.elem_local_x)?)?
+    GpuTrainEngine(
+      ctx: ctx,
+      cfg: cfg,
+      p_gemm_nt: p_gemm_nt,
+      p_gemm_tn: p_gemm_tn,
+      p_gemm_nn: p_gemm_nn,
+      p_rmsnorm_fwd: p_rmsnorm_fwd,
+      p_rmsnorm_bwd_dx: p_rmsnorm_bwd_dx,
+      p_rmsnorm_bwd_dw: p_rmsnorm_bwd_dw,
+      p_swiglu_fwd: p_swiglu_fwd,
+      p_swiglu_bwd: p_swiglu_bwd,
+      p_cross_entropy: p_cross_entropy,
+      p_adamw: p_adamw,
+      p_axpy_scale: p_axpy_scale,
+      scratch_slots: List.empty()
+    )
+  }
+
+  /// Initialize a deterministic zero-libc SPIR-V 1.3 CPU VM training engine (`fast_vm` config).
+  pub fn init_mock() fails String -> GpuTrainEngine {
+    GpuTrainEngine.from_context(ComputeContext.init_mock(), GpuTrainConfig.fast_vm())?
+  }
+
+  /// Initialize a deterministic SPIR-V 1.3 CPU VM training engine with explicit tile/workgroup config.
+  pub fn init_mock_with_config(cfg: GpuTrainConfig) fails String -> GpuTrainEngine {
+    GpuTrainEngine.from_context(ComputeContext.init_mock(), cfg)?
+  }
+
+  /// Initialize a live Vulkan 1.3 GPU training engine (`default_gpu` config; requires `--features vulkan --link-c`).
+  pub fn init_vulkan(validate: Bool) io fails String -> GpuTrainEngine {
+    let ctx = ComputeContext.init_vulkan(validate)?
+    GpuTrainEngine.from_context(ctx, GpuTrainConfig.default_gpu())?
+  }
+
+  /// Initialize a live Vulkan 1.3 GPU training engine with explicit tile/workgroup config.
+  pub fn init_vulkan_with_config(validate: Bool, cfg: GpuTrainConfig) io fails String -> GpuTrainEngine {
+    let ctx = ComputeContext.init_vulkan(validate)?
+    GpuTrainEngine.from_context(ctx, cfg)?
+  }
+
+  /// Auto-select live Vulkan 1.3 GPU if available on the host, otherwise fall back to the deterministic SPIR-V VM.
+  pub fn init_auto(validate: Bool) io fails String -> GpuTrainEngine {
+    let ctx = ComputeContext.init_auto(validate)
+    let cfg = if ctx.is_vulkan() { GpuTrainConfig.default_gpu() } else { GpuTrainConfig.fast_vm() }
+    GpuTrainEngine.from_context(ctx, cfg)?
+  }
+
+  /// Initialize a `GpuTrainEngine` from a `sweat_train.types.ComputeBackend` selector.
+  pub fn init_from_backend(backend: ComputeBackend, validate: Bool, cfg: GpuTrainConfig) io fails String -> GpuTrainEngine {
+    match backend {
+      .gpu_mock { GpuTrainEngine.from_context(ComputeContext.init_mock(), cfg)? }
+      .gpu_vulkan {
+        let ctx = ComputeContext.init_vulkan(validate)?
+        GpuTrainEngine.from_context(ctx, cfg)?
+      }
+      .gpu_auto {
+        let ctx = ComputeContext.init_auto(validate)
+        GpuTrainEngine.from_context(ctx, cfg)?
+      }
+      .cpu { fail "GpuTrainEngine.init_from_backend: expected gpu_mock, gpu_vulkan, or gpu_auto (got cpu)" }
+      .cpu_par { fail "GpuTrainEngine.init_from_backend: expected gpu_mock, gpu_vulkan, or gpu_auto (got cpu_par)" }
+    }
+  }
+
+  /// Return active backend name (`"mock"` or `"vulkan"`).
+  pub fn backend(ref self) -> String { self.ctx.backend() }
+
+  /// Return active device name (e.g., `"sweat-gpu-spirv-vm"` or `"AMD Radeon 610M ..."`).
+  pub fn device_name(ref self) -> String { self.ctx.device_name() }
+
+  /// Return true when executing on live Vulkan 1.3 hardware.
+  pub fn is_vulkan(ref self) -> Bool { self.ctx.is_vulkan() }
+
+  /// Return the active tile and workgroup configuration.
+  pub fn config(ref self) -> GpuTrainConfig { self.cfg }
+
+  /// Return cumulative BLAKE3 pipeline cache hits.
+  pub fn pipeline_cache_hits(ref self) -> U64 { self.ctx.pipeline_cache_hits }
+
+  /// Return cumulative BLAKE3 pipeline cache misses.
+  pub fn pipeline_cache_misses(ref self) -> U64 { self.ctx.pipeline_cache_misses }
+
+  /// Return monotonic timeline synchronization counter across executed compute graphs.
+  pub fn timeline_counter(ref self) -> U64 { self.ctx.timeline_counter }
+
+  /// Return the number of reusable scratch buffer slots currently reserved.
+  pub fn scratch_slot_count(ref self) -> USize { self.scratch_slots.len() }
+
+  /// Return the cached pipeline handle for `spv_gemm_nt`.
+  pub fn pipeline_gemm_nt(ref self) -> PipelineHandle { self.p_gemm_nt }
+
+  /// Return the cached pipeline handle for `spv_gemm_tn`.
+  pub fn pipeline_gemm_tn(ref self) -> PipelineHandle { self.p_gemm_tn }
+
+  /// Return the cached pipeline handle for `spv_kernel_gemm_tiled` (`C = A @ B`).
+  pub fn pipeline_gemm_nn(ref self) -> PipelineHandle { self.p_gemm_nn }
+
+  /// Return the cached pipeline handle for `spv_kernel_rmsnorm` (forward).
+  pub fn pipeline_rmsnorm_fwd(ref self) -> PipelineHandle { self.p_rmsnorm_fwd }
+
+  /// Return the cached pipeline handle for `spv_rmsnorm_bwd_dx`.
+  pub fn pipeline_rmsnorm_bwd_dx(ref self) -> PipelineHandle { self.p_rmsnorm_bwd_dx }
+
+  /// Return the cached pipeline handle for `spv_rmsnorm_bwd_dw`.
+  pub fn pipeline_rmsnorm_bwd_dw(ref self) -> PipelineHandle { self.p_rmsnorm_bwd_dw }
+
+  /// Return the cached pipeline handle for `spv_swiglu_fwd`.
+  pub fn pipeline_swiglu_fwd(ref self) -> PipelineHandle { self.p_swiglu_fwd }
+
+  /// Return the cached pipeline handle for `spv_swiglu_bwd`.
+  pub fn pipeline_swiglu_bwd(ref self) -> PipelineHandle { self.p_swiglu_bwd }
+
+  /// Return the cached pipeline handle for `spv_cross_entropy_fwd_bwd`.
+  pub fn pipeline_cross_entropy_fwd_bwd(ref self) -> PipelineHandle { self.p_cross_entropy }
+
+  /// Return the cached pipeline handle for `spv_adamw_step`.
+  pub fn pipeline_adamw_step(ref self) -> PipelineHandle { self.p_adamw }
+
+  /// Return the cached pipeline handle for `spv_axpy_scale`.
+  pub fn pipeline_axpy_scale(ref self) -> PipelineHandle { self.p_axpy_scale }
+
+  /// Register an additional SPIR-V 1.3 compute shader into the engine's BLAKE3 pipeline cache.
+  pub fn register_pipeline(inout self, ref spv: Bytes) fails String -> PipelineHandle {
+    self.ctx.register_pipeline(spv)?
+  }
+
+  /// Upload an `F32` slice into a dedicated device buffer for custom `ComputeGraph` composition.
+  pub fn upload_f32(inout self, ref data: List[F32]) -> BufferId {
+    self.ctx.upload_f32(data)
+  }
+
+  /// Upload a `U32` slice into a dedicated device buffer for custom `ComputeGraph` composition.
+  pub fn upload_u32(inout self, ref data: List[U32]) -> BufferId {
+    self.ctx.upload_u32(data)
+  }
+
+  /// Allocate a zero-initialized `F32` device buffer for custom `ComputeGraph` composition.
+  pub fn alloc_f32(inout self, count: USize) fails String -> BufferId {
+    self.ctx.alloc_f32(count)?
+  }
+
+  /// Download an `F32` slice from a device buffer.
+  pub fn download_f32(ref self, buf: BufferId) fails String -> List[F32] {
+    self.ctx.download_f32(buf)?
+  }
+
+  /// Execute an arbitrary user-constructed `ComputeGraph` DAG with automatic hazard barriers.
+  pub fn execute_graph(inout self, ref graph: ComputeGraph) io fails String -> ComputeGraphReport {
+    self.ctx.execute_graph(graph)?
+  }
+
+  // ---- Internal Reusable Scratch Buffer Pool ----
+
+  fn set_scratch_bytes(inout self, slot: USize, ref data: Bytes) fails String -> BufferId {
+    if data.len() > MAX_COMPUTE_BUFFER_BYTES {
+      fail "GpuTrainEngine: buffer size ({data.len()}) exceeds limit ({MAX_COMPUTE_BUFFER_BYTES})"
+    }
+    while self.scratch_slots.len() <= slot {
+      let b = self.ctx.alloc_bytes(0usize)?
+      self.scratch_slots.push(b)
+    }
+    let sid = self.scratch_slots[slot].id
+    let bid = BufferId(id: sid, byte_size: data.len())
+    self.ctx.write_bytes(bid, data)?
+    self.scratch_slots[slot] = bid
+    bid
+  }
+
+  fn set_scratch_f32(inout self, slot: USize, ref data: List[F32]) fails String -> BufferId {
+    let raw = f32_list_to_bytes(data)
+    self.set_scratch_bytes(slot, raw)?
+  }
+
+  fn set_scratch_i32(inout self, slot: USize, ref data: List[I32]) fails String -> BufferId {
+    let raw = i32_list_to_bytes(data)
+    self.set_scratch_bytes(slot, raw)?
+  }
+
+  fn alloc_scratch_f32(inout self, slot: USize, count: USize) fails String -> BufferId {
+    let nbytes = checked_mul2(count, 4usize, "alloc_scratch_f32")?
+    if nbytes > MAX_COMPUTE_BUFFER_BYTES {
+      fail "GpuTrainEngine: buffer size ({nbytes}) exceeds limit ({MAX_COMPUTE_BUFFER_BYTES})"
+    }
+    let raw = zeroed_bytes(nbytes)
+    self.set_scratch_bytes(slot, raw)?
+  }
+
+  fn clear_scratch(inout self) fails String -> Unit {
+    let empty = Bytes.empty()
+    var i = 0usize
+    while i < self.scratch_slots.len() {
+      if self.scratch_slots[i].byte_size > 0usize {
+        let sid = self.scratch_slots[i].id
+        let bid = BufferId(id: sid, byte_size: 0usize)
+        self.ctx.write_bytes(bid, empty)?
+        self.scratch_slots[i] = bid
+      }
+      i += 1usize
+    }
+  }
+
+  // ---- High-Level Single-Op & Multi-Op Training Kernels ----
+
+  /// Compute tiled/batched GEMM-NT: `C[b, m, n] = A[b, m, :] @ B[b_eff, n, :]^T`.
+  ///
+  /// When `b_batched` is false, `b` has shape `[n, k]` and is broadcast across all `batch` slices.
+  /// When `b_batched` is true, `b` has shape `[batch, n, k]`.
+  pub fn gemm_nt_batched(
+    inout self,
+    ref a: List[F32],
+    ref b: List[F32],
+    batch: USize,
+    m: USize,
+    n: USize,
+    k: USize,
+    b_batched: Bool
+  ) io fails String -> List[F32] {
+    let bu = checked_u32_dim(batch, "batch")?
+    let mu = checked_u32_dim(m, "m")?
+    let nu = checked_u32_dim(n, "n")?
+    let ku = checked_u32_dim(k, "k")?
+    let a_need = checked_mul3(batch, m, k, "gemm_nt A")?
+    let b_need = if b_batched { checked_mul3(batch, n, k, "gemm_nt B")? } else { checked_mul2(n, k, "gemm_nt B")? }
+    let c_need = checked_mul3(batch, m, n, "gemm_nt C")?
+    if a.len() != a_need {
+      fail "gemm_nt: A length ({a.len()}) != {a_need}"
+    }
+    if b.len() != b_need {
+      fail "gemm_nt: B length ({b.len()}) != {b_need}"
+    }
+
+    let ba = self.set_scratch_f32(0usize, a)?
+    let bb = self.set_scratch_f32(1usize, b)?
+    let bc = self.alloc_scratch_f32(2usize, c_need)?
+    let gx = ceil_div_u32(nu, self.cfg.gemm_tile)
+    let gy = ceil_div_u32(mu, self.cfg.gemm_tile)
+    let pc = pack_push_u32s(List.from([mu, nu, ku, bu, if b_batched { 1u32 } else { 0u32 }]))
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass("gemm_nt", self.p_gemm_nt, List.from([
+          BufferBinding(binding: 0u32, buffer: ba, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bb, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bc, access: BufferAccess.write)
+      ]), pc, gx, gy, bu)?
+    let _ = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(bc)?
+    self.clear_scratch()?
+    out
+  }
+
+  /// Compute 2D tiled GEMM-NT: `C[m, n] = A[m, k] @ B[n, k]^T` (linear forward `Y = X @ W^T`).
+  pub fn gemm_nt(
+    inout self,
+    ref a: List[F32],
+    ref b: List[F32],
+    m: USize,
+    n: USize,
+    k: USize
+  ) io fails String -> List[F32] {
+    self.gemm_nt_batched(a, b, 1usize, m, n, k, false)?
+  }
+
+  /// Compute 2D tiled GEMM-NN: `C[m, n] = A[m, k] @ B[k, n]` (linear backward `dX = dY @ W`).
+  pub fn gemm_nn(
+    inout self,
+    ref a: List[F32],
+    ref b: List[F32],
+    m: USize,
+    n: USize,
+    k: USize
+  ) io fails String -> List[F32] {
+    let mu = checked_u32_dim(m, "m")?
+    let nu = checked_u32_dim(n, "n")?
+    let ku = checked_u32_dim(k, "k")?
+    let a_need = checked_mul2(m, k, "gemm_nn A")?
+    let b_need = checked_mul2(k, n, "gemm_nn B")?
+    let c_need = checked_mul2(m, n, "gemm_nn C")?
+    if a.len() != a_need { fail "gemm_nn: A length ({a.len()}) != {a_need}" }
+    if b.len() != b_need { fail "gemm_nn: B length ({b.len()}) != {b_need}" }
+
+    let ba = self.set_scratch_f32(0usize, a)?
+    let bb = self.set_scratch_f32(1usize, b)?
+    let bc = self.alloc_scratch_f32(2usize, c_need)?
+    let pc = pack_push_u32s(List.from([mu, nu, ku]))
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_2d("gemm_nn", self.p_gemm_nn, List.from([
+          BufferBinding(binding: 0u32, buffer: ba, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bb, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bc, access: BufferAccess.write)
+      ]), pc, nu, mu)?
+    let _ = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(bc)?
+    self.clear_scratch()?
+    out
+  }
+
+  /// Compute tiled/batched GEMM-TN: `C[b, m, n] = A[b, k, m]^T @ B[b, k, n]`.
+  pub fn gemm_tn_batched(
+    inout self,
+    ref a: List[F32],
+    ref b: List[F32],
+    batch: USize,
+    m: USize,
+    n: USize,
+    k: USize
+  ) io fails String -> List[F32] {
+    let bu = checked_u32_dim(batch, "batch")?
+    let mu = checked_u32_dim(m, "m")?
+    let nu = checked_u32_dim(n, "n")?
+    let ku = checked_u32_dim(k, "k")?
+    let a_need = checked_mul3(batch, k, m, "gemm_tn A")?
+    let b_need = checked_mul3(batch, k, n, "gemm_tn B")?
+    let c_need = checked_mul3(batch, m, n, "gemm_tn C")?
+    if a.len() != a_need { fail "gemm_tn: A length ({a.len()}) != {a_need}" }
+    if b.len() != b_need { fail "gemm_tn: B length ({b.len()}) != {b_need}" }
+
+    let ba = self.set_scratch_f32(0usize, a)?
+    let bb = self.set_scratch_f32(1usize, b)?
+    let bc = self.alloc_scratch_f32(2usize, c_need)?
+    let gx = ceil_div_u32(nu, self.cfg.gemm_tile)
+    let gy = ceil_div_u32(mu, self.cfg.gemm_tile)
+    let pc = pack_push_u32s(List.from([mu, nu, ku, bu]))
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass("gemm_tn", self.p_gemm_tn, List.from([
+          BufferBinding(binding: 0u32, buffer: ba, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bb, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bc, access: BufferAccess.write)
+      ]), pc, gx, gy, bu)?
+    let _ = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(bc)?
+    self.clear_scratch()?
+    out
+  }
+
+  /// Compute 2D tiled GEMM-TN: `C[m, n] = A[k, m]^T @ B[k, n]` (weight gradient `dW = dY^T @ X`).
+  pub fn gemm_tn(
+    inout self,
+    ref a: List[F32],
+    ref b: List[F32],
+    m: USize,
+    n: USize,
+    k: USize
+  ) io fails String -> List[F32] {
+    self.gemm_tn_batched(a, b, 1usize, m, n, k)?
+  }
+
+  /// Compute row-wise RMSNorm forward on GPU: `out[r, c] = x[r, c] * inv_rms(x[r, :]) * weight[c]`.
+  pub fn rmsnorm_fwd(
+    inout self,
+    ref x: List[F32],
+    ref weight: List[F32],
+    rows: USize,
+    cols: USize,
+    eps: F32
+  ) io fails String -> List[F32] {
+    let ru = checked_u32_dim(rows, "rows")?
+    let cu = checked_u32_dim(cols, "cols")?
+    if !f32_is_finite(eps) || eps <= 0.0f32 {
+      fail "rmsnorm_fwd: eps must be finite and > 0"
+    }
+    let need = checked_mul2(rows, cols, "rmsnorm_fwd")?
+    if x.len() != need { fail "rmsnorm_fwd: x length ({x.len()}) != {need}" }
+    if weight.len() != cols { fail "rmsnorm_fwd: weight length ({weight.len()}) != {cols}" }
+
+    let bx = self.set_scratch_f32(0usize, x)?
+    let bw = self.set_scratch_f32(1usize, weight)?
+    let bo = self.alloc_scratch_f32(2usize, need)?
+    var pc = Bytes.with_capacity(12usize)
+    push_u32_le(inout pc, ru)
+    push_u32_le(inout pc, cu)
+    push_f32_le(inout pc, eps)
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass("rmsnorm_fwd", self.p_rmsnorm_fwd, List.from([
+          BufferBinding(binding: 0u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bw, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bo, access: BufferAccess.write)
+      ]), pc, ru, 1u32, 1u32)?
+    let _ = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(bo)?
+    self.clear_scratch()?
+    out
+  }
+
+  /// Compute exact RMSNorm backward (`dX` and `dW`) as a fused 2-wave `ComputeGraph` DAG with zero atomics.
+  ///
+  /// Wave 0 computes `dX[rows, cols]` and per-row `inv_rms[rows]`; Wave 1 consumes `inv_rms` across a
+  /// coalesced RAW barrier and reduces `dW[cols]` deterministically across rows.
+  pub fn rmsnorm_bwd(
+    inout self,
+    ref x: List[F32],
+    ref weight: List[F32],
+    ref dy: List[F32],
+    rows: USize,
+    cols: USize,
+    eps: F32
+  ) io fails String -> RmsNormBwdResult {
+    let ru = checked_u32_dim(rows, "rows")?
+    let cu = checked_u32_dim(cols, "cols")?
+    if !f32_is_finite(eps) || eps <= 0.0f32 {
+      fail "rmsnorm_bwd: eps must be finite and > 0"
+    }
+    let need = checked_mul2(rows, cols, "rmsnorm_bwd")?
+    if x.len() != need { fail "rmsnorm_bwd: x length ({x.len()}) != {need}" }
+    if dy.len() != need { fail "rmsnorm_bwd: dy length ({dy.len()}) != {need}" }
+    if weight.len() != cols { fail "rmsnorm_bwd: weight length ({weight.len()}) != {cols}" }
+
+    let bx = self.set_scratch_f32(0usize, x)?
+    let bw = self.set_scratch_f32(1usize, weight)?
+    let bdy = self.set_scratch_f32(2usize, dy)?
+    let bdx = self.alloc_scratch_f32(3usize, need)?
+    let binv = self.alloc_scratch_f32(4usize, rows)?
+    let bdw = self.alloc_scratch_f32(5usize, cols)?
+
+    var pc_dx = Bytes.with_capacity(12usize)
+    push_u32_le(inout pc_dx, ru)
+    push_u32_le(inout pc_dx, cu)
+    push_f32_le(inout pc_dx, eps)
+    let pc_dw = pack_push_u32s(List.from([ru, cu]))
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass("rmsnorm_bwd_dx", self.p_rmsnorm_bwd_dx, List.from([
+          BufferBinding(binding: 0u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bw, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdy, access: BufferAccess.read),
+          BufferBinding(binding: 3u32, buffer: bdx, access: BufferAccess.write),
+          BufferBinding(binding: 4u32, buffer: binv, access: BufferAccess.write)
+      ]), pc_dx, ru, 1u32, 1u32)?
+    let _ = g.add_pass("rmsnorm_bwd_dw", self.p_rmsnorm_bwd_dw, List.from([
+          BufferBinding(binding: 0u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bdy, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: binv, access: BufferAccess.read),
+          BufferBinding(binding: 3u32, buffer: bdw, access: BufferAccess.write)
+      ]), pc_dw, cu, 1u32, 1u32)?
+
+    let rep = self.ctx.execute_graph(g)?
+    let dx = self.ctx.download_f32(bdx)?
+    let dw = self.ctx.download_f32(bdw)?
+    let inv_rms = self.ctx.download_f32(binv)?
+    self.clear_scratch()?
+    RmsNormBwdResult(dx: dx, dw: dw, inv_rms: inv_rms, report: rep)
+  }
+
+  /// Compute fused SwiGLU forward on GPU: `out[i] = silu(gate[i]) * up[i]`.
+  pub fn swiglu_fwd(inout self, ref gate: List[F32], ref up: List[F32]) io fails String -> List[F32] {
+    if gate.len() != up.len() {
+      fail "swiglu_fwd: gate length ({gate.len()}) != up length ({up.len()})"
+    }
+    let nu = checked_u32_dim(gate.len(), "n")?
+    let bg = self.set_scratch_f32(0usize, gate)?
+    let bu = self.set_scratch_f32(1usize, up)?
+    let bo = self.alloc_scratch_f32(2usize, gate.len())?
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_1d("swiglu_fwd", self.p_swiglu_fwd, List.from([
+          BufferBinding(binding: 0u32, buffer: bg, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bu, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bo, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([nu])), nu)?
+    let _ = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(bo)?
+    self.clear_scratch()?
+    out
+  }
+
+  /// Compute exact fused SwiGLU backward (`dGate`, `dUp`) on GPU.
+  pub fn swiglu_bwd(
+    inout self,
+    ref gate: List[F32],
+    ref up: List[F32],
+    ref dy: List[F32]
+  ) io fails String -> SwigluBwdResult {
+    let n = gate.len()
+    if up.len() != n || dy.len() != n {
+      fail "swiglu_bwd: length mismatch (gate={n}, up={up.len()}, dy={dy.len()})"
+    }
+    let nu = checked_u32_dim(n, "n")?
+    let bg = self.set_scratch_f32(0usize, gate)?
+    let bu = self.set_scratch_f32(1usize, up)?
+    let bdy = self.set_scratch_f32(2usize, dy)?
+    let bdg = self.alloc_scratch_f32(3usize, n)?
+    let bdu = self.alloc_scratch_f32(4usize, n)?
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_1d("swiglu_bwd", self.p_swiglu_bwd, List.from([
+          BufferBinding(binding: 0u32, buffer: bg, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bu, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdy, access: BufferAccess.read),
+          BufferBinding(binding: 3u32, buffer: bdg, access: BufferAccess.write),
+          BufferBinding(binding: 4u32, buffer: bdu, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([nu])), nu)?
+    let rep = self.ctx.execute_graph(g)?
+    let dgate = self.ctx.download_f32(bdg)?
+    let dup = self.ctx.download_f32(bdu)?
+    self.clear_scratch()?
+    SwigluBwdResult(dgate: dgate, dup: dup, report: rep)
+  }
+
+  /// Compute masked (`IGNORE_INDEX = -100`) fused cross-entropy mean loss and `dLogits` on GPU.
+  pub fn cross_entropy_fwd_bwd(
+    inout self,
+    ref logits: List[F32],
+    ref targets: List[I64],
+    rows: USize,
+    vocab: USize
+  ) io fails String -> CrossEntropyResult {
+    let ru = checked_u32_dim(rows, "rows")?
+    let vu = checked_u32_dim(vocab, "vocab")?
+    let need = checked_mul2(rows, vocab, "cross_entropy_fwd_bwd")?
+    if logits.len() != need {
+      fail "cross_entropy_fwd_bwd: logits length ({logits.len()}) != {need}"
+    }
+    let (tgt_i32, valid_tokens) = prepare_targets_i32(targets, rows, vocab)?
+    let grad_scale = if valid_tokens > 0usize { to_f32(1.0 / to_f64(valid_tokens)) } else { 0.0f32 }
+
+    let bl = self.set_scratch_f32(0usize, logits)?
+    let bt = self.set_scratch_i32(1usize, tgt_i32)?
+    let bloss = self.alloc_scratch_f32(2usize, rows)?
+    let bdl = self.alloc_scratch_f32(3usize, need)?
+
+    var pc = Bytes.with_capacity(16usize)
+    push_u32_le(inout pc, ru)
+    push_u32_le(inout pc, vu)
+    push_i32_le(inout pc, IGNORE_INDEX_I32)
+    push_f32_le(inout pc, grad_scale)
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass("cross_entropy_fwd_bwd", self.p_cross_entropy, List.from([
+          BufferBinding(binding: 0u32, buffer: bl, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bt, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bloss, access: BufferAccess.write),
+          BufferBinding(binding: 3u32, buffer: bdl, access: BufferAccess.write)
+      ]), pc, ru, 1u32, 1u32)?
+    let rep = self.ctx.execute_graph(g)?
+    let per_row = self.ctx.download_f32(bloss)?
+    let dlogits = self.ctx.download_f32(bdl)?
+    self.clear_scratch()?
+
+    var loss_sum = 0.0
+    var i = 0usize
+    while i < per_row.len() {
+      loss_sum += to_f64(per_row[i])
+      i += 1usize
+    }
+    let mean_loss = if valid_tokens > 0usize { to_f32(loss_sum / to_f64(valid_tokens)) } else { 0.0f32 }
+    CrossEntropyResult(
+      loss: mean_loss,
+      per_row_loss: per_row,
+      dlogits: dlogits,
+      valid_tokens: valid_tokens,
+      report: rep
+    )
+  }
+
+  /// Execute a fused AdamW parameter + first/second moment update step on GPU.
+  pub fn adamw_step(
+    inout self,
+    ref param: List[F32],
+    ref grad: List[F32],
+    ref m: List[F32],
+    ref v: List[F32],
+    lr: F32,
+    beta1: F32,
+    beta2: F32,
+    eps: F32,
+    weight_decay: F32,
+    step: U64
+  ) io fails String -> AdamWStepResult {
+    let n = param.len()
+    if grad.len() != n || m.len() != n || v.len() != n {
+      fail "adamw_step: length mismatch (param={n}, grad={grad.len()}, m={m.len()}, v={v.len()})"
+    }
+    let nu = checked_u32_dim(n, "n")?
+    let pc = pack_adamw_push(nu, lr, beta1, beta2, eps, weight_decay, step)?
+
+    let bp = self.set_scratch_f32(0usize, param)?
+    let bg = self.set_scratch_f32(1usize, grad)?
+    let bm = self.set_scratch_f32(2usize, m)?
+    let bv = self.set_scratch_f32(3usize, v)?
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_1d("adamw_step", self.p_adamw, List.from([
+          BufferBinding(binding: 0u32, buffer: bp, access: BufferAccess.read_write),
+          BufferBinding(binding: 1u32, buffer: bg, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bm, access: BufferAccess.read_write),
+          BufferBinding(binding: 3u32, buffer: bv, access: BufferAccess.read_write)
+      ]), pc, nu)?
+    let rep = self.ctx.execute_graph(g)?
+    let p_out = self.ctx.download_f32(bp)?
+    let m_out = self.ctx.download_f32(bm)?
+    let v_out = self.ctx.download_f32(bv)?
+    self.clear_scratch()?
+    AdamWStepResult(param: p_out, m: m_out, v: v_out, report: rep)
+  }
+
+  /// Compute `y_out[i] = a * x[i] + b * y[i]` on GPU (gradient accumulation, clipping, scaling).
+  pub fn axpy_scale(
+    inout self,
+    ref x: List[F32],
+    ref y: List[F32],
+    a: F32,
+    b: F32
+  ) io fails String -> List[F32] {
+    let n = y.len()
+    if x.len() != n {
+      fail "axpy_scale: x length ({x.len()}) != y length ({n})"
+    }
+    if !f32_is_finite(a) || !f32_is_finite(b) {
+      fail "axpy_scale: scalars a and b must be finite"
+    }
+    let nu = checked_u32_dim(n, "n")?
+    let bx = self.set_scratch_f32(0usize, x)?
+    let by = self.set_scratch_f32(1usize, y)?
+    var pc = Bytes.with_capacity(12usize)
+    push_u32_le(inout pc, nu)
+    push_f32_le(inout pc, a)
+    push_f32_le(inout pc, b)
+
+    var g = ComputeGraph.new()
+    let _ = g.add_pass_1d("axpy_scale", self.p_axpy_scale, List.from([
+          BufferBinding(binding: 0u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: by, access: BufferAccess.read_write)
+      ]), pc, nu)?
+    let _ = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(by)?
+    self.clear_scratch()?
+    out
+  }
+
+  // ---- Multi-Pass Fused ComputeGraph DAG Training Helpers ----
+
+  /// Execute a 9-pass fused SwiGLU FFN forward + backward `ComputeGraph` DAG with automatic wave scheduling & barriers.
+  ///
+  /// The DAG scheduler packs all 9 dispatches into 3 optimal parallel waves:
+  /// - Wave 0 (parallel): `gate = x @ w_gate^T` (`spv_gemm_nt`), `up = x @ w_up^T` (`spv_gemm_nt`), `dact = dy @ w_down` (`gemm_nn`)
+  /// - Wave 1 (parallel): `act = swiglu_fwd(gate, up)` (`spv_swiglu_fwd`), `(dgate, dup) = swiglu_bwd(gate, up, dact)` (`spv_swiglu_bwd`)
+  /// - Wave 2 (parallel): `out = act @ w_down^T` (`spv_gemm_nt`), `dw_down = dy^T @ act`, `dw_gate = dgate^T @ x`, `dw_up = dup^T @ x` (`spv_gemm_tn`)
+  pub fn swiglu_linear_step(
+    inout self,
+    ref x: List[F32],
+    ref w_gate: List[F32],
+    ref w_up: List[F32],
+    ref w_down: List[F32],
+    ref dy: List[F32],
+    rows: USize,
+    dim: USize,
+    hidden_dim: USize
+  ) io fails String -> SwigluLinearStepResult {
+    let ru = checked_u32_dim(rows, "rows")?
+    let du = checked_u32_dim(dim, "dim")?
+    let hu = checked_u32_dim(hidden_dim, "hidden_dim")?
+    let n_x = checked_mul2(rows, dim, "swiglu_linear_step x")?
+    let n_h = checked_mul2(rows, hidden_dim, "swiglu_linear_step h")?
+    let n_w = checked_mul2(hidden_dim, dim, "swiglu_linear_step w")?
+    if x.len() != n_x || dy.len() != n_x {
+      fail "swiglu_linear_step: x/dy length mismatch (expected {n_x})"
+    }
+    if w_gate.len() != n_w || w_up.len() != n_w || w_down.len() != n_w {
+      fail "swiglu_linear_step: weight length mismatch (expected {n_w})"
+    }
+    let nh_u = checked_u32_dim(n_h, "rows * hidden_dim")?
+
+    let bx = self.set_scratch_f32(0usize, x)?
+    let bwg = self.set_scratch_f32(1usize, w_gate)?
+    let bwu = self.set_scratch_f32(2usize, w_up)?
+    let bwd = self.set_scratch_f32(3usize, w_down)?
+    let bdy = self.set_scratch_f32(4usize, dy)?
+    let bgate = self.alloc_scratch_f32(5usize, n_h)?
+    let bup = self.alloc_scratch_f32(6usize, n_h)?
+    let bact = self.alloc_scratch_f32(7usize, n_h)?
+    let bout = self.alloc_scratch_f32(8usize, n_x)?
+    let bdact = self.alloc_scratch_f32(9usize, n_h)?
+    let bdgate = self.alloc_scratch_f32(10usize, n_h)?
+    let bdup = self.alloc_scratch_f32(11usize, n_h)?
+    let bdw_gate = self.alloc_scratch_f32(12usize, n_w)?
+    let bdw_up = self.alloc_scratch_f32(13usize, n_w)?
+    let bdw_down = self.alloc_scratch_f32(14usize, n_w)?
+
+    let tile = self.cfg.gemm_tile
+    let gx_h = ceil_div_u32(hu, tile)
+    let gx_d = ceil_div_u32(du, tile)
+    let gy_r = ceil_div_u32(ru, tile)
+    let gy_h = ceil_div_u32(hu, tile)
+    let gy_d = ceil_div_u32(du, tile)
+
+    var g = ComputeGraph.new()
+    // 1. gate = x[R, D] @ w_gate[H, D]^T
+    let _ = g.add_pass("proj_gate", self.p_gemm_nt, List.from([
+          BufferBinding(binding: 0u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bwg, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bgate, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([ru, hu, du, 1u32, 0u32])), gx_h, gy_r, 1u32)?
+    // 2. up = x[R, D] @ w_up[H, D]^T (parallel with proj_gate!)
+    let _ = g.add_pass("proj_up", self.p_gemm_nt, List.from([
+          BufferBinding(binding: 0u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bwu, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bup, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([ru, hu, du, 1u32, 0u32])), gx_h, gy_r, 1u32)?
+    // 3. act = swiglu_fwd(gate, up)
+    let _ = g.add_pass_1d("swiglu_fwd", self.p_swiglu_fwd, List.from([
+          BufferBinding(binding: 0u32, buffer: bgate, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bup, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bact, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([nh_u])), nh_u)?
+    // 4. out = act[R, H] @ w_down[D, H]^T
+    let _ = g.add_pass("proj_down", self.p_gemm_nt, List.from([
+          BufferBinding(binding: 0u32, buffer: bact, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bwd, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bout, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([ru, du, hu, 1u32, 0u32])), gx_d, gy_r, 1u32)?
+    // 5. dw_down = dy[R, D]^T @ act[R, H] -> [D, H]
+    let _ = g.add_pass("grad_w_down", self.p_gemm_tn, List.from([
+          BufferBinding(binding: 0u32, buffer: bdy, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bact, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdw_down, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([du, hu, ru, 1u32])), gx_h, gy_d, 1u32)?
+    // 6. dact = dy[R, D] @ w_down[D, H] -> [R, H]
+    let _ = g.add_pass_2d("grad_act", self.p_gemm_nn, List.from([
+          BufferBinding(binding: 0u32, buffer: bdy, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bwd, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdact, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([ru, hu, du])), hu, ru)?
+    // 7. (dgate, dup) = swiglu_bwd(gate, up, dact)
+    let _ = g.add_pass_1d("swiglu_bwd", self.p_swiglu_bwd, List.from([
+          BufferBinding(binding: 0u32, buffer: bgate, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bup, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdact, access: BufferAccess.read),
+          BufferBinding(binding: 3u32, buffer: bdgate, access: BufferAccess.write),
+          BufferBinding(binding: 4u32, buffer: bdup, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([nh_u])), nh_u)?
+    // 8. dw_gate = dgate[R, H]^T @ x[R, D] -> [H, D]
+    let _ = g.add_pass("grad_w_gate", self.p_gemm_tn, List.from([
+          BufferBinding(binding: 0u32, buffer: bdgate, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdw_gate, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([hu, du, ru, 1u32])), gx_d, gy_h, 1u32)?
+    // 9. dw_up = dup[R, H]^T @ x[R, D] -> [H, D] (parallel with grad_w_gate!)
+    let _ = g.add_pass("grad_w_up", self.p_gemm_tn, List.from([
+          BufferBinding(binding: 0u32, buffer: bdup, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bx, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdw_up, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([hu, du, ru, 1u32])), gx_d, gy_h, 1u32)?
+
+    let rep = self.ctx.execute_graph(g)?
+    let out = self.ctx.download_f32(bout)?
+    let dw_gate = self.ctx.download_f32(bdw_gate)?
+    let dw_up = self.ctx.download_f32(bdw_up)?
+    let dw_down = self.ctx.download_f32(bdw_down)?
+    self.clear_scratch()?
+    SwigluLinearStepResult(
+      out: out,
+      dw_gate: dw_gate,
+      dw_up: dw_up,
+      dw_down: dw_down,
+      report: rep
+    )
+  }
+
+  /// Execute a 5-pass fused LM-head training step `ComputeGraph` DAG in a single submission.
+  ///
+  /// Chains:
+  /// 1. `logits = hidden[rows, dim] @ lm_head_w[vocab, dim]^T` (`spv_gemm_nt`)
+  /// 2. `(per_row_loss, dlogits) = cross_entropy_fwd_bwd(logits, targets)` (`spv_cross_entropy_fwd_bwd`)
+  /// 3. `dw = dlogits[rows, vocab]^T @ hidden[rows, dim]` (`spv_gemm_tn`)
+  /// 4. `dw = grad_scale * dw` (`spv_axpy_scale`)
+  /// 5. `(lm_head_w, m, v) = adamw_step(lm_head_w, dw, m, v)` (`spv_adamw_step`)
+  pub fn fused_loss_and_adamw(
+    inout self,
+    ref hidden: List[F32],
+    ref lm_head_w: List[F32],
+    ref m_state: List[F32],
+    ref v_state: List[F32],
+    ref targets: List[I64],
+    rows: USize,
+    dim: USize,
+    vocab: USize,
+    grad_clip_scale: F32,
+    lr: F32,
+    beta1: F32,
+    beta2: F32,
+    eps: F32,
+    weight_decay: F32,
+    step: U64
+  ) io fails String -> FusedLossAdamWResult {
+    let ru = checked_u32_dim(rows, "rows")?
+    let du = checked_u32_dim(dim, "dim")?
+    let vu = checked_u32_dim(vocab, "vocab")?
+    if !f32_is_finite(grad_clip_scale) || grad_clip_scale < 0.0f32 {
+      fail "fused_loss_and_adamw: grad_clip_scale must be finite and >= 0"
+    }
+    let n_h = checked_mul2(rows, dim, "fused_loss_and_adamw hidden")?
+    let n_w = checked_mul2(vocab, dim, "fused_loss_and_adamw weight")?
+    let n_l = checked_mul2(rows, vocab, "fused_loss_and_adamw logits")?
+    if hidden.len() != n_h { fail "fused_loss_and_adamw: hidden length ({hidden.len()}) != {n_h}" }
+    if lm_head_w.len() != n_w || m_state.len() != n_w || v_state.len() != n_w {
+      fail "fused_loss_and_adamw: weight/moment length mismatch (expected {n_w})"
+    }
+    let nw_u = checked_u32_dim(n_w, "vocab * dim")?
+    let (tgt_i32, valid_tokens) = prepare_targets_i32(targets, rows, vocab)?
+    let ce_scale = if valid_tokens > 0usize { to_f32(1.0 / to_f64(valid_tokens)) } else { 0.0f32 }
+    let pc_adamw = pack_adamw_push(nw_u, lr, beta1, beta2, eps, weight_decay, step)?
+
+    let bh = self.set_scratch_f32(0usize, hidden)?
+    let bw = self.set_scratch_f32(1usize, lm_head_w)?
+    let bm = self.set_scratch_f32(2usize, m_state)?
+    let bv = self.set_scratch_f32(3usize, v_state)?
+    let bt = self.set_scratch_i32(4usize, tgt_i32)?
+    let blogits = self.alloc_scratch_f32(5usize, n_l)?
+    let bloss = self.alloc_scratch_f32(6usize, rows)?
+    let bdlogits = self.alloc_scratch_f32(7usize, n_l)?
+    let bdw = self.alloc_scratch_f32(8usize, n_w)?
+
+    let tile = self.cfg.gemm_tile
+    var pc_ce = Bytes.with_capacity(16usize)
+    push_u32_le(inout pc_ce, ru)
+    push_u32_le(inout pc_ce, vu)
+    push_i32_le(inout pc_ce, IGNORE_INDEX_I32)
+    push_f32_le(inout pc_ce, ce_scale)
+
+    var pc_scale = Bytes.with_capacity(12usize)
+    push_u32_le(inout pc_scale, nw_u)
+    push_f32_le(inout pc_scale, 0.0f32)
+    push_f32_le(inout pc_scale, grad_clip_scale)
+
+    var g = ComputeGraph.new()
+    // 1. logits[R, V] = hidden[R, D] @ lm_head_w[V, D]^T
+    let _ = g.add_pass("lm_head_fwd", self.p_gemm_nt, List.from([
+          BufferBinding(binding: 0u32, buffer: bh, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bw, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: blogits, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([ru, vu, du, 1u32, 0u32])), ceil_div_u32(vu, tile), ceil_div_u32(ru, tile), 1u32)?
+    // 2. cross_entropy_fwd_bwd
+    let _ = g.add_pass("ce_fwd_bwd", self.p_cross_entropy, List.from([
+          BufferBinding(binding: 0u32, buffer: blogits, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bt, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bloss, access: BufferAccess.write),
+          BufferBinding(binding: 3u32, buffer: bdlogits, access: BufferAccess.write)
+      ]), pc_ce, ru, 1u32, 1u32)?
+    // 3. dw[V, D] = dlogits[R, V]^T @ hidden[R, D]
+    let _ = g.add_pass("lm_head_dw", self.p_gemm_tn, List.from([
+          BufferBinding(binding: 0u32, buffer: bdlogits, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bh, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bdw, access: BufferAccess.write)
+      ]), pack_push_u32s(List.from([vu, du, ru, 1u32])), ceil_div_u32(du, tile), ceil_div_u32(vu, tile), 1u32)?
+    // 4. dw = grad_clip_scale * dw (x is bound readonly to bdw? No — bind bh/bm? Use bdw as y, bw as dummy ro x since a == 0.0!)
+    let _ = g.add_pass_1d("grad_scale", self.p_axpy_scale, List.from([
+          BufferBinding(binding: 0u32, buffer: bw, access: BufferAccess.read),
+          BufferBinding(binding: 1u32, buffer: bdw, access: BufferAccess.read_write)
+      ]), pc_scale, nw_u)?
+    // 5. adamw_step(lm_head_w, dw, m, v)
+    let _ = g.add_pass_1d("adamw_update", self.p_adamw, List.from([
+          BufferBinding(binding: 0u32, buffer: bw, access: BufferAccess.read_write),
+          BufferBinding(binding: 1u32, buffer: bdw, access: BufferAccess.read),
+          BufferBinding(binding: 2u32, buffer: bm, access: BufferAccess.read_write),
+          BufferBinding(binding: 3u32, buffer: bv, access: BufferAccess.read_write)
+      ]), pc_adamw, nw_u)?
+
+    let rep = self.ctx.execute_graph(g)?
+    let per_row = self.ctx.download_f32(bloss)?
+    let logits = self.ctx.download_f32(blogits)?
+    let dlogits = self.ctx.download_f32(bdlogits)?
+    let dw = self.ctx.download_f32(bdw)?
+    let param = self.ctx.download_f32(bw)?
+    let m_out = self.ctx.download_f32(bm)?
+    let v_out = self.ctx.download_f32(bv)?
+    self.clear_scratch()?
+
+    var loss_sum = 0.0
+    var i = 0usize
+    while i < per_row.len() {
+      loss_sum += to_f64(per_row[i])
+      i += 1usize
+    }
+    let mean_loss = if valid_tokens > 0usize { to_f32(loss_sum / to_f64(valid_tokens)) } else { 0.0f32 }
+    FusedLossAdamWResult(
+      loss: mean_loss,
+      valid_tokens: valid_tokens,
+      logits: logits,
+      dlogits: dlogits,
+      dw: dw,
+      param: param,
+      m: m_out,
+      v: v_out,
+      report: rep
+    )
+  }
+}
+
+// =========================================================================
+// Pure-CPU Reference Implementations & Inline Unit Tests (--check-leaks)
+// =========================================================================
+
+fn ref_gemm_nt_batched(
+  ref a: List[F32],
+  ref b: List[F32],
+  batch: USize,
+  m: USize,
+  n: USize,
+  k: USize,
+  b_batched: Bool
+) -> List[F32] {
+  var out = List.filled(batch * m * n, 0.0f32)
+  var bi = 0usize
+  while bi < batch {
+    let ab = bi * m * k
+    let bb = if b_batched { bi * n * k } else { 0usize }
+    let cb = bi * m * n
+    var r = 0usize
+    while r < m {
+      var c = 0usize
+      while c < n {
+        var acc = 0.0
+        var p = 0usize
+        while p < k {
+          acc += to_f64(a[ab + r * k + p]) * to_f64(b[bb + c * k + p])
+          p += 1usize
+        }
+        out[cb + r * n + c] = to_f32(acc)
+        c += 1usize
+      }
+      r += 1usize
+    }
+    bi += 1usize
+  }
+  out
+}
+
+fn ref_gemm_tn_batched(
+  ref a: List[F32],
+  ref b: List[F32],
+  batch: USize,
+  m: USize,
+  n: USize,
+  k: USize
+) -> List[F32] {
+  var out = List.filled(batch * m * n, 0.0f32)
+  var bi = 0usize
+  while bi < batch {
+    let ab = bi * k * m
+    let bb = bi * k * n
+    let cb = bi * m * n
+    var r = 0usize
+    while r < m {
+      var c = 0usize
+      while c < n {
+        var acc = 0.0
+        var p = 0usize
+        while p < k {
+          acc += to_f64(a[ab + p * m + r]) * to_f64(b[bb + p * n + c])
+          p += 1usize
+        }
+        out[cb + r * n + c] = to_f32(acc)
+        c += 1usize
+      }
+      r += 1usize
+    }
+    bi += 1usize
+  }
+  out
+}
+
+fn ref_gemm_nn(ref a: List[F32], ref b: List[F32], m: USize, n: USize, k: USize) -> List[F32] {
+  var out = List.filled(m * n, 0.0f32)
+  var r = 0usize
+  while r < m {
+    var c = 0usize
+    while c < n {
+      var acc = 0.0
+      var p = 0usize
+      while p < k {
+        acc += to_f64(a[r * k + p]) * to_f64(b[p * n + c])
+        p += 1usize
+      }
+      out[r * n + c] = to_f32(acc)
+      c += 1usize
+    }
+    r += 1usize
+  }
+  out
+}
+
+fn ref_rmsnorm_bwd(
+  ref x: List[F32],
+  ref w: List[F32],
+  ref dy: List[F32],
+  rows: USize,
+  cols: USize,
+  eps: F32
+) -> (List[F32], List[F32]) {
+  var dx = List.filled(rows * cols, 0.0f32)
+  var dw = List.filled(cols, 0.0f32)
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    var sq = 0.0
+    var dot = 0.0
+    var c = 0usize
+    while c < cols {
+      let xv = to_f64(x[base + c])
+      let wv = to_f64(w[c])
+      let gv = to_f64(dy[base + c])
+      sq += xv * xv
+      dot += gv * wv * xv
+      c += 1usize
+    }
+    let ms = sq / to_f64(cols)
+    let inv = 1.0 / to_f64(sqrt_f32(to_f32(ms + to_f64(eps))))
+    let coeff = (dot * inv * inv) / to_f64(cols)
+    c = 0usize
+    while c < cols {
+      let xv = to_f64(x[base + c])
+      let wv = to_f64(w[c])
+      let gv = to_f64(dy[base + c])
+      dx[base + c] = to_f32(inv * (gv * wv - xv * coeff))
+      dw[c] = to_f32(to_f64(dw[c]) + gv * xv * inv)
+      c += 1usize
+    }
+    r += 1usize
+  }
+  (dx, dw)
+}
+
+fn ref_silu_f32(g: F32) -> F32 {
+  let e = exp_f32(0.0f32 - abs_f32(g))
+  let sig = if g >= 0.0f32 { 1.0f32 / (1.0f32 + e) } else { e / (1.0f32 + e) }
+  g * sig
+}
+
+fn ref_swiglu_fwd(ref gate: List[F32], ref up: List[F32]) -> List[F32] {
+  var out: List[F32] = List.with_capacity(gate.len())
+  var i = 0usize
+  while i < gate.len() {
+    out.push(ref_silu_f32(gate[i]) * up[i])
+    i += 1usize
+  }
+  out
+}
+
+fn ref_swiglu_bwd(ref gate: List[F32], ref up: List[F32], ref dy: List[F32]) -> (List[F32], List[F32]) {
+  var dg: List[F32] = List.with_capacity(gate.len())
+  var du: List[F32] = List.with_capacity(gate.len())
+  var i = 0usize
+  while i < gate.len() {
+    let g = gate[i]
+    let e = exp_f32(0.0f32 - abs_f32(g))
+    let sig = if g >= 0.0f32 { 1.0f32 / (1.0f32 + e) } else { e / (1.0f32 + e) }
+    let silu_g = g * sig
+    let dsilu = sig * (1.0f32 + g * (1.0f32 - sig))
+    du.push(dy[i] * silu_g)
+    dg.push(dy[i] * up[i] * dsilu)
+    i += 1usize
+  }
+  (dg, du)
+}
+
+fn ref_cross_entropy(
+  ref logits: List[F32],
+  ref targets: List[I64],
+  rows: USize,
+  vocab: USize
+) -> (F32, List[F32]) {
+  var valid = 0usize
+  var r = 0usize
+  while r < rows {
+    if targets[r] != IGNORE_INDEX { valid += 1usize }
+    r += 1usize
+  }
+  var dlogits = List.filled(rows * vocab, 0.0f32)
+  if valid == 0usize {
+    return (0.0f32, dlogits)
+  }
+  let scale = 1.0f32 / to_f32(valid)
+  var loss_acc = 0.0
+  r = 0usize
+  while r < rows {
+    let t = targets[r]
+    if t != IGNORE_INDEX {
+      let base = r * vocab
+      let st = softmax_slice_stats(logits, base, vocab) else panic("ref softmax")
+      let tu = to_usize(t)
+      loss_acc += to_f64(st.log_sum_exp - logits[base + tu])
+      var c = 0usize
+      while c < vocab {
+        let p = exp_f32(logits[base + c] - st.max_val) / st.sum_exp
+        let sub = if c == tu { 1.0f32 } else { 0.0f32 }
+        dlogits[base + c] = (p - sub) * scale
+        c += 1usize
+      }
+    }
+    r += 1usize
+  }
+  (to_f32(loss_acc / to_f64(valid)), dlogits)
+}
+
+fn ref_adamw_step(
+  ref param: List[F32],
+  ref grad: List[F32],
+  ref m: List[F32],
+  ref v: List[F32],
+  lr: F32,
+  beta1: F32,
+  beta2: F32,
+  eps: F32,
+  wd: F32,
+  step: U64
+) -> (List[F32], List[F32], List[F32]) {
+  let bc1 = to_f32(1.0 - pow_f64_u64(to_f64(beta1), step))
+  let bc2 = to_f32(1.0 - pow_f64_u64(to_f64(beta2), step))
+  var p_out: List[F32] = List.with_capacity(param.len())
+  var m_out: List[F32] = List.with_capacity(param.len())
+  var v_out: List[F32] = List.with_capacity(param.len())
+  var i = 0usize
+  while i < param.len() {
+    let g = grad[i]
+    let mn = beta1 * m[i] + (1.0f32 - beta1) * g
+    let vn = beta2 * v[i] + (1.0f32 - beta2) * g * g
+    let mh = mn / bc1
+    let vh = vn / bc2
+    let pn = param[i] - lr * wd * param[i] - lr * (mh / (sqrt_f32(vh) + eps))
+    p_out.push(pn)
+    m_out.push(mn)
+    v_out.push(vn)
+    i += 1usize
+  }
+  (p_out, m_out, v_out)
+}
+
+fn assert_vec_parity(ref got: List[F32], ref expected: List[F32], atol: F32) -> Unit {
+  assert got.len() == expected.len()
+  assert all_finite_f32(got)
+  var i = 0usize
+  while i < got.len() {
+    assert approx_eq_f32(got[i], expected[i], atol, 1.0e-4f32)
+    i += 1usize
+  }
+}
+
+fn make_test_vec(n: USize, seed_mul: USize, bias: F32, scale: F32) -> List[F32] {
+  var out: List[F32] = List.with_capacity(n)
+  var i = 0usize
+  while i < n {
+    let v = to_f32(((i * seed_mul + 7usize) % 29usize)) * scale - bias
+    out.push(v)
+    i += 1usize
+  }
+  out
+}
+
+test "all 9 SPIR-V 1.3 training shaders reflect and validate with zero diagnostics" {
+  let cfg_gpu = GpuTrainConfig.default_gpu()
+  let shaders = build_all_training_shaders(cfg_gpu) else panic("build shaders")
+  assert shaders.len() == 9usize
+  var seen_hashes: Map[String, Bool] = Map.empty()
+  var i = 0usize
+  while i < shaders.len() {
+    let item = shaders[i]
+    let info = reflect_spirv(item.spv) else panic("reflect failed")
+    assert info.version_major == 1u32 && info.version_minor == 3u32
+    assert info.stage == "compute"
+    assert info.entry_point == "main"
+    assert validate_shader_module(info).len() == 0usize
+    assert seen_hashes.get(info.blake3_hex).is_none()
+    seen_hashes.set(info.blake3_hex, true)
+    i += 1usize
+  }
+
+  // Invalid config & kernel parameter rejections
+  assert spv_gemm_nt(0u32).is_err()
+  assert spv_gemm_nt(64u32).is_err()
+  assert spv_gemm_tn(0u32).is_err()
+  assert spv_rmsnorm_bwd_dx(12u32).is_err()
+  assert spv_rmsnorm_bwd_dw(0u32).is_err()
+  assert spv_swiglu_fwd(0u32).is_err()
+  assert spv_swiglu_bwd(2048u32).is_err()
+  assert spv_cross_entropy_fwd_bwd(6u32).is_err()
+  assert spv_adamw_step(0u32).is_err()
+  assert spv_axpy_scale(0u32).is_err()
+}
+
+test "spv_gemm_nt and spv_gemm_tn achieve exact numerical parity on SPIR-V 1.3 VM" {
+  var eng = GpuTrainEngine.init_mock() else panic("init mock")
+  assert eng.backend() == "mock" && !eng.is_vulkan()
+
+  // Non-multiple-of-tile 2D GEMM-NT: A[7, 11] @ B[5, 11]^T -> C[7, 5] (tile=4)
+  let a2 = make_test_vec(77usize, 5usize, 1.4f32, 0.1f32)
+  let b2 = make_test_vec(55usize, 11usize, 1.2f32, 0.09f32)
+  let c_nt = eng.gemm_nt(a2, b2, 7usize, 5usize, 11usize) else panic("gemm_nt 2d")
+  let c_nt_ref = ref_gemm_nt_batched(a2, b2, 1usize, 7usize, 5usize, 11usize, false)
+  assert_vec_parity(c_nt, c_nt_ref, 1.0e-4f32)
+
+  // Batched GEMM-NT with broadcast B: A[3, 5, 9] @ B[6, 9]^T -> [3, 5, 6]
+  let ab = make_test_vec(135usize, 7usize, 1.1f32, 0.08f32)
+  let bb_shared = make_test_vec(54usize, 13usize, 1.0f32, 0.07f32)
+  let cb_shared = eng.gemm_nt_batched(ab, bb_shared, 3usize, 5usize, 6usize, 9usize, false) else panic("gemm_nt bcast")
+  let cb_shared_ref = ref_gemm_nt_batched(ab, bb_shared, 3usize, 5usize, 6usize, 9usize, false)
+  assert_vec_parity(cb_shared, cb_shared_ref, 1.0e-4f32)
+
+  // Batched GEMM-NT with per-batch B: A[2, 5, 9] @ B[2, 6, 9]^T -> [2, 5, 6]
+  let ab2 = make_test_vec(90usize, 3usize, 1.3f32, 0.1f32)
+  let bb2 = make_test_vec(108usize, 17usize, 1.1f32, 0.08f32)
+  let cb2 = eng.gemm_nt_batched(ab2, bb2, 2usize, 5usize, 6usize, 9usize, true) else panic("gemm_nt batched")
+  let cb2_ref = ref_gemm_nt_batched(ab2, bb2, 2usize, 5usize, 6usize, 9usize, true)
+  assert_vec_parity(cb2, cb2_ref, 1.0e-4f32)
+
+  // 2D GEMM-TN (dW = dY^T @ X): dY[9, 6]^T @ X[9, 7] -> dW[6, 7]
+  let dy = make_test_vec(54usize, 9usize, 1.0f32, 0.08f32)
+  let x = make_test_vec(63usize, 13usize, 1.2f32, 0.09f32)
+  let dw = eng.gemm_tn(dy, x, 6usize, 7usize, 9usize) else panic("gemm_tn 2d")
+  let dw_ref = ref_gemm_tn_batched(dy, x, 1usize, 6usize, 7usize, 9usize)
+  assert_vec_parity(dw, dw_ref, 1.0e-4f32)
+
+  // Batched GEMM-TN: A[2, 7, 5]^T @ B[2, 7, 6] -> [2, 5, 6]
+  let atn = make_test_vec(70usize, 19usize, 1.0f32, 0.07f32)
+  let btn = make_test_vec(84usize, 23usize, 1.2f32, 0.08f32)
+  let ctn = eng.gemm_tn_batched(atn, btn, 2usize, 5usize, 6usize, 7usize) else panic("gemm_tn batched")
+  let ctn_ref = ref_gemm_tn_batched(atn, btn, 2usize, 5usize, 6usize, 7usize)
+  assert_vec_parity(ctn, ctn_ref, 1.0e-4f32)
+
+  // Linear backward dX = dY[7, 5] @ W[5, 11] via gemm_nn
+  let dy_nn = make_test_vec(35usize, 11usize, 1.0f32, 0.09f32)
+  let dx_nn = eng.gemm_nn(dy_nn, b2, 7usize, 11usize, 5usize) else panic("gemm_nn")
+  let dx_nn_ref = ref_gemm_nn(dy_nn, b2, 7usize, 11usize, 5usize)
+  assert_vec_parity(dx_nn, dx_nn_ref, 1.0e-4f32)
+}
+
+test "spv_rmsnorm_bwd_dx and spv_rmsnorm_bwd_dw match CPU reference and multi-row tree reduction" {
+  var eng = GpuTrainEngine.init_mock() else panic("init mock")
+
+  // Case 1: rows > local_x (20 > 16) and cols > local_x (21 > 16) — exercises strided loops + tree reductions!
+  let rows = 20usize
+  let cols = 21usize
+  let eps = 1.0e-5f32
+  let x = make_test_vec(rows * cols, 7usize, 1.4f32, 0.1f32)
+  let w = make_test_vec(cols, 5usize, 0.5f32, 0.06f32)
+  let dy = make_test_vec(rows * cols, 11usize, 1.1f32, 0.08f32)
+
+  let res = eng.rmsnorm_bwd(x, w, dy, rows, cols, eps) else panic("rmsnorm_bwd")
+  assert res.report.passes_executed == 2usize
+  assert res.report.waves == 2usize
+  assert res.report.raw_hazards == 1usize
+  let (dx_ref, dw_ref) = ref_rmsnorm_bwd(x, w, dy, rows, cols, eps)
+  assert_vec_parity(res.dx, dx_ref, 1.0e-4f32)
+  assert_vec_parity(res.dw, dw_ref, 1.0e-4f32)
+
+  // Case 2: rows < local_x (3 < 16) and cols < local_x (5 < 16)
+  let x2 = make_test_vec(15usize, 3usize, 1.0f32, 0.1f32)
+  let w2 = make_test_vec(5usize, 9usize, 0.2f32, 0.08f32)
+  let dy2 = make_test_vec(15usize, 13usize, 0.9f32, 0.07f32)
+  let res2 = eng.rmsnorm_bwd(x2, w2, dy2, 3usize, 5usize, eps) else panic("rmsnorm_bwd small")
+  let (dx2_ref, dw2_ref) = ref_rmsnorm_bwd(x2, w2, dy2, 3usize, 5usize, eps)
+  assert_vec_parity(res2.dx, dx2_ref, 1.0e-4f32)
+  assert_vec_parity(res2.dw, dw2_ref, 1.0e-4f32)
+
+  // Central finite-difference check on Case 2 dX[0] and dW[0]
+  let h = 1.0e-3f32
+  var xp = x2
+  var xm = x2
+  xp[0usize] = xp[0usize] + h
+  xm[0usize] = xm[0usize] - h
+  let yp = eng.rmsnorm_fwd(xp, w2, 3usize, 5usize, eps) else panic("rms fwd +")
+  let ym = eng.rmsnorm_fwd(xm, w2, 3usize, 5usize, eps) else panic("rms fwd -")
+  var lp = 0.0
+  var lm = 0.0
+  var i = 0usize
+  while i < yp.len() {
+    lp += to_f64(yp[i]) * to_f64(dy2[i])
+    lm += to_f64(ym[i]) * to_f64(dy2[i])
+    i += 1usize
+  }
+  let fd_dx0 = to_f32((lp - lm) / to_f64(2.0f32 * h))
+  assert approx_eq_f32(res2.dx[0usize], fd_dx0, 1.0e-3f32, 1.0e-3f32)
+
+  var wp = w2
+  var wm = w2
+  wp[0usize] = wp[0usize] + h
+  wm[0usize] = wm[0usize] - h
+  let ywp = eng.rmsnorm_fwd(x2, wp, 3usize, 5usize, eps) else panic("rms fwd w+")
+  let ywm = eng.rmsnorm_fwd(x2, wm, 3usize, 5usize, eps) else panic("rms fwd w-")
+  var lwp = 0.0
+  var lwm = 0.0
+  i = 0usize
+  while i < ywp.len() {
+    lwp += to_f64(ywp[i]) * to_f64(dy2[i])
+    lwm += to_f64(ywm[i]) * to_f64(dy2[i])
+    i += 1usize
+  }
+  let fd_dw0 = to_f32((lwp - lwm) / to_f64(2.0f32 * h))
+  assert approx_eq_f32(res2.dw[0usize], fd_dw0, 1.0e-3f32, 1.0e-3f32)
+
+  // Reject eps <= 0.0f32 (prevents NaN/Inf on zero rows) and verify zero-row finiteness with eps > 0
+  let z_x = List.filled(4usize, 0.0f32)
+  let z_w = List.filled(4usize, 1.0f32)
+  let z_dy = List.filled(4usize, 1.0f32)
+  assert eng.rmsnorm_fwd(z_x, z_w, 1usize, 4usize, 0.0f32).is_err()
+  assert eng.rmsnorm_fwd(z_x, z_w, 1usize, 4usize, -1.0e-5f32).is_err()
+  assert eng.rmsnorm_bwd(z_x, z_w, z_dy, 1usize, 4usize, 0.0f32).is_err()
+  assert eng.rmsnorm_bwd(z_x, z_w, z_dy, 1usize, 4usize, -1.0e-5f32).is_err()
+  let z_fwd = eng.rmsnorm_fwd(z_x, z_w, 1usize, 4usize, 1.0e-5f32) else panic("zero fwd")
+  let z_bwd = eng.rmsnorm_bwd(z_x, z_w, z_dy, 1usize, 4usize, 1.0e-5f32) else panic("zero bwd")
+  assert all_finite_f32(z_fwd) && all_finite_f32(z_bwd.dx) && all_finite_f32(z_bwd.dw) && all_finite_f32(z_bwd.inv_rms)
+}
+
+test "spv_swiglu_fwd and spv_swiglu_bwd match CPU reference including extreme gate values" {
+  var eng = GpuTrainEngine.init_mock() else panic("init mock")
+  let gate: List[F32] = List.from([
+      -50.0f32, -8.0f32, -2.5f32, -0.5f32, 0.0f32, 0.5f32, 2.5f32, 8.0f32, 50.0f32, 1.25f32
+  ])
+  let up: List[F32] = List.from([
+      1.5f32, -2.0f32, 0.75f32, 3.0f32, -1.0f32, 2.25f32, -0.5f32, 1.0f32, -0.25f32, 0.8f32
+  ])
+  let dy: List[F32] = List.from([
+      0.5f32, -1.0f32, 2.0f32, -0.25f32, 1.5f32, 0.75f32, -1.25f32, 0.5f32, 0.1f32, -2.0f32
+  ])
+
+  let y = eng.swiglu_fwd(gate, up) else panic("swiglu_fwd")
+  let y_ref = ref_swiglu_fwd(gate, up)
+  assert_vec_parity(y, y_ref, 1.0e-4f32)
+
+  let bwd = eng.swiglu_bwd(gate, up, dy) else panic("swiglu_bwd")
+  let (dg_ref, du_ref) = ref_swiglu_bwd(gate, up, dy)
+  assert_vec_parity(bwd.dgate, dg_ref, 1.0e-4f32)
+  assert_vec_parity(bwd.dup, du_ref, 1.0e-4f32)
+
+  // Central finite-difference check on SwiGLU dGate[5] and dUp[5]
+  let h = 1.0e-3f32
+  var gp = gate
+  var gm = gate
+  gp[5usize] = gp[5usize] + h
+  gm[5usize] = gm[5usize] - h
+  let ygp = eng.swiglu_fwd(gp, up) else panic("sw g+")
+  let ygm = eng.swiglu_fwd(gm, up) else panic("sw g-")
+  let fd_dg5 = to_f32((to_f64(ygp[5usize] - ygm[5usize]) * to_f64(dy[5usize])) / to_f64(2.0f32 * h))
+  assert approx_eq_f32(bwd.dgate[5usize], fd_dg5, 1.0e-3f32, 1.0e-3f32)
+
+  var up_p = up
+  var up_m = up
+  up_p[5usize] = up_p[5usize] + h
+  up_m[5usize] = up_m[5usize] - h
+  let yup = eng.swiglu_fwd(gate, up_p) else panic("sw u+")
+  let yum = eng.swiglu_fwd(gate, up_m) else panic("sw u-")
+  let fd_du5 = to_f32((to_f64(yup[5usize] - yum[5usize]) * to_f64(dy[5usize])) / to_f64(2.0f32 * h))
+  assert approx_eq_f32(bwd.dup[5usize], fd_du5, 1.0e-3f32, 1.0e-3f32)
+}
+
+test "spv_cross_entropy_fwd_bwd handles IGNORE_INDEX masking, large logits, and all-masked batches" {
+  var eng = GpuTrainEngine.init_mock() else panic("init mock")
+  // 5 rows x 23 vocab (> local_x=16 to exercise multi-stride reduction + large logit shift)
+  let rows = 5usize
+  let vocab = 23usize
+  var logits = make_test_vec(rows * vocab, 13usize, 1.5f32, 0.15f32)
+  // Shift row 2 by +1000.0 to prove log-sum-exp numerical stability
+  var c = 0usize
+  while c < vocab {
+    logits[2usize * vocab + c] = logits[2usize * vocab + c] + 1000.0f32
+    c += 1usize
+  }
+  let targets: List[I64] = List.from([3i64, IGNORE_INDEX, 19i64, IGNORE_INDEX, 0i64])
+
+  let res = eng.cross_entropy_fwd_bwd(logits, targets, rows, vocab) else panic("ce")
+  assert res.valid_tokens == 3usize
+  assert res.per_row_loss[1usize] == 0.0f32 && res.per_row_loss[3usize] == 0.0f32
+  let (loss_ref, dlogits_ref) = ref_cross_entropy(logits, targets, rows, vocab)
+  assert approx_eq_f32(res.loss, loss_ref, 1.0e-4f32, 1.0e-4f32)
+  assert_vec_parity(res.dlogits, dlogits_ref, 1.0e-4f32)
+
+  // Verify masked rows have exact 0.0 gradients
+  c = 0usize
+  while c < vocab {
+    assert res.dlogits[1usize * vocab + c] == 0.0f32
+    assert res.dlogits[3usize * vocab + c] == 0.0f32
+    c += 1usize
+  }
+
+  // All-masked batch returns exact 0.0 loss and 0.0 dLogits
+  let all_ign: List[I64] = List.from([IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX])
+  let res_zero = eng.cross_entropy_fwd_bwd(logits, all_ign, rows, vocab) else panic("ce all ign")
+  assert res_zero.valid_tokens == 0usize && res_zero.loss == 0.0f32
+  for g in res_zero.dlogits { assert g == 0.0f32 }
+
+  // Out-of-bounds target rejected
+  let bad_tgt: List[I64] = List.from([0i64, 99i64, 1i64, 2i64, 3i64])
+  assert eng.cross_entropy_fwd_bwd(logits, bad_tgt, rows, vocab).is_err()
+
+  // Central finite-difference check on CrossEntropy dLogits[0, 3] (target logit) and dLogits[0, 4] (non-target)
+  let h = 1.0e-3f32
+  var lp = logits
+  var lm = logits
+  lp[3usize] = lp[3usize] + h
+  lm[3usize] = lm[3usize] - h
+  let ce_p = eng.cross_entropy_fwd_bwd(lp, targets, rows, vocab) else panic("ce +")
+  let ce_m = eng.cross_entropy_fwd_bwd(lm, targets, rows, vocab) else panic("ce -")
+  let fd_dl3 = to_f32(to_f64(ce_p.loss - ce_m.loss) / to_f64(2.0f32 * h))
+  assert approx_eq_f32(res.dlogits[3usize], fd_dl3, 1.0e-3f32, 1.0e-3f32)
+
+  // Regression: extreme uniform logit shifts (+/-1e8, 1e5, -FLT_MAX) must not suffer F32 cancellation
+  let neg_flt_max = f32_from_bits(0xff7fffffu32)
+  let shifts: List[F32] = List.from([1.0e5f32, 1.0e8f32, -1.0e8f32, neg_flt_max])
+  let ln3 = ln_f32(3.0f32)
+  var si = 0usize
+  while si < shifts.len() {
+    let s = shifts[si]
+    let u_logits: List[F32] = List.from([s, s, s])
+    let u_tgts: List[I64] = List.from([1i64])
+    let u_res = eng.cross_entropy_fwd_bwd(u_logits, u_tgts, 1usize, 3usize) else panic("shifted ce")
+    assert approx_eq_f32(u_res.loss, ln3, 1.0e-4f32, 1.0e-4f32)
+    assert approx_eq_f32(u_res.dlogits[0usize], 1.0f32 / 3.0f32, 1.0e-4f32, 1.0e-4f32)
+    assert approx_eq_f32(u_res.dlogits[1usize], -2.0f32 / 3.0f32, 1.0e-4f32, 1.0e-4f32)
+    si += 1usize
+  }
+}
+
+test "spv_adamw_step and spv_axpy_scale achieve exact numerical parity over multiple steps" {
+  var eng = GpuTrainEngine.init_mock() else panic("init mock")
+  let n = 45usize
+  var p_gpu = make_test_vec(n, 5usize, 1.0f32, 0.08f32)
+  var m_gpu = List.filled(n, 0.0f32)
+  var v_gpu = List.filled(n, 0.0f32)
+  var p_cpu = p_gpu
+  var m_cpu = m_gpu
+  var v_cpu = v_gpu
+
+  let lr = 1.0e-2f32
+  let b1 = 0.9f32
+  let b2 = 0.95f32
+  let eps = 1.0e-8f32
+  let wd = 0.05f32
+
+  var step = 1u64
+  while step <= 3u64 {
+    let g = make_test_vec(n, to_usize(step) * 7usize + 3usize, 0.7f32, 0.05f32)
+    let r_gpu = eng.adamw_step(p_gpu, g, m_gpu, v_gpu, lr, b1, b2, eps, wd, step) else panic("adamw")
+    let (pc, mc, vc) = ref_adamw_step(p_cpu, g, m_cpu, v_cpu, lr, b1, b2, eps, wd, step)
+    p_gpu = r_gpu.param
+    m_gpu = r_gpu.m
+    v_gpu = r_gpu.v
+    p_cpu = pc
+    m_cpu = mc
+    v_cpu = vc
+    assert_vec_parity(p_gpu, p_cpu, 1.0e-4f32)
+    assert_vec_parity(m_gpu, m_cpu, 1.0e-4f32)
+    assert_vec_parity(v_gpu, v_cpu, 1.0e-4f32)
+    step += 1u64
+  }
+
+  // spv_axpy_scale: general y = a * x + b * y, pure scale (a=0), pure copy (b=0), zeroing (a=0, b=0)
+  let x = make_test_vec(n, 11usize, 1.2f32, 0.1f32)
+  let y = make_test_vec(n, 17usize, 0.8f32, 0.07f32)
+  let y_axpy = eng.axpy_scale(x, y, 0.25f32, 0.75f32) else panic("axpy")
+  var y_ref: List[F32] = List.with_capacity(n)
+  var i = 0usize
+  while i < n {
+    y_ref.push(0.25f32 * x[i] + 0.75f32 * y[i])
+    i += 1usize
+  }
+  assert_vec_parity(y_axpy, y_ref, 1.0e-4f32)
+
+  let y_scaled = eng.axpy_scale(x, y, 0.0f32, 0.5f32) else panic("scale")
+  var ys_ref: List[F32] = List.with_capacity(n)
+  i = 0usize
+  while i < n { ys_ref.push(0.5f32 * y[i]); i += 1usize }
+  assert_vec_parity(y_scaled, ys_ref, 1.0e-4f32)
+
+  let y_copy = eng.axpy_scale(x, y, 1.0f32, 0.0f32) else panic("copy")
+  assert_vec_parity(y_copy, x, 1.0e-5f32)
+
+  let y_zero = eng.axpy_scale(x, y, 0.0f32, 0.0f32) else panic("zero")
+  for v in y_zero { assert v == 0.0f32 }
+}
+
+test "multi-pass ComputeGraph DAG fusion (swiglu_linear_step and fused_loss_and_adamw) matches CPU" {
+  var eng = GpuTrainEngine.init_mock() else panic("init mock")
+  let misses_init = eng.pipeline_cache_misses()
+  // Re-registering an existing shader hits the BLAKE3 pipeline cache
+  let spv_sw = spv_swiglu_fwd(eng.config().elem_local_x) else panic("spv sw")
+  let h_dup = eng.register_pipeline(spv_sw) else panic("reg dup")
+  assert h_dup.id == eng.pipeline_swiglu_fwd().id
+  assert eng.pipeline_cache_hits() == 1u64
+  assert eng.pipeline_cache_misses() == misses_init
+
+  // 1. 9-pass SwiGLU FFN forward + backward diamond ComputeGraph DAG
+  let rows = 5usize
+  let dim = 6usize
+  let hidden = 9usize
+  let x = make_test_vec(rows * dim, 5usize, 1.0f32, 0.08f32)
+  let w_gate = make_test_vec(hidden * dim, 7usize, 0.8f32, 0.06f32)
+  let w_up = make_test_vec(hidden * dim, 11usize, 0.9f32, 0.06f32)
+  let w_down = make_test_vec(dim * hidden, 13usize, 0.7f32, 0.05f32)
+  let dy = make_test_vec(rows * dim, 17usize, 0.6f32, 0.07f32)
+
+  let step_res = eng.swiglu_linear_step(x, w_gate, w_up, w_down, dy, rows, dim, hidden) else panic("swiglu dag")
+  assert step_res.report.passes_executed == 9usize
+  assert step_res.report.waves == 3usize
+  assert step_res.report.barriers_inserted >= 4usize
+  assert step_res.report.raw_hazards >= 6usize
+
+  // CPU reference for SwiGLU FFN forward + backward
+  let gate_ref = ref_gemm_nt_batched(x, w_gate, 1usize, rows, hidden, dim, false)
+  let up_ref = ref_gemm_nt_batched(x, w_up, 1usize, rows, hidden, dim, false)
+  let act_ref = ref_swiglu_fwd(gate_ref, up_ref)
+  let out_ref = ref_gemm_nt_batched(act_ref, w_down, 1usize, rows, dim, hidden, false)
+  let dw_down_ref = ref_gemm_tn_batched(dy, act_ref, 1usize, dim, hidden, rows)
+  let dact_ref = ref_gemm_nn(dy, w_down, rows, hidden, dim)
+  let (dgate_ref, dup_ref) = ref_swiglu_bwd(gate_ref, up_ref, dact_ref)
+  let dw_gate_ref = ref_gemm_tn_batched(dgate_ref, x, 1usize, hidden, dim, rows)
+  let dw_up_ref = ref_gemm_tn_batched(dup_ref, x, 1usize, hidden, dim, rows)
+
+  assert_vec_parity(step_res.out, out_ref, 1.0e-4f32)
+  assert_vec_parity(step_res.dw_down, dw_down_ref, 1.0e-4f32)
+  assert_vec_parity(step_res.dw_gate, dw_gate_ref, 1.0e-4f32)
+  assert_vec_parity(step_res.dw_up, dw_up_ref, 1.0e-4f32)
+
+  // 2. 5-pass fused LM-head forward + CrossEntropy + dW + grad_scale + AdamW DAG
+  let vocab = 11usize
+  let hidden_lm = make_test_vec(rows * dim, 3usize, 0.9f32, 0.08f32)
+  let lm_w = make_test_vec(vocab * dim, 19usize, 0.7f32, 0.06f32)
+  let m0 = List.filled(vocab * dim, 0.0f32)
+  let v0 = List.filled(vocab * dim, 0.0f32)
+  let targets: List[I64] = List.from([2i64, IGNORE_INDEX, 10i64, 0i64, IGNORE_INDEX])
+
+  let fused = eng.fused_loss_and_adamw(
+    hidden_lm, lm_w, m0, v0, targets,
+    rows, dim, vocab,
+    0.5f32, 0.01f32, 0.9f32, 0.95f32, 1.0e-8f32, 0.02f32, 1u64
+  ) else panic("fused lm")
+  assert fused.report.passes_executed == 5usize
+  assert fused.report.waves == 5usize
+  assert fused.report.barriers_inserted >= 4usize
+  assert fused.valid_tokens == 3usize
+
+  let logits_ref = ref_gemm_nt_batched(hidden_lm, lm_w, 1usize, rows, vocab, dim, false)
+  let (loss_ref, dlogits_ref) = ref_cross_entropy(logits_ref, targets, rows, vocab)
+  let dw_raw_ref = ref_gemm_tn_batched(dlogits_ref, hidden_lm, 1usize, vocab, dim, rows)
+  var dw_scaled_ref: List[F32] = List.with_capacity(dw_raw_ref.len())
+  var i = 0usize
+  while i < dw_raw_ref.len() {
+    dw_scaled_ref.push(dw_raw_ref[i] * 0.5f32)
+    i += 1usize
+  }
+  let (p_ref, m_ref, v_ref) = ref_adamw_step(lm_w, dw_scaled_ref, m0, v0, 0.01f32, 0.9f32, 0.95f32, 1.0e-8f32, 0.02f32, 1u64)
+
+  assert approx_eq_f32(fused.loss, loss_ref, 1.0e-4f32, 1.0e-4f32)
+  assert_vec_parity(fused.logits, logits_ref, 1.0e-4f32)
+  assert_vec_parity(fused.dlogits, dlogits_ref, 1.0e-4f32)
+  assert_vec_parity(fused.dw, dw_scaled_ref, 1.0e-4f32)
+  assert_vec_parity(fused.param, p_ref, 1.0e-4f32)
+  assert_vec_parity(fused.m, m_ref, 1.0e-4f32)
+  assert_vec_parity(fused.v, v_ref, 1.0e-4f32)
+
+  // Verify bounded scratch pool reuse (slot count stays constant across repeated calls)
+  let slots_before = eng.scratch_slot_count()
+  let _ = eng.swiglu_fwd(List.from([1.0f32, 2.0f32]), List.from([3.0f32, 4.0f32])) else panic("reuse")
+  assert eng.scratch_slot_count() == slots_before
+  assert eng.timeline_counter() >= 9u64
+
+  // 3. 5-step fused GPU training loop strictly reduces masked cross-entropy loss
+  var cur_w = lm_w
+  var cur_m = m0
+  var cur_v = v0
+  var first_loss = 0.0f32
+  var last_loss = 0.0f32
+  var st = 1u64
+  while st <= 5u64 {
+    let r = eng.fused_loss_and_adamw(
+      hidden_lm, cur_w, cur_m, cur_v, targets,
+      rows, dim, vocab,
+      1.0f32, 0.1f32, 0.9f32, 0.95f32, 1.0e-8f32, 0.01f32, st
+    ) else panic("train step")
+    if st == 1u64 { first_loss = r.loss }
+    last_loss = r.loss
+    cur_w = r.param
+    cur_m = r.m
+    cur_v = r.v
+    st += 1u64
+  }
+  assert last_loss < first_loss
+
+  // 4. Config / backend selector edge cases (local_x = 1 reduction, init_from_backend, error guards)
+  let cfg_min = GpuTrainConfig(gemm_tile: 2u32, reduce_local_x: 1u32, elem_local_x: 1u32)
+  var eng_min = GpuTrainEngine.init_from_backend(ComputeBackend.gpu_mock, false, cfg_min) else panic("min cfg")
+  let ce_min = eng_min.cross_entropy_fwd_bwd(logits_ref, targets, rows, vocab) else panic("ce min")
+  assert approx_eq_f32(ce_min.loss, loss_ref, 1.0e-4f32, 1.0e-4f32)
+  assert GpuTrainEngine.init_from_backend(ComputeBackend.cpu, false, cfg_min).is_err()
+  assert eng.adamw_step(lm_w, lm_w, m0, v0, 0.01f32, 0.9f32, 0.95f32, 1.0e-8f32, 0.0f32, 0u64).is_err()
+  assert eng.gemm_nt(List.from([1.0f32]), List.from([1.0f32, 2.0f32]), 2usize, 2usize, 2usize).is_err()
+  assert eng.axpy_scale(List.from([1.0f32]), List.from([1.0f32, 2.0f32]), 1.0f32, 1.0f32).is_err()
+  // Reject negative grad_clip_scale in fused_loss_and_adamw; allow 0.0f32 (zeroes gradient cleanly)
+  assert eng.fused_loss_and_adamw(
+    hidden_lm, lm_w, m0, v0, targets,
+    rows, dim, vocab,
+    -1.0f32, 0.01f32, 0.9f32, 0.95f32, 1.0e-8f32, 0.02f32, 1u64
+  ).is_err()
+  let fused_zero_scale = eng.fused_loss_and_adamw(
+    hidden_lm, lm_w, m0, v0, targets,
+    rows, dim, vocab,
+    0.0f32, 0.01f32, 0.9f32, 0.95f32, 1.0e-8f32, 0.02f32, 1u64
+  ) else panic("zero scale")
+  for g in fused_zero_scale.dw { assert g == 0.0f32 }
+}

@@ -692,7 +692,7 @@ def test_loop_placement(compiler, work):
     ):
         starts = []
         pads = set()
-        for count in ((1, 2, 3, 13, 14, 15) if mode == "plain" else (1, 13)):
+        for count in ((1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15) if mode == "plain" else (1, 13)):
             src.write_text(f'''module placement
 use std.io (println)
 @inline(never)
@@ -709,6 +709,7 @@ fn sum_loop(n: Int) -> Int {{
 fn tagged(n: Int) -> Int {{ var sum; for i in n {{ sum += i }}; sum }}
 fn main() io {{
 {action}
+  let _ = "ab".slice(0usize, 1usize)
   println("{{shift(3)}} {{sum_loop(11)}} {{tagged(7)}}")
 }}
 ''')

@@ -30,7 +30,7 @@ use std.pqc (Blake3Hasher, blake3_256, bytes_to_hex, random_bytes)
 use std.rt (to_u32, to_u64, to_u8, to_usize, wrapping_add)
 use std.time (now_unix_ms)
 use sweat_vcs (
-  MAX_OBJECT_BYTES, MAX_PACK_OBJECTS, OBJ_BLOB, OBJ_CHUNK, Oid,
+  MAX_INFLATE_RATIO, MAX_OBJECT_BYTES, MAX_PACK_OBJECTS, OBJ_BLOB, OBJ_CHUNK, Oid,
   blake3_slice, bytes_append, bytes_slice, ensure_dir, hash_object,
   hash_object_with_buf, list_dir_entries, oid_cmp, oid_cmp_bytes, oid_eq,
   oid_eq_bytes, oid_to_hex, oid_u64_prefix, pread_file_range, push_u16_le,
@@ -41,6 +41,7 @@ use sweat_vcs (
 pub const CODEC_RAW: U8 = 0u8
 pub const CODEC_ZSTD: U8 = 1u8
 pub const PACK_ENTRY_HEADER_LEN: USize = 48usize
+pub const MAX_PACK_DECOMPRESSED_BYTES: USize = 268435456usize  // 256 MiB cumulative decompressed budget per pack
 pub const IDX_HEADER_LEN: USize = 8usize
 pub const IDX_FANOUT_LEN: USize = 1024usize
 pub const IDX_ENTRY_LEN: USize = 44usize
@@ -490,7 +491,8 @@ pub fn encode_pack_segment(ref items: List[PendingObj]) fails String -> (Bytes, 
     var stored = it.payload
     if it.payload.len() >= 64usize {
       let comp = zstd_compress(it.payload, 3)
-      if comp.len() < it.payload.len() {
+      let ratio_ok = comp.len() > 0usize && (it.payload.len() <= 4096usize || (it.payload.len() / comp.len()) <= MAX_INFLATE_RATIO)
+      if comp.len() < it.payload.len() && ratio_ok {
         codec = CODEC_ZSTD
         stored = comp
       }
@@ -652,6 +654,18 @@ fn sidx_lookup(ref sidx: Bytes, ref oid: Oid) fails String -> Option[(U64, U32)]
   sidx_lookup_verified(sidx, oid)?
 }
 
+fn check_zstd_inflate_ratio(raw_len: USize, stored_len: USize) fails String -> Unit {
+  if raw_len == 0usize {
+    fail "pack entry zstd raw_len is zero"
+  }
+  if stored_len == 0usize {
+    fail "pack entry zstd stored_len is zero"
+  }
+  if raw_len > 4096usize && (raw_len / stored_len) > MAX_INFLATE_RATIO {
+    fail "pack entry exceeds MAX_INFLATE_RATIO (zstd bomb rejected)"
+  }
+}
+
 fn decode_spak_entry_at(ref buf: Bytes, off: USize, total_len: USize, ref expected_oid: Oid) fails String -> StoredObject {
   if total_len < PACK_ENTRY_HEADER_LEN || off + total_len > buf.len() {
     fail "truncated pack entry"
@@ -666,6 +680,9 @@ fn decode_spak_entry_at(ref buf: Bytes, off: USize, total_len: USize, ref expect
   }
   if PACK_ENTRY_HEADER_LEN + stored_len != total_len {
     fail "pack entry stored_len mismatch"
+  }
+  if codec == CODEC_ZSTD {
+    check_zstd_inflate_ratio(raw_len, stored_len)?
   }
   if !oid_eq_bytes(buf, off + 16usize, expected_oid) {
     fail "pack entry oid header mismatch"
@@ -713,6 +730,9 @@ fn decode_spak_entry_with(
   }
   if PACK_ENTRY_HEADER_LEN + stored_len != total_len {
     fail "pack entry stored_len mismatch"
+  }
+  if codec == CODEC_ZSTD {
+    check_zstd_inflate_ratio(raw_len, stored_len)?
   }
   if !oid_eq_bytes(buf, off + 16usize, expected_oid) {
     fail "pack entry oid header mismatch"
@@ -1175,6 +1195,9 @@ fn decode_spak_entry_self_checked(
   if PACK_ENTRY_HEADER_LEN + stored_len != total_len {
     fail "pack entry stored_len mismatch"
   }
+  if codec == CODEC_ZSTD {
+    check_zstd_inflate_ratio(raw_len, stored_len)?
+  }
   let stored = bytes_slice(buf, off + PACK_ENTRY_HEADER_LEN, off + total_len)
   if crc32c(stored) != expected_crc {
     fail "pack entry crc32c mismatch"
@@ -1197,7 +1220,7 @@ fn decode_spak_entry_self_checked(
   StoredObject(kind: kind, oid: actual_oid, payload: payload)
 }
 
-pub fn read_all_objects_from_spak(ref spak: Bytes) fails String -> List[StoredObject] {
+pub fn read_all_objects_from_spak_bounded(ref spak: Bytes, max_total_decompressed: USize) fails String -> List[StoredObject] {
   if spak.len() < 48usize { fail "truncated spak" }
   if spak[0usize] != 83u8 || spak[1usize] != 80u8 || spak[2usize] != 65u8 || spak[3usize] != 75u8 {
     fail "bad spak magic"
@@ -1207,20 +1230,38 @@ pub fn read_all_objects_from_spak(ref spak: Bytes) fails String -> List[StoredOb
   let count = to_usize(read_u32_le(spak, 12usize)?)
   if count > MAX_PACK_OBJECTS { fail "spak exceeds MAX_PACK_OBJECTS" }
   let body_len = spak.len() - 32usize
+  let remaining = body_len - 16usize
+  if count > remaining / PACK_ENTRY_HEADER_LEN {
+    fail "spak object count exceeds payload capacity"
+  }
   let digest = blake3_slice(spak, 0usize, body_len)
   if !oid_eq_bytes(spak, body_len, Oid(raw: digest)) {
     fail "corrupt spak trailer checksum"
+  }
+  let budget = if max_total_decompressed == 0usize || max_total_decompressed > MAX_PACK_DECOMPRESSED_BYTES {
+    MAX_PACK_DECOMPRESSED_BYTES
+  } else {
+    max_total_decompressed
   }
   var objs: List[StoredObject] = List.with_capacity(count)
   var zdec = ZstdDecoder.new()
   var len_buf = Bytes.filled(8usize, 0u8)
   var pos: USize = 16usize
+  var total_decompressed: USize = 0usize
   var i: USize = 0usize
   while i < count {
     if pos + PACK_ENTRY_HEADER_LEN > body_len { fail "truncated spak entry header" }
+    let raw_len = to_usize(read_u32_le(spak, pos + 4usize)?)
     let stored_len = to_usize(read_u32_le(spak, pos + 8usize)?)
+    if raw_len > MAX_OBJECT_BYTES { fail "pack entry raw_len exceeds MAX_OBJECT_BYTES" }
+    if raw_len > budget || total_decompressed > budget - raw_len {
+      fail "spak cumulative decompressed bytes exceed budget"
+    }
+    total_decompressed += raw_len
     let total_len = PACK_ENTRY_HEADER_LEN + stored_len
-    if pos + total_len > body_len { fail "truncated spak entry payload" }
+    if stored_len > body_len - pos - PACK_ENTRY_HEADER_LEN || pos + total_len > body_len {
+      fail "truncated spak entry payload"
+    }
     let obj = decode_spak_entry_self_checked(spak, pos, total_len, inout zdec, inout len_buf)?
     (inout objs).push(obj)
     pos += total_len
@@ -1228,6 +1269,10 @@ pub fn read_all_objects_from_spak(ref spak: Bytes) fails String -> List[StoredOb
   }
   if pos != body_len { fail "trailing garbage in spak" }
   objs
+}
+
+pub fn read_all_objects_from_spak(ref spak: Bytes) fails String -> List[StoredObject] {
+  read_all_objects_from_spak_bounded(spak, MAX_PACK_DECOMPRESSED_BYTES)?
 }
 
 // Import a raw .spak bundle (e.g. from network push or immutable epoch pull),

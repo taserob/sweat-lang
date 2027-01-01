@@ -1,0 +1,2003 @@
+module sweat_train.checkpoint
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (
+  atomic_write, atomic_write_bytes, exists, is_dir, is_symlink, mkdir_all, read_bounded
+)
+use std.io (BufReader)
+use std.json (J_ARR, J_NULL, J_OBJ, JsonDoc, parse_unique_bounded)
+use std.math (fmt_f64, is_finite, is_nan_f32)
+use std.os (TempDir, symlink)
+use std.path (basename, dirname, join)
+use std.rt (
+  checked_add, f32_bits, f32_from_bits, f64_bits, f64_from_bits,
+  to_f32, to_f64, to_u32, to_u64, to_usize
+)
+use std.strings (Builder)
+use std.unicode (is_valid_utf8)
+use sweat_train.types (
+  ActKind, DataLoaderState, GradScalerState, LlamaConfig, LoraConfig, MoeConfig,
+  NormKind, OptimTensorState, ParamStore, Rng, RopeScaling,
+  approx_eq_f32, f32_is_finite, shapes_equal
+)
+use tensor.core (MAX_TENSOR_RANK, Tensor, checked_numel)
+use tensor.dtype (
+  DType, QK_BLOCK_SIZE, checked_dtype_bytes, copy_bytes_range,
+  dtype_from_name, dtype_is_quantized, dtype_name, read_u64_le
+)
+use tensor.gguf (GgufFile, GgufValue, GgufWriter)
+use tensor.kernels (quantize_tensor_q4_0, quantize_tensor_q8_0)
+use tensor.safetensors (NamedTensor, SafetensorsFile, encode_safetensors)
+use tensor.transformer (TransformerModel)
+
+/// Default maximum binary checkpoint/shard file size permitted on bounded reads (2 GiB).
+pub const DEFAULT_MAX_FILE_BYTES: USize = 2147483648usize
+
+/// Default maximum JSON metadata/index file size permitted on bounded reads (64 MiB).
+pub const DEFAULT_MAX_JSON_BYTES: USize = 67108864usize
+
+/// Default maximum JSON AST nodes permitted when parsing index or checkpoint metadata.
+pub const DEFAULT_MAX_JSON_NODES: USize = 1048576usize
+
+/// Current format version written to `checkpoint.json`.
+pub const CHECKPOINT_FORMAT_VERSION: U64 = 1u64
+
+// =========================================================================
+// Internal Bounded I/O, Security Validation & JSON Helpers
+// =========================================================================
+
+fn str_ends_with_ckpt(ref s: String, ref suffix: String) -> Bool {
+  let slen = s.len()
+  let flen = suffix.len()
+  if flen > slen { return false }
+  let start = slen - flen
+  var i = 0usize
+  while i < flen {
+    if s.byte_at(start + i) != suffix.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn ensure_parent_dir(path: String) io fails String -> Unit {
+  let parent = dirname(path)
+  if !parent.is_empty() && parent != "." {
+    match mkdir_all(parent) {
+      .ok(_) {}
+      .err(e) { fail "checkpoint: mkdir_all('{parent}') failed: {e.message}" }
+    }
+  }
+}
+
+fn ensure_dir(dir: String) io fails String -> Unit {
+  if dir.is_empty() {
+    fail "checkpoint: directory path must not be empty"
+  }
+  match mkdir_all(dir) {
+    .ok(_) {}
+    .err(e) { fail "checkpoint: mkdir_all('{dir}') failed: {e.message}" }
+  }
+}
+
+fn read_bytes_bounded_io(path: String, max_bytes: USize) io fails String -> Bytes {
+  var reader = match BufReader.open(path) {
+    .ok(r) { r }
+    .err(e) { fail "checkpoint: failed to open '{path}': {e.message}" }
+  }
+  defer reader.close()
+  match reader.read_all_bytes_bounded(max_bytes) {
+    .ok(b) { b }
+    .err(e) { fail "checkpoint: failed to read '{path}': {e.message}" }
+  }
+}
+
+fn read_text_bounded_io(path: String, max_bytes: USize) io fails String -> String {
+  match read_bounded(path, max_bytes) {
+    .ok(s) { s }
+    .err(e) { fail "checkpoint: failed to read '{path}': {e.message}" }
+  }
+}
+
+fn atomic_write_bytes_io(path: String, ref data: Bytes) io fails String -> Unit {
+  match atomic_write_bytes(path, data) {
+    .ok(_) {}
+    .err(e) { fail "checkpoint: atomic_write_bytes('{path}') failed: {e.message}" }
+  }
+}
+
+fn atomic_write_text_io(path: String, data: String) io fails String -> Unit {
+  match atomic_write(path, data) {
+    .ok(_) {}
+    .err(e) { fail "checkpoint: atomic_write('{path}') failed: {e.message}" }
+  }
+}
+
+/// Strictly validate that a shard filename inside `model.safetensors.index.json` is a safe flat basename
+/// with no path traversal (`..`), directory separators (`/` or `\`), NUL bytes, or `.` references.
+pub fn validate_shard_filename(ref name: String) fails String -> Unit {
+  if name.is_empty() {
+    fail "checkpoint: empty shard filename in index"
+  }
+  if name == "." || name == ".." {
+    fail "checkpoint: invalid shard filename '{name}'"
+  }
+  var i = 0usize
+  while i < name.len() {
+    let ch = name.byte_at(i)
+    if ch == 0u8 {
+      fail "checkpoint: shard filename contains embedded NUL byte"
+    }
+    if ch == 47u8 || ch == 92u8 {
+      fail "checkpoint: shard filename '{name}' must not contain path separators"
+    }
+    if ch == 46u8 && i + 1usize < name.len() && name.byte_at(i + 1usize) == 46u8 {
+      fail "checkpoint: shard filename '{name}' contains forbidden '..' sequence"
+    }
+    i += 1usize
+  }
+}
+
+fn zero_pad_usize(val: USize, width: USize) -> String {
+  let raw = "{val}"
+  if raw.len() >= width { return raw }
+  var b = Builder.with_capacity(width)
+  var pad = width - raw.len()
+  while pad > 0usize {
+    b.push_str("0")
+    pad -= 1usize
+  }
+  b.push_str(raw)
+  b.as_string()
+}
+
+fn format_shard_filename(shard_one_based: USize, total_shards: USize) -> String {
+  let tot_str = "{total_shards}"
+  let width = if tot_str.len() > 5usize { tot_str.len() } else { 5usize }
+  let a = zero_pad_usize(shard_one_based, width)
+  let b = zero_pad_usize(total_shards, width)
+  "model-{a}-of-{b}.safetensors"
+}
+
+fn extract_st_header_meta(ref raw: Bytes) fails String -> Map[String, String] {
+  let hdr_len = to_usize(read_u64_le(raw, 0usize)?)
+  let payload_off = checked_add(8usize, hdr_len) else {
+    fail "checkpoint: safetensors header offset overflow"
+  }
+  let hdr_bytes = copy_bytes_range(raw, 8usize, payload_off)?
+  if !is_valid_utf8(hdr_bytes) {
+    fail "checkpoint: safetensors header is not valid UTF-8"
+  }
+  let hdr_str = String.from_bytes(hdr_bytes)
+  let doc = parse_unique_bounded(hdr_str, DEFAULT_MAX_JSON_NODES)?
+  var meta: Map[String, String] = Map.empty()
+  match doc.obj_get(0, "__metadata__") {
+    .some(mid) {
+      if doc.nodes[to_usize(mid)].kind != J_OBJ {
+        fail "checkpoint: __metadata__ must be a JSON object"
+      }
+      let mkeys = doc.obj_keys(mid) else { fail "checkpoint: invalid __metadata__" }
+      var i = 0usize
+      while i < mkeys.len() {
+        let mk = mkeys[i]
+        let mv_id = doc.obj_get(mid, mk) else { fail "checkpoint: missing metadata value" }
+        let mv = doc.as_str(mv_id) else { fail "checkpoint: metadata value must be string" }
+        meta.set(mk, mv)
+        i += 1usize
+      }
+    }
+    .none {}
+  }
+  meta
+}
+
+fn json_req_field(ref doc: JsonDoc, obj_id: Int, key: String) fails String -> Int {
+  doc.obj_get(obj_id, key) else { fail "checkpoint: missing required JSON field '{key}'" }
+}
+
+fn json_req_u64(ref doc: JsonDoc, obj_id: Int, key: String) fails String -> U64 {
+  let id = json_req_field(doc, obj_id, key)?
+  doc.as_u64(id) else { fail "checkpoint: JSON field '{key}' must be an unsigned integer" }
+}
+
+fn json_req_usize(ref doc: JsonDoc, obj_id: Int, key: String) fails String -> USize {
+  to_usize(json_req_u64(doc, obj_id, key)?)
+}
+
+fn json_req_bool(ref doc: JsonDoc, obj_id: Int, key: String) fails String -> Bool {
+  let id = json_req_field(doc, obj_id, key)?
+  doc.as_bool(id) else { fail "checkpoint: JSON field '{key}' must be a boolean" }
+}
+
+fn json_req_str(ref doc: JsonDoc, obj_id: Int, key: String) fails String -> String {
+  let id = json_req_field(doc, obj_id, key)?
+  doc.as_str(id) else { fail "checkpoint: JSON field '{key}' must be a string" }
+}
+
+fn json_req_f32_exact(ref doc: JsonDoc, obj_id: Int, key: String, bits_key: String) fails String -> F32 {
+  if let bid = doc.obj_get(obj_id, bits_key) {
+    let u = doc.as_u64(bid) else { fail "checkpoint: JSON field '{bits_key}' must be integer" }
+    if u <= 0xffffffffu64 {
+      return f32_from_bits(to_u32(u))
+    }
+    fail "checkpoint: JSON field '{bits_key}' exceeds U32 range"
+  }
+  let id = json_req_field(doc, obj_id, key)?
+  let v = doc.as_f64(id) else { fail "checkpoint: JSON field '{key}' must be a number" }
+  to_f32(v)
+}
+
+fn json_req_f64_exact(ref doc: JsonDoc, obj_id: Int, key: String, bits_key: String) fails String -> F64 {
+  if let bid = doc.obj_get(obj_id, bits_key) {
+    let u = doc.as_u64(bid) else { fail "checkpoint: JSON field '{bits_key}' must be integer" }
+    return f64_from_bits(u)
+  }
+  let id = json_req_field(doc, obj_id, key)?
+  doc.as_f64(id) else { fail "checkpoint: JSON field '{key}' must be a number" }
+}
+
+fn push_json_f32_pair(inout b: Builder, key: String, bits_key: String, val: F32) -> Unit {
+  b.append_json_quoted(key)
+  b.push_str(":")
+  if f32_is_finite(val) {
+    b.push_str(fmt_f64(to_f64(val), 9u32))
+  } else {
+    b.push_str("null")
+  }
+  b.push_str(",")
+  b.append_json_quoted(bits_key)
+  b.push_str(":")
+  b.append_u64(to_u64(f32_bits(val)))
+}
+
+fn push_json_f64_pair(inout b: Builder, key: String, bits_key: String, val: F64) -> Unit {
+  b.append_json_quoted(key)
+  b.push_str(":")
+  if is_finite(val) {
+    b.push_str(fmt_f64(val, 17u32))
+  } else {
+    b.push_str("null")
+  }
+  b.push_str(",")
+  b.append_json_quoted(bits_key)
+  b.push_str(":")
+  b.append_u64(f64_bits(val))
+}
+
+// =========================================================================
+// 1. Single & Sharded SafeTensors (HuggingFace index.json Compatible)
+// =========================================================================
+
+/// Loaded SafeTensors weights, combined metadata, and source shard filenames.
+pub struct LoadedSafetensors {
+  pub tensors: List[NamedTensor]
+  pub metadata: Map[String, String]
+  pub shard_files: List[String]
+}
+
+impl LoadedSafetensors {
+  /// Return the total number of loaded tensors.
+  pub fn len(ref self) -> USize { self.tensors.len() }
+
+  /// Find a loaded tensor by exact name.
+  pub fn find(ref self, name: String) -> Option[Tensor] {
+    var i = 0usize
+    while i < self.tensors.len() {
+      if self.tensors[i].name == name {
+        return Option.some(self.tensors[i].tensor)
+      }
+      i += 1usize
+    }
+    Option.none
+  }
+}
+
+/// Summary of a HuggingFace-compatible sharded SafeTensors save operation.
+pub struct ShardManifest {
+  pub index_path: String
+  pub shard_files: List[String]
+  pub weight_map: Map[String, String]
+  pub total_size: U64
+}
+
+fn has_nul_byte_ckpt(ref s: String) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    if s.byte_at(i) == 0u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn validate_safetensors_inputs(
+  ref tensors: List[NamedTensor],
+  ref metadata: Map[String, String]
+) fails String -> Unit {
+  let mkeys = metadata.keys()
+  var mi = 0usize
+  while mi < mkeys.len() {
+    let mk = mkeys[mi]
+    if has_nul_byte_ckpt(mk) {
+      fail "safetensors: metadata key contains embedded NUL byte"
+    }
+    mi += 1usize
+  }
+  var seen: Map[String, Bool] = Map.empty()
+  var i = 0usize
+  while i < tensors.len() {
+    let item = tensors[i]
+    if item.name.is_empty() {
+      fail "safetensors: tensor name must not be empty"
+    }
+    if item.name == "__metadata__" {
+      fail "safetensors: tensor name '__metadata__' is reserved"
+    }
+    if has_nul_byte_ckpt(item.name) {
+      fail "safetensors: tensor name contains embedded NUL byte"
+    }
+    if seen.get(item.name).is_some() {
+      fail "safetensors: duplicate tensor name '{item.name}'"
+    }
+    seen.set(item.name, true)
+    let dt = item.tensor.dtype
+    if dt != DType.f32 && dt != DType.f16 && dt != DType.bf16 && dt != DType.i8 && dt != DType.u8 {
+      fail "safetensors: unsupported dtype {dtype_name(dt)} for '{item.name}'"
+    }
+    i += 1usize
+  }
+}
+
+/// Atomically serialize `tensors` and `metadata` to a single SafeTensors file at `path`.
+/// Returns the number of bytes written.
+pub fn save_safetensors_single(
+  path: String,
+  ref tensors: List[NamedTensor],
+  ref metadata: Map[String, String]
+) io fails String -> USize {
+  if path.is_empty() {
+    fail "save_safetensors_single: path must not be empty"
+  }
+  validate_safetensors_inputs(tensors, metadata)?
+  ensure_parent_dir(path)?
+  let encoded = encode_safetensors(tensors, metadata)?
+  atomic_write_bytes_io(path, encoded)?
+  encoded.len()
+}
+
+/// Atomically serialize `tensors` across one or more shards capped at `max_shard_bytes`
+/// (`model-00001-of-0000N.safetensors`) and emit HuggingFace-compatible `model.safetensors.index.json`
+/// containing `weight_map` and `metadata.total_size`.
+pub fn save_safetensors_sharded(
+  dir: String,
+  ref tensors: List[NamedTensor],
+  max_shard_bytes: USize,
+  ref metadata: Map[String, String]
+) io fails String -> ShardManifest {
+  if max_shard_bytes == 0usize {
+    fail "save_safetensors_sharded: max_shard_bytes must be > 0"
+  }
+  validate_safetensors_inputs(tensors, metadata)?
+  ensure_dir(dir)?
+
+  // Compute per-tensor payload byte sizes and group into shards
+  var shards: List[List[NamedTensor]] = List.empty()
+  var cur_shard: List[NamedTensor] = List.empty()
+  var cur_bytes = 0usize
+  var total_size: U64 = 0u64
+
+  var i = 0usize
+  while i < tensors.len() {
+    let item = tensors[i]
+    let t_bytes = checked_dtype_bytes(item.tensor.dtype, item.tensor.numel)?
+    let next_total = checked_add(to_usize(total_size), t_bytes) else {
+      fail "save_safetensors_sharded: total_size overflow"
+    }
+    total_size = to_u64(next_total)
+    let next_cur = checked_add(cur_bytes, t_bytes) else {
+      fail "save_safetensors_sharded: shard size overflow"
+    }
+    if cur_shard.len() > 0usize && next_cur > max_shard_bytes {
+      shards.push(cur_shard)
+      cur_shard = List.empty()
+      cur_bytes = 0usize
+    }
+    cur_shard.push(item)
+    cur_bytes += t_bytes
+    i += 1usize
+  }
+  if cur_shard.len() > 0usize || shards.len() == 0usize {
+    shards.push(cur_shard)
+  }
+
+  let n_shards = shards.len()
+  var shard_files: List[String] = List.with_capacity(n_shards)
+  var weight_map: Map[String, String] = Map.empty()
+  var weight_order: List[String] = List.with_capacity(tensors.len())
+
+  // Write every shard atomically BEFORE committing model.safetensors.index.json
+  var si = 0usize
+  while si < n_shards {
+    let fname = format_shard_filename(si + 1usize, n_shards)
+    let shard_path = join(dir, fname)
+    let shard_items = shards[si]
+    let encoded = encode_safetensors(shard_items, metadata)?
+    atomic_write_bytes_io(shard_path, encoded)?
+    shard_files.push(fname)
+    var ti = 0usize
+    while ti < shard_items.len() {
+      let tn = shard_items[ti].name
+      weight_map.set(tn, fname)
+      weight_order.push(tn)
+      ti += 1usize
+    }
+    si += 1usize
+  }
+
+  // Build HuggingFace-compatible model.safetensors.index.json
+  var b = Builder.with_capacity(512usize)
+  b.push_str("{\"metadata\":{\"total_size\":")
+  b.append_u64(total_size)
+  let mkeys = metadata.keys()
+  var mi = 0usize
+  while mi < mkeys.len() {
+    let mk = mkeys[mi]
+    if mk != "total_size" {
+      let mv = metadata.get(mk) else ""
+      b.push_str(",")
+      b.append_json_quoted(mk)
+      b.push_str(":")
+      b.append_json_quoted(mv)
+    }
+    mi += 1usize
+  }
+  b.push_str("},\"weight_map\":{")
+  var wi = 0usize
+  while wi < weight_order.len() {
+    if wi > 0usize { b.push_str(",") }
+    let wn = weight_order[wi]
+    let sf_name = weight_map.get(wn) else ""
+    b.append_json_quoted(wn)
+    b.push_str(":")
+    b.append_json_quoted(sf_name)
+    wi += 1usize
+  }
+  b.push_str("}}")
+
+  let index_path = join(dir, "model.safetensors.index.json")
+  atomic_write_text_io(index_path, b.as_string())?
+  ShardManifest(
+    index_path: index_path,
+    shard_files: shard_files,
+    weight_map: weight_map,
+    total_size: total_size
+  )
+}
+
+fn load_single_st_file(path: String, max_file_bytes: USize) io fails String -> LoadedSafetensors {
+  let raw = read_bytes_bounded_io(path, max_file_bytes)?
+  let sf = SafetensorsFile.parse(raw)?
+  let meta = extract_st_header_meta(raw)?
+  let names = sf.tensor_names()
+  var tensors: List[NamedTensor] = List.with_capacity(names.len())
+  var i = 0usize
+  while i < names.len() {
+    let nm = names[i]
+    let t = sf.load_tensor(nm)?
+    tensors.push(NamedTensor(name: nm, tensor: t))
+    i += 1usize
+  }
+  LoadedSafetensors(
+    tensors: tensors,
+    metadata: meta,
+    shard_files: List.from([basename(path)])
+  )
+}
+
+fn load_sharded_st_index(index_path: String, max_file_bytes: USize) io fails String -> LoadedSafetensors {
+  let json_cap = if max_file_bytes < DEFAULT_MAX_JSON_BYTES { max_file_bytes } else { DEFAULT_MAX_JSON_BYTES }
+  let idx_text = read_text_bounded_io(index_path, json_cap)?
+  let doc = parse_unique_bounded(idx_text, DEFAULT_MAX_JSON_NODES)?
+  if doc.nodes[0usize].kind != J_OBJ {
+    fail "load_safetensors_auto: shard index root must be a JSON object"
+  }
+
+  var meta: Map[String, String] = Map.empty()
+  if let meta_id = doc.obj_get(0, "metadata") {
+    if doc.nodes[to_usize(meta_id)].kind != J_OBJ {
+      fail "load_safetensors_auto: index 'metadata' must be a JSON object"
+    }
+    let mkeys = doc.obj_keys(meta_id) else { fail "load_safetensors_auto: invalid index metadata" }
+    var mi = 0usize
+    while mi < mkeys.len() {
+      let mk = mkeys[mi]
+      let mv_id = doc.obj_get(meta_id, mk) else { fail "load_safetensors_auto: missing metadata key" }
+      if let s = doc.as_str(mv_id) {
+        meta.set(mk, s)
+      } else if let u = doc.as_u64(mv_id) {
+        meta.set(mk, "{u}")
+      }
+      mi += 1usize
+    }
+  }
+
+  let wm_id = doc.obj_get(0, "weight_map") else {
+    fail "load_safetensors_auto: shard index missing 'weight_map'"
+  }
+  if doc.nodes[to_usize(wm_id)].kind != J_OBJ {
+    fail "load_safetensors_auto: 'weight_map' must be a JSON object"
+  }
+  let weight_names = doc.obj_keys(wm_id) else { fail "load_safetensors_auto: invalid weight_map" }
+
+  // Group tensor names by validated shard filename (rejecting any path traversal or symlink escape!)
+  let base_dir = dirname(index_path)
+  var shard_order: List[String] = List.empty()
+  var shard_idx_map: Map[String, USize] = Map.empty()
+  var shard_tensors: List[List[String]] = List.empty()
+
+  var wi = 0usize
+  while wi < weight_names.len() {
+    let wn = weight_names[wi]
+    let fv_id = doc.obj_get(wm_id, wn) else { fail "load_safetensors_auto: missing shard mapping" }
+    let fname = doc.as_str(fv_id) else {
+      fail "load_safetensors_auto: weight_map['{wn}'] must be a string filename"
+    }
+    validate_shard_filename(fname)?
+    match shard_idx_map.get(fname) {
+      .some(idx) {
+        shard_tensors[idx].push(wn)
+      }
+      .none {
+        let idx = shard_order.len()
+        shard_order.push(fname)
+        shard_idx_map.set(fname, idx)
+        shard_tensors.push(List.from([wn]))
+      }
+    }
+    wi += 1usize
+  }
+
+  // Load each referenced shard once using bounded reads and reject symlinked shards
+  var loaded_by_name: Map[String, Tensor] = Map.empty()
+  var si = 0usize
+  while si < shard_order.len() {
+    let fname = shard_order[si]
+    let full_path = if base_dir.is_empty() || base_dir == "." { fname } else { join(base_dir, fname) }
+    if is_symlink(full_path) {
+      fail "load_safetensors_auto: refusing to follow symlinked shard '{fname}'"
+    }
+    let raw = read_bytes_bounded_io(full_path, max_file_bytes)?
+    let sf = SafetensorsFile.parse(raw)?
+    let smeta = extract_st_header_meta(raw)?
+    let smkeys = smeta.keys()
+    var smi = 0usize
+    while smi < smkeys.len() {
+      let mk = smkeys[smi]
+      if meta.get(mk).is_none() {
+        meta.set(mk, smeta.get(mk) else "")
+      }
+      smi += 1usize
+    }
+    let expected_names = shard_tensors[si]
+    var ti = 0usize
+    while ti < expected_names.len() {
+      let tn = expected_names[ti]
+      let t = sf.load_tensor(tn)?
+      loaded_by_name.set(tn, t)
+      ti += 1usize
+    }
+    si += 1usize
+  }
+
+  // Return tensors in index weight_map order
+  var tensors: List[NamedTensor] = List.with_capacity(weight_names.len())
+  wi = 0usize
+  while wi < weight_names.len() {
+    let wn = weight_names[wi]
+    let t = loaded_by_name.get(wn) else {
+      fail "load_safetensors_auto: tensor '{wn}' missing after shard load"
+    }
+    tensors.push(NamedTensor(name: wn, tensor: t))
+    wi += 1usize
+  }
+
+  LoadedSafetensors(
+    tensors: tensors,
+    metadata: meta,
+    shard_files: shard_order
+  )
+}
+
+/// Load a single `.safetensors` file OR a sharded `model.safetensors.index.json` (by file or directory)
+/// with an explicit per-file byte cap (`max_file_bytes`), bounded JSON parsing, and traversal rejection.
+pub fn load_safetensors_auto_bounded(
+  path_or_dir: String,
+  max_file_bytes: USize
+) io fails String -> LoadedSafetensors {
+  if path_or_dir.is_empty() {
+    fail "load_safetensors_auto: path must not be empty"
+  }
+  if is_dir(path_or_dir) {
+    let idx_path = join(path_or_dir, "model.safetensors.index.json")
+    if exists(idx_path) {
+      return load_sharded_st_index(idx_path, max_file_bytes)?
+    }
+    let model_path = join(path_or_dir, "model.safetensors")
+    if exists(model_path) {
+      return load_single_st_file(model_path, max_file_bytes)?
+    }
+    let weights_path = join(path_or_dir, "weights.safetensors")
+    if exists(weights_path) {
+      return load_single_st_file(weights_path, max_file_bytes)?
+    }
+    fail "load_safetensors_auto: no SafeTensors weights or index found in '{path_or_dir}'"
+  }
+  let json_sfx = ".json"
+  if str_ends_with_ckpt(path_or_dir, json_sfx) {
+    return load_sharded_st_index(path_or_dir, max_file_bytes)?
+  }
+  load_single_st_file(path_or_dir, max_file_bytes)?
+}
+
+/// Seamlessly load a single `.safetensors` file or sharded `model.safetensors.index.json` directory/file.
+pub fn load_safetensors_auto(path_or_dir: String) io fails String -> LoadedSafetensors {
+  load_safetensors_auto_bounded(path_or_dir, DEFAULT_MAX_FILE_BYTES)?
+}
+
+// =========================================================================
+// 2. GGUF v3 Model Export & Import
+// =========================================================================
+
+/// Loaded GGUF v3 model payload with parsed architecture config, optional vocabulary, metadata, and tensors.
+pub struct LoadedGgufModel {
+  pub architecture: String
+  pub version: U32
+  pub config: Option[LlamaConfig]
+  pub vocab_tokens: List[String]
+  pub metadata: Map[String, GgufValue]
+  pub tensors: List[NamedTensor]
+}
+
+impl LoadedGgufModel {
+  /// Look up a loaded tensor by exact GGUF name.
+  pub fn find(ref self, name: String) -> Option[Tensor] {
+    var i = 0usize
+    while i < self.tensors.len() {
+      if self.tensors[i].name == name {
+        return Option.some(self.tensors[i].tensor)
+      }
+      i += 1usize
+    }
+    Option.none
+  }
+}
+
+fn gguf_file_type_code(dt: DType) fails String -> U32 {
+  match dt {
+    .f32 { 0u32 }
+    .f16 { 1u32 }
+    .q4_0 { 2u32 }
+    .q8_0 { 7u32 }
+    .bf16 { 32u32 }
+    _ { fail "save_gguf_model: unsupported export_dtype {dtype_name(dt)}" }
+  }
+}
+
+fn convert_tensor_for_gguf(ref t: Tensor, export_dtype: DType) fails String -> Tensor {
+  if export_dtype == DType.f32 {
+    return t.to_f32()?
+  }
+  if export_dtype == DType.f16 {
+    return t.to_f16()?
+  }
+  if export_dtype == DType.bf16 {
+    return t.to_bf16()?
+  }
+  // For block-quantized Q8_0 / Q4_0: keep 1D norm/bias tensors or non-32-aligned dims in F32 (llama.cpp convention)
+  let can_quant = t.rank() >= 2usize && (t.shape[t.rank() - 1usize] % QK_BLOCK_SIZE) == 0usize
+  if !can_quant {
+    return t.to_f32()?
+  }
+  if export_dtype == DType.q8_0 {
+    return if t.dtype == DType.q8_0 { t.contiguous()? } else { quantize_tensor_q8_0(t)? }
+  }
+  if export_dtype == DType.q4_0 {
+    return if t.dtype == DType.q4_0 { t.contiguous()? } else { quantize_tensor_q4_0(t)? }
+  }
+  fail "save_gguf_model: unsupported export_dtype {dtype_name(export_dtype)}"
+}
+
+/// Encode a Llama-architecture model, vocabulary tokens, and weights in `export_dtype`
+/// (`F32`, `F16`, `BF16`, `Q8_0`, or `Q4_0`) into GGUF v3 binary bytes.
+pub fn encode_gguf_model(
+  ref cfg: LlamaConfig,
+  ref tensors: List[NamedTensor],
+  ref vocab_tokens: List[String],
+  export_dtype: DType
+) fails String -> Bytes {
+  cfg.validate()?
+  let ftype = gguf_file_type_code(export_dtype)?
+
+  var gw = GgufWriter.new(32usize)
+  gw.add_string("general.architecture", "llama")
+  gw.add_u32("general.file_type", ftype)
+  gw.add_u32("llama.vocab_size", to_u32(cfg.vocab_size))
+  gw.add_u32("llama.embedding_length", to_u32(cfg.dim))
+  gw.add_u32("llama.block_count", to_u32(cfg.n_layers))
+  gw.add_u32("llama.attention.head_count", to_u32(cfg.n_heads))
+  gw.add_u32("llama.attention.head_count_kv", to_u32(cfg.n_kv_heads))
+  gw.add_u32("llama.feed_forward_length", to_u32(cfg.hidden_dim))
+  gw.add_u32("llama.context_length", to_u32(cfg.max_seq_len))
+  gw.add_f32("llama.attention.layer_norm_rms_epsilon", cfg.rms_eps)
+  gw.add_f64("llama.rope.freq_base", cfg.rope_theta)
+  gw.add_bool("llama.tie_embeddings", cfg.tie_embeddings)
+  if cfg.moe.enabled {
+    gw.add_u32("llama.expert_count", to_u32(cfg.moe.num_experts))
+    gw.add_u32("llama.expert_used_count", to_u32(cfg.moe.top_k))
+  }
+  if vocab_tokens.len() > 0usize {
+    gw.add_string("tokenizer.ggml.model", "llama")
+    gw.add_string_array("tokenizer.ggml.tokens", vocab_tokens)
+  }
+
+  var seen_names: Map[String, Bool] = Map.empty()
+  var i = 0usize
+  while i < tensors.len() {
+    let item = tensors[i]
+    if item.name.is_empty() {
+      fail "encode_gguf_model: tensor name must not be empty"
+    }
+    if has_nul_byte_ckpt(item.name) {
+      fail "encode_gguf_model: tensor name contains embedded NUL byte"
+    }
+    if seen_names.get(item.name).is_some() {
+      fail "encode_gguf_model: duplicate tensor name '{item.name}'"
+    }
+    seen_names.set(item.name, true)
+    let ndims = item.tensor.shape.len()
+    if ndims == 0usize || ndims > MAX_TENSOR_RANK {
+      fail "encode_gguf_model: tensor '{item.name}' has invalid rank {ndims} (expected 1..={MAX_TENSOR_RANK})"
+    }
+    var di = 0usize
+    while di < ndims {
+      let dim_v = item.tensor.shape[di]
+      if dim_v == 0usize || dim_v > 0x7fffffffusize {
+        fail "encode_gguf_model: tensor '{item.name}' has invalid dimension {dim_v}"
+      }
+      di += 1usize
+    }
+    let conv = convert_tensor_for_gguf(item.tensor, export_dtype)?
+    gw.add_tensor(item.name, conv)?
+    i += 1usize
+  }
+  gw.finish()?
+}
+
+/// Atomically export a GGUF v3 model file with `llama.*` architecture keys, optional `tokenizer.ggml.tokens`,
+/// and tensors converted to `export_dtype` (`F32`, `F16`, `BF16`, `Q8_0`, or `Q4_0`).
+pub fn save_gguf_model(
+  path: String,
+  ref cfg: LlamaConfig,
+  ref tensors: List[NamedTensor],
+  ref vocab_tokens: List[String],
+  export_dtype: DType
+) io fails String -> USize {
+  if path.is_empty() {
+    fail "save_gguf_model: path must not be empty"
+  }
+  ensure_parent_dir(path)?
+  let raw = encode_gguf_model(cfg, tensors, vocab_tokens, export_dtype)?
+  atomic_write_bytes_io(path, raw)?
+  raw.len()
+}
+
+/// Decode a GGUF v2/v3 binary buffer into architecture metadata, optional `LlamaConfig`, vocabulary, and tensors.
+pub fn decode_gguf_weights(ref raw: Bytes) fails String -> LoadedGgufModel {
+  let gf = GgufFile.parse(raw)?
+  let arch = gf.get_meta_str("general.architecture") else ""
+
+  // Collect all metadata KV pairs
+  var meta: Map[String, GgufValue] = Map.empty()
+  let mkeys = gf.metadata_keys()
+  var mi = 0usize
+  while mi < mkeys.len() {
+    let mk = mkeys[mi]
+    if let mv = gf.get_meta(mk) {
+      meta.set(mk, mv)
+    }
+    mi += 1usize
+  }
+
+  let vocab_tokens: List[String] = gf.get_meta_str_array("tokenizer.ggml.tokens") else List.empty()
+
+  // Reconstruct LlamaConfig when standard llama.* keys are present
+  var cfg_opt: Option[LlamaConfig] = Option.none
+  let has_llama = gf.get_meta("llama.vocab_size").is_some()
+    && gf.get_meta("llama.embedding_length").is_some()
+    && gf.get_meta("llama.block_count").is_some()
+    && gf.get_meta("llama.attention.head_count").is_some()
+    && gf.get_meta("llama.feed_forward_length").is_some()
+  if has_llama {
+    let vocab_size = to_usize(gf.get_meta_u32("llama.vocab_size")?)
+    let dim = to_usize(gf.get_meta_u32("llama.embedding_length")?)
+    let n_layers = to_usize(gf.get_meta_u32("llama.block_count")?)
+    let n_heads = to_usize(gf.get_meta_u32("llama.attention.head_count")?)
+    let n_kv_heads = to_usize(
+      gf.get_meta_u32("llama.attention.head_count_kv") else to_u32(n_heads)
+    )
+    let hidden_dim = to_usize(gf.get_meta_u32("llama.feed_forward_length")?)
+    let max_seq_len = to_usize(gf.get_meta_u32("llama.context_length") else 2048u32)
+    let rms_eps = gf.get_meta_f32("llama.attention.layer_norm_rms_epsilon") else 1.0e-5f32
+    let rope_theta = gf.get_meta_f64("llama.rope.freq_base") else 10000.0
+    let tie_emb = gf.get_meta_bool("llama.tie_embeddings") else true
+    let moe = if gf.get_meta("llama.expert_count").is_some() {
+      let ne = to_usize(gf.get_meta_u32("llama.expert_count")?)
+      if ne > 0usize {
+        let tk = to_usize(gf.get_meta_u32("llama.expert_used_count") else 2u32)
+        MoeConfig.new(ne, tk, 0.01f32)
+      } else {
+        MoeConfig.disabled()
+      }
+    } else {
+      MoeConfig.disabled()
+    }
+    let cfg = LlamaConfig(
+      vocab_size: vocab_size,
+      dim: dim,
+      hidden_dim: hidden_dim,
+      n_layers: n_layers,
+      n_heads: n_heads,
+      n_kv_heads: n_kv_heads,
+      max_seq_len: max_seq_len,
+      rms_eps: rms_eps,
+      rope_theta: rope_theta,
+      rope_scaling: RopeScaling.none,
+      norm_kind: NormKind.rms_norm,
+      act_kind: ActKind.swiglu,
+      tie_embeddings: tie_emb,
+      dropout: 0.0f32,
+      z_loss_weight: 0.0f32,
+      activation_checkpointing: false,
+      moe: moe
+    )
+    cfg.validate()?
+    cfg_opt = Option.some(cfg)
+  }
+
+  let tnames = gf.tensor_names()
+  var tensors: List[NamedTensor] = List.with_capacity(tnames.len())
+  var ti = 0usize
+  while ti < tnames.len() {
+    let tn = tnames[ti]
+    let t = gf.load_tensor(tn)?
+    tensors.push(NamedTensor(name: tn, tensor: t))
+    ti += 1usize
+  }
+
+  LoadedGgufModel(
+    architecture: arch,
+    version: gf.version,
+    config: cfg_opt,
+    vocab_tokens: vocab_tokens,
+    metadata: meta,
+    tensors: tensors
+  )
+}
+
+/// Load a GGUF v2/v3 file from disk with an explicit bounded read limit (`max_bytes`).
+pub fn load_gguf_weights_bounded(path: String, max_bytes: USize) io fails String -> LoadedGgufModel {
+  let raw = read_bytes_bounded_io(path, max_bytes)?
+  decode_gguf_weights(raw)?
+}
+
+/// Load GGUF v2/v3 architecture metadata, vocabulary, and tensors from `path` (bounded 2 GiB cap).
+pub fn load_gguf_weights(path: String) io fails String -> LoadedGgufModel {
+  load_gguf_weights_bounded(path, DEFAULT_MAX_FILE_BYTES)?
+}
+
+// =========================================================================
+// 3. Full Resumable TrainingCheckpoint (Bit-Exact Weights + Optim + Meta)
+// =========================================================================
+
+/// Complete training state metadata persisted atomically in `checkpoint.json` for bit-exact resume.
+pub struct CheckpointMeta {
+  pub step: U64
+  pub epoch: USize
+  pub best_eval_loss: F32
+  pub is_lora: Bool
+  pub cfg: LlamaConfig
+  pub lora_cfg: Option[LoraConfig]
+  pub scaler: GradScalerState
+  pub loader: DataLoaderState
+  pub rng_state: U64
+}
+
+struct QuantizedWeightEntry {
+  name: String
+  dtype: DType
+  shape: List[USize]
+}
+
+fn norm_kind_to_str(k: NormKind) -> String {
+  match k {
+    .rms_norm { "rms_norm" }
+    .layer_norm { "layer_norm" }
+  }
+}
+
+fn norm_kind_from_str(s: String) fails String -> NormKind {
+  if s == "rms_norm" { return NormKind.rms_norm }
+  if s == "layer_norm" { return NormKind.layer_norm }
+  fail "checkpoint: unknown norm_kind '{s}'"
+}
+
+fn act_kind_to_str(k: ActKind) -> String {
+  match k {
+    .swiglu { "swiglu" }
+    .gelu { "gelu" }
+    .silu { "silu" }
+  }
+}
+
+fn act_kind_from_str(s: String) fails String -> ActKind {
+  if s == "swiglu" { return ActKind.swiglu }
+  if s == "gelu" { return ActKind.gelu }
+  if s == "silu" { return ActKind.silu }
+  fail "checkpoint: unknown act_kind '{s}'"
+}
+
+fn push_llama_config_json(inout b: Builder, ref cfg: LlamaConfig) -> Unit {
+  b.push_str("{\"vocab_size\":")
+  b.append_u64(to_u64(cfg.vocab_size))
+  b.push_str(",\"dim\":")
+  b.append_u64(to_u64(cfg.dim))
+  b.push_str(",\"hidden_dim\":")
+  b.append_u64(to_u64(cfg.hidden_dim))
+  b.push_str(",\"n_layers\":")
+  b.append_u64(to_u64(cfg.n_layers))
+  b.push_str(",\"n_heads\":")
+  b.append_u64(to_u64(cfg.n_heads))
+  b.push_str(",\"n_kv_heads\":")
+  b.append_u64(to_u64(cfg.n_kv_heads))
+  b.push_str(",\"max_seq_len\":")
+  b.append_u64(to_u64(cfg.max_seq_len))
+  b.push_str(",")
+  push_json_f32_pair(inout b, "rms_eps", "rms_eps_bits", cfg.rms_eps)
+  b.push_str(",")
+  push_json_f64_pair(inout b, "rope_theta", "rope_theta_bits", cfg.rope_theta)
+  b.push_str(",\"rope_scaling\":")
+  match cfg.rope_scaling {
+    .none { b.push_str("{\"kind\":\"none\"}") }
+    .ntk(factor: f) {
+      b.push_str("{\"kind\":\"ntk\",")
+      push_json_f64_pair(inout b, "factor", "factor_bits", f)
+      b.push_str("}")
+    }
+    .yarn(factor: f, orig_max_pos: omp, beta_fast: bf, beta_slow: bs, mscale: ms) {
+      b.push_str("{\"kind\":\"yarn\",")
+      push_json_f64_pair(inout b, "factor", "factor_bits", f)
+      b.push_str(",\"orig_max_pos\":")
+      b.append_u64(to_u64(omp))
+      b.push_str(",")
+      push_json_f64_pair(inout b, "beta_fast", "beta_fast_bits", bf)
+      b.push_str(",")
+      push_json_f64_pair(inout b, "beta_slow", "beta_slow_bits", bs)
+      b.push_str(",")
+      push_json_f64_pair(inout b, "mscale", "mscale_bits", ms)
+      b.push_str("}")
+    }
+  }
+  b.push_str(",\"norm_kind\":")
+  b.append_json_quoted(norm_kind_to_str(cfg.norm_kind))
+  b.push_str(",\"act_kind\":")
+  b.append_json_quoted(act_kind_to_str(cfg.act_kind))
+  b.push_str(",\"tie_embeddings\":")
+  b.push_str(if cfg.tie_embeddings { "true" } else { "false" })
+  b.push_str(",")
+  push_json_f32_pair(inout b, "dropout", "dropout_bits", cfg.dropout)
+  b.push_str(",")
+  push_json_f32_pair(inout b, "z_loss_weight", "z_loss_weight_bits", cfg.z_loss_weight)
+  b.push_str(",\"activation_checkpointing\":")
+  b.push_str(if cfg.activation_checkpointing { "true" } else { "false" })
+  b.push_str(",\"moe\":{\"enabled\":")
+  b.push_str(if cfg.moe.enabled { "true" } else { "false" })
+  b.push_str(",\"num_experts\":")
+  b.append_u64(to_u64(cfg.moe.num_experts))
+  b.push_str(",\"top_k\":")
+  b.append_u64(to_u64(cfg.moe.top_k))
+  b.push_str(",")
+  push_json_f32_pair(inout b, "aux_loss_alpha", "aux_loss_alpha_bits", cfg.moe.aux_loss_alpha)
+  b.push_str("}}")
+}
+
+fn parse_llama_config_json(ref doc: JsonDoc, obj_id: Int) fails String -> LlamaConfig {
+  if doc.nodes[to_usize(obj_id)].kind != J_OBJ {
+    fail "checkpoint: 'cfg' must be a JSON object"
+  }
+  let rs_id = json_req_field(doc, obj_id, "rope_scaling")?
+  let rs_kind = json_req_str(doc, rs_id, "kind")?
+  let rope_scaling = if rs_kind == "none" {
+    RopeScaling.none
+  } else if rs_kind == "ntk" {
+    RopeScaling.ntk(factor: json_req_f64_exact(doc, rs_id, "factor", "factor_bits")?)
+  } else if rs_kind == "yarn" {
+    RopeScaling.yarn(
+      factor: json_req_f64_exact(doc, rs_id, "factor", "factor_bits")?,
+      orig_max_pos: json_req_usize(doc, rs_id, "orig_max_pos")?,
+      beta_fast: json_req_f64_exact(doc, rs_id, "beta_fast", "beta_fast_bits")?,
+      beta_slow: json_req_f64_exact(doc, rs_id, "beta_slow", "beta_slow_bits")?,
+      mscale: json_req_f64_exact(doc, rs_id, "mscale", "mscale_bits")?
+    )
+  } else {
+    fail "checkpoint: unknown rope_scaling kind '{rs_kind}'"
+  }
+  let moe_id = json_req_field(doc, obj_id, "moe")?
+  let moe = MoeConfig(
+    enabled: json_req_bool(doc, moe_id, "enabled")?,
+    num_experts: json_req_usize(doc, moe_id, "num_experts")?,
+    top_k: json_req_usize(doc, moe_id, "top_k")?,
+    aux_loss_alpha: json_req_f32_exact(doc, moe_id, "aux_loss_alpha", "aux_loss_alpha_bits")?
+  )
+  let cfg = LlamaConfig(
+    vocab_size: json_req_usize(doc, obj_id, "vocab_size")?,
+    dim: json_req_usize(doc, obj_id, "dim")?,
+    hidden_dim: json_req_usize(doc, obj_id, "hidden_dim")?,
+    n_layers: json_req_usize(doc, obj_id, "n_layers")?,
+    n_heads: json_req_usize(doc, obj_id, "n_heads")?,
+    n_kv_heads: json_req_usize(doc, obj_id, "n_kv_heads")?,
+    max_seq_len: json_req_usize(doc, obj_id, "max_seq_len")?,
+    rms_eps: json_req_f32_exact(doc, obj_id, "rms_eps", "rms_eps_bits")?,
+    rope_theta: json_req_f64_exact(doc, obj_id, "rope_theta", "rope_theta_bits")?,
+    rope_scaling: rope_scaling,
+    norm_kind: norm_kind_from_str(json_req_str(doc, obj_id, "norm_kind")?)?,
+    act_kind: act_kind_from_str(json_req_str(doc, obj_id, "act_kind")?)?,
+    tie_embeddings: json_req_bool(doc, obj_id, "tie_embeddings")?,
+    dropout: json_req_f32_exact(doc, obj_id, "dropout", "dropout_bits")?,
+    z_loss_weight: json_req_f32_exact(doc, obj_id, "z_loss_weight", "z_loss_weight_bits")?,
+    activation_checkpointing: json_req_bool(doc, obj_id, "activation_checkpointing")?,
+    moe: moe
+  )
+  cfg.validate()?
+  cfg
+}
+
+fn push_lora_config_json(inout b: Builder, ref lcfg: LoraConfig) -> Unit {
+  b.push_str("{\"r\":")
+  b.append_u64(to_u64(lcfg.r))
+  b.push_str(",")
+  push_json_f32_pair(inout b, "alpha", "alpha_bits", lcfg.alpha)
+  b.push_str(",")
+  push_json_f32_pair(inout b, "dropout", "dropout_bits", lcfg.dropout)
+  b.push_str(",\"use_dora\":")
+  b.push_str(if lcfg.use_dora { "true" } else { "false" })
+  b.push_str(",\"base_dtype\":")
+  b.append_json_quoted(dtype_name(lcfg.base_dtype))
+  b.push_str(",\"targets\":[")
+  var i = 0usize
+  while i < lcfg.targets.len() {
+    if i > 0usize { b.push_str(",") }
+    b.append_json_quoted(lcfg.targets[i])
+    i += 1usize
+  }
+  b.push_str("]}")
+}
+
+fn parse_lora_config_json(ref doc: JsonDoc, id: Int) fails String -> Option[LoraConfig] {
+  if doc.nodes[to_usize(id)].kind == J_NULL {
+    return Option.none
+  }
+  if doc.nodes[to_usize(id)].kind != J_OBJ {
+    fail "checkpoint: 'lora_cfg' must be null or a JSON object"
+  }
+  let t_id = json_req_field(doc, id, "targets")?
+  if doc.nodes[to_usize(t_id)].kind != J_ARR {
+    fail "checkpoint: 'lora_cfg.targets' must be an array"
+  }
+  let nt = doc.arr_len(t_id)
+  var targets: List[String] = List.with_capacity(nt)
+  var i = 0usize
+  while i < nt {
+    let el = doc.arr_get(t_id, i) else { fail "checkpoint: malformed lora_cfg.targets" }
+    let s = doc.as_str(el) else { fail "checkpoint: lora_cfg.targets element must be string" }
+    targets.push(s)
+    i += 1usize
+  }
+  let lcfg = LoraConfig(
+    r: json_req_usize(doc, id, "r")?,
+    alpha: json_req_f32_exact(doc, id, "alpha", "alpha_bits")?,
+    dropout: json_req_f32_exact(doc, id, "dropout", "dropout_bits")?,
+    use_dora: json_req_bool(doc, id, "use_dora")?,
+    base_dtype: dtype_from_name(json_req_str(doc, id, "base_dtype")?)?,
+    targets: targets
+  )
+  lcfg.validate()?
+  Option.some(lcfg)
+}
+
+fn serialize_checkpoint_json(
+  ref meta: CheckpointMeta,
+  optim_step: U64,
+  weights_sharded: Bool,
+  ref quantized_entries: List[QuantizedWeightEntry]
+) -> String {
+  var b = Builder.with_capacity(1024usize)
+  b.push_str("{\"format_version\":")
+  b.append_u64(CHECKPOINT_FORMAT_VERSION)
+  b.push_str(",\"step\":")
+  b.append_u64(meta.step)
+  b.push_str(",\"epoch\":")
+  b.append_u64(to_u64(meta.epoch))
+  b.push_str(",")
+  push_json_f32_pair(inout b, "best_eval_loss", "best_eval_loss_bits", meta.best_eval_loss)
+  b.push_str(",\"is_lora\":")
+  b.push_str(if meta.is_lora { "true" } else { "false" })
+  b.push_str(",\"rng_state\":")
+  b.append_u64(meta.rng_state)
+  b.push_str(",\"optim_step\":")
+  b.append_u64(optim_step)
+  b.push_str(",\"weights_format\":")
+  b.append_json_quoted(if weights_sharded { "sharded" } else { "single" })
+  b.push_str(",\"cfg\":")
+  push_llama_config_json(inout b, meta.cfg)
+  b.push_str(",\"lora_cfg\":")
+  match meta.lora_cfg {
+    .some(lcfg) { push_lora_config_json(inout b, lcfg) }
+    .none { b.push_str("null") }
+  }
+  b.push_str(",\"scaler\":{")
+  push_json_f32_pair(inout b, "scale", "scale_bits", meta.scaler.scale)
+  b.push_str(",")
+  push_json_f32_pair(inout b, "growth_factor", "growth_factor_bits", meta.scaler.growth_factor)
+  b.push_str(",")
+  push_json_f32_pair(inout b, "backoff_factor", "backoff_factor_bits", meta.scaler.backoff_factor)
+  b.push_str(",\"growth_interval\":")
+  b.append_u64(to_u64(meta.scaler.growth_interval))
+  b.push_str(",\"good_steps\":")
+  b.append_u64(to_u64(meta.scaler.good_steps))
+  b.push_str(",\"skipped_steps\":")
+  b.append_u64(meta.scaler.skipped_steps)
+  b.push_str("},\"loader\":{\"epoch\":")
+  b.append_u64(to_u64(meta.loader.epoch))
+  b.push_str(",\"cursor\":")
+  b.append_u64(to_u64(meta.loader.cursor))
+  b.push_str(",\"rng_state\":")
+  b.append_u64(meta.loader.rng_state)
+  b.push_str("},\"quantized_weights\":{")
+  var qi = 0usize
+  while qi < quantized_entries.len() {
+    if qi > 0usize { b.push_str(",") }
+    let qe = quantized_entries[qi]
+    b.append_json_quoted(qe.name)
+    b.push_str(":{\"dtype\":")
+    b.append_json_quoted(dtype_name(qe.dtype))
+    b.push_str(",\"shape\":[")
+    var di = 0usize
+    while di < qe.shape.len() {
+      if di > 0usize { b.push_str(",") }
+      b.append_u64(to_u64(qe.shape[di]))
+      di += 1usize
+    }
+    b.push_str("]}")
+    qi += 1usize
+  }
+  b.push_str("}}")
+  b.as_string()
+}
+
+/// Convert any block-quantized (`Q4_0`/`Q8_0`) tensors in `raw_items` into raw `U8` byte vectors for SafeTensors
+/// storage while recording their exact dtype and logical shape for bit-exact restoration.
+fn pack_store_weights_for_safetensors(
+  ref raw_items: List[NamedTensor]
+) fails String -> (List[NamedTensor], List[QuantizedWeightEntry]) {
+  var st_items: List[NamedTensor] = List.with_capacity(raw_items.len())
+  var q_entries: List[QuantizedWeightEntry] = List.empty()
+  var i = 0usize
+  while i < raw_items.len() {
+    let item = raw_items[i]
+    if dtype_is_quantized(item.tensor.dtype) {
+      let need = checked_dtype_bytes(item.tensor.dtype, item.tensor.numel)?
+      let raw_slice = copy_bytes_range(
+        item.tensor.raw_data,
+        item.tensor.raw_byte_offset,
+        item.tensor.raw_byte_offset + need
+      )?
+      let u8_tensor = Tensor.from_raw_bytes(DType.u8, List.from([need]), raw_slice)?
+      st_items.push(NamedTensor(name: item.name, tensor: u8_tensor))
+      q_entries.push(QuantizedWeightEntry(
+          name: item.name,
+          dtype: item.tensor.dtype,
+          shape: item.tensor.shape
+      ))
+    } else {
+      st_items.push(item)
+    }
+    i += 1usize
+  }
+  (st_items, q_entries)
+}
+
+/// Atomically save a complete resumable training checkpoint to `dir` with optional weight sharding.
+/// Writes weights (`weights.safetensors` or sharded `model-00001-of-0000N.safetensors` +
+/// `model.safetensors.index.json`), `optimizer.safetensors`, and commits `checkpoint.json` last.
+pub fn save_training_checkpoint_sharded(
+  dir: String,
+  ref meta: CheckpointMeta,
+  ref store: ParamStore,
+  ref optim_state: OptimTensorState,
+  max_shard_bytes: USize
+) io fails String -> Unit {
+  meta.cfg.validate()?
+  if let lcfg = meta.lora_cfg {
+    lcfg.validate()?
+  }
+  ensure_dir(dir)?
+
+  let snap = store.snapshot_named_tensors()
+  let (st_weights, q_entries) = pack_store_weights_for_safetensors(snap)?
+
+  var w_meta: Map[String, String] = Map.empty()
+  w_meta.set("format", "pt")
+  w_meta.set("sweat_train_step", "{meta.step}")
+  w_meta.set("is_lora", if meta.is_lora { "true" } else { "false" })
+
+  // Decide single vs sharded weights
+  var total_w_bytes = 0usize
+  var wi = 0usize
+  while wi < st_weights.len() {
+    let tb = checked_dtype_bytes(st_weights[wi].tensor.dtype, st_weights[wi].tensor.numel)?
+    total_w_bytes = checked_add(total_w_bytes, tb) else {
+      fail "save_training_checkpoint: total weight byte size overflow"
+    }
+    wi += 1usize
+  }
+  let use_sharded = max_shard_bytes > 0usize && total_w_bytes > max_shard_bytes
+  if use_sharded {
+    let _ = save_safetensors_sharded(dir, st_weights, max_shard_bytes, w_meta)?
+  } else {
+    let _ = save_safetensors_single(join(dir, "weights.safetensors"), st_weights, w_meta)?
+  }
+
+  // Write optimizer moment tensors atomically
+  var opt_meta: Map[String, String] = Map.empty()
+  opt_meta.set("format", "pt")
+  opt_meta.set("optim_step", "{optim_state.step}")
+  let _ = save_safetensors_single(join(dir, "optimizer.safetensors"), optim_state.tensors, opt_meta)?
+
+  // Commit checkpoint.json atomically LAST so incomplete saves never appear valid
+  let json_str = serialize_checkpoint_json(meta, optim_state.step, use_sharded, q_entries)
+  atomic_write_text_io(join(dir, "checkpoint.json"), json_str)?
+}
+
+/// Atomically save a complete resumable training checkpoint (`checkpoint.json`, `weights.safetensors`,
+/// `optimizer.safetensors`) to `dir` via temp+rename (`atomic_write_bytes` / `atomic_write`).
+pub fn save_training_checkpoint(
+  dir: String,
+  ref meta: CheckpointMeta,
+  ref store: ParamStore,
+  ref optim_state: OptimTensorState
+) io fails String -> Unit {
+  save_training_checkpoint_sharded(dir, meta, store, optim_state, 0usize)?
+}
+
+/// Load a complete training checkpoint from `dir`, strictly restoring every parameter in `store`
+/// (including quantized QLoRA base weights) and returning `(CheckpointMeta, OptimTensorState)`
+/// with bit-exact weights, optimizer moments, GradScaler, DataLoader cursor, and SplitMix64 RNG state.
+pub fn load_training_checkpoint(
+  dir: String,
+  inout store: ParamStore
+) io fails String -> (CheckpointMeta, OptimTensorState) {
+  if dir.is_empty() {
+    fail "load_training_checkpoint: dir must not be empty"
+  }
+  let meta_path = join(dir, "checkpoint.json")
+  let meta_str = read_text_bounded_io(meta_path, DEFAULT_MAX_JSON_BYTES)?
+  let doc = parse_unique_bounded(meta_str, DEFAULT_MAX_JSON_NODES)?
+  if doc.nodes[0usize].kind != J_OBJ {
+    fail "load_training_checkpoint: checkpoint.json root must be a JSON object"
+  }
+
+  let fmt_ver = json_req_u64(doc, 0, "format_version")?
+  if fmt_ver != CHECKPOINT_FORMAT_VERSION {
+    fail "load_training_checkpoint: unsupported format_version {fmt_ver}"
+  }
+
+  let step = json_req_u64(doc, 0, "step")?
+  let epoch = json_req_usize(doc, 0, "epoch")?
+  let best_eval_loss = json_req_f32_exact(doc, 0, "best_eval_loss", "best_eval_loss_bits")?
+  if is_nan_f32(best_eval_loss) {
+    fail "load_training_checkpoint: best_eval_loss must not be NaN"
+  }
+  let is_lora = json_req_bool(doc, 0, "is_lora")?
+  let rng_state = json_req_u64(doc, 0, "rng_state")?
+  let optim_step = json_req_u64(doc, 0, "optim_step")?
+  let weights_format = json_req_str(doc, 0, "weights_format")?
+
+  let cfg = parse_llama_config_json(doc, json_req_field(doc, 0, "cfg")?)?
+  let lora_cfg = parse_lora_config_json(doc, json_req_field(doc, 0, "lora_cfg")?)?
+
+  let sc_id = json_req_field(doc, 0, "scaler")?
+  let scaler = GradScalerState(
+    scale: json_req_f32_exact(doc, sc_id, "scale", "scale_bits")?,
+    growth_factor: json_req_f32_exact(doc, sc_id, "growth_factor", "growth_factor_bits")?,
+    backoff_factor: json_req_f32_exact(doc, sc_id, "backoff_factor", "backoff_factor_bits")?,
+    growth_interval: json_req_usize(doc, sc_id, "growth_interval")?,
+    good_steps: json_req_usize(doc, sc_id, "good_steps")?,
+    skipped_steps: json_req_u64(doc, sc_id, "skipped_steps")?
+  )
+  if !f32_is_finite(scaler.scale) || scaler.scale <= 0.0f32 {
+    fail "load_training_checkpoint: invalid scaler.scale ({scaler.scale})"
+  }
+  if !f32_is_finite(scaler.growth_factor) || scaler.growth_factor <= 0.0f32 {
+    fail "load_training_checkpoint: invalid scaler.growth_factor ({scaler.growth_factor})"
+  }
+  if !f32_is_finite(scaler.backoff_factor) || scaler.backoff_factor <= 0.0f32 {
+    fail "load_training_checkpoint: invalid scaler.backoff_factor ({scaler.backoff_factor})"
+  }
+  if scaler.growth_interval == 0usize {
+    fail "load_training_checkpoint: scaler.growth_interval must be > 0"
+  }
+
+  let ld_id = json_req_field(doc, 0, "loader")?
+  let loader = DataLoaderState(
+    epoch: json_req_usize(doc, ld_id, "epoch")?,
+    cursor: json_req_usize(doc, ld_id, "cursor")?,
+    rng_state: json_req_u64(doc, ld_id, "rng_state")?
+  )
+
+  // Parse optional quantized_weights descriptors (for QLoRA Q4_0/Q8_0 ParamStore restoration)
+  var q_map: Map[String, QuantizedWeightEntry] = Map.empty()
+  var q_count = 0usize
+  if let qid = doc.obj_get(0, "quantized_weights") {
+    if doc.nodes[to_usize(qid)].kind != J_OBJ {
+      fail "load_training_checkpoint: 'quantized_weights' must be an object"
+    }
+    let qkeys = doc.obj_keys(qid) else { fail "load_training_checkpoint: invalid quantized_weights" }
+    q_count = qkeys.len()
+    var qi = 0usize
+    while qi < qkeys.len() {
+      let qk = qkeys[qi]
+      let qv = doc.obj_get(qid, qk) else { fail "load_training_checkpoint: missing quantized entry" }
+      let qdt = dtype_from_name(json_req_str(doc, qv, "dtype")?)?
+      if !dtype_is_quantized(qdt) {
+        fail "load_training_checkpoint: quantized_weights['{qk}'] dtype '{dtype_name(qdt)}' is not quantized"
+      }
+      let sh_id = json_req_field(doc, qv, "shape")?
+      if doc.nodes[to_usize(sh_id)].kind != J_ARR {
+        fail "load_training_checkpoint: quantized weight shape must be array"
+      }
+      let rank = doc.arr_len(sh_id)
+      var sh: List[USize] = List.with_capacity(rank)
+      var di = 0usize
+      while di < rank {
+        let dn = doc.arr_get(sh_id, di) else { fail "load_training_checkpoint: bad shape dim" }
+        let dv = doc.as_u64(dn) else { fail "load_training_checkpoint: shape dim must be integer" }
+        sh.push(to_usize(dv))
+        di += 1usize
+      }
+      q_map.set(qk, QuantizedWeightEntry(name: qk, dtype: qdt, shape: sh))
+      qi += 1usize
+    }
+  }
+
+  // Load and validate weights (single or sharded) BEFORE mutating store
+  let weights_target = if weights_format == "sharded" {
+    join(dir, "model.safetensors.index.json")
+  } else if weights_format == "single" {
+    join(dir, "weights.safetensors")
+  } else {
+    fail "load_training_checkpoint: unknown weights_format '{weights_format}'"
+  }
+  let loaded_w = load_safetensors_auto(weights_target)?
+
+  // Detect torn weight saves via embedded step/mode metadata
+  if let ws = loaded_w.metadata.get("sweat_train_step") {
+    let want_step = "{step}"
+    if ws != want_step {
+      fail "load_training_checkpoint: torn checkpoint weight step mismatch (weights={ws}, checkpoint.json={want_step})"
+    }
+  }
+  if let wl = loaded_w.metadata.get("is_lora") {
+    let want_lora = if is_lora { "true" } else { "false" }
+    if wl != want_lora {
+      fail "load_training_checkpoint: torn checkpoint is_lora mismatch (weights={wl}, checkpoint.json={want_lora})"
+    }
+  }
+
+  // Unpack any raw-packed Q4_0/Q8_0 weights back to their exact quantized DType & shape
+  var unpacked_w: List[NamedTensor] = List.with_capacity(loaded_w.tensors.len())
+  var matched_q = 0usize
+  var wi = 0usize
+  while wi < loaded_w.tensors.len() {
+    let item = loaded_w.tensors[wi]
+    match q_map.get(item.name) {
+      .some(qe) {
+        if item.tensor.dtype != DType.u8 {
+          fail "load_training_checkpoint: quantized weight '{item.name}' must be stored as U8 payload"
+        }
+        let logical_numel = checked_numel(qe.shape)?
+        let need = checked_dtype_bytes(qe.dtype, logical_numel)?
+        if item.tensor.numel != need {
+          fail "load_training_checkpoint: quantized weight '{item.name}' payload bytes ({item.tensor.numel}) != expected ({need})"
+        }
+        let slice = copy_bytes_range(
+          item.tensor.raw_data,
+          item.tensor.raw_byte_offset,
+          item.tensor.raw_byte_offset + need
+        )?
+        let q_tensor = Tensor.from_raw_bytes(qe.dtype, qe.shape, slice)?
+        unpacked_w.push(NamedTensor(name: item.name, tensor: q_tensor))
+        matched_q += 1usize
+      }
+      .none {
+        unpacked_w.push(item)
+      }
+    }
+    wi += 1usize
+  }
+  if matched_q != q_count {
+    fail "load_training_checkpoint: quantized_weights contains {q_count - matched_q} orphan key(s) absent from weights"
+  }
+
+  // Load and validate optimizer tensors BEFORE mutating store so failures leave store untouched
+  let opt_path = join(dir, "optimizer.safetensors")
+  let loaded_opt = load_safetensors_auto(opt_path)?
+  if let os = loaded_opt.metadata.get("optim_step") {
+    let want_opt = "{optim_step}"
+    if os != want_opt {
+      fail "load_training_checkpoint: torn checkpoint optim_step mismatch (optimizer={os}, checkpoint.json={want_opt})"
+    }
+  }
+  let optim_state = OptimTensorState(step: optim_step, tensors: loaded_opt.tensors)
+
+  // Transactional pre-validation against store before mutating any parameter slot
+  if unpacked_w.len() != store.len() {
+    fail "load_training_checkpoint: weight count ({unpacked_w.len()}) != ParamStore count ({store.len()})"
+  }
+  var seen_ids: List[Bool] = List.filled(store.len(), false)
+  wi = 0usize
+  while wi < unpacked_w.len() {
+    let item = unpacked_w[wi]
+    let pid = store.find(item.name) else {
+      fail "load_training_checkpoint: unexpected weight '{item.name}' not in ParamStore"
+    }
+    if seen_ids[pid] {
+      fail "load_training_checkpoint: duplicate weight '{item.name}'"
+    }
+    if !shapes_equal(store.params[pid].data.shape, item.tensor.shape) {
+      fail "load_training_checkpoint: shape mismatch for weight '{item.name}'"
+    }
+    seen_ids[pid] = true
+    wi += 1usize
+  }
+
+  // All validations succeeded — atomically commit weights into store
+  let _ = store.load_named_tensors(unpacked_w, true)?
+
+  let meta = CheckpointMeta(
+    step: step,
+    epoch: epoch,
+    best_eval_loss: best_eval_loss,
+    is_lora: is_lora,
+    cfg: cfg,
+    lora_cfg: lora_cfg,
+    scaler: scaler,
+    loader: loader,
+    rng_state: rng_state
+  )
+  (meta, optim_state)
+}
+
+// =========================================================================
+// Unit Tests: SafeTensors Single/Sharded + Traversal Security, GGUF v3, Checkpoint Resume
+// =========================================================================
+
+test "Single & multi-shard SafeTensors save/load_auto and strict path-traversal rejection" {
+  let tmp = TempDir.new("sweat-ckpt-st-") else panic("tmp")
+
+  // Build 4 tensors across F32, BF16, F16, and U8
+  let t0 = Tensor.from_f32(List.from([4usize, 8usize]), List.filled(32usize, 1.25f32)) else panic("t0")
+  let t1 = (Tensor.from_f32(List.from([4usize, 8usize]), List.filled(32usize, -2.5f32)) else panic("t1f")).to_bf16() else panic("t1")
+  let t2 = (Tensor.from_f32(List.from([4usize, 8usize]), List.filled(32usize, 0.5f32)) else panic("t2f")).to_f16() else panic("t2")
+  let t3 = Tensor.from_raw_bytes(DType.u8, List.from([16usize]), Bytes.filled(16usize, 77u8)) else panic("t3")
+
+  let items: List[NamedTensor] = List.from([
+      NamedTensor(name: "embed.weight", tensor: t0),
+      NamedTensor(name: "layers.0.q_proj.weight", tensor: t1),
+      NamedTensor(name: "layers.0.v_proj.weight", tensor: t2),
+      NamedTensor(name: "aux.flags", tensor: t3)
+  ])
+  var meta: Map[String, String] = Map.empty()
+  meta.set("format", "pt")
+  meta.set("producer", "sweat_train")
+
+  // 1. Single-file atomic save + auto load
+  let single_path = join(tmp.path(), "single/model.safetensors")
+  let written = save_safetensors_single(single_path, items, meta) else panic("save single")
+  assert written > 0usize
+  let loaded1 = load_safetensors_auto(single_path) else panic("load single")
+  assert loaded1.len() == 4usize
+  assert loaded1.metadata.get("producer").unwrap_or("") == "sweat_train"
+  assert ((loaded1.find("embed.weight") else panic("f0")).get_2d(3usize, 7usize) else panic("g0")) == 1.25f32
+  assert (loaded1.find("layers.0.q_proj.weight") else panic("f1")).dtype == DType.bf16
+  assert (loaded1.find("layers.0.v_proj.weight") else panic("f2")).dtype == DType.f16
+  // Also auto-load by directory path!
+  let loaded1_dir = load_safetensors_auto(join(tmp.path(), "single")) else panic("load single dir")
+  assert loaded1_dir.len() == 4usize
+
+  // 2. Sharded save (t0=128B, t1=64B, t2=64B, t3=16B -> max_shard_bytes=128 splits into 3 shards!)
+  let shard_dir = join(tmp.path(), "sharded")
+  let manifest = save_safetensors_sharded(shard_dir, items, 128usize, meta) else panic("save sharded")
+  assert manifest.shard_files.len() == 3usize
+  assert manifest.shard_files[0usize] == "model-00001-of-00003.safetensors"
+  assert manifest.shard_files[1usize] == "model-00002-of-00003.safetensors"
+  assert manifest.shard_files[2usize] == "model-00003-of-00003.safetensors"
+  assert manifest.total_size == 272u64
+  assert exists(manifest.index_path)
+
+  // Verify index JSON matches HuggingFace schema
+  let idx_raw = read_text_bounded_io(manifest.index_path, DEFAULT_MAX_JSON_BYTES) else panic("idx read")
+  let idx_doc = parse_unique_bounded(idx_raw, DEFAULT_MAX_JSON_NODES) else panic("idx parse")
+  let meta_node = idx_doc.obj_get(0, "metadata") else panic("idx meta")
+  assert (idx_doc.as_u64(idx_doc.obj_get(meta_node, "total_size") else panic("ts")) else panic("tsu")) == 272u64
+
+  // Load seamlessly by directory AND by explicit index.json path
+  let loaded_sh_dir = load_safetensors_auto(shard_dir) else panic("load sharded dir")
+  assert loaded_sh_dir.len() == 4usize && loaded_sh_dir.shard_files.len() == 3usize
+  assert ((loaded_sh_dir.find("layers.0.q_proj.weight") else panic("sh1")).get_2d(0usize, 0usize) else panic("shg1")) == -2.5f32
+  assert ((loaded_sh_dir.find("aux.flags") else panic("sh3")).get_1d(15usize) else panic("shg3")) == 77.0f32
+
+  let loaded_sh_idx = load_safetensors_auto(manifest.index_path) else panic("load sharded idx")
+  assert loaded_sh_idx.len() == 4usize
+
+  // 2b. Oversized single tensor (> max_shard_bytes) gets its own dedicated shard without failing
+  let over_dir = join(tmp.path(), "sharded-oversize")
+  let over_manifest = save_safetensors_sharded(over_dir, items, 64usize, meta) else panic("over")
+  assert over_manifest.shard_files.len() == 4usize
+  let over_loaded = load_safetensors_auto(over_dir) else panic("over load")
+  assert over_loaded.len() == 4usize
+
+  // 3. Security: reject path traversal, absolute paths, subdirectories, and duplicate JSON keys!
+  let evil_dir = join(tmp.path(), "evil")
+  ensure_dir(evil_dir) else panic("evil dir")
+  let bad_indices: List[String] = List.from([
+      "{\"metadata\":{\"total_size\":4},\"weight_map\":{\"w\":\"../escape.safetensors\"}}",
+      "{\"metadata\":{\"total_size\":4},\"weight_map\":{\"w\":\"/etc/passwd\"}}",
+      "{\"metadata\":{\"total_size\":4},\"weight_map\":{\"w\":\"sub/shard.safetensors\"}}",
+      "{\"metadata\":{\"total_size\":4},\"weight_map\":{\"w\":\"..\"}}",
+      "{\"metadata\":{\"total_size\":4},\"weight_map\":{\"w\":\"a..b.safetensors\"}}",
+      "{\"metadata\":{\"total_size\":4},\"weight_map\":{\"w\":\"a.safetensors\",\"w\":\"b.safetensors\"}}"
+  ])
+  var ei = 0usize
+  while ei < bad_indices.len() {
+    let bad_path = join(evil_dir, "bad_{ei}.index.json")
+    atomic_write_text_io(bad_path, bad_indices[ei]) else panic("write bad")
+    assert load_safetensors_auto(bad_path).is_err()
+    ei += 1usize
+  }
+}
+
+test "GGUF v3 export/import round-trip across F32, F16, BF16, Q8_0, Q4_0 with vocab metadata and TransformerModel load" {
+  let tmp = TempDir.new("sweat-ckpt-gguf-") else panic("tmp")
+  let base_cfg = LlamaConfig.tiny(8usize)
+  let cfg = LlamaConfig(
+    ..base_cfg,
+    vocab_size: 8usize,
+    dim: 32usize,
+    hidden_dim: 32usize,
+    n_layers: 1usize,
+    n_heads: 4usize,
+    n_kv_heads: 2usize,
+    max_seq_len: 16usize
+  )
+  let vocab: List[String] = List.from(["<unk>", "<s>", "</s>", "hello", " world", "sweat", "ai", "!"])
+
+  var rng = Rng.seed(777u64)
+  let emb = rng.init_normal(List.from([8usize, 32usize]), 0.0f32, 0.2f32) else panic("emb")
+  let norm = Tensor.filled(List.from([32usize]), 1.0f32) else panic("norm")
+  let w_dd = rng.init_normal(List.from([32usize, 32usize]), 0.0f32, 0.2f32) else panic("wdd")
+  let w_kv = rng.init_normal(List.from([16usize, 32usize]), 0.0f32, 0.2f32) else panic("wkv")
+
+  let tensors: List[NamedTensor] = List.from([
+      NamedTensor(name: "token_embd.weight", tensor: emb),
+      NamedTensor(name: "output_norm.weight", tensor: norm),
+      NamedTensor(name: "output.weight", tensor: emb),
+      NamedTensor(name: "blk.0.attn_norm.weight", tensor: norm),
+      NamedTensor(name: "blk.0.attn_q.weight", tensor: w_dd),
+      NamedTensor(name: "blk.0.attn_k.weight", tensor: w_kv),
+      NamedTensor(name: "blk.0.attn_v.weight", tensor: w_kv),
+      NamedTensor(name: "blk.0.attn_output.weight", tensor: w_dd),
+      NamedTensor(name: "blk.0.ffn_norm.weight", tensor: norm),
+      NamedTensor(name: "blk.0.ffn_gate.weight", tensor: w_dd),
+      NamedTensor(name: "blk.0.ffn_up.weight", tensor: w_dd),
+      NamedTensor(name: "blk.0.ffn_down.weight", tensor: w_dd)
+  ])
+
+  let dtypes: List[DType] = List.from([DType.f32, DType.f16, DType.bf16, DType.q8_0, DType.q4_0])
+  for dt in dtypes {
+    let gpath = join(tmp.path(), "model_{dtype_name(dt)}.gguf")
+    let nbytes = save_gguf_model(gpath, cfg, tensors, vocab, dt) else panic("save gguf")
+    assert nbytes > 0usize
+
+    let loaded = load_gguf_weights(gpath) else panic("load gguf")
+    assert loaded.version == 3u32
+    assert loaded.architecture == "llama"
+    assert loaded.vocab_tokens.len() == 8usize
+    assert loaded.vocab_tokens[0usize] == "<unk>" && loaded.vocab_tokens[4usize] == " world"
+    assert loaded.tensors.len() == 12usize
+
+    let lcfg = loaded.config else panic("gguf cfg")
+    assert lcfg.vocab_size == 8usize && lcfg.dim == 32usize && lcfg.n_layers == 1usize
+    assert lcfg.n_heads == 4usize && lcfg.n_kv_heads == 2usize && lcfg.hidden_dim == 32usize
+
+    let lq = loaded.find("blk.0.attn_q.weight") else panic("find q")
+    assert lq.dtype == dt
+    let lnorm = loaded.find("blk.0.attn_norm.weight") else panic("find norm")
+    if dt == DType.q8_0 || dt == DType.q4_0 {
+      assert lnorm.dtype == DType.f32
+    } else {
+      assert lnorm.dtype == dt
+    }
+
+    // Verify numerical closeness of exported weight against original F32
+    let tol = if dt == DType.f32 {
+      1.0e-6f32
+    } else if dt == DType.f16 || dt == DType.bf16 || dt == DType.q8_0 {
+      2.0e-2f32
+    } else {
+      0.15f32
+    }
+    let lq_f32 = lq.to_f32() else panic("lq f32")
+    for i in 0usize..32usize {
+      assert approx_eq_f32(lq_f32.f32_data[i], w_dd.f32_data[i], tol, tol)
+    }
+
+    // Verify direct interoperability with packages/tensor's TransformerModel.from_gguf!
+    let raw_g = read_bytes_bounded_io(gpath, DEFAULT_MAX_FILE_BYTES) else panic("read g")
+    let gf = GgufFile.parse(raw_g) else panic("gf parse")
+    let tm = TransformerModel.from_gguf(gf) else panic("tm load")
+    let gen = tm.generate_greedy(List.from([1usize, 3usize]), 2usize) else panic("tm gen")
+    assert gen.len() == 2usize
+  }
+}
+
+test "Full resumable TrainingCheckpoint bit-exact round-trip (weights, QLoRA Q4_0, optimizer, scaler, loader, RNG)" {
+  let tmp = TempDir.new("sweat-ckpt-train-") else panic("tmp")
+  var rng = Rng.seed(0xfedcba9876543210u64)
+  // Advance RNG to ensure MSB-set arbitrary 64-bit state
+  for _ in 0usize..7usize { let _ = rng.next_u64() }
+
+  var store = ParamStore.new()
+  let w_f32 = rng.init_normal(List.from([4usize, 8usize]), 0.0f32, 0.3f32) else panic("wf32")
+  let w_bf16 = (rng.init_normal(List.from([4usize, 8usize]), 0.0f32, 0.3f32) else panic("wbf")).to_bf16() else panic("bf16")
+  let w_q4 = quantize_tensor_q4_0(rng.init_normal(List.from([4usize, 32usize]), 0.0f32, 0.3f32) else panic("wq4f")) else panic("q4")
+  let lora_a = rng.init_normal(List.from([2usize, 32usize]), 0.0f32, 0.1f32) else panic("la")
+  let lora_b = rng.init_normal(List.from([4usize, 2usize]), 0.0f32, 0.1f32) else panic("lb")
+
+  let _ = store.add("embed.weight", w_f32, true) else panic("s0")
+  let _ = store.add("norm.weight", w_bf16, true) else panic("s1")
+  let _ = store.add("layers.0.q_proj.weight", w_q4, false) else panic("s2")
+  let _ = store.add("layers.0.q_proj.lora_A.weight", lora_a, true) else panic("s3")
+  let _ = store.add("layers.0.q_proj.lora_B.weight", lora_b, true) else panic("s4")
+
+  let opt_m = rng.init_normal(List.from([2usize, 32usize]), 0.0f32, 0.05f32) else panic("om")
+  let opt_v = rng.init_normal(List.from([2usize, 32usize]), 0.01f32, 0.002f32) else panic("ov")
+  let optim_state = OptimTensorState(
+    step: 42u64,
+    tensors: List.from([
+        NamedTensor(name: "layers.0.q_proj.lora_A.weight.exp_avg", tensor: opt_m),
+        NamedTensor(name: "layers.0.q_proj.lora_A.weight.exp_avg_sq", tensor: opt_v)
+    ])
+  )
+
+  let base_cfg = LlamaConfig.tiny_moe(512usize, 4usize, 2usize)
+  let cfg = LlamaConfig(
+    ..base_cfg,
+    rope_scaling: RopeScaling.yarn(
+      factor: 4.0,
+      orig_max_pos: 64usize,
+      beta_fast: 32.0,
+      beta_slow: 1.0,
+      mscale: 1.15
+    ),
+    norm_kind: NormKind.layer_norm,
+    act_kind: ActKind.gelu,
+    z_loss_weight: 1.0e-4f32,
+    activation_checkpointing: true
+  )
+  let lcfg = LoraConfig(
+    r: 2usize,
+    alpha: 4.0f32,
+    dropout: 0.05f32,
+    use_dora: true,
+    base_dtype: DType.q4_0,
+    targets: List.from(["q_proj", "v_proj"])
+  )
+  let meta = CheckpointMeta(
+    step: 42u64,
+    epoch: 3usize,
+    best_eval_loss: 1.8734291f32,
+    is_lora: true,
+    cfg: cfg,
+    lora_cfg: Option.some(lcfg),
+    scaler: GradScalerState(
+      scale: 32768.0f32,
+      growth_factor: 2.0f32,
+      backoff_factor: 0.5f32,
+      growth_interval: 1000usize,
+      good_steps: 137usize,
+      skipped_steps: 5u64
+    ),
+    loader: DataLoaderState(
+      epoch: 3usize,
+      cursor: 9876usize,
+      rng_state: 0xcafebabe12345678u64
+    ),
+    rng_state: rng.state
+  )
+
+  // Save reference continuation of RNG before checkpoint
+  var rng_ref = Rng(state: rng.state)
+  let expect_u0 = rng_ref.next_u64()
+  let expect_u1 = rng_ref.next_u64()
+  let expect_n0 = rng_ref.next_normal_f32()
+
+  // Test both single-weight and sharded-weight training checkpoint round-trips
+  let ckpt_single = join(tmp.path(), "ckpt-step-42")
+  save_training_checkpoint(ckpt_single, meta, store, optim_state) else panic("save ckpt")
+
+  let ckpt_sharded = join(tmp.path(), "ckpt-step-42-sharded")
+  save_training_checkpoint_sharded(ckpt_sharded, meta, store, optim_state, 128usize) else panic("save ckpt sh")
+
+  let dirs: List[String] = List.from([ckpt_single, ckpt_sharded])
+  for cdir in dirs {
+    // Build a fresh ParamStore with zeros / placeholder tensors of matching shapes
+    var restored_store = ParamStore.new()
+    let _ = restored_store.add("embed.weight", Tensor.zeros(List.from([4usize, 8usize])) else panic("z0"), true) else panic("r0")
+    let _ = restored_store.add("norm.weight", (Tensor.zeros(List.from([4usize, 8usize])) else panic("z1")).to_bf16() else panic("z1b"), true) else panic("r1")
+    let _ = restored_store.add("layers.0.q_proj.weight", quantize_tensor_q4_0(Tensor.zeros(List.from([4usize, 32usize])) else panic("z2")) else panic("z2q"), false) else panic("r2")
+    let _ = restored_store.add("layers.0.q_proj.lora_A.weight", Tensor.zeros(List.from([2usize, 32usize])) else panic("z3"), true) else panic("r3")
+    let _ = restored_store.add("layers.0.q_proj.lora_B.weight", Tensor.zeros(List.from([4usize, 2usize])) else panic("z4"), true) else panic("r4")
+
+    let (rmeta, ropt) = load_training_checkpoint(cdir, inout restored_store) else panic("load ckpt")
+
+    // 1. Bit-exact metadata verification
+    assert rmeta.step == 42u64
+    assert rmeta.epoch == 3usize
+    assert f32_bits(rmeta.best_eval_loss) == f32_bits(meta.best_eval_loss)
+    assert rmeta.is_lora
+    assert rmeta.rng_state == meta.rng_state
+    assert rmeta.loader.epoch == 3usize && rmeta.loader.cursor == 9876usize
+    assert rmeta.loader.rng_state == 0xcafebabe12345678u64
+    assert f32_bits(rmeta.scaler.scale) == f32_bits(32768.0f32)
+    assert rmeta.scaler.good_steps == 137usize && rmeta.scaler.skipped_steps == 5u64
+    assert rmeta.cfg.norm_kind == NormKind.layer_norm && rmeta.cfg.act_kind == ActKind.gelu
+    assert rmeta.cfg.activation_checkpointing && rmeta.cfg.moe.enabled && rmeta.cfg.moe.num_experts == 4usize
+    match rmeta.cfg.rope_scaling {
+      .yarn(factor: f, orig_max_pos: omp, beta_fast: bf, beta_slow: bs, mscale: ms) {
+        assert f64_bits(f) == f64_bits(4.0) && omp == 64usize
+        assert f64_bits(bf) == f64_bits(32.0) && f64_bits(bs) == f64_bits(1.0) && f64_bits(ms) == f64_bits(1.15)
+      }
+      _ { panic("expected yarn rope_scaling") }
+    }
+    let rlcfg = rmeta.lora_cfg else panic("expected lora_cfg")
+    assert rlcfg.r == 2usize && rlcfg.use_dora && rlcfg.base_dtype == DType.q4_0 && rlcfg.targets.len() == 2usize
+
+    // 2. Bit-exact RNG stream continuation
+    var rng_resumed = Rng(state: rmeta.rng_state)
+    assert rng_resumed.next_u64() == expect_u0
+    assert rng_resumed.next_u64() == expect_u1
+    assert f32_bits(rng_resumed.next_normal_f32()) == f32_bits(expect_n0)
+
+    // 3. Bit-exact weights verification (F32, BF16, AND Q4_0!)
+    let rw0 = (restored_store.get(0usize) else panic("rw0")).data
+    for i in 0usize..w_f32.numel {
+      assert f32_bits(rw0.f32_data[i]) == f32_bits(w_f32.f32_data[i])
+    }
+    let rw1 = (restored_store.get(1usize) else panic("rw1")).data
+    assert rw1.dtype == DType.bf16
+    for i in 0usize..w_bf16.raw_data.len() {
+      assert rw1.raw_data[rw1.raw_byte_offset + i] == w_bf16.raw_data[w_bf16.raw_byte_offset + i]
+    }
+    let rw2 = (restored_store.get(2usize) else panic("rw2")).data
+    assert rw2.dtype == DType.q4_0 && shapes_equal(rw2.shape, List.from([4usize, 32usize]))
+    for i in 0usize..w_q4.raw_data.len() {
+      assert rw2.raw_data[rw2.raw_byte_offset + i] == w_q4.raw_data[w_q4.raw_byte_offset + i]
+    }
+
+    // 4. Bit-exact optimizer tensor state verification
+    assert ropt.step == 42u64 && ropt.tensors.len() == 2usize
+    assert ropt.tensors[0usize].name == "layers.0.q_proj.lora_A.weight.exp_avg"
+    for i in 0usize..opt_m.numel {
+      assert f32_bits(ropt.tensors[0usize].tensor.f32_data[i]) == f32_bits(opt_m.f32_data[i])
+      assert f32_bits(ropt.tensors[1usize].tensor.f32_data[i]) == f32_bits(opt_v.f32_data[i])
+    }
+  }
+
+  // Also test checkpoint with +Inf best_eval_loss (pre-eval), lora_cfg=none, RopeScaling.ntk, and empty OptimTensorState
+  let inf_f32 = f32_from_bits(0x7f800000u32)
+  let ntk_cfg = LlamaConfig(..LlamaConfig.tiny(64usize), rope_scaling: RopeScaling.ntk(factor: 2.5))
+  let meta_init = CheckpointMeta(
+    step: 0u64,
+    epoch: 0usize,
+    best_eval_loss: inf_f32,
+    is_lora: false,
+    cfg: ntk_cfg,
+    lora_cfg: Option.none,
+    scaler: GradScalerState.disabled(),
+    loader: DataLoaderState(epoch: 0usize, cursor: 0usize, rng_state: 0xffffffffffffffffu64),
+    rng_state: 0x8000000000000001u64
+  )
+  var tiny_store = ParamStore.new()
+  let _ = tiny_store.add("w", w_f32, true) else panic("tw")
+  let init_dir = join(tmp.path(), "ckpt-step-0")
+  save_training_checkpoint(init_dir, meta_init, tiny_store, OptimTensorState.empty()) else panic("save init")
+  var tiny_restore = ParamStore.new()
+  let _ = tiny_restore.add("w", Tensor.zeros(List.from([4usize, 8usize])) else panic("tz"), true) else panic("trw")
+  let (rm0, ro0) = load_training_checkpoint(init_dir, inout tiny_restore) else panic("load init")
+  assert f32_bits(rm0.best_eval_loss) == 0x7f800000u32
+  assert rm0.lora_cfg.is_none()
+  assert rm0.rng_state == 0x8000000000000001u64
+  assert rm0.loader.rng_state == 0xffffffffffffffffu64
+  assert ro0.step == 0u64 && ro0.tensors.len() == 0usize
+  match rm0.cfg.rope_scaling {
+    .ntk(factor: f) { assert f64_bits(f) == f64_bits(2.5) }
+    _ { panic("expected ntk rope_scaling") }
+  }
+}
+
+test "Checkpoint security & corruption hardening: atomic store preservation, torn steps, symlinks, invalid writers, dense GGUF expert_count=0" {
+  let tmp = TempDir.new("sweat-ckpt-hardening-") else panic("tmp")
+  let w_orig = Tensor.filled(List.from([2usize, 4usize]), 42.0f32) else panic("wo")
+  let w_sentinel = Tensor.filled(List.from([2usize, 4usize]), 99.0f32) else panic("ws")
+  let opt_t = Tensor.filled(List.from([2usize, 4usize]), 0.5f32) else panic("ot")
+
+  var src_store = ParamStore.new()
+  let _ = src_store.add("w", w_orig, true) else panic("add w")
+  let cfg = LlamaConfig.tiny(64usize)
+  let base_meta = CheckpointMeta(
+    step: 10u64,
+    epoch: 1usize,
+    best_eval_loss: 2.0f32,
+    is_lora: false,
+    cfg: cfg,
+    lora_cfg: Option.none,
+    scaler: GradScalerState.disabled(),
+    loader: DataLoaderState(epoch: 1usize, cursor: 12usize, rng_state: 12345u64),
+    rng_state: 67890u64
+  )
+  let opt_state = OptimTensorState(step: 10u64, tensors: List.from([NamedTensor(name: "w.m", tensor: opt_t)]))
+
+  // 1. Truncated optimizer.safetensors MUST return Err AND leave store 100% untouched (still 99.0!)
+  let d_trunc_opt = join(tmp.path(), "trunc-opt")
+  save_training_checkpoint(d_trunc_opt, base_meta, src_store, opt_state) else panic("save1")
+  atomic_write_bytes_io(join(d_trunc_opt, "optimizer.safetensors"), Bytes.from([1u8, 2u8, 3u8])) else panic("corrupt opt")
+  var dst1 = ParamStore.new()
+  let _ = dst1.add("w", w_sentinel, true) else panic("d1")
+  assert load_training_checkpoint(d_trunc_opt, inout dst1).is_err()
+  assert ((dst1.get(0usize) else panic("g1")).data.get_2d(0usize, 0usize) else panic("g1v")) == 99.0f32
+
+  // 2. Truncated weights.safetensors and truncated checkpoint.json preserve store
+  let d_trunc_w = join(tmp.path(), "trunc-w")
+  save_training_checkpoint(d_trunc_w, base_meta, src_store, opt_state) else panic("save2")
+  atomic_write_bytes_io(join(d_trunc_w, "weights.safetensors"), Bytes.from([1u8, 2u8, 3u8])) else panic("corrupt w")
+  assert load_training_checkpoint(d_trunc_w, inout dst1).is_err()
+  assert ((dst1.get(0usize) else panic("g2")).data.get_2d(0usize, 0usize) else panic("g2v")) == 99.0f32
+
+  let d_trunc_j = join(tmp.path(), "trunc-j")
+  save_training_checkpoint(d_trunc_j, base_meta, src_store, opt_state) else panic("save3")
+  atomic_write_text_io(join(d_trunc_j, "checkpoint.json"), "{\"format_version\":1") else panic("corrupt j")
+  assert load_training_checkpoint(d_trunc_j, inout dst1).is_err()
+  assert ((dst1.get(0usize) else panic("g3")).data.get_2d(0usize, 0usize) else panic("g3v")) == 99.0f32
+
+  // 3. Torn checkpoint step mismatch (weights step 20 vs checkpoint.json step 10; optimizer step 99 vs 10)
+  let d_torn_w = join(tmp.path(), "torn-w")
+  save_training_checkpoint(d_torn_w, base_meta, src_store, opt_state) else panic("save4")
+  var torn_wm: Map[String, String] = Map.empty()
+  torn_wm.set("sweat_train_step", "20")
+  torn_wm.set("is_lora", "false")
+  let _ = save_safetensors_single(join(d_torn_w, "weights.safetensors"), src_store.snapshot_named_tensors(), torn_wm) else panic("tws")
+  assert load_training_checkpoint(d_torn_w, inout dst1).is_err()
+  assert ((dst1.get(0usize) else panic("g4")).data.get_2d(0usize, 0usize) else panic("g4v")) == 99.0f32
+
+  let d_torn_o = join(tmp.path(), "torn-o")
+  save_training_checkpoint(d_torn_o, base_meta, src_store, opt_state) else panic("save5")
+  var torn_om: Map[String, String] = Map.empty()
+  torn_om.set("optim_step", "99")
+  let _ = save_safetensors_single(join(d_torn_o, "optimizer.safetensors"), opt_state.tensors, torn_om) else panic("tos")
+  assert load_training_checkpoint(d_torn_o, inout dst1).is_err()
+  assert ((dst1.get(0usize) else panic("g5")).data.get_2d(0usize, 0usize) else panic("g5v")) == 99.0f32
+
+  // 4. Corrupt metadata rejections: NaN best_eval_loss, invalid scaler, non-quantized & orphan quantized_weights
+  let d_nan = join(tmp.path(), "nan-loss")
+  let nan_meta = CheckpointMeta(..base_meta, best_eval_loss: f32_from_bits(0x7fc00000u32))
+  save_training_checkpoint(d_nan, nan_meta, src_store, opt_state) else panic("save nan")
+  assert load_training_checkpoint(d_nan, inout dst1).is_err()
+
+  let d_bad_sc = join(tmp.path(), "bad-scaler")
+  let bad_sc_meta = CheckpointMeta(..base_meta, scaler: GradScalerState(..GradScalerState.disabled(), scale: 0.0f32))
+  save_training_checkpoint(d_bad_sc, bad_sc_meta, src_store, opt_state) else panic("save sc")
+  assert load_training_checkpoint(d_bad_sc, inout dst1).is_err()
+
+  let d_bad_q = join(tmp.path(), "bad-q")
+  save_training_checkpoint(d_bad_q, base_meta, src_store, opt_state) else panic("save q")
+  let bad_q_json = serialize_checkpoint_json(
+    base_meta,
+    10u64,
+    false,
+    List.from([QuantizedWeightEntry(name: "w", dtype: DType.f32, shape: List.from([2usize, 4usize]))])
+  )
+  atomic_write_text_io(join(d_bad_q, "checkpoint.json"), bad_q_json) else panic("wr bq")
+  assert load_training_checkpoint(d_bad_q, inout dst1).is_err()
+
+  let d_orph_q = join(tmp.path(), "orphan-q")
+  save_training_checkpoint(d_orph_q, base_meta, src_store, opt_state) else panic("save oq")
+  let orph_q_json = serialize_checkpoint_json(
+    base_meta,
+    10u64,
+    false,
+    List.from([QuantizedWeightEntry(name: "ghost.weight", dtype: DType.q4_0, shape: List.from([2usize, 32usize]))])
+  )
+  atomic_write_text_io(join(d_orph_q, "checkpoint.json"), orph_q_json) else panic("wr oq")
+  assert load_training_checkpoint(d_orph_q, inout dst1).is_err()
+
+  // 5. Symlinked shard, backslash \, and NUL byte rejection + index max_file_bytes cap
+  let sym_dir = join(tmp.path(), "sym-shard")
+  ensure_dir(sym_dir) else panic("symdir")
+  let real_target = join(tmp.path(), "outside.safetensors")
+  let empty_meta: Map[String, String] = Map.empty()
+  let _ = save_safetensors_single(real_target, List.from([NamedTensor(name: "w", tensor: w_orig)]), empty_meta) else panic("real")
+  let link_path = join(sym_dir, "model-00001-of-00001.safetensors")
+  match symlink(real_target, link_path) {
+    .ok(_) {}
+    .err(e) { panic("symlink failed: {e.message}") }
+  }
+  let sym_idx = join(sym_dir, "model.safetensors.index.json")
+  atomic_write_text_io(
+    sym_idx,
+    "{\"metadata\":{\"total_size\":32},\"weight_map\":{\"w\":\"model-00001-of-00001.safetensors\"}}"
+  ) else panic("symidx")
+  assert load_safetensors_auto(sym_dir).is_err()
+  // Bounded cap also enforces limit on index.json itself
+  assert load_safetensors_auto_bounded(sym_idx, 10usize).is_err()
+
+  assert validate_shard_filename("a\\b.safetensors").is_err()
+  let nul_name = String.from_bytes(Bytes.from([97u8, 0u8, 98u8]))
+  assert validate_shard_filename(nul_name).is_err()
+
+  // 6. Writer invalid-input rejections (duplicates, empty, __metadata__, NUL, 0D/zero-dim GGUF)
+  let dup_list: List[NamedTensor] = List.from([
+      NamedTensor(name: "w", tensor: w_orig),
+      NamedTensor(name: "w", tensor: w_orig)
+  ])
+  assert save_safetensors_single(join(tmp.path(), "dup.safetensors"), dup_list, empty_meta).is_err()
+  assert save_safetensors_single(join(tmp.path(), "empty.safetensors"), List.from([NamedTensor(name: "", tensor: w_orig)]), empty_meta).is_err()
+  assert save_safetensors_single(join(tmp.path(), "res.safetensors"), List.from([NamedTensor(name: "__metadata__", tensor: w_orig)]), empty_meta).is_err()
+  assert save_safetensors_single(join(tmp.path(), "nul.safetensors"), List.from([NamedTensor(name: nul_name, tensor: w_orig)]), empty_meta).is_err()
+  assert save_safetensors_sharded(join(tmp.path(), "sh-res"), List.from([NamedTensor(name: "__metadata__", tensor: w_orig)]), 128usize, empty_meta).is_err()
+  assert save_safetensors_sharded(join(tmp.path(), "sh-nul"), List.from([NamedTensor(name: nul_name, tensor: w_orig)]), 128usize, empty_meta).is_err()
+
+  let empty_vocab: List[String] = List.empty()
+  assert encode_gguf_model(cfg, dup_list, empty_vocab, DType.f32).is_err()
+  assert encode_gguf_model(cfg, List.from([NamedTensor(name: "", tensor: w_orig)]), empty_vocab, DType.f32).is_err()
+  assert encode_gguf_model(cfg, List.from([NamedTensor(name: nul_name, tensor: w_orig)]), empty_vocab, DType.f32).is_err()
+  let zero_dim_t = Tensor.zeros(List.from([0usize, 4usize])) else panic("zdt")
+  assert encode_gguf_model(cfg, List.from([NamedTensor(name: "z", tensor: zero_dim_t)]), empty_vocab, DType.f32).is_err()
+  let scalar_0d = Tensor.from_f32(List.empty(), List.from([1.0f32])) else panic("s0d")
+  assert encode_gguf_model(cfg, List.from([NamedTensor(name: "s", tensor: scalar_0d)]), empty_vocab, DType.f32).is_err()
+
+  // 7. Dense GGUF with llama.expert_count = 0u32 decodes cleanly with MoE disabled
+  var gw_dense = GgufWriter.new(32usize)
+  gw_dense.add_string("general.architecture", "llama")
+  gw_dense.add_u32("llama.vocab_size", 64u32)
+  gw_dense.add_u32("llama.embedding_length", 32u32)
+  gw_dense.add_u32("llama.block_count", 2u32)
+  gw_dense.add_u32("llama.attention.head_count", 4u32)
+  gw_dense.add_u32("llama.attention.head_count_kv", 2u32)
+  gw_dense.add_u32("llama.feed_forward_length", 64u32)
+  gw_dense.add_u32("llama.expert_count", 0u32)
+  gw_dense.add_tensor("w", w_orig) else panic("gwd t")
+  let gwd_raw = gw_dense.finish() else panic("gwd fin")
+  let gwd_loaded = decode_gguf_weights(gwd_raw) else panic("gwd dec")
+  let gwd_cfg = gwd_loaded.config else panic("gwd cfg")
+  assert !gwd_cfg.moe.enabled && gwd_cfg.vocab_size == 64usize
+}

@@ -1,0 +1,2170 @@
+module sweat_train.lora
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (atomic_write_bytes, mkdir_all)
+use std.io (BufReader)
+use std.json (J_ARR, J_OBJ, parse_unique_bounded)
+use std.math (abs_f32, fmt_f64, is_finite, parse_f64, sqrt)
+use std.os (TempDir)
+use std.path (dirname, join)
+use std.rt (
+  checked_add, checked_mul, f32_bits, f32_from_bits,
+  to_f32, to_f64, to_int, to_u32, to_usize
+)
+use std.unicode (is_valid_utf8)
+use sweat_train.types (
+  LoraConfig, ParamId, ParamStore, Rng,
+  all_finite_f32, approx_eq_f32, f32_is_finite, shapes_equal
+)
+use tensor.core (Tensor, checked_numel)
+use tensor.dtype (
+  DType, copy_bytes_range, dtype_from_name, dtype_name, read_u64_le
+)
+use tensor.kernels (
+  matmul_q4_0, matmul_q8_0, quantize_tensor_q4_0, quantize_tensor_q8_0
+)
+use tensor.safetensors (NamedTensor, SafetensorsFile, encode_safetensors)
+
+/// Small positive stabilizer added inside DoRA row L2 norms `sqrt(||v||^2 + eps)` for smooth differentiability.
+pub const DORA_NORM_EPS: F64 = 1.0e-12
+
+/// Default maximum adapter-only SafeTensors file size permitted during bounded reads (1 GiB).
+pub const MAX_LORA_FILE_BYTES: USize = 1073741824usize
+
+/// Maximum JSON AST nodes permitted when inspecting SafeTensors adapter metadata headers.
+pub const MAX_LORA_META_JSON_NODES: USize = 131072usize
+
+// =========================================================================
+// Internal Linear Algebra & Parsing Helpers
+// =========================================================================
+
+fn str_ends_with_lora(ref s: String, ref suffix: String) -> Bool {
+  let slen = s.len()
+  let flen = suffix.len()
+  if flen > slen { return false }
+  let start = slen - flen
+  var i = 0usize
+  while i < flen {
+    if s.byte_at(start + i) != suffix.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn strip_weight_suffix(name: String) -> String {
+  let sfx = ".weight"
+  if str_ends_with_lora(name, sfx) {
+    return name.slice(0usize, name.len() - 7usize)
+  }
+  name
+}
+
+/// Dense F32 matrix multiply `C[M, N] = A[M, K] @ B[N, K]^T` using SIMD `dot_f32`.
+fn matmul_nt_raw(ref a: List[F32], ref b: List[F32], m: USize, k: USize, n: USize) -> List[F32] {
+  var out: List[F32] = List.with_capacity(m * n)
+  var i = 0usize
+  while i < m {
+    let a_off = i * k
+    var j = 0usize
+    while j < n {
+      out.push(std.math.dot_f32(a, a_off, b, j * k, k))
+      j += 1usize
+    }
+    i += 1usize
+  }
+  out
+}
+
+/// Dense F32 matrix multiply `C[M, N] = A[M, K] @ B[K, N]`.
+fn matmul_nn_raw(ref a: List[F32], ref b: List[F32], m: USize, k: USize, n: USize) -> List[F32] {
+  var out: List[F32] = List.filled(m * n, 0.0f32)
+  var i = 0usize
+  while i < m {
+    let a_row = i * k
+    let c_row = i * n
+    var p = 0usize
+    while p < k {
+      let av = a[a_row + p]
+      let b_row = p * n
+      var j = 0usize
+      while j < n {
+        out[c_row + j] += av * b[b_row + j]
+        j += 1usize
+      }
+      p += 1usize
+    }
+    i += 1usize
+  }
+  out
+}
+
+/// Dense F32 matrix multiply `C[M, N] = A[K, M]^T @ B[K, N]`.
+fn matmul_tn_raw(ref a: List[F32], ref b: List[F32], m: USize, k: USize, n: USize) -> List[F32] {
+  var out: List[F32] = List.filled(m * n, 0.0f32)
+  var p = 0usize
+  while p < k {
+    let a_row = p * m
+    let b_row = p * n
+    var i = 0usize
+    while i < m {
+      let av = a[a_row + i]
+      let c_row = i * n
+      var j = 0usize
+      while j < n {
+        out[c_row + j] += av * b[b_row + j]
+        j += 1usize
+      }
+      i += 1usize
+    }
+    p += 1usize
+  }
+  out
+}
+
+/// Convert a 2D base weight tensor to the requested LoRA/QLoRA storage dtype (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`).
+fn convert_base_weight(ref w: Tensor, target_dtype: DType) fails String -> Tensor {
+  if w.rank() != 2usize {
+    fail "LoraLinear: base weight must be 2D [out_features, in_features], got rank {w.rank()}"
+  }
+  if target_dtype == DType.i8 || target_dtype == DType.u8 {
+    fail "LoraLinear: unsupported base_dtype {dtype_name(target_dtype)} (expected F32, F16, BF16, Q8_0, or Q4_0)"
+  }
+  if w.dtype == target_dtype {
+    return w.contiguous()?
+  }
+  match target_dtype {
+    .f32 { w.to_f32()? }
+    .f16 { w.to_f16()? }
+    .bf16 { w.to_bf16()? }
+    .q8_0 { quantize_tensor_q8_0(w)? }
+    .q4_0 { quantize_tensor_q4_0(w)? }
+    _ { fail "LoraLinear: unsupported base_dtype" }
+  }
+}
+
+/// Compute exact row-wise L2 norms `sqrt(sum_k w[r, k]^2 + DORA_NORM_EPS)` in F64 for a 2D `[rows, cols]` F32 matrix.
+fn compute_row_norms_f64(ref w_f32: List[F32], rows: USize, cols: USize) -> List[F64] {
+  var norms: List[F64] = List.with_capacity(rows)
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    var acc = 0.0
+    var c = 0usize
+    while c < cols {
+      let v = to_f64(w_f32[base + c])
+      acc += v * v
+      c += 1usize
+    }
+    norms.push(sqrt(acc + DORA_NORM_EPS))
+    r += 1usize
+  }
+  norms
+}
+
+/// Initialize LoRA `A [rank, in_features]` using Kaiming-uniform `U(-1/sqrt(in_features), +1/sqrt(in_features))`.
+fn init_lora_a_kaiming_uniform(rank: USize, in_features: USize, inout rng: Rng) fails String -> Tensor {
+  if rank == 0usize || in_features == 0usize {
+    fail "LoraLinear: rank and in_features must be > 0"
+  }
+  let bound = 1.0 / sqrt(to_f64(in_features))
+  let n = checked_numel(List.from([rank, in_features]))?
+  var vals: List[F32] = List.with_capacity(n)
+  var i = 0usize
+  while i < n {
+    let u = rng.next_f64() * 2.0 - 1.0
+    vals.push(to_f32(u * bound))
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([rank, in_features]), vals)?
+}
+
+/// Flatten 1D `[K]`, 2D `[M, K]`, or 3D `[B, S, K]` tensor into `(m_rows, flat_f32)`.
+fn flatten_input_rows(ref x: Tensor, expected_k: USize) fails String -> (USize, List[F32]) {
+  let r = x.rank()
+  if r == 0usize || r > 3usize {
+    fail "LoraLinear: input rank must be 1, 2, or 3, got {r}"
+  }
+  let k = x.shape[r - 1usize]
+  if k != expected_k {
+    fail "LoraLinear: input last dim ({k}) != in_features ({expected_k})"
+  }
+  let m = if r == 1usize {
+    1usize
+  } else if r == 2usize {
+    x.shape[0usize]
+  } else {
+    checked_mul(x.shape[0usize], x.shape[1usize]) else { fail "LoraLinear: batch * seq overflow" }
+  }
+  let xf = x.to_f32()?
+  (m, xf.f32_data)
+}
+
+/// Build output shape matching `in_shape` with last dimension replaced by `new_last`.
+fn replace_last_dim(ref in_shape: List[USize], new_last: USize) -> List[USize] {
+  var out = in_shape
+  if out.len() > 0usize {
+    out[out.len() - 1usize] = new_last
+  }
+  out
+}
+
+/// Compute `Y_base[M, N] = X[M, K] @ W[N, K]^T` dispatching quantized Q4_0/Q8_0 or F32/F16/BF16 base weights.
+fn forward_base_matmul(
+  ref x_flat: List[F32],
+  m: USize,
+  k: USize,
+  ref base_weight: Tensor
+) fails String -> List[F32] {
+  let n = base_weight.shape[0usize]
+  if base_weight.dtype == DType.q4_0 {
+    let x2d = Tensor.from_f32(List.from([m, k]), x_flat)?
+    let y = matmul_q4_0(x2d, base_weight)?
+    return y.f32_data
+  }
+  if base_weight.dtype == DType.q8_0 {
+    let x2d = Tensor.from_f32(List.from([m, k]), x_flat)?
+    let y = matmul_q8_0(x2d, base_weight)?
+    return y.f32_data
+  }
+  let wf = base_weight.to_f32()?
+  matmul_nt_raw(x_flat, wf.f32_data, m, k, n)
+}
+
+fn split_csv_nonempty(ref s: String) -> List[String] {
+  var out: List[String] = List.empty()
+  var start = 0usize
+  var i = 0usize
+  while i <= s.len() {
+    let at_end = i == s.len()
+    let is_sep = if at_end { true } else { s.byte_at(i) == 44u8 }
+    if is_sep {
+      if i > start {
+        let part = s.slice(start, i)
+        if !part.is_empty() {
+          out.push(part)
+        }
+      }
+      start = i + 1usize
+    }
+    i += 1usize
+  }
+  out
+}
+
+fn join_csv(ref items: List[String]) -> String {
+  var b = std.strings.Builder.new()
+  var i = 0usize
+  while i < items.len() {
+    if i > 0usize { b.push_str(",") }
+    b.push_str(items[i])
+    i += 1usize
+  }
+  b.as_string()
+}
+
+fn parse_targets_meta(ref s: String) fails String -> List[String] {
+  if s.len() >= 2usize && s.byte_at(0usize) == 91u8 {
+    let doc = parse_unique_bounded(s, MAX_LORA_META_JSON_NODES)?
+    if doc.nodes[0usize].kind != J_ARR {
+      fail "decode_lora_safetensors: invalid JSON array in targets metadata"
+    }
+    let n = doc.arr_len(0)
+    var out: List[String] = List.with_capacity(n)
+    var i = 0usize
+    while i < n {
+      let elem = doc.arr_get(0, i) else { fail "decode_lora_safetensors: malformed targets array" }
+      let ts = doc.as_str(elem) else { fail "decode_lora_safetensors: targets element must be string" }
+      out.push(ts)
+      i += 1usize
+    }
+    return out
+  }
+  split_csv_nonempty(s)
+}
+
+/// Extract all `__metadata__` string key-value pairs directly from a validated SafeTensors byte buffer.
+fn extract_safetensors_metadata(ref raw: Bytes) fails String -> Map[String, String] {
+  let hdr_len = to_usize(read_u64_le(raw, 0usize)?)
+  let payload_off = checked_add(8usize, hdr_len) else {
+    fail "decode_lora_safetensors: header offset overflow"
+  }
+  let hdr_bytes = copy_bytes_range(raw, 8usize, payload_off)?
+  if !is_valid_utf8(hdr_bytes) {
+    fail "decode_lora_safetensors: header is not valid UTF-8"
+  }
+  let hdr_str = String.from_bytes(hdr_bytes)
+  let doc = parse_unique_bounded(hdr_str, MAX_LORA_META_JSON_NODES)?
+  var meta: Map[String, String] = Map.empty()
+  match doc.obj_get(0, "__metadata__") {
+    .some(mid) {
+      if doc.nodes[to_usize(mid)].kind != J_OBJ {
+        fail "decode_lora_safetensors: __metadata__ must be an object"
+      }
+      let mkeys = doc.obj_keys(mid) else { fail "decode_lora_safetensors: invalid __metadata__" }
+      var i = 0usize
+      while i < mkeys.len() {
+        let mk = mkeys[i]
+        let mv_id = doc.obj_get(mid, mk) else { fail "decode_lora_safetensors: missing metadata entry" }
+        let mv = doc.as_str(mv_id) else { fail "decode_lora_safetensors: metadata value must be string" }
+        meta.set(mk, mv)
+        i += 1usize
+      }
+    }
+    .none {}
+  }
+  meta
+}
+
+// =========================================================================
+// LoRA / DoRA / QLoRA Core Adapter Layer
+// =========================================================================
+
+/// Saved forward intermediates required for exact analytical `LoraLinear.backward`.
+pub struct LoraCache {
+  pub input_shape: List[USize]
+  pub m_rows: USize
+  pub x_drop: List[F32]
+  pub dropout_mask: Option[List[F32]]
+  pub h: List[F32]
+  pub dora_u: Option[List[F32]]
+  pub dora_v: Option[List[F32]]
+  pub dora_norms: Option[List[F64]]
+}
+
+/// Output and backward cache returned by `LoraLinear.forward`.
+pub struct LoraForwardOut {
+  pub output: Tensor
+  pub cache: LoraCache
+}
+
+/// Exact analytical gradients returned by `LoraLinear.backward`.
+pub struct LoraGrads {
+  pub dx: Tensor
+  pub da: Tensor
+  pub db: Tensor
+  pub dm: Option[Tensor]
+}
+
+/// First-class linear fine-tuning adapter supporting LoRA, DoRA (direction-magnitude decomposition),
+/// and QLoRA (`Q4_0`, `Q8_0`, `F16`, `BF16`, or `F32` frozen base weights) with exact analytical gradients
+/// and lossless dense weight merge-back.
+pub struct LoraLinear {
+  pub name: String
+  pub in_features: USize
+  pub out_features: USize
+  pub rank: USize
+  pub alpha: F32
+  pub scaling: F32
+  pub dropout: F32
+  pub use_dora: Bool
+  pub base_dtype: DType
+  pub base_weight: Tensor
+  pub lora_a: Tensor
+  pub lora_b: Tensor
+  pub dora_magnitude: Option[Tensor]
+}
+
+/// Ergonomic alias for `LoraLinear` used across model and training APIs.
+pub type LoraAdapter = LoraLinear
+
+impl LoraLinear {
+  /// Construct a `LoraLinear` adapter wrapping a frozen 2D `base_weight [out, in]`.
+  /// Converts `base_weight` to `cfg.base_dtype` (F32/F16/BF16/Q8_0/Q4_0), initializes `A [r, in]`
+  /// with Kaiming-uniform `U(-1/sqrt(in), +1/sqrt(in))`, initializes `B [out, r]` to exact zeros
+  /// (ensuring zero initial delta), and for DoRA initializes `m [out]` to row L2 norms of `base_weight`.
+  pub fn new(
+    name: String,
+    base_weight: Tensor,
+    ref cfg: LoraConfig,
+    inout rng: Rng
+  ) fails String -> LoraLinear {
+    cfg.validate()?
+    if base_weight.rank() != 2usize {
+      fail "LoraLinear.new: base_weight must be 2D [out, in], got rank {base_weight.rank()}"
+    }
+    let out_f = base_weight.shape[0usize]
+    let in_f = base_weight.shape[1usize]
+    if out_f == 0usize || in_f == 0usize {
+      fail "LoraLinear.new: base_weight dimensions ({out_f}, {in_f}) must be positive"
+    }
+    let stored_base = convert_base_weight(base_weight, cfg.base_dtype)?
+    let a = init_lora_a_kaiming_uniform(cfg.r, in_f, inout rng)?
+    let b = Tensor.zeros(List.from([out_f, cfg.r]))?
+    let mag_opt: Option[Tensor] = if cfg.use_dora {
+      let wf = stored_base.to_f32()?
+      let norms = compute_row_norms_f64(wf.f32_data, out_f, in_f)
+      var m_vals: List[F32] = List.with_capacity(out_f)
+      var i = 0usize
+      while i < out_f {
+        m_vals.push(to_f32(norms[i]))
+        i += 1usize
+      }
+      Option.some(Tensor.from_f32(List.from([out_f]), m_vals)?)
+    } else {
+      Option.none
+    }
+    LoraLinear(
+      name: name,
+      in_features: in_f,
+      out_features: out_f,
+      rank: cfg.r,
+      alpha: cfg.alpha,
+      scaling: cfg.scaling(),
+      dropout: cfg.dropout,
+      use_dora: cfg.use_dora,
+      base_dtype: cfg.base_dtype,
+      base_weight: stored_base,
+      lora_a: a,
+      lora_b: b,
+      dora_magnitude: mag_opt
+    )
+  }
+
+  /// Construct a `LoraLinear` adapter from explicit base and adapter tensors with strict validation.
+  pub fn from_parts(
+    name: String,
+    base_weight: Tensor,
+    lora_a: Tensor,
+    lora_b: Tensor,
+    dora_magnitude: Option[Tensor],
+    alpha: F32,
+    dropout: F32
+  ) fails String -> LoraLinear {
+    if base_weight.rank() != 2usize {
+      fail "LoraLinear.from_parts: base_weight must be 2D"
+    }
+    if base_weight.dtype == DType.i8 || base_weight.dtype == DType.u8 {
+      fail "LoraLinear.from_parts: unsupported base_dtype {dtype_name(base_weight.dtype)} (expected F32, F16, BF16, Q8_0, or Q4_0)"
+    }
+    let out_f = base_weight.shape[0usize]
+    let in_f = base_weight.shape[1usize]
+    if out_f == 0usize || in_f == 0usize {
+      fail "LoraLinear.from_parts: base_weight dimensions must be positive"
+    }
+    if lora_a.rank() != 2usize || lora_b.rank() != 2usize {
+      fail "LoraLinear.from_parts: lora_a and lora_b must be 2D"
+    }
+    let r = lora_a.shape[0usize]
+    if r == 0usize {
+      fail "LoraLinear.from_parts: rank must be > 0"
+    }
+    if lora_a.shape[1usize] != in_f {
+      fail "LoraLinear.from_parts: lora_a shape [{r}, {lora_a.shape[1usize]}] mismatches in_features {in_f}"
+    }
+    if lora_b.shape[0usize] != out_f || lora_b.shape[1usize] != r {
+      fail "LoraLinear.from_parts: lora_b shape [{lora_b.shape[0usize]}, {lora_b.shape[1usize]}] expected [{out_f}, {r}]"
+    }
+    if alpha <= 0.0f32 || !f32_is_finite(alpha) {
+      fail "LoraLinear.from_parts: alpha must be finite and > 0"
+    }
+    if dropout < 0.0f32 || dropout >= 1.0f32 || !f32_is_finite(dropout) {
+      fail "LoraLinear.from_parts: dropout must be finite in [0, 1)"
+    }
+    let af = lora_a.to_f32()?
+    let bf = lora_b.to_f32()?
+    let use_dora = dora_magnitude.is_some()
+    let mag_opt: Option[Tensor] = match dora_magnitude {
+      .some(m) {
+        if m.rank() != 1usize || m.shape[0usize] != out_f {
+          fail "LoraLinear.from_parts: dora_magnitude shape must be [{out_f}]"
+        }
+        Option.some(m.to_f32()?)
+      }
+      .none { Option.none }
+    }
+    let scaling = alpha / to_f32(to_int(r))
+    LoraLinear(
+      name: name,
+      in_features: in_f,
+      out_features: out_f,
+      rank: r,
+      alpha: alpha,
+      scaling: scaling,
+      dropout: dropout,
+      use_dora: use_dora,
+      base_dtype: base_weight.dtype,
+      base_weight: base_weight.contiguous()?,
+      lora_a: af,
+      lora_b: bf,
+      dora_magnitude: mag_opt
+    )
+  }
+
+  /// Return the number of trainable scalar elements (`A + B` plus optional DoRA `m`).
+  pub fn trainable_numel(ref self) -> USize {
+    let base_ab = self.rank * self.in_features + self.out_features * self.rank
+    if self.use_dora { base_ab + self.out_features } else { base_ab }
+  }
+
+  /// Replace the frozen base weight tensor (e.g. after checkpoint resume), validating 2D shape and dtype.
+  pub fn set_base_weight(inout self, base_weight: Tensor) fails String -> Unit {
+    if base_weight.rank() != 2usize {
+      fail "LoraLinear.set_base_weight: base_weight must be 2D [out, in], got rank {base_weight.rank()}"
+    }
+    if base_weight.shape[0usize] != self.out_features || base_weight.shape[1usize] != self.in_features {
+      fail "LoraLinear.set_base_weight: shape [{base_weight.shape[0usize]}, {base_weight.shape[1usize]}] != expected [{self.out_features}, {self.in_features}]"
+    }
+    if base_weight.dtype == DType.i8 || base_weight.dtype == DType.u8 {
+      fail "LoraLinear.set_base_weight: unsupported base_dtype {dtype_name(base_weight.dtype)} (expected F32, F16, BF16, Q8_0, or Q4_0)"
+    }
+    self.base_weight = base_weight.contiguous()?
+    self.base_dtype = self.base_weight.dtype
+  }
+
+  /// Replace trainable adapter tensors (`lora_a`, `lora_b`, optional `dora_magnitude`) with shape validation.
+  pub fn set_adapter_weights(
+    inout self,
+    lora_a: Tensor,
+    lora_b: Tensor,
+    dora_magnitude: Option[Tensor]
+  ) fails String -> Unit {
+    if !shapes_equal(lora_a.shape, self.lora_a.shape) {
+      fail "LoraLinear.set_adapter_weights: lora_a shape mismatch"
+    }
+    if !shapes_equal(lora_b.shape, self.lora_b.shape) {
+      fail "LoraLinear.set_adapter_weights: lora_b shape mismatch"
+    }
+    self.lora_a = lora_a.to_f32()?
+    self.lora_b = lora_b.to_f32()?
+    if self.use_dora {
+      match dora_magnitude {
+        .some(m) {
+          if m.rank() != 1usize || m.shape[0usize] != self.out_features {
+            fail "LoraLinear.set_adapter_weights: dora_magnitude shape mismatch"
+          }
+          self.dora_magnitude = Option.some(m.to_f32()?)
+        }
+        .none {
+          fail "LoraLinear.set_adapter_weights: missing dora_magnitude for DoRA adapter"
+        }
+      }
+    } else if dora_magnitude.is_some() {
+      fail "LoraLinear.set_adapter_weights: unexpected dora_magnitude for non-DoRA adapter"
+    }
+  }
+
+  /// Run forward pass for LoRA, DoRA, or QLoRA on 1D `[in]`, 2D `[M, in]`, or 3D `[B, S, in]` input `x`.
+  /// When `training && dropout > 0`, applies inverted dropout to the low-rank branch input using `rng`.
+  pub fn forward(
+    ref self,
+    ref x: Tensor,
+    training: Bool,
+    inout rng: Rng
+  ) fails String -> LoraForwardOut {
+    let (m_rows, x_flat) = flatten_input_rows(x, self.in_features)?
+    let out_shape = replace_last_dim(x.shape, self.out_features)
+
+    // 1. Frozen base projection Y_base = X @ W_base^T (uses Q4_0/Q8_0 kernels for QLoRA!)
+    let y_base = forward_base_matmul(x_flat, m_rows, self.in_features, self.base_weight)?
+
+    // 2. Optional inverted dropout on low-rank adapter input
+    let use_drop = training && self.dropout > 0.0f32
+    var x_drop = x_flat
+    var mask_opt: Option[List[F32]] = Option.none
+    if use_drop {
+      let inv_keep = 1.0f32 / (1.0f32 - self.dropout)
+      let n_el = x_flat.len()
+      var mask: List[F32] = List.with_capacity(n_el)
+      var xd: List[F32] = List.with_capacity(n_el)
+      var i = 0usize
+      while i < n_el {
+        if rng.next_f32() < self.dropout {
+          mask.push(0.0f32)
+          xd.push(0.0f32)
+        } else {
+          mask.push(inv_keep)
+          xd.push(x_flat[i] * inv_keep)
+        }
+        i += 1usize
+      }
+      x_drop = xd
+      mask_opt = Option.some(mask)
+    }
+
+    // 3. Low-rank branch: H = X_drop @ A^T [M, r], Delta = H @ B^T [M, out]
+    let a_f32 = self.lora_a.to_f32()?
+    let b_f32 = self.lora_b.to_f32()?
+    let h = matmul_nt_raw(x_drop, a_f32.f32_data, m_rows, self.in_features, self.rank)
+    let delta = matmul_nt_raw(h, b_f32.f32_data, m_rows, self.rank, self.out_features)
+
+    let total_out = m_rows * self.out_features
+    var u_vec: List[F32] = List.with_capacity(total_out)
+    var i = 0usize
+    while i < total_out {
+      u_vec.push(y_base[i] + self.scaling * delta[i])
+      i += 1usize
+    }
+
+    if !self.use_dora {
+      let out_t = Tensor.from_f32(out_shape, u_vec)?
+      let cache = LoraCache(
+        input_shape: x.shape,
+        m_rows: m_rows,
+        x_drop: x_drop,
+        dropout_mask: mask_opt,
+        h: h,
+        dora_u: Option.none,
+        dora_v: Option.none,
+        dora_norms: Option.none
+      )
+      return LoraForwardOut(output: out_t, cache: cache)
+    }
+
+    // 4. DoRA exact direction-magnitude decomposition:
+    //    V = W_eff + s * (B @ A), c_n = sqrt(||V_n||^2 + eps), Y[i, n] = (m_n / c_n) * U[i, n]
+    let mag_t = match self.dora_magnitude {
+      .some(mt) { mt.to_f32()? }
+      .none { fail "LoraLinear.forward: missing dora_magnitude for DoRA adapter" }
+    }
+    let wf = self.base_weight.to_f32()?
+    let ba = matmul_nn_raw(b_f32.f32_data, a_f32.f32_data, self.out_features, self.rank, self.in_features)
+    let w_numel = self.out_features * self.in_features
+    var v_mat: List[F32] = List.with_capacity(w_numel)
+    var wi = 0usize
+    while wi < w_numel {
+      v_mat.push(wf.f32_data[wi] + self.scaling * ba[wi])
+      wi += 1usize
+    }
+    let norms = compute_row_norms_f64(v_mat, self.out_features, self.in_features)
+
+    var scales: List[F64] = List.with_capacity(self.out_features)
+    var o = 0usize
+    while o < self.out_features {
+      scales.push(to_f64(mag_t.f32_data[o]) / norms[o])
+      o += 1usize
+    }
+
+    var y_vec: List[F32] = List.with_capacity(total_out)
+    var row = 0usize
+    while row < m_rows {
+      let base_r = row * self.out_features
+      var col = 0usize
+      while col < self.out_features {
+        y_vec.push(to_f32(scales[col] * to_f64(u_vec[base_r + col])))
+        col += 1usize
+      }
+      row += 1usize
+    }
+
+    let out_t = Tensor.from_f32(out_shape, y_vec)?
+    let cache = LoraCache(
+      input_shape: x.shape,
+      m_rows: m_rows,
+      x_drop: x_drop,
+      dropout_mask: mask_opt,
+      h: h,
+      dora_u: Option.some(u_vec),
+      dora_v: Option.some(v_mat),
+      dora_norms: Option.some(norms)
+    )
+    LoraForwardOut(output: out_t, cache: cache)
+  }
+
+  /// Convenience inference forward pass (`training = false`, deterministic zero dropout).
+  pub fn forward_eval(ref self, ref x: Tensor) fails String -> Tensor {
+    var dummy_rng = Rng.seed(0u64)
+    let res = self.forward(x, false, inout dummy_rng)?
+    res.output
+  }
+
+  /// Exact analytical backward pass returning `(dX, dA, dB, optional dm)` for LoRA, DoRA, and QLoRA.
+  /// For DoRA, computes the exact total derivative including the full Jacobian through row norm `||W + s*B@A||_row`.
+  pub fn backward(ref self, ref dy: Tensor, ref cache: LoraCache) fails String -> LoraGrads {
+    let in_rank = cache.input_shape.len()
+    if in_rank == 0usize || in_rank > 3usize {
+      fail "LoraLinear.backward: invalid cached input rank {in_rank}"
+    }
+    if cache.input_shape[in_rank - 1usize] != self.in_features {
+      fail "LoraLinear.backward: cached input last dim ({cache.input_shape[in_rank - 1usize]}) != in_features ({self.in_features})"
+    }
+    let expected_m = if in_rank == 1usize {
+      1usize
+    } else if in_rank == 2usize {
+      cache.input_shape[0usize]
+    } else {
+      checked_mul(cache.input_shape[0usize], cache.input_shape[1usize]) else {
+        fail "LoraLinear.backward: cached batch * seq overflow"
+      }
+    }
+    if cache.m_rows != expected_m {
+      fail "LoraLinear.backward: cache.m_rows ({cache.m_rows}) != input_shape leading dims ({expected_m})"
+    }
+    let expected_out_shape = replace_last_dim(cache.input_shape, self.out_features)
+    if !shapes_equal(dy.shape, expected_out_shape) {
+      fail "LoraLinear.backward: dy shape mismatch"
+    }
+    let m_rows = cache.m_rows
+    let expected_x_len = checked_mul(m_rows, self.in_features) else {
+      fail "LoraLinear.backward: m_rows * in_features overflow"
+    }
+    let expected_h_len = checked_mul(m_rows, self.rank) else {
+      fail "LoraLinear.backward: m_rows * rank overflow"
+    }
+    let expected_y_len = checked_mul(m_rows, self.out_features) else {
+      fail "LoraLinear.backward: m_rows * out_features overflow"
+    }
+    let expected_w_len = checked_mul(self.out_features, self.in_features) else {
+      fail "LoraLinear.backward: out_features * in_features overflow"
+    }
+    if cache.x_drop.len() != expected_x_len {
+      fail "LoraLinear.backward: cache.x_drop length ({cache.x_drop.len()}) != expected ({expected_x_len})"
+    }
+    if cache.h.len() != expected_h_len {
+      fail "LoraLinear.backward: cache.h length ({cache.h.len()}) != expected ({expected_h_len})"
+    }
+    if let mask = cache.dropout_mask {
+      if mask.len() != expected_x_len {
+        fail "LoraLinear.backward: cache.dropout_mask length ({mask.len()}) != expected ({expected_x_len})"
+      }
+    }
+    let dy_f32 = dy.to_f32()?
+    if dy_f32.f32_data.len() != expected_y_len {
+      fail "LoraLinear.backward: dy element count ({dy_f32.f32_data.len()}) != expected ({expected_y_len})"
+    }
+    let a_f32 = self.lora_a.to_f32()?
+    let b_f32 = self.lora_b.to_f32()?
+    let w_eff = self.base_weight.to_f32()?
+
+    var du = dy_f32.f32_data
+    var dm_opt: Option[Tensor] = Option.none
+    var dv_norm_opt: Option[List[F32]] = Option.none
+
+    if self.use_dora {
+      let mag_t = match self.dora_magnitude {
+        .some(mt) { mt.to_f32()? }
+        .none { fail "LoraLinear.backward: missing dora_magnitude" }
+      }
+      let u_vec = match cache.dora_u {
+        .some(uv) { uv }
+        .none { fail "LoraLinear.backward: missing cached DoRA U activation" }
+      }
+      let v_mat = match cache.dora_v {
+        .some(vm) { vm }
+        .none { fail "LoraLinear.backward: missing cached DoRA V weight" }
+      }
+      let norms = match cache.dora_norms {
+        .some(ns) { ns }
+        .none { fail "LoraLinear.backward: missing cached DoRA row norms" }
+      }
+      if u_vec.len() != expected_y_len {
+        fail "LoraLinear.backward: cache.dora_u length ({u_vec.len()}) != expected ({expected_y_len})"
+      }
+      if v_mat.len() != expected_w_len {
+        fail "LoraLinear.backward: cache.dora_v length ({v_mat.len()}) != expected ({expected_w_len})"
+      }
+      if norms.len() != self.out_features {
+        fail "LoraLinear.backward: cache.dora_norms length ({norms.len()}) != out_features ({self.out_features})"
+      }
+      var ni = 0usize
+      while ni < norms.len() {
+        if !is_finite(norms[ni]) || norms[ni] <= 0.0 {
+          fail "LoraLinear.backward: cache.dora_norms[{ni}] must be finite and > 0"
+        }
+        ni += 1usize
+      }
+
+      // Compute dm[n] = sum_i dy[i, n] * U[i, n] / c[n],
+      // dU[i, n] = dy[i, n] * (m[n] / c[n]),
+      // and alpha_norm[n] = -(m[n] / c[n]^3) * sum_i (dy[i, n] * U[i, n])
+      var dm_vals: List[F32] = List.with_capacity(self.out_features)
+      var alpha_norm: List[F64] = List.with_capacity(self.out_features)
+      var col_scales: List[F64] = List.with_capacity(self.out_features)
+      var n = 0usize
+      while n < self.out_features {
+        var dot_dy_u = 0.0
+        var row = 0usize
+        while row < m_rows {
+          let idx = row * self.out_features + n
+          dot_dy_u += to_f64(dy_f32.f32_data[idx]) * to_f64(u_vec[idx])
+          row += 1usize
+        }
+        let c = norms[n]
+        let mv = to_f64(mag_t.f32_data[n])
+        dm_vals.push(to_f32(dot_dy_u / c))
+        col_scales.push(mv / c)
+        alpha_norm.push(-(mv / (c * c * c)) * dot_dy_u)
+        n += 1usize
+      }
+
+      var du_scaled: List[F32] = List.with_capacity(m_rows * self.out_features)
+      var row = 0usize
+      while row < m_rows {
+        let base_r = row * self.out_features
+        var col = 0usize
+        while col < self.out_features {
+          du_scaled.push(to_f32(to_f64(dy_f32.f32_data[base_r + col]) * col_scales[col]))
+          col += 1usize
+        }
+        row += 1usize
+      }
+      du = du_scaled
+      dm_opt = Option.some(Tensor.from_f32(List.from([self.out_features]), dm_vals)?)
+
+      // dV_norm[n, k] = alpha_norm[n] * V[n, k]
+      var dv_norm: List[F32] = List.with_capacity(self.out_features * self.in_features)
+      n = 0usize
+      while n < self.out_features {
+        let an = alpha_norm[n]
+        let v_off = n * self.in_features
+        var k = 0usize
+        while k < self.in_features {
+          dv_norm.push(to_f32(an * to_f64(v_mat[v_off + k])))
+          k += 1usize
+        }
+        n += 1usize
+      }
+      dv_norm_opt = Option.some(dv_norm)
+    }
+
+    // Path 1: Direct path through U = X @ W_eff^T + s * (X_drop @ A^T) @ B^T
+    // dB_direct = s * (dU^T @ H)  -> [out, r]
+    var db_vals = matmul_tn_raw(du, cache.h, self.out_features, m_rows, self.rank)
+    var bi = 0usize
+    while bi < db_vals.len() {
+      db_vals[bi] *= self.scaling
+      bi += 1usize
+    }
+
+    // dH = s * (dU @ B)  -> [M, r]
+    var dh = matmul_nn_raw(du, b_f32.f32_data, m_rows, self.out_features, self.rank)
+    var hi = 0usize
+    while hi < dh.len() {
+      dh[hi] *= self.scaling
+      hi += 1usize
+    }
+
+    // dA_direct = dH^T @ X_drop  -> [r, in]
+    var da_vals = matmul_tn_raw(dh, cache.x_drop, self.rank, m_rows, self.in_features)
+
+    // Path 2 (DoRA only): Norm Jacobian contribution dB_norm = s * (dV_norm @ A^T), dA_norm = s * (B^T @ dV_norm)
+    match dv_norm_opt {
+      .some(dv_norm) {
+        let db_norm = matmul_nt_raw(dv_norm, a_f32.f32_data, self.out_features, self.in_features, self.rank)
+        var i = 0usize
+        while i < db_vals.len() {
+          db_vals[i] += self.scaling * db_norm[i]
+          i += 1usize
+        }
+        let da_norm = matmul_tn_raw(b_f32.f32_data, dv_norm, self.rank, self.out_features, self.in_features)
+        i = 0usize
+        while i < da_vals.len() {
+          da_vals[i] += self.scaling * da_norm[i]
+          i += 1usize
+        }
+      }
+      .none {}
+    }
+
+    // dX = dU @ W_eff + (dH @ A) * dropout_mask
+    var dx_vals = matmul_nn_raw(du, w_eff.f32_data, m_rows, self.out_features, self.in_features)
+    let dx_lora = matmul_nn_raw(dh, a_f32.f32_data, m_rows, self.rank, self.in_features)
+    match cache.dropout_mask {
+      .some(mask) {
+        var i = 0usize
+        while i < dx_vals.len() {
+          dx_vals[i] += dx_lora[i] * mask[i]
+          i += 1usize
+        }
+      }
+      .none {
+        var i = 0usize
+        while i < dx_vals.len() {
+          dx_vals[i] += dx_lora[i]
+          i += 1usize
+        }
+      }
+    }
+
+    let dx_t = Tensor.from_f32(cache.input_shape, dx_vals)?
+    let da_t = Tensor.from_f32(List.from([self.rank, self.in_features]), da_vals)?
+    let db_t = Tensor.from_f32(List.from([self.out_features, self.rank]), db_vals)?
+    LoraGrads(dx: dx_t, da: da_t, db: db_t, dm: dm_opt)
+  }
+
+  /// Losslessly merge the LoRA/DoRA/QLoRA adapter into a dense `F32` `[out_features, in_features]` weight tensor.
+  /// Computes `W' = W_eff + s * B @ A` for LoRA and exact row-renormalized `W' = (m / ||V||_row) * V` for DoRA.
+  pub fn merge_weights(ref self) fails String -> Tensor {
+    let wf = self.base_weight.to_f32()?
+    let af = self.lora_a.to_f32()?
+    let bf = self.lora_b.to_f32()?
+    let ba = matmul_nn_raw(bf.f32_data, af.f32_data, self.out_features, self.rank, self.in_features)
+    let numel = self.out_features * self.in_features
+    var v_mat: List[F32] = List.with_capacity(numel)
+    var i = 0usize
+    while i < numel {
+      v_mat.push(wf.f32_data[i] + self.scaling * ba[i])
+      i += 1usize
+    }
+    if !self.use_dora {
+      return Tensor.from_f32(List.from([self.out_features, self.in_features]), v_mat)?
+    }
+    let mag_t = match self.dora_magnitude {
+      .some(mt) { mt.to_f32()? }
+      .none { fail "LoraLinear.merge_weights: missing dora_magnitude for DoRA adapter" }
+    }
+    let norms = compute_row_norms_f64(v_mat, self.out_features, self.in_features)
+    var merged: List[F32] = List.with_capacity(numel)
+    var r = 0usize
+    while r < self.out_features {
+      let scale_r = to_f64(mag_t.f32_data[r]) / norms[r]
+      let base = r * self.in_features
+      var c = 0usize
+      while c < self.in_features {
+        merged.push(to_f32(scale_r * to_f64(v_mat[base + c])))
+        c += 1usize
+      }
+      r += 1usize
+    }
+    Tensor.from_f32(List.from([self.out_features, self.in_features]), merged)?
+  }
+
+  /// Merge the adapter losslessly in F32 and cast the resulting dense weight into `target_dtype`
+  /// (`F32`, `BF16`, `F16`, `Q8_0`, or `Q4_0`).
+  pub fn merge_weights_dtype(ref self, target_dtype: DType) fails String -> Tensor {
+    let w_f32 = self.merge_weights()?
+    convert_base_weight(w_f32, target_dtype)?
+  }
+}
+
+// =========================================================================
+// LoraAdapterSet: ParamStore Injection, Freezing, Merge-Back & PEFT I/O
+// =========================================================================
+
+/// Binding connecting one `LoraLinear` adapter to its corresponding base and trainable slots in a `ParamStore`.
+pub struct LoraBinding {
+  pub target_name: String
+  pub base_param_name: String
+  pub base_param_id: Option[ParamId]
+  pub a_param_id: Option[ParamId]
+  pub b_param_id: Option[ParamId]
+  pub m_param_id: Option[ParamId]
+  pub adapter: LoraLinear
+}
+
+/// Decoded trainable weights for one LoRA/DoRA adapter module (excluding frozen base weights).
+pub struct LoraWeights {
+  pub name: String
+  pub lora_a: Tensor
+  pub lora_b: Tensor
+  pub dora_magnitude: Option[Tensor]
+}
+
+/// Decoded adapter-only SafeTensors payload carrying HuggingFace PEFT-compatible metadata and weights.
+pub struct LoraBundle {
+  pub config: LoraConfig
+  pub metadata: Map[String, String]
+  pub adapters: List[LoraWeights]
+}
+
+/// Collection of LoRA/DoRA/QLoRA adapters managed across a `ParamStore` or standalone model.
+pub struct LoraAdapterSet {
+  pub config: LoraConfig
+  pub bindings: List[LoraBinding]
+  name_to_idx: Map[String, USize]
+}
+
+impl LoraAdapterSet {
+  /// Create an empty `LoraAdapterSet` for the validated `config`.
+  pub fn new(config: LoraConfig) fails String -> LoraAdapterSet {
+    config.validate()?
+    LoraAdapterSet(
+      config: config,
+      bindings: List.empty(),
+      name_to_idx: Map.empty()
+    )
+  }
+
+  /// Register a standalone `LoraLinear` adapter into this set, rejecting duplicate/empty names
+  /// or rank/DoRA/base_dtype mismatches against `self.config`.
+  pub fn add_adapter(inout self, adapter: LoraLinear) fails String -> USize {
+    if adapter.name.is_empty() {
+      fail "LoraAdapterSet.add_adapter: adapter name must not be empty"
+    }
+    if self.name_to_idx.get(adapter.name).is_some() {
+      fail "LoraAdapterSet.add_adapter: duplicate adapter name '{adapter.name}'"
+    }
+    if adapter.rank != self.config.r {
+      fail "LoraAdapterSet.add_adapter: adapter '{adapter.name}' rank ({adapter.rank}) != config r ({self.config.r})"
+    }
+    if adapter.use_dora != self.config.use_dora {
+      fail "LoraAdapterSet.add_adapter: adapter '{adapter.name}' use_dora ({adapter.use_dora}) != config use_dora ({self.config.use_dora})"
+    }
+    if adapter.base_dtype == DType.i8 || adapter.base_dtype == DType.u8 {
+      fail "LoraAdapterSet.add_adapter: adapter '{adapter.name}' has unsupported base_dtype {dtype_name(adapter.base_dtype)}"
+    }
+    let idx = self.bindings.len()
+    let nm = adapter.name
+    self.bindings.push(LoraBinding(
+        target_name: nm,
+        base_param_name: "{nm}.weight",
+        base_param_id: Option.none,
+        a_param_id: Option.none,
+        b_param_id: Option.none,
+        m_param_id: Option.none,
+        adapter: adapter
+    ))
+    self.name_to_idx.set(nm, idx)
+    idx
+  }
+
+  /// Inject LoRA/DoRA/QLoRA adapters into every matching 2D linear projection in `store`.
+  /// Quantizes/casts matched base weights to `cfg.base_dtype`, freezes matched base weights,
+  /// and registers trainable `{stem}.lora_A.weight`, `{stem}.lora_B.weight`, and (for DoRA)
+  /// `{stem}.lora_magnitude_vector` parameters into `store`.
+  pub fn inject_into_store(
+    cfg: LoraConfig,
+    inout store: ParamStore,
+    inout rng: Rng
+  ) fails String -> LoraAdapterSet {
+    cfg.validate()?
+    var set = LoraAdapterSet.new(cfg)?
+    let orig_count = store.len()
+    var i = 0usize
+    while i < orig_count {
+      let pname = store.params[i].name
+      let rank = store.params[i].data.rank()
+      if rank == 2usize && cfg.matches_target(pname) {
+        let stem = strip_weight_suffix(pname)
+        if set.name_to_idx.get(stem).is_some() {
+          fail "LoraAdapterSet.inject_into_store: duplicate target stem '{stem}'"
+        }
+        let adapter = LoraLinear.new(stem, store.params[i].data, cfg, inout rng)?
+        // Store converted/quantized base weight in ParamStore and freeze it
+        store.params[i].data = adapter.base_weight
+        store.set_requires_grad(i, false)?
+
+        let a_id = store.add_with_flags("{stem}.lora_A.weight", adapter.lora_a, true, true, false)?
+        let b_id = store.add_with_flags("{stem}.lora_B.weight", adapter.lora_b, true, true, false)?
+        let m_id_opt: Option[ParamId] = match adapter.dora_magnitude {
+          .some(mt) {
+            Option.some(store.add_with_flags("{stem}.lora_magnitude_vector", mt, true, false, true)?)
+          }
+          .none { Option.none }
+        }
+        let idx = set.bindings.len()
+        set.bindings.push(LoraBinding(
+            target_name: stem,
+            base_param_name: pname,
+            base_param_id: Option.some(i),
+            a_param_id: Option.some(a_id),
+            b_param_id: Option.some(b_id),
+            m_param_id: m_id_opt,
+            adapter: adapter
+        ))
+        set.name_to_idx.set(stem, idx)
+      }
+      i += 1usize
+    }
+    set
+  }
+
+  /// Freeze every non-adapter parameter in `store` (`requires_grad = false`) while keeping
+  /// all injected LoRA/DoRA adapter parameters trainable (`requires_grad = true`).
+  pub fn freeze_base_params(ref self, inout store: ParamStore) fails String -> Unit {
+    store.freeze_all()
+    var i = 0usize
+    while i < self.bindings.len() {
+      let b = self.bindings[i]
+      if let aid = b.a_param_id {
+        store.set_requires_grad(aid, true)?
+      }
+      if let bid = b.b_param_id {
+        store.set_requires_grad(bid, true)?
+      }
+      if let mid = b.m_param_id {
+        store.set_requires_grad(mid, true)?
+      }
+      i += 1usize
+    }
+  }
+
+  /// Refresh all bound `LoraLinear` base and adapter tensors from the latest weights in `store`
+  /// (e.g. after `optim.step` or `load_training_checkpoint`).
+  pub fn sync_from_store(inout self, ref store: ParamStore) fails String -> Unit {
+    var i = 0usize
+    while i < self.bindings.len() {
+      if let base_id = self.bindings[i].base_param_id {
+        let bw = store.get(base_id)?.data
+        self.bindings[i].adapter.set_base_weight(bw)?
+      }
+      if let aid = self.bindings[i].a_param_id {
+        if let bid = self.bindings[i].b_param_id {
+          let a_t = store.get(aid)?.data
+          let b_t = store.get(bid)?.data
+          let m_t: Option[Tensor] = match self.bindings[i].m_param_id {
+            .some(mid) { Option.some(store.get(mid)?.data) }
+            .none { Option.none }
+          }
+          self.bindings[i].adapter.set_adapter_weights(a_t, b_t, m_t)?
+        }
+      }
+      i += 1usize
+    }
+  }
+
+  /// Copy all bound `LoraLinear` adapter tensors back into their corresponding slots in `store`.
+  pub fn sync_to_store(ref self, inout store: ParamStore) fails String -> Unit {
+    var i = 0usize
+    while i < self.bindings.len() {
+      let b = self.bindings[i]
+      if let aid = b.a_param_id {
+        if aid >= store.len() { fail "LoraAdapterSet.sync_to_store: a_param_id out of bounds" }
+        store.params[aid].data = b.adapter.lora_a
+      }
+      if let bid = b.b_param_id {
+        if bid >= store.len() { fail "LoraAdapterSet.sync_to_store: b_param_id out of bounds" }
+        store.params[bid].data = b.adapter.lora_b
+      }
+      if let mid = b.m_param_id {
+        if mid >= store.len() { fail "LoraAdapterSet.sync_to_store: m_param_id out of bounds" }
+        if let mt = b.adapter.dora_magnitude {
+          store.params[mid].data = mt
+        }
+      }
+      i += 1usize
+    }
+  }
+
+  /// Accumulate `LoraGrads` from adapter `idx` into its bound parameter slots inside `store`.
+  pub fn accum_grads_into_store(
+    ref self,
+    idx: USize,
+    ref grads: LoraGrads,
+    inout store: ParamStore
+  ) fails String -> Unit {
+    if idx >= self.bindings.len() {
+      fail "LoraAdapterSet.accum_grads_into_store: adapter index {idx} out of bounds"
+    }
+    let b = self.bindings[idx]
+    if let aid = b.a_param_id {
+      let da_f = grads.da.flat_f32()?
+      store.accum_grad(aid, da_f)?
+    }
+    if let bid = b.b_param_id {
+      let db_f = grads.db.flat_f32()?
+      store.accum_grad(bid, db_f)?
+    }
+    if let mid = b.m_param_id {
+      match grads.dm {
+        .some(dm_t) {
+          let dm_f = dm_t.flat_f32()?
+          store.accum_grad(mid, dm_f)?
+        }
+        .none {
+          fail "LoraAdapterSet.accum_grads_into_store: missing dm gradient for DoRA adapter"
+        }
+      }
+    }
+  }
+
+  /// Losslessly merge all bound adapters into their dense `F32` base weight slots inside `store`.
+  /// Always reads the latest adapter weights from `store` before merging and returns the count merged.
+  pub fn merge_all_into_store(ref self, inout store: ParamStore) fails String -> USize {
+    self.merge_all_into_store_dtype(inout store, DType.f32)?
+  }
+
+  /// Merge all bound adapters into their base weight slots inside `store` cast to `target_dtype`
+  /// (`F32`, `BF16`, `F16`, `Q8_0`, or `Q4_0`), returning the number of merged projections.
+  pub fn merge_all_into_store_dtype(
+    ref self,
+    inout store: ParamStore,
+    target_dtype: DType
+  ) fails String -> USize {
+    var merged_count = 0usize
+    var i = 0usize
+    while i < self.bindings.len() {
+      let b = self.bindings[i]
+      if let base_id = b.base_param_id {
+        if base_id >= store.len() {
+          fail "LoraAdapterSet.merge_all_into_store: base_param_id {base_id} out of bounds"
+        }
+        var cur = b.adapter
+        let base_t = store.get(base_id)?.data
+        cur.set_base_weight(base_t)?
+        if let aid = b.a_param_id {
+          if let bid = b.b_param_id {
+            let a_t = store.get(aid)?.data
+            let b_t = store.get(bid)?.data
+            let m_t: Option[Tensor] = match b.m_param_id {
+              .some(mid) { Option.some(store.get(mid)?.data) }
+              .none { Option.none }
+            }
+            cur.set_adapter_weights(a_t, b_t, m_t)?
+          }
+        }
+        let w_merged = cur.merge_weights_dtype(target_dtype)?
+        store.params[base_id].data = w_merged
+        merged_count += 1usize
+      }
+      i += 1usize
+    }
+    merged_count
+  }
+
+  /// Return the number of adapters managed by this set.
+  pub fn len(ref self) -> USize { self.bindings.len() }
+
+  /// Look up an adapter index by target module name (with or without `.weight` suffix).
+  pub fn find(ref self, name: String) -> Option[USize] {
+    match self.name_to_idx.get(name) {
+      .some(i) { Option.some(i) }
+      .none { self.name_to_idx.get(strip_weight_suffix(name)) }
+    }
+  }
+
+  /// Return the `LoraLinear` adapter at index `idx`.
+  pub fn get(ref self, idx: USize) fails String -> LoraLinear {
+    if idx >= self.bindings.len() {
+      fail "LoraAdapterSet.get: index {idx} out of bounds ({self.bindings.len()})"
+    }
+    self.bindings[idx].adapter
+  }
+
+  /// Return the total trainable scalar parameter count across all adapters in this set.
+  pub fn adapter_param_count(ref self) -> USize {
+    var total = 0usize
+    var i = 0usize
+    while i < self.bindings.len() {
+      total += self.bindings[i].adapter.trainable_numel()
+      i += 1usize
+    }
+    total
+  }
+
+  /// Apply decoded weights from a `LoraBundle` onto matching adapters in this set.
+  /// When `strict` is true, rejects missing adapters or unexpected adapter entries.
+  pub fn apply_bundle(inout self, ref bundle: LoraBundle, strict: Bool) fails String -> USize {
+    var seen: List[Bool] = List.filled(self.bindings.len(), false)
+    var applied = 0usize
+    var i = 0usize
+    while i < bundle.adapters.len() {
+      let item = bundle.adapters[i]
+      match self.name_to_idx.get(item.name) {
+        .some(idx) {
+          if seen[idx] {
+            fail "LoraAdapterSet.apply_bundle: duplicate adapter '{item.name}'"
+          }
+          self.bindings[idx].adapter.set_adapter_weights(item.lora_a, item.lora_b, item.dora_magnitude)?
+          seen[idx] = true
+          applied += 1usize
+        }
+        .none {
+          if strict {
+            fail "LoraAdapterSet.apply_bundle: unexpected adapter '{item.name}'"
+          }
+        }
+      }
+      i += 1usize
+    }
+    if strict && applied != self.bindings.len() {
+      fail "LoraAdapterSet.apply_bundle: expected {self.bindings.len()} adapter(s), loaded {applied}"
+    }
+    applied
+  }
+}
+
+/// Encode ONLY trainable LoRA/DoRA adapter tensors (`lora_A`, `lora_B`, optional `lora_magnitude_vector`)
+/// into SafeTensors bytes with HuggingFace PEFT-compatible `__metadata__` (`r`, `alpha`, `use_dora`, `targets`).
+pub fn encode_lora_safetensors(ref set: LoraAdapterSet) fails String -> Bytes {
+  var items: List[NamedTensor] = List.with_capacity(set.bindings.len() * 3usize)
+  var i = 0usize
+  while i < set.bindings.len() {
+    let b = set.bindings[i]
+    let nm = b.target_name
+    items.push(NamedTensor(name: "{nm}.lora_A.weight", tensor: b.adapter.lora_a.to_f32()?))
+    items.push(NamedTensor(name: "{nm}.lora_B.weight", tensor: b.adapter.lora_b.to_f32()?))
+    if let mt = b.adapter.dora_magnitude {
+      items.push(NamedTensor(name: "{nm}.lora_magnitude_vector", tensor: mt.to_f32()?))
+    }
+    i += 1usize
+  }
+  var meta: Map[String, String] = Map.empty()
+  meta.set("format", "pt")
+  meta.set("peft_type", "LORA")
+  meta.set("r", "{set.config.r}")
+  let alpha_s = fmt_f64(to_f64(set.config.alpha), 9u32)
+  meta.set("alpha", alpha_s)
+  meta.set("lora_alpha", alpha_s)
+  meta.set("alpha_bits", "{f32_bits(set.config.alpha)}")
+  meta.set("dropout", fmt_f64(to_f64(set.config.dropout), 9u32))
+  meta.set("dropout_bits", "{f32_bits(set.config.dropout)}")
+  meta.set("use_dora", if set.config.use_dora { "true" } else { "false" })
+  meta.set("base_dtype", dtype_name(set.config.base_dtype))
+  let targets_csv = join_csv(set.config.targets)
+  meta.set("targets", targets_csv)
+  meta.set("target_modules", targets_csv)
+  encode_safetensors(items, meta)?
+}
+
+/// Decode adapter-only SafeTensors bytes into a `LoraBundle` with parsed PEFT metadata and paired weights.
+pub fn decode_lora_safetensors(ref data: Bytes) fails String -> LoraBundle {
+  let sf = SafetensorsFile.parse(data)?
+  let meta = extract_safetensors_metadata(data)?
+
+  let a_sfx = ".lora_A.weight"
+  let b_sfx = ".lora_B.weight"
+  let m_sfx = ".lora_magnitude_vector"
+
+  let names = sf.tensor_names()
+  var order: List[String] = List.empty()
+  var a_map: Map[String, Tensor] = Map.empty()
+  var b_map: Map[String, Tensor] = Map.empty()
+  var m_map: Map[String, Tensor] = Map.empty()
+  var seen_stem: Map[String, Bool] = Map.empty()
+
+  var i = 0usize
+  while i < names.len() {
+    let tn = names[i]
+    let t = sf.load_tensor(tn)?
+    if str_ends_with_lora(tn, a_sfx) {
+      let stem = tn.slice(0usize, tn.len() - a_sfx.len())
+      if stem.is_empty() { fail "decode_lora_safetensors: empty module name for '{tn}'" }
+      if !seen_stem.get(stem).is_some() {
+        seen_stem.set(stem, true)
+        order.push(stem)
+      }
+      a_map.set(stem, t)
+    } else if str_ends_with_lora(tn, b_sfx) {
+      let stem = tn.slice(0usize, tn.len() - b_sfx.len())
+      if stem.is_empty() { fail "decode_lora_safetensors: empty module name for '{tn}'" }
+      if !seen_stem.get(stem).is_some() {
+        seen_stem.set(stem, true)
+        order.push(stem)
+      }
+      b_map.set(stem, t)
+    } else if str_ends_with_lora(tn, m_sfx) {
+      let stem = tn.slice(0usize, tn.len() - m_sfx.len())
+      if stem.is_empty() { fail "decode_lora_safetensors: empty module name for '{tn}'" }
+      if !seen_stem.get(stem).is_some() {
+        seen_stem.set(stem, true)
+        order.push(stem)
+      }
+      m_map.set(stem, t)
+    } else {
+      fail "decode_lora_safetensors: unexpected non-adapter tensor '{tn}'"
+    }
+    i += 1usize
+  }
+
+  var adapters: List[LoraWeights] = List.with_capacity(order.len())
+  var inferred_r = 0usize
+  var any_dora = false
+  i = 0usize
+  while i < order.len() {
+    let stem = order[i]
+    let ta = a_map.get(stem) else { fail "decode_lora_safetensors: missing lora_A for '{stem}'" }
+    let tb = b_map.get(stem) else { fail "decode_lora_safetensors: missing lora_B for '{stem}'" }
+    if ta.rank() != 2usize || tb.rank() != 2usize {
+      fail "decode_lora_safetensors: lora_A and lora_B for '{stem}' must be 2D"
+    }
+    if ta.shape[0usize] != tb.shape[1usize] {
+      fail "decode_lora_safetensors: rank mismatch between lora_A and lora_B for '{stem}'"
+    }
+    if inferred_r == 0usize { inferred_r = ta.shape[0usize] }
+    let tm = m_map.get(stem)
+    if let mv = tm {
+      if mv.rank() != 1usize || mv.shape[0usize] != tb.shape[0usize] {
+        fail "decode_lora_safetensors: dora_magnitude shape mismatch for '{stem}'"
+      }
+      any_dora = true
+    }
+    adapters.push(LoraWeights(name: stem, lora_a: ta, lora_b: tb, dora_magnitude: tm))
+    i += 1usize
+  }
+
+  // Reconstruct LoraConfig from PEFT metadata (prefer exact *_bits, fall back to decimal strings)
+  let r_val = match meta.get("r") {
+    .some(rs) {
+      let rv = rs.parse_u64() else { fail "decode_lora_safetensors: invalid metadata 'r': '{rs}'" }
+      to_usize(rv)
+    }
+    .none { if inferred_r > 0usize { inferred_r } else { 8usize } }
+  }
+  let alpha_val = match meta.get("alpha_bits") {
+    .some(bs) {
+      let bits = bs.parse_u64() else { fail "decode_lora_safetensors: invalid metadata 'alpha_bits': '{bs}'" }
+      if bits > 0xffffffffu64 {
+        fail "decode_lora_safetensors: metadata 'alpha_bits' out of U32 range"
+      }
+      f32_from_bits(to_u32(bits))
+    }
+    .none {
+      let alpha_str = match meta.get("alpha") {
+        .some(s) { Option.some(s) }
+        .none { meta.get("lora_alpha") }
+      }
+      match alpha_str {
+        .some(s) {
+          let v = parse_f64(s) else { fail "decode_lora_safetensors: invalid metadata 'alpha': '{s}'" }
+          to_f32(v)
+        }
+        .none { to_f32(to_int(r_val)) }
+      }
+    }
+  }
+  let dropout_val = match meta.get("dropout_bits") {
+    .some(bs) {
+      let bits = bs.parse_u64() else { fail "decode_lora_safetensors: invalid metadata 'dropout_bits': '{bs}'" }
+      if bits > 0xffffffffu64 {
+        fail "decode_lora_safetensors: metadata 'dropout_bits' out of U32 range"
+      }
+      f32_from_bits(to_u32(bits))
+    }
+    .none {
+      match meta.get("dropout") {
+        .some(s) {
+          let v = parse_f64(s) else { fail "decode_lora_safetensors: invalid metadata 'dropout': '{s}'" }
+          to_f32(v)
+        }
+        .none { 0.0f32 }
+      }
+    }
+  }
+  let use_dora = match meta.get("use_dora") {
+    .some(s) {
+      if s == "true" || s == "1" {
+        true
+      } else if s == "false" || s == "0" {
+        false
+      } else {
+        fail "decode_lora_safetensors: invalid metadata 'use_dora': '{s}' (expected true/false/1/0)"
+      }
+    }
+    .none { any_dora }
+  }
+  let base_dtype = match meta.get("base_dtype") {
+    .some(s) { dtype_from_name(s)? }
+    .none { DType.f32 }
+  }
+  if base_dtype == DType.i8 || base_dtype == DType.u8 {
+    fail "decode_lora_safetensors: unsupported base_dtype '{dtype_name(base_dtype)}' (expected F32, F16, BF16, Q8_0, or Q4_0)"
+  }
+
+  // Strictly cross-check every adapter tensor against metadata rank & DoRA mode
+  i = 0usize
+  while i < adapters.len() {
+    let ad = adapters[i]
+    if ad.lora_a.shape[0usize] != r_val {
+      fail "decode_lora_safetensors: adapter '{ad.name}' rank ({ad.lora_a.shape[0usize]}) != metadata r ({r_val})"
+    }
+    if use_dora && ad.dora_magnitude.is_none() {
+      fail "decode_lora_safetensors: use_dora=true but adapter '{ad.name}' is missing lora_magnitude_vector"
+    }
+    if !use_dora && ad.dora_magnitude.is_some() {
+      fail "decode_lora_safetensors: use_dora=false but adapter '{ad.name}' has unexpected lora_magnitude_vector"
+    }
+    i += 1usize
+  }
+  let targets_str = match meta.get("targets") {
+    .some(s) { Option.some(s) }
+    .none { meta.get("target_modules") }
+  }
+  var targets: List[String] = match targets_str {
+    .some(s) { parse_targets_meta(s)? }
+    .none { List.empty() }
+  }
+  if targets.len() == 0usize {
+    if order.len() > 0usize {
+      targets = order
+    } else {
+      targets = List.from(["q_proj"])
+    }
+  }
+  let cfg = LoraConfig(
+    r: r_val,
+    alpha: alpha_val,
+    dropout: dropout_val,
+    use_dora: use_dora,
+    base_dtype: base_dtype,
+    targets: targets
+  )
+  cfg.validate()?
+  LoraBundle(config: cfg, metadata: meta, adapters: adapters)
+}
+
+/// Atomically save adapter-only SafeTensors weights and PEFT metadata to `path` via `atomic_write_bytes`.
+pub fn save_lora_safetensors(path: String, ref set: LoraAdapterSet) io fails String -> USize {
+  if path.is_empty() {
+    fail "save_lora_safetensors: path must not be empty"
+  }
+  let parent = dirname(path)
+  if !parent.is_empty() && parent != "." {
+    match mkdir_all(parent) {
+      .ok(_) {}
+      .err(e) { fail "save_lora_safetensors: mkdir_all('{parent}') failed: {e.message}" }
+    }
+  }
+  let encoded = encode_lora_safetensors(set)?
+  match atomic_write_bytes(path, encoded) {
+    .ok(_) {}
+    .err(e) { fail "save_lora_safetensors: atomic_write_bytes('{path}') failed: {e.message}" }
+  }
+  encoded.len()
+}
+
+/// Load adapter-only SafeTensors from `path` using a bounded byte cap (`max_bytes`).
+pub fn load_lora_safetensors_bounded(path: String, max_bytes: USize) io fails String -> LoraBundle {
+  var reader = match BufReader.open(path) {
+    .ok(r) { r }
+    .err(e) { fail "load_lora_safetensors: open('{path}') failed: {e.message}" }
+  }
+  defer reader.close()
+  let raw = match reader.read_all_bytes_bounded(max_bytes) {
+    .ok(b) { b }
+    .err(e) { fail "load_lora_safetensors: read('{path}') failed: {e.message}" }
+  }
+  decode_lora_safetensors(raw)?
+}
+
+/// Load adapter-only SafeTensors from `path` using the default 1 GiB safety cap.
+pub fn load_lora_safetensors(path: String) io fails String -> LoraBundle {
+  load_lora_safetensors_bounded(path, MAX_LORA_FILE_BYTES)?
+}
+
+/// Load adapter-only SafeTensors from `path` directly into an existing `LoraAdapterSet`.
+pub fn load_lora_safetensors_into(
+  path: String,
+  inout set: LoraAdapterSet,
+  strict: Bool
+) io fails String -> USize {
+  let bundle = load_lora_safetensors(path)?
+  set.apply_bundle(bundle, strict)?
+}
+
+// =========================================================================
+// Comprehensive Unit Tests: Gradcheck (LoRA/DoRA/QLoRA), Merge-Back, PEFT I/O
+// =========================================================================
+
+fn test_scalar_loss(ref y: Tensor, ref g_weights: List[F32]) -> F64 {
+  let yf = y.f32_data
+  var acc = 0.0
+  var i = 0usize
+  while i < yf.len() {
+    acc += to_f64(yf[i]) * to_f64(g_weights[i])
+    i += 1usize
+  }
+  acc
+}
+
+fn check_lora_gradcheck_case(
+  ref adapter: LoraLinear,
+  ref x: Tensor,
+  ref g_weights: List[F32],
+  training: Bool,
+  rng_seed: U64,
+  eps: F32,
+  atol: F32,
+  rtol: F32
+) fails String -> Unit {
+  var r0 = Rng.seed(rng_seed)
+  let fwd = adapter.forward(x, training, inout r0)?
+  let dy = Tensor.from_f32(fwd.output.shape, g_weights)?
+  let grads = adapter.backward(dy, fwd.cache)?
+
+  assert all_finite_f32(grads.dx.f32_data)
+  assert all_finite_f32(grads.da.f32_data)
+  assert all_finite_f32(grads.db.f32_data)
+  if let dm = grads.dm { assert all_finite_f32(dm.f32_data) }
+
+  let two_eps = 2.0 * to_f64(eps)
+
+  // 1. Check dX
+  let x_orig = x.to_f32()?.f32_data
+  var i = 0usize
+  while i < x_orig.len() {
+    var xp = x_orig
+    xp[i] += eps
+    var xm = x_orig
+    xm[i] -= eps
+    var rp = Rng.seed(rng_seed)
+    var rm = Rng.seed(rng_seed)
+    let lp = test_scalar_loss(adapter.forward(Tensor.from_f32(x.shape, xp)?, training, inout rp)?.output, g_weights)
+    let lm = test_scalar_loss(adapter.forward(Tensor.from_f32(x.shape, xm)?, training, inout rm)?.output, g_weights)
+    let num = to_f32((lp - lm) / two_eps)
+    let ana = grads.dx.f32_data[i]
+    if !approx_eq_f32(ana, num, atol, rtol) {
+      fail "gradcheck dX[{i}] mismatch: analytical={ana}, numeric={num}"
+    }
+    i += 1usize
+  }
+
+  // 2. Check dA
+  let a_orig = adapter.lora_a.f32_data
+  i = 0usize
+  while i < a_orig.len() {
+    var ap = a_orig
+    ap[i] += eps
+    var am = a_orig
+    am[i] -= eps
+    var adp = adapter
+    adp.lora_a = Tensor.from_f32(adapter.lora_a.shape, ap)?
+    var adm = adapter
+    adm.lora_a = Tensor.from_f32(adapter.lora_a.shape, am)?
+    var rp = Rng.seed(rng_seed)
+    var rm = Rng.seed(rng_seed)
+    let lp = test_scalar_loss(adp.forward(x, training, inout rp)?.output, g_weights)
+    let lm = test_scalar_loss(adm.forward(x, training, inout rm)?.output, g_weights)
+    let num = to_f32((lp - lm) / two_eps)
+    let ana = grads.da.f32_data[i]
+    if !approx_eq_f32(ana, num, atol, rtol) {
+      fail "gradcheck dA[{i}] mismatch: analytical={ana}, numeric={num}"
+    }
+    i += 1usize
+  }
+
+  // 3. Check dB
+  let b_orig = adapter.lora_b.f32_data
+  i = 0usize
+  while i < b_orig.len() {
+    var bp = b_orig
+    bp[i] += eps
+    var bm = b_orig
+    bm[i] -= eps
+    var adp = adapter
+    adp.lora_b = Tensor.from_f32(adapter.lora_b.shape, bp)?
+    var adm = adapter
+    adm.lora_b = Tensor.from_f32(adapter.lora_b.shape, bm)?
+    var rp = Rng.seed(rng_seed)
+    var rm = Rng.seed(rng_seed)
+    let lp = test_scalar_loss(adp.forward(x, training, inout rp)?.output, g_weights)
+    let lm = test_scalar_loss(adm.forward(x, training, inout rm)?.output, g_weights)
+    let num = to_f32((lp - lm) / two_eps)
+    let ana = grads.db.f32_data[i]
+    if !approx_eq_f32(ana, num, atol, rtol) {
+      fail "gradcheck dB[{i}] mismatch: analytical={ana}, numeric={num}"
+    }
+    i += 1usize
+  }
+
+  // 4. Check dm (DoRA)
+  if let dm_t = grads.dm {
+    let m_orig = match adapter.dora_magnitude {
+      .some(mt) { mt.f32_data }
+      .none { fail "missing dora_magnitude" }
+    }
+    i = 0usize
+    while i < m_orig.len() {
+      var mp = m_orig
+      mp[i] += eps
+      var mm = m_orig
+      mm[i] -= eps
+      var adp = adapter
+      adp.dora_magnitude = Option.some(Tensor.from_f32(List.from([adapter.out_features]), mp)?)
+      var adm = adapter
+      adm.dora_magnitude = Option.some(Tensor.from_f32(List.from([adapter.out_features]), mm)?)
+      var rp = Rng.seed(rng_seed)
+      var rm = Rng.seed(rng_seed)
+      let lp = test_scalar_loss(adp.forward(x, training, inout rp)?.output, g_weights)
+      let lm = test_scalar_loss(adm.forward(x, training, inout rm)?.output, g_weights)
+      let num = to_f32((lp - lm) / two_eps)
+      let ana = dm_t.f32_data[i]
+      if !approx_eq_f32(ana, num, atol, rtol) {
+        fail "gradcheck dm[{i}] mismatch: analytical={ana}, numeric={num}"
+      }
+      i += 1usize
+    }
+  }
+}
+
+test "LoRA, DoRA, and QLoRA initialization invariants (zero initial delta & Kaiming-uniform A)" {
+  var rng = Rng.seed(101u64)
+  let out_f = 6usize
+  let in_f = 32usize
+  let w = rng.init_normal(List.from([out_f, in_f]), 0.0f32, 0.35f32) else panic("w")
+  let x = rng.init_normal(List.from([3usize, in_f]), 0.0f32, 0.5f32) else panic("x")
+
+  // Standard LoRA
+  let cfg_lora = LoraConfig(
+    r: 4usize,
+    alpha: 8.0f32,
+    dropout: 0.0f32,
+    use_dora: false,
+    base_dtype: DType.f32,
+    targets: List.from(["q_proj"])
+  )
+  let ad_lora = LoraLinear.new("q_proj", w, cfg_lora, inout rng) else panic("lora")
+  // B is exact zeros; A is within Kaiming uniform bound 1/sqrt(in_f)
+  let bound = to_f32(1.0 / sqrt(to_f64(in_f)))
+  for v in ad_lora.lora_b.f32_data { assert v == 0.0f32 }
+  var any_nonzero_a = false
+  for v in ad_lora.lora_a.f32_data {
+    assert abs_f32(v) <= bound + 1.0e-6f32
+    if v != 0.0f32 { any_nonzero_a = true }
+  }
+  assert any_nonzero_a
+  let y_ref = Tensor.from_f32(
+    List.from([3usize, out_f]),
+    matmul_nt_raw(x.f32_data, w.f32_data, 3usize, in_f, out_f)
+  ) else panic("yref")
+  let y_lora0 = ad_lora.forward_eval(x) else panic("ylora0")
+  for i in 0usize..y_ref.numel {
+    assert approx_eq_f32(y_lora0.f32_data[i], y_ref.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+  }
+
+  // DoRA: initial forward also matches base linear exactly
+  let cfg_dora = LoraConfig(..cfg_lora, use_dora: true)
+  let ad_dora = LoraLinear.new("q_proj", w, cfg_dora, inout rng) else panic("dora")
+  assert ad_dora.dora_magnitude.is_some()
+  let y_dora0 = ad_dora.forward_eval(x) else panic("ydora0")
+  for i in 0usize..y_ref.numel {
+    assert approx_eq_f32(y_dora0.f32_data[i], y_ref.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+  }
+
+  // QLoRA Q4_0: initial forward matches quantized base matmul_q4_0 exactly
+  let cfg_q4 = LoraConfig(..cfg_lora, base_dtype: DType.q4_0)
+  let ad_q4 = LoraLinear.new("q_proj", w, cfg_q4, inout rng) else panic("q4")
+  assert ad_q4.base_weight.dtype == DType.q4_0
+  let y_q4_base = matmul_q4_0(x, ad_q4.base_weight) else panic("q4base")
+  let y_q4_0 = ad_q4.forward_eval(x) else panic("yq40")
+  for i in 0usize..y_q4_base.numel {
+    assert approx_eq_f32(y_q4_0.f32_data[i], y_q4_base.f32_data[i], 1.0e-6f32, 1.0e-6f32)
+  }
+}
+
+test "Central finite-difference gradcheck PASS for LoRA, LoRA+dropout, DoRA, and QLoRA (Q4_0/Q8_0/BF16/F16)" {
+  var rng = Rng.seed(2027u64)
+  let m_rows = 2usize
+  let out_f = 4usize
+  let in_f = 32usize
+  let rank = 3usize
+
+  let w = rng.init_normal(List.from([out_f, in_f]), 0.0f32, 0.3f32) else panic("w")
+  let x = rng.init_normal(List.from([m_rows, in_f]), 0.0f32, 0.4f32) else panic("x")
+  let g_t = rng.init_normal(List.from([m_rows, out_f]), 0.0f32, 0.5f32) else panic("g")
+  let b_nonzero = rng.init_normal(List.from([out_f, rank]), 0.0f32, 0.25f32) else panic("bnz")
+
+  // 1. Standard LoRA (F32)
+  let cfg_lora = LoraConfig(
+    r: rank, alpha: 6.0f32, dropout: 0.0f32, use_dora: false,
+    base_dtype: DType.f32, targets: List.from(["q_proj"])
+  )
+  var ad_lora = LoraLinear.new("q_proj", w, cfg_lora, inout rng) else panic("ad_lora")
+  ad_lora.lora_b = b_nonzero
+  match check_lora_gradcheck_case(ad_lora, x, g_t.f32_data, false, 77u64, 1.0e-3f32, 2.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("LoRA gradcheck failed: {e}") }
+  }
+
+  // 2. LoRA with active input dropout (training = true, fixed seed)
+  let cfg_drop = LoraConfig(..cfg_lora, dropout: 0.35f32)
+  var ad_drop = LoraLinear.new("q_proj", w, cfg_drop, inout rng) else panic("ad_drop")
+  ad_drop.lora_b = b_nonzero
+  match check_lora_gradcheck_case(ad_drop, x, g_t.f32_data, true, 999u64, 1.0e-3f32, 2.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("LoRA+dropout gradcheck failed: {e}") }
+  }
+
+  // 3. DoRA (F32, exact Jacobian through ||W + s*B@A||_row, verifying dX, dA, dB, AND dm!)
+  let cfg_dora = LoraConfig(..cfg_lora, use_dora: true)
+  var ad_dora = LoraLinear.new("q_proj", w, cfg_dora, inout rng) else panic("ad_dora")
+  ad_dora.lora_b = b_nonzero
+  // Perturb magnitude vector away from initial norm to exercise non-trivial m/c scaling
+  ad_dora.dora_magnitude = Option.some(
+    Tensor.from_f32(List.from([out_f]), List.from([1.35f32, 0.85f32, 1.15f32, 0.92f32])) else panic("mag")
+  )
+  match check_lora_gradcheck_case(ad_dora, x, g_t.f32_data, false, 123u64, 1.0e-3f32, 3.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("DoRA gradcheck failed: {e}") }
+  }
+
+  // 3b. DoRA with active input dropout (training = true, fixed seed)
+  let cfg_dora_drop = LoraConfig(..cfg_dora, dropout: 0.35f32)
+  var ad_dora_drop = LoraLinear.new("q_proj", w, cfg_dora_drop, inout rng) else panic("ad_dora_drop")
+  ad_dora_drop.lora_b = b_nonzero
+  ad_dora_drop.dora_magnitude = ad_dora.dora_magnitude
+  match check_lora_gradcheck_case(ad_dora_drop, x, g_t.f32_data, true, 555u64, 1.0e-3f32, 3.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("DoRA+dropout gradcheck failed: {e}") }
+  }
+
+  // 4. QLoRA (Q4_0 + LoRA, Q8_0 + DoRA, BF16 + LoRA, F16 + DoRA)
+  let cfg_q4 = LoraConfig(..cfg_lora, base_dtype: DType.q4_0, use_dora: false)
+  var ad_q4 = LoraLinear.new("q_proj", w, cfg_q4, inout rng) else panic("ad_q4")
+  ad_q4.lora_b = b_nonzero
+  match check_lora_gradcheck_case(ad_q4, x, g_t.f32_data, false, 301u64, 1.0e-3f32, 3.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("QLoRA-Q4_0 gradcheck failed: {e}") }
+  }
+
+  let cfg_q8_dora = LoraConfig(..cfg_lora, base_dtype: DType.q8_0, use_dora: true)
+  var ad_q8 = LoraLinear.new("q_proj", w, cfg_q8_dora, inout rng) else panic("ad_q8")
+  ad_q8.lora_b = b_nonzero
+  match check_lora_gradcheck_case(ad_q8, x, g_t.f32_data, false, 302u64, 1.0e-3f32, 3.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("QLoRA-Q8_0+DoRA gradcheck failed: {e}") }
+  }
+
+  let cfg_bf16 = LoraConfig(..cfg_lora, base_dtype: DType.bf16, use_dora: false)
+  var ad_bf16 = LoraLinear.new("q_proj", w, cfg_bf16, inout rng) else panic("ad_bf16")
+  ad_bf16.lora_b = b_nonzero
+  match check_lora_gradcheck_case(ad_bf16, x, g_t.f32_data, false, 303u64, 1.0e-3f32, 3.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("QLoRA-BF16 gradcheck failed: {e}") }
+  }
+
+  let cfg_f16 = LoraConfig(..cfg_lora, base_dtype: DType.f16, use_dora: true)
+  var ad_f16 = LoraLinear.new("q_proj", w, cfg_f16, inout rng) else panic("ad_f16")
+  ad_f16.lora_b = b_nonzero
+  match check_lora_gradcheck_case(ad_f16, x, g_t.f32_data, false, 304u64, 1.0e-3f32, 3.0e-3f32, 2.0e-2f32) {
+    .ok(_) {}
+    .err(e) { panic("QLoRA-F16+DoRA gradcheck failed: {e}") }
+  }
+}
+
+test "Lossless merge_weights parity across LoRA, DoRA, QLoRA (Q4_0/Q8_0/BF16/F16) and 3D inputs" {
+  var rng = Rng.seed(404u64)
+  let out_f = 8usize
+  let in_f = 32usize
+  let rank = 4usize
+  let w = rng.init_normal(List.from([out_f, in_f]), 0.0f32, 0.3f32) else panic("w")
+  let x3d = rng.init_normal(List.from([2usize, 3usize, in_f]), 0.0f32, 0.5f32) else panic("x3d")
+  let b_nz = rng.init_normal(List.from([out_f, rank]), 0.0f32, 0.2f32) else panic("bnz")
+  let mag_nz = rng.init_normal(List.from([out_f]), 1.2f32, 0.15f32) else panic("mnz")
+
+  let dtypes: List[DType] = List.from([DType.f32, DType.bf16, DType.f16, DType.q8_0, DType.q4_0])
+  let modes: List[Bool] = List.from([false, true])
+
+  for dt in dtypes {
+    for use_dora in modes {
+      let cfg = LoraConfig(
+        r: rank, alpha: 12.0f32, dropout: 0.1f32, use_dora: use_dora,
+        base_dtype: dt, targets: List.from(["o_proj"])
+      )
+      var ad = LoraLinear.new("o_proj", w, cfg, inout rng) else panic("ad")
+      ad.lora_b = b_nz
+      if use_dora { ad.dora_magnitude = Option.some(mag_nz) }
+
+      let y_unmerged = ad.forward_eval(x3d) else panic("y_unm")
+      assert shapes_equal(y_unmerged.shape, List.from([2usize, 3usize, out_f]))
+
+      let w_merged = ad.merge_weights() else panic("merge")
+      assert w_merged.dtype == DType.f32
+      let y_merged_raw = matmul_nt_raw(x3d.f32_data, w_merged.f32_data, 6usize, in_f, out_f)
+      for i in 0usize..y_unmerged.numel {
+        assert approx_eq_f32(y_unmerged.f32_data[i], y_merged_raw[i], 1.0e-4f32, 1.0e-4f32)
+      }
+
+      // Also verify BF16/F16 dense merge-back dtype export
+      let w_bf16 = ad.merge_weights_dtype(DType.bf16) else panic("merge bf16")
+      assert w_bf16.dtype == DType.bf16
+      let w_f16 = ad.merge_weights_dtype(DType.f16) else panic("merge f16")
+      assert w_f16.dtype == DType.f16
+    }
+  }
+}
+
+test "LoraAdapterSet ParamStore injection, freezing, merge-all, and adapter-only SafeTensors PEFT round-trip" {
+  var rng = Rng.seed(888u64)
+  var store = ParamStore.new()
+  let wq = rng.init_normal(List.from([16usize, 32usize]), 0.0f32, 0.25f32) else panic("wq")
+  let wv = rng.init_normal(List.from([16usize, 32usize]), 0.0f32, 0.25f32) else panic("wv")
+  let wgate = rng.init_normal(List.from([32usize, 32usize]), 0.0f32, 0.25f32) else panic("wgate")
+  let norm = Tensor.filled(List.from([32usize]), 1.0f32) else panic("norm")
+
+  let id_q = store.add("model.layers.0.self_attn.q_proj.weight", wq, true) else panic("add q")
+  let _id_v = store.add("model.layers.0.self_attn.v_proj.weight", wv, true) else panic("add v")
+  let id_gate = store.add("model.layers.0.mlp.gate_proj.weight", wgate, true) else panic("add gate")
+  let id_norm = store.add("model.layers.0.input_layernorm.weight", norm, true) else panic("add norm")
+
+  let cfg = LoraConfig(
+    r: 4usize,
+    alpha: 8.0f32,
+    dropout: 0.05f32,
+    use_dora: true,
+    base_dtype: DType.q4_0,
+    targets: List.from(["q_proj", "v_proj"])
+  )
+  var set = LoraAdapterSet.inject_into_store(cfg, inout store, inout rng) else panic("inject")
+  assert set.len() == 2usize
+  // Each adapter: A[4,32] (128) + B[16,4] (64) + m[16] (16) = 208; 2 adapters = 416
+  assert set.adapter_param_count() == 416usize
+  // Matched base weights converted to Q4_0 and frozen
+  assert (store.get(id_q) else panic("gq")).data.dtype == DType.q4_0
+  assert !(store.get(id_q) else panic("gq2")).requires_grad
+
+  // Freeze all base params -> only the 6 adapter tensors (A/B/m x 2) remain trainable!
+  set.freeze_base_params(inout store) else panic("freeze")
+  assert store.trainable_count() == 6usize
+  assert store.trainable_numel() == 416usize
+  assert !(store.get(id_gate) else panic("gg")).requires_grad
+  assert !(store.get(id_norm) else panic("gn")).requires_grad
+
+  // Simulate training updates to B in ParamStore and sync back
+  let bq_id = store.find("model.layers.0.self_attn.q_proj.lora_B.weight") else panic("find bq")
+  let bv_id = store.find("model.layers.0.self_attn.v_proj.lora_B.weight") else panic("find bv")
+  store.params[bq_id].data = rng.init_normal(List.from([16usize, 4usize]), 0.0f32, 0.2f32) else panic("upd bq")
+  store.params[bv_id].data = rng.init_normal(List.from([16usize, 4usize]), 0.0f32, 0.2f32) else panic("upd bv")
+  set.sync_from_store(store) else panic("sync")
+
+  // Verify forward before merge
+  let x = rng.init_normal(List.from([2usize, 32usize]), 0.0f32, 0.5f32) else panic("x")
+  let idx_q = set.find("model.layers.0.self_attn.q_proj.weight") else panic("find q")
+  let y_before = (set.get(idx_q) else panic("get q")).forward_eval(x) else panic("fwd q")
+
+  // Adapter-only SafeTensors save/load round-trip on disk via atomic_write_bytes + read_all_bytes_bounded
+  let tmp = TempDir.new("sweat-lora-test-") else panic("tmp")
+  let adapter_path = join(tmp.path(), "adapter_model.safetensors")
+  let written = save_lora_safetensors(adapter_path, set) else panic("save lora")
+  assert written > 0usize
+
+  // Verify ONLY adapter tensors were saved (6 tensors, zero base weights!)
+  let raw_bytes = encode_lora_safetensors(set) else panic("enc")
+  let sf = SafetensorsFile.parse(raw_bytes) else panic("sf parse")
+  assert sf.tensor_count() == 6usize
+  assert sf.entry("model.layers.0.self_attn.q_proj.weight").is_none()
+
+  let bundle = load_lora_safetensors(adapter_path) else panic("load lora")
+  assert bundle.config.r == 4usize
+  assert approx_eq_f32(bundle.config.alpha, 8.0f32, 1.0e-5f32, 1.0e-5f32)
+  assert bundle.config.use_dora
+  assert bundle.config.base_dtype == DType.q4_0
+  assert bundle.config.targets.len() == 2usize
+  assert bundle.config.targets[0usize] == "q_proj" && bundle.config.targets[1usize] == "v_proj"
+  assert bundle.adapters.len() == 2usize
+
+  // Apply bundle into a fresh set with same base weights and verify bit-identical forward output!
+  var set2 = LoraAdapterSet.new(cfg) else panic("set2")
+  var rng2 = Rng.seed(9999u64)
+  let _ = set2.add_adapter(LoraLinear.new("model.layers.0.self_attn.q_proj", wq, cfg, inout rng2) else panic("a1")) else panic("add1")
+  let _ = set2.add_adapter(LoraLinear.new("model.layers.0.self_attn.v_proj", wv, cfg, inout rng2) else panic("a2")) else panic("add2")
+  let applied = set2.apply_bundle(bundle, true) else panic("apply")
+  assert applied == 2usize
+  let y_restored = (set2.get(0usize) else panic("g0")).forward_eval(x) else panic("fwd2")
+  for i in 0usize..y_before.numel {
+    assert y_before.f32_data[i] == y_restored.f32_data[i]
+  }
+
+  // Merge all adapters back into ParamStore and verify exact parity with unmerged forward
+  let merged_n = set.merge_all_into_store(inout store) else panic("merge all")
+  assert merged_n == 2usize
+  let wq_merged = (store.get(id_q) else panic("gq merged")).data
+  assert wq_merged.dtype == DType.f32
+  let y_merged = matmul_nt_raw(x.f32_data, wq_merged.f32_data, 2usize, 32usize, 16usize)
+  for i in 0usize..y_before.numel {
+    assert approx_eq_f32(y_before.f32_data[i], y_merged[i], 1.0e-4f32, 1.0e-4f32)
+  }
+
+  // Verify load_lora_safetensors_into strict vs invalid rejections
+  let loaded_into = load_lora_safetensors_into(adapter_path, inout set2, true) else panic("load into")
+  assert loaded_into == 2usize
+  let bad_cfg = LoraConfig(..cfg, base_dtype: DType.i8)
+  assert LoraLinear.new("bad", wq, bad_cfg, inout rng).is_err()
+}
+
+test "LoraAdapter end-to-end frozen-base SGD training step, 1D/3D backward shapes, and strict error handling" {
+  var rng = Rng.seed(4242u64)
+  var store = ParamStore.new()
+  let w = rng.init_normal(List.from([8usize, 32usize]), 0.0f32, 0.25f32) else panic("w")
+  let w_orig_snapshot = w.f32_data
+  let base_id = store.add("layers.0.q_proj.weight", w, true) else panic("add w")
+
+  let cfg = LoraConfig(
+    r: 4usize,
+    alpha: 8.0f32,
+    dropout: 0.0f32,
+    use_dora: true,
+    base_dtype: DType.f32,
+    targets: List.from(["q_proj"])
+  )
+  var set = LoraAdapterSet.inject_into_store(cfg, inout store, inout rng) else panic("inject")
+  set.freeze_base_params(inout store) else panic("freeze")
+
+  // Verify 1D and 3D backward shape preservation using LoraAdapter alias
+  let ad_alias: LoraAdapter = set.get(0usize) else panic("get0")
+  let x1d = rng.init_normal(List.from([32usize]), 0.0f32, 0.5f32) else panic("x1d")
+  let f1 = ad_alias.forward(x1d, false, inout rng) else panic("f1")
+  assert shapes_equal(f1.output.shape, List.from([8usize]))
+  let g1 = ad_alias.backward(Tensor.filled(List.from([8usize]), 1.0f32) else panic("dy1"), f1.cache) else panic("b1")
+  assert shapes_equal(g1.dx.shape, List.from([32usize]))
+
+  let x3d = rng.init_normal(List.from([2usize, 3usize, 32usize]), 0.0f32, 0.5f32) else panic("x3d")
+  let f3 = ad_alias.forward(x3d, false, inout rng) else panic("f3")
+  assert shapes_equal(f3.output.shape, List.from([2usize, 3usize, 8usize]))
+  let g3 = ad_alias.backward(Tensor.filled(List.from([2usize, 3usize, 8usize]), 1.0f32) else panic("dy3"), f3.cache) else panic("b3")
+  assert shapes_equal(g3.dx.shape, List.from([2usize, 3usize, 32usize]))
+
+  // Run 40 gradient-descent steps on MSE loss while keeping base weight frozen
+  let x_train = rng.init_normal(List.from([4usize, 32usize]), 0.0f32, 0.6f32) else panic("xt")
+  let y_target = rng.init_normal(List.from([4usize, 8usize]), 0.0f32, 0.8f32) else panic("yt")
+  var first_loss = 0.0f32
+  var last_loss = 0.0f32
+  let lr = 0.2f32
+
+  for step in 0usize..40usize {
+    store.zero_grad()
+    let cur = set.get(0usize) else panic("cur")
+    let out = cur.forward(x_train, true, inout rng) else panic("fwd")
+    var diff: List[F32] = List.with_capacity(out.output.numel)
+    var loss_acc = 0.0f32
+    let inv_n = 1.0f32 / to_f32(to_int(out.output.numel))
+    for i in 0usize..out.output.numel {
+      let d = out.output.f32_data[i] - y_target.f32_data[i]
+      loss_acc += d * d * inv_n
+      diff.push(2.0f32 * d * inv_n)
+    }
+    if step == 0usize { first_loss = loss_acc }
+    last_loss = loss_acc
+    let dy = Tensor.from_f32(out.output.shape, diff) else panic("dy")
+    let grads = cur.backward(dy, out.cache) else panic("bwd")
+    set.accum_grads_into_store(0usize, grads, inout store) else panic("accum")
+
+    // SGD update ONLY on trainable params in ParamStore
+    for pid in 0usize..store.len() {
+      if store.params[pid].requires_grad {
+        var vals = store.params[pid].data.f32_data
+        for k in 0usize..vals.len() {
+          vals[k] -= lr * store.params[pid].grad[k]
+        }
+        store.params[pid].data = Tensor.from_f32(store.params[pid].data.shape, vals) else panic("upd")
+      }
+    }
+    set.sync_from_store(store) else panic("sync")
+  }
+
+  // Loss decreased significantly and frozen base weight was untouched!
+  assert last_loss < first_loss * 0.25f32
+  let base_after = (store.get(base_id) else panic("ba")).data.f32_data
+  for i in 0usize..w_orig_snapshot.len() {
+    assert base_after[i] == w_orig_snapshot[i]
+  }
+  // Verify lossless merge-back of trained DoRA weights matches trained forward output!
+  let y_trained = (set.get(0usize) else panic("trained")).forward_eval(x_train) else panic("ytr")
+  let merged_cnt = set.merge_all_into_store(inout store) else panic("merge tr")
+  assert merged_cnt == 1usize
+  let w_merged = (store.get(base_id) else panic("wm")).data
+  let y_merged = matmul_nt_raw(x_train.f32_data, w_merged.f32_data, 4usize, 32usize, 8usize)
+  for i in 0usize..y_trained.numel {
+    assert approx_eq_f32(y_trained.f32_data[i], y_merged[i], 1.0e-4f32, 1.0e-4f32)
+  }
+}
+
+test "Lora audit hardening: base_weight sync on resume, bit-exact tiny alpha/dropout, metadata/cache validation" {
+  var rng = Rng.seed(7070u64)
+
+  // 1. Stale base_weight regression check on checkpoint resume (sync_from_store + merge_all_into_store)
+  let w_init = rng.init_normal(List.from([4usize, 32usize]), 0.0f32, 0.3f32) else panic("wi")
+  let w_restored = rng.init_normal(List.from([4usize, 32usize]), 0.0f32, 0.3f32) else panic("wr")
+  let x = rng.init_normal(List.from([2usize, 32usize]), 0.0f32, 0.5f32) else panic("x")
+
+  var store = ParamStore.new()
+  let base_id = store.add("layers.0.q_proj.weight", w_init, true) else panic("add base")
+  let cfg = LoraConfig(
+    r: 2usize,
+    alpha: 4.0f32,
+    dropout: 0.0f32,
+    use_dora: false,
+    base_dtype: DType.f32,
+    targets: List.from(["q_proj"])
+  )
+  var set = LoraAdapterSet.inject_into_store(cfg, inout store, inout rng) else panic("inj")
+  // Simulate checkpoint load replacing store's base weight (leaving B=0 so forward == X @ w_restored^T)
+  store.params[base_id].data = w_restored
+  set.sync_from_store(store) else panic("sync")
+  let y_after_sync = (set.get(0usize) else panic("g0")).forward_eval(x) else panic("fwd")
+  let y_expected = matmul_nt_raw(x.f32_data, w_restored.f32_data, 2usize, 32usize, 4usize)
+  for i in 0usize..y_after_sync.numel {
+    assert approx_eq_f32(y_after_sync.f32_data[i], y_expected[i], 1.0e-5f32, 1.0e-5f32)
+  }
+  // Also verify merge_all_into_store uses latest store base_weight even without an explicit sync_from_store
+  let w_restored2 = rng.init_normal(List.from([4usize, 32usize]), 0.0f32, 0.3f32) else panic("wr2")
+  store.params[base_id].data = w_restored2
+  let _ = set.merge_all_into_store(inout store) else panic("merge2")
+  let w_after_merge = (store.get(base_id) else panic("gm2")).data.f32_data
+  for i in 0usize..w_restored2.numel {
+    assert approx_eq_f32(w_after_merge[i], w_restored2.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+  }
+
+  // 2. Tiny alpha=1e-10 and dropout=1e-9 survive PEFT SafeTensors bit-exact via *_bits
+  let tiny_cfg = LoraConfig(
+    r: 2usize,
+    alpha: 1.0e-10f32,
+    dropout: 1.0e-9f32,
+    use_dora: false,
+    base_dtype: DType.f32,
+    targets: List.from(["q_proj"])
+  )
+  var tiny_set = LoraAdapterSet.new(tiny_cfg) else panic("tset")
+  let _ = tiny_set.add_adapter(LoraLinear.new("q_proj", w_init, tiny_cfg, inout rng) else panic("tad")) else panic("tadd")
+  let tiny_raw = encode_lora_safetensors(tiny_set) else panic("tenc")
+  let tiny_dec = decode_lora_safetensors(tiny_raw) else panic("tdec")
+  assert f32_bits(tiny_dec.config.alpha) == f32_bits(1.0e-10f32)
+  assert f32_bits(tiny_dec.config.dropout) == f32_bits(1.0e-9f32)
+
+  // 3. Contradictory metadata/tensors rejected in decode_lora_safetensors, add_adapter, and from_parts
+  let a2 = Tensor.filled(List.from([2usize, 32usize]), 0.1f32) else panic("a2")
+  let b2 = Tensor.filled(List.from([4usize, 2usize]), 0.1f32) else panic("b2")
+  let pair: List[NamedTensor] = List.from([
+      NamedTensor(name: "q_proj.lora_A.weight", tensor: a2),
+      NamedTensor(name: "q_proj.lora_B.weight", tensor: b2)
+  ])
+  // Rank mismatch (metadata r=8 vs tensor rank 2)
+  var m_bad_r: Map[String, String] = Map.empty()
+  m_bad_r.set("r", "8")
+  m_bad_r.set("alpha", "16.0")
+  m_bad_r.set("use_dora", "false")
+  m_bad_r.set("base_dtype", "F32")
+  assert decode_lora_safetensors(encode_safetensors(pair, m_bad_r) else panic("ebr")).is_err()
+
+  // use_dora=true without lora_magnitude_vector
+  var m_bad_dora: Map[String, String] = Map.empty()
+  m_bad_dora.set("r", "2")
+  m_bad_dora.set("alpha", "4.0")
+  m_bad_dora.set("use_dora", "true")
+  assert decode_lora_safetensors(encode_safetensors(pair, m_bad_dora) else panic("ebd")).is_err()
+
+  // Invalid use_dora value
+  var m_bad_bool: Map[String, String] = Map.empty()
+  m_bad_bool.set("r", "2")
+  m_bad_bool.set("alpha", "4.0")
+  m_bad_bool.set("use_dora", "maybe")
+  assert decode_lora_safetensors(encode_safetensors(pair, m_bad_bool) else panic("ebb")).is_err()
+
+  // Unsupported base_dtype I8
+  var m_bad_dt: Map[String, String] = Map.empty()
+  m_bad_dt.set("r", "2")
+  m_bad_dt.set("alpha", "4.0")
+  m_bad_dt.set("base_dtype", "I8")
+  assert decode_lora_safetensors(encode_safetensors(pair, m_bad_dt) else panic("ebdt")).is_err()
+
+  // External PEFT decimal fallback without *_bits still works cleanly!
+  var m_ext: Map[String, String] = Map.empty()
+  m_ext.set("r", "2")
+  m_ext.set("lora_alpha", "8.5")
+  m_ext.set("dropout", "0.125")
+  m_ext.set("use_dora", "false")
+  let ext_dec = decode_lora_safetensors(encode_safetensors(pair, m_ext) else panic("eext")) else panic("dext")
+  assert approx_eq_f32(ext_dec.config.alpha, 8.5f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(ext_dec.config.dropout, 0.125f32, 1.0e-6f32, 1.0e-6f32)
+
+  // add_adapter rejects rank/use_dora mismatch
+  let dora_cfg = LoraConfig(..cfg, use_dora: true)
+  let ad_dora = LoraLinear.new("v_proj", w_init, dora_cfg, inout rng) else panic("addora")
+  assert tiny_set.add_adapter(ad_dora).is_err()
+  let r4_cfg = LoraConfig(..cfg, r: 4usize)
+  let ad_r4 = LoraLinear.new("k_proj", w_init, r4_cfg, inout rng) else panic("adr4")
+  assert tiny_set.add_adapter(ad_r4).is_err()
+
+  // from_parts rejects I8 and U8 base weights
+  let w_i8 = Tensor.from_raw_bytes(DType.i8, List.from([4usize, 32usize]), Bytes.filled(128usize, 1u8)) else panic("wi8")
+  let w_u8 = Tensor.from_raw_bytes(DType.u8, List.from([4usize, 32usize]), Bytes.filled(128usize, 1u8)) else panic("wu8")
+  assert LoraLinear.from_parts("bad_i8", w_i8, a2, b2, Option.none, 4.0f32, 0.0f32).is_err()
+  assert LoraLinear.from_parts("bad_u8", w_u8, a2, b2, Option.none, 4.0f32, 0.0f32).is_err()
+
+  // 4. backward rejects mismatched LoraCache cleanly (no OOB panic)
+  let fwd_d = ad_dora.forward(x, false, inout rng) else panic("fwdd")
+  let dy = Tensor.filled(List.from([2usize, 4usize]), 1.0f32) else panic("dy")
+  let bad_c_x = LoraCache(..fwd_d.cache, x_drop: List.filled(5usize, 0.0f32))
+  assert ad_dora.backward(dy, bad_c_x).is_err()
+  let bad_c_h = LoraCache(..fwd_d.cache, h: List.filled(1usize, 0.0f32))
+  assert ad_dora.backward(dy, bad_c_h).is_err()
+  let bad_c_m = LoraCache(..fwd_d.cache, dropout_mask: Option.some(List.filled(3usize, 1.0f32)))
+  assert ad_dora.backward(dy, bad_c_m).is_err()
+  let bad_c_u = LoraCache(..fwd_d.cache, dora_u: Option.some(List.filled(1usize, 0.0f32)))
+  assert ad_dora.backward(dy, bad_c_u).is_err()
+  let bad_c_v = LoraCache(..fwd_d.cache, dora_v: Option.some(List.filled(2usize, 0.0f32)))
+  assert ad_dora.backward(dy, bad_c_v).is_err()
+  let bad_c_n = LoraCache(..fwd_d.cache, dora_norms: Option.some(List.from([1.0, 0.0, 1.0, 1.0])))
+  assert ad_dora.backward(dy, bad_c_n).is_err()
+}

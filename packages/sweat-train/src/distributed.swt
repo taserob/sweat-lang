@@ -1,0 +1,1725 @@
+module sweat_train.distributed
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use net_async.rpc (
+  RPC_MSG_REQUEST, RpcFrame, RpcStatus, rpc_encode_frame, rpc_try_decode_frame
+)
+use std.compress (crc32)
+use std.math (abs_f32)
+use std.net (
+  EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, Epoll, TcpListener, TcpStream,
+  set_nonblocking, set_tcp_nodelay
+)
+use std.par (ParPool, par_range)
+use std.rt (
+  checked_add, checked_mul, f32_bits, to_f32, to_i32, to_int, to_u32, to_usize
+)
+use std.simd (F32x8)
+use std.thread (SyncMutex, Thread)
+use std.time (monotonic_ms, sleep_ms)
+use sweat_train.types (ParamStore, approx_eq_f32)
+use tensor.core (Tensor)
+use tensor.dtype (push_f32_le, push_u32_le, read_f32_le, read_u32_le)
+
+// =========================================================================
+// CPU Data-Parallel Micro-Batch Execution & Deterministic Gradient Reduction
+// =========================================================================
+
+/// Gradient and scalar loss output produced by a single micro-batch worker.
+///
+/// `grads` must have length `store.len()`. For trainable parameters (`requires_grad == true`),
+/// `grads[id].len()` must equal `store.params[id].data.numel`; frozen parameters may hold
+/// an empty list.
+pub struct MicroBatchGrads {
+  pub loss: F32
+  pub grads: List[List[F32]]
+}
+
+impl MicroBatchGrads {
+  /// Construct a `MicroBatchGrads` payload from scalar `loss` and per-parameter gradients.
+  pub fn new(loss: F32, grads: List[List[F32]]) -> MicroBatchGrads {
+    MicroBatchGrads(loss: loss, grads: grads)
+  }
+}
+
+fn vec_add_simd_inplace(inout dst: List[F32], ref src: List[F32]) -> Unit {
+  let n = dst.len()
+  var i = 0usize
+  while i + 8usize <= n {
+    let a = F32x8.load(dst, i)
+    let b = F32x8.load(src, i)
+    a.add(b).store(inout dst, i)
+    i += 8usize
+  }
+  while i < n {
+    dst[i] += src[i]
+    i += 1usize
+  }
+}
+
+fn vec_scale_simd_inplace(inout dst: List[F32], scale: F32) -> Unit {
+  let n = dst.len()
+  let sv = F32x8.splat(scale)
+  var i = 0usize
+  while i + 8usize <= n {
+    F32x8.load(dst, i).mul(sv).store(inout dst, i)
+    i += 8usize
+  }
+  while i < n {
+    dst[i] *= scale
+    i += 1usize
+  }
+}
+
+/// Multi-threaded CPU data-parallel coordinator backed by a work-stealing `std.par.ParPool`.
+///
+/// Runs independent micro-batch gradient computations concurrently across worker threads,
+/// then reduces per-parameter gradients strictly in ascending micro-batch index order
+/// (`0, 1, ..., M-1`) so floating-point sums and averages match single-threaded sequential
+/// execution bit-for-bit.
+pub struct CpuDataParallel {
+  pool: ParPool
+  num_workers: USize
+}
+
+impl CpuDataParallel {
+  /// Create a `CpuDataParallel` pool with `num_workers` threads (`0` selects online CPU count).
+  pub fn new(num_workers: USize) io -> CpuDataParallel {
+    let pool = ParPool.with_workers(num_workers)
+    let actual = pool.worker_count()
+    CpuDataParallel(pool: pool, num_workers: actual)
+  }
+
+  /// Return the number of active worker threads in this pool.
+  pub fn workers(ref self) -> USize { self.num_workers }
+
+  /// Explicitly stop and join all worker threads (also enforced automatically on drop).
+  pub fn shutdown(ref self) io -> Unit {
+    self.pool.shutdown()
+  }
+
+  /// Execute `num_microbatches` gradient computations in parallel on `self.pool` and
+  /// deterministically accumulate their sum (or arithmetic mean when `average == true`)
+  /// into `store`.
+  ///
+  /// Returns the deterministically summed (or averaged) scalar loss across micro-batches.
+  pub fn accumulate_microbatches(
+    ref self,
+    inout store: ParamStore,
+    num_microbatches: USize,
+    average: Bool,
+    worker: fn(USize) drops(io) io -> Result[MicroBatchGrads, String]
+  ) io fails String -> F32 {
+    if num_microbatches == 0usize {
+      fail "CpuDataParallel.accumulate_microbatches: num_microbatches must be > 0"
+    }
+
+    let n_params = store.len()
+    let empty_slot: Option[Result[MicroBatchGrads, String]] = Option.none
+    let slots_lock: SyncMutex[List[Option[Result[MicroBatchGrads, String]]]] = SyncMutex.new(
+      List.filled(num_microbatches, empty_slot)
+    )
+
+    if num_microbatches == 1usize || self.num_workers <= 1usize {
+      var mb = 0usize
+      while mb < num_microbatches {
+        let r = worker(mb)
+        slots_lock.lock()
+        var cur = slots_lock.get()
+        slots_lock.set(List.empty())
+        cur[mb] = Option.some(r)
+        slots_lock.set(cur)
+        slots_lock.unlock()
+        mb += 1usize
+      }
+    } else {
+      par_range(ref self.pool, 0usize, num_microbatches, 1usize, fn(lo: USize, hi: USize) io -> Unit {
+          var mb = lo
+          while mb < hi {
+            let r = worker(mb)
+            slots_lock.lock()
+            var cur = slots_lock.get()
+            slots_lock.set(List.empty())
+            cur[mb] = Option.some(r)
+            slots_lock.set(cur)
+            slots_lock.unlock()
+            mb += 1usize
+          }
+      })
+    }
+
+    slots_lock.lock()
+    let raw_slots = slots_lock.get()
+    slots_lock.set(List.empty())
+    slots_lock.unlock()
+
+    // Validate all micro-batch outputs in strict deterministic order 0..num_microbatches
+    var batches: List[MicroBatchGrads] = List.with_capacity(num_microbatches)
+    var mb = 0usize
+    while mb < num_microbatches {
+      let opt_res = raw_slots[mb]
+      let res = match opt_res {
+        .some(r) { r }
+        .none { fail "CpuDataParallel: missing result for micro-batch {mb}" }
+      }
+      let grad_out = match res {
+        .ok(g) { g }
+        .err(msg) { fail "CpuDataParallel: micro-batch {mb} failed: {msg}" }
+      }
+      if grad_out.grads.len() != n_params {
+        fail "CpuDataParallel: micro-batch {mb} returned {grad_out.grads.len()} param grads, expected {n_params}"
+      }
+      var p = 0usize
+      while p < n_params {
+        if store.params[p].requires_grad {
+          let want = store.params[p].data.numel
+          if grad_out.grads[p].len() != want {
+            fail "CpuDataParallel: micro-batch {mb} param '{store.params[p].name}' grad length ({grad_out.grads[p].len()}) != {want}"
+          }
+        }
+        p += 1usize
+      }
+      batches.push(grad_out)
+      mb += 1usize
+    }
+
+    // Reduce scalar loss in strict ascending micro-batch order 0..M-1
+    var total_loss = 0.0f32
+    mb = 0usize
+    while mb < num_microbatches {
+      total_loss += batches[mb].loss
+      mb += 1usize
+    }
+    let inv_m = 1.0f32 / to_f32(to_int(num_microbatches))
+    let out_loss = if average { total_loss * inv_m } else { total_loss }
+
+    // Reduce each parameter's gradients in strict ascending micro-batch order 0..M-1
+    // (parallel across independent parameters when multiple trainable params exist)
+    var p = 0usize
+    while p < n_params {
+      if store.params[p].requires_grad {
+        let numel = store.params[p].data.numel
+        if store.params[p].grad.len() != numel {
+          store.params[p].grad = List.filled(numel, 0.0f32)
+        }
+        var acc: List[F32] = List.filled(numel, 0.0f32)
+        var m = 0usize
+        while m < num_microbatches {
+          vec_add_simd_inplace(inout acc, batches[m].grads[p])
+          m += 1usize
+        }
+        if average {
+          vec_scale_simd_inplace(inout acc, inv_m)
+        }
+        vec_add_simd_inplace(inout store.params[p].grad, acc)
+      }
+      p += 1usize
+    }
+
+    out_loss
+  }
+
+  /// Execute `num_microbatches` flat-vector computations in parallel and return their
+  /// deterministic elementwise sum (or mean when `average == true`) matching sequential
+  /// `0..num_microbatches` accumulation bit-for-bit.
+  pub fn reduce_microbatch_vecs(
+    ref self,
+    num_microbatches: USize,
+    numel: USize,
+    average: Bool,
+    worker: fn(USize) drops(io) io -> Result[List[F32], String]
+  ) io fails String -> List[F32] {
+    if num_microbatches == 0usize {
+      fail "CpuDataParallel.reduce_microbatch_vecs: num_microbatches must be > 0"
+    }
+    let empty_slot: Option[Result[List[F32], String]] = Option.none
+    let slots_lock: SyncMutex[List[Option[Result[List[F32], String]]]] = SyncMutex.new(
+      List.filled(num_microbatches, empty_slot)
+    )
+
+    if num_microbatches == 1usize || self.num_workers <= 1usize {
+      var mb = 0usize
+      while mb < num_microbatches {
+        let r = worker(mb)
+        slots_lock.lock()
+        var cur = slots_lock.get()
+        slots_lock.set(List.empty())
+        cur[mb] = Option.some(r)
+        slots_lock.set(cur)
+        slots_lock.unlock()
+        mb += 1usize
+      }
+    } else {
+      par_range(ref self.pool, 0usize, num_microbatches, 1usize, fn(lo: USize, hi: USize) io -> Unit {
+          var mb = lo
+          while mb < hi {
+            let r = worker(mb)
+            slots_lock.lock()
+            var cur = slots_lock.get()
+            slots_lock.set(List.empty())
+            cur[mb] = Option.some(r)
+            slots_lock.set(cur)
+            slots_lock.unlock()
+            mb += 1usize
+          }
+      })
+    }
+
+    slots_lock.lock()
+    let raw_slots = slots_lock.get()
+    slots_lock.set(List.empty())
+    slots_lock.unlock()
+
+    var out: List[F32] = List.filled(numel, 0.0f32)
+    var mb = 0usize
+    while mb < num_microbatches {
+      let opt_res = raw_slots[mb]
+      let res = match opt_res {
+        .some(r) { r }
+        .none { fail "CpuDataParallel: missing vector for micro-batch {mb}" }
+      }
+      let vec = match res {
+        .ok(v) { v }
+        .err(msg) { fail "CpuDataParallel: micro-batch {mb} failed: {msg}" }
+      }
+      if vec.len() != numel {
+        fail "CpuDataParallel: micro-batch {mb} vector length ({vec.len()}) != {numel}"
+      }
+      vec_add_simd_inplace(inout out, vec)
+      mb += 1usize
+    }
+    if average {
+      let inv_m = 1.0f32 / to_f32(to_int(num_microbatches))
+      vec_scale_simd_inplace(inout out, inv_m)
+    }
+    out
+  }
+}
+
+// =========================================================================
+// Ring-AllReduce over TCP + `net_async.rpc` Binary Framing
+// =========================================================================
+
+const RING_TAG_HELLO: U16 = 1u16
+const RING_TAG_SCATTER_REDUCE: U16 = 2u16
+const RING_TAG_ALLGATHER: U16 = 3u16
+const RING_RPC_HDR_LEN: USize = 16usize
+const RING_HELLO_PAYLOAD_LEN: USize = 12usize
+const RING_CHUNK_META_LEN: USize = 20usize
+const RING_DEFAULT_TIMEOUT_MS: U64 = 10000u64
+const RING_DEFAULT_MAX_FRAME_BYTES: USize = 67108864usize
+const RING_MAX_ALLOWED_FRAME_BYTES: USize = 1073741824usize
+
+/// Compute standard IEEE CRC-32 (polynomial `0xEDB88320`, bit-identical to `std.compress.crc32`)
+/// using a stateless read-only 4-bit lookup table so concurrent worker ranks never race on lazy
+/// table initialization.
+fn ring_crc32(ref data: Bytes) -> U32 {
+  let tbl: [U32; 16] = [
+    0x00000000u32, 0x1db71064u32, 0x3b6e20c8u32, 0x26d930acu32,
+    0x76dc4190u32, 0x6b6b51f4u32, 0x4db26158u32, 0x5005713cu32,
+    0xedb88320u32, 0xf00f9344u32, 0xd6d6a3e8u32, 0xcb61b38cu32,
+    0x9b64c2b0u32, 0x86d3d2d4u32, 0xa00ae278u32, 0xbdbdf21cu32
+  ]
+  var crc: U32 = 0xffffffffu32
+  var i = 0usize
+  let n = data.len()
+  while i < n {
+    let b = to_u32(data[i])
+    crc = tbl[to_usize((crc ^ b) & 0x0fu32)] ^ (crc >> 4u32)
+    crc = tbl[to_usize((crc ^ (b >> 4u32)) & 0x0fu32)] ^ (crc >> 4u32)
+    i += 1usize
+  }
+  crc ^ 0xffffffffu32
+}
+
+/// IPv4 network endpoint of one rank in a `RingAllReduce` process group.
+pub struct RingPeer {
+  pub a: U8
+  pub b: U8
+  pub c: U8
+  pub d: U8
+  pub port: U32
+}
+
+impl RingPeer {
+  /// Construct an IPv4 peer endpoint `a.b.c.d:port`.
+  pub fn ipv4(a: U8, b: U8, c: U8, d: U8, port: U32) -> RingPeer {
+    RingPeer(a: a, b: b, c: c, d: d, port: port)
+  }
+
+  /// Construct a loopback IPv4 peer endpoint `127.0.0.1:port`.
+  pub fn loopback(port: U32) -> RingPeer {
+    RingPeer(a: 127u8, b: 0u8, c: 0u8, d: 1u8, port: port)
+  }
+}
+
+/// Configuration for initializing a `RingAllReduce` worker rank.
+pub struct RingConfig {
+  pub rank: USize
+  pub world_size: USize
+  pub peers: List[RingPeer]
+  pub timeout_ms: U64
+  pub max_frame_bytes: USize
+}
+
+impl RingConfig {
+  /// Create a single-rank (`world_size == 1`) configuration requiring zero sockets.
+  pub fn single() -> RingConfig {
+    RingConfig(
+      rank: 0usize,
+      world_size: 1usize,
+      peers: List.empty(),
+      timeout_ms: RING_DEFAULT_TIMEOUT_MS,
+      max_frame_bytes: RING_DEFAULT_MAX_FRAME_BYTES
+    )
+  }
+
+  /// Create a `RingConfig` for `rank` in a ring of `peers` using default timeout (10s)
+  /// and max frame limit (64 MiB).
+  pub fn new(rank: USize, peers: List[RingPeer]) fails String -> RingConfig {
+    RingConfig.with_limits(rank, peers, RING_DEFAULT_TIMEOUT_MS, RING_DEFAULT_MAX_FRAME_BYTES)?
+  }
+
+  /// Create a `RingConfig` with explicit `timeout_ms` and `max_frame_bytes` caps.
+  pub fn with_limits(
+    rank: USize,
+    peers: List[RingPeer],
+    timeout_ms: U64,
+    max_frame_bytes: USize
+  ) fails String -> RingConfig {
+    let cfg = RingConfig(
+      rank: rank,
+      world_size: peers.len(),
+      peers: peers,
+      timeout_ms: timeout_ms,
+      max_frame_bytes: max_frame_bytes
+    )
+    cfg.validate()?
+    cfg
+  }
+
+  /// Validate all `RingConfig` invariants (safe even when fields were constructed or mutated directly).
+  pub fn validate(ref self) fails String -> Unit {
+    if self.world_size == 0usize {
+      fail "RingConfig: world_size must be >= 1"
+    }
+    if self.rank >= self.world_size {
+      fail "RingConfig: rank ({self.rank}) must be < world_size ({self.world_size})"
+    }
+    if self.timeout_ms == 0u64 {
+      fail "RingConfig: timeout_ms must be > 0"
+    }
+    if self.max_frame_bytes < 64usize {
+      fail "RingConfig: max_frame_bytes ({self.max_frame_bytes}) must be >= 64"
+    }
+    if self.max_frame_bytes > RING_MAX_ALLOWED_FRAME_BYTES {
+      fail "RingConfig: max_frame_bytes ({self.max_frame_bytes}) exceeds maximum ({RING_MAX_ALLOWED_FRAME_BYTES})"
+    }
+    if self.world_size == 1usize {
+      if self.peers.len() > 1usize {
+        fail "RingConfig: world_size == 1 expects 0 or 1 peers, got {self.peers.len()}"
+      }
+      return
+    }
+    if self.peers.len() != self.world_size {
+      fail "RingConfig: peers length ({self.peers.len()}) != world_size ({self.world_size})"
+    }
+    var i = 0usize
+    while i < self.world_size {
+      if self.peers[i].port == 0u32 || self.peers[i].port > 65535u32 {
+        fail "RingConfig: peer {i} port ({self.peers[i].port}) must be in 1..=65535"
+      }
+      i += 1usize
+    }
+  }
+}
+
+fn ring_remaining_ms(deadline_ms: U64) io -> I32 {
+  let now = monotonic_ms()
+  if now >= deadline_ms { return 0i32 }
+  let rem = deadline_ms - now
+  if rem > 2147483647u64 { 2147483647i32 } else { to_i32(rem) }
+}
+
+fn ring_connect_with_retry(ref peer: RingPeer, deadline_ms: U64) io fails String -> TcpStream {
+  loop {
+    let rem = ring_remaining_ms(deadline_ms)
+    if rem <= 0i32 {
+      fail "RingAllReduce: timed out connecting to peer {peer.a}.{peer.b}.{peer.c}.{peer.d}:{peer.port}"
+    }
+    let attempt_ms = if rem > 200i32 { 200i32 } else { rem }
+    match TcpStream.connect_ipv4_timeout(peer.a, peer.b, peer.c, peer.d, peer.port, attempt_ms) {
+      .ok(stream) { return stream }
+      .err(e) {
+        // Retry EINTR (4), ECONNREFUSED (111), ETIMEDOUT (110), or EAGAIN (11) while peer starts
+        if e.code == 4 || e.code == 111 || e.code == 110 || e.code == 11 {
+          if ring_remaining_ms(deadline_ms) <= 0i32 {
+            fail "RingAllReduce: timed out connecting to peer {peer.a}.{peer.b}.{peer.c}.{peer.d}:{peer.port}: {e.message}"
+          }
+          sleep_ms(2u64)
+          continue
+        }
+        fail "RingAllReduce: connect to peer {peer.a}.{peer.b}.{peer.c}.{peer.d}:{peer.port} failed (errno={e.code}): {e.message}"
+      }
+    }
+  }
+  fail "RingAllReduce: unreachable connect exit"
+}
+
+fn ring_accept_with_deadline(ref listener: TcpListener, deadline_ms: U64) io fails String -> TcpStream {
+  match set_nonblocking(listener.fd) {
+    .ok(_) {}
+    .err(e) { fail "RingAllReduce: set_nonblocking(listener) failed: {e.message}" }
+  }
+  let ep = match Epoll.new() {
+    .ok(v) { v }
+    .err(e) { fail "RingAllReduce: Epoll.new failed: {e.message}" }
+  }
+  match ep.add(listener.fd, EPOLLIN | EPOLLERR | EPOLLHUP) {
+    .ok(_) {}
+    .err(e) {
+      ep.close()
+      fail "RingAllReduce: epoll add listener failed: {e.message}"
+    }
+  }
+  loop {
+    match listener.accept_nonblocking() {
+      .ok(opt_stream) {
+        match opt_stream {
+          .some(stream) {
+            ep.close()
+            return stream
+          }
+          .none {}
+        }
+      }
+      .err(e) {
+        ep.close()
+        fail "RingAllReduce: accept failed: {e.message}"
+      }
+    }
+    let rem = ring_remaining_ms(deadline_ms)
+    if rem <= 0i32 {
+      ep.close()
+      fail "RingAllReduce: timed out waiting for predecessor rank connection"
+    }
+    let _ = ep.wait_one(rem)
+  }
+  ep.close()
+  fail "RingAllReduce: unreachable accept exit"
+}
+
+fn ring_encode_hello(rank: USize, world_size: USize) -> Bytes {
+  var body = Bytes.with_capacity(8usize)
+  push_u32_le(inout body, to_u32(rank))
+  push_u32_le(inout body, to_u32(world_size))
+  let checksum = ring_crc32(body)
+  var payload = Bytes.with_capacity(RING_HELLO_PAYLOAD_LEN)
+  payload.extend(body)
+  push_u32_le(inout payload, checksum)
+  rpc_encode_frame(RPC_MSG_REQUEST, RpcStatus.ok, RING_TAG_HELLO, 0u32, checksum, ref payload)
+}
+
+fn ring_verify_hello(ref frame: RpcFrame, expected_prev: USize, expected_world: USize) fails String -> Unit {
+  if frame.msg_type != RPC_MSG_REQUEST || frame.status != RpcStatus.ok || frame.flags != RING_TAG_HELLO || frame.call_id != 0u32 {
+    fail "RingAllReduce: unexpected HELLO frame header"
+  }
+  if frame.payload.len() != RING_HELLO_PAYLOAD_LEN {
+    fail "RingAllReduce: invalid HELLO payload length ({frame.payload.len()})"
+  }
+  let body = frame.payload.copy_range(0usize, 8usize)
+  let computed_crc = ring_crc32(body)
+  let wire_crc = read_u32_le(frame.payload, 8usize)?
+  if computed_crc != wire_crc || computed_crc != frame.deadline_ms {
+    fail "RingAllReduce: HELLO CRC32 mismatch"
+  }
+  let sender_rank = to_usize(read_u32_le(frame.payload, 0usize)?)
+  let sender_world = to_usize(read_u32_le(frame.payload, 4usize)?)
+  if sender_rank != expected_prev || sender_world != expected_world {
+    fail "RingAllReduce: HELLO identity mismatch (got rank={sender_rank} world={sender_world}, expected rank={expected_prev} world={expected_world})"
+  }
+}
+
+fn ring_encode_chunk_frame(
+  tag: U16,
+  op_seq: U32,
+  round_idx: USize,
+  chunk_idx: USize,
+  ref buf: List[F32],
+  start: USize,
+  count: USize
+) fails String -> Bytes {
+  let data_bytes = checked_mul(count, 4usize) else { fail "RingAllReduce: chunk byte size overflow" }
+  let body_len = checked_add(16usize, data_bytes) else { fail "RingAllReduce: chunk payload overflow" }
+  let total_len = checked_add(body_len, 4usize) else { fail "RingAllReduce: chunk payload overflow" }
+  var body = Bytes.with_capacity(body_len)
+  push_u32_le(inout body, op_seq)
+  push_u32_le(inout body, to_u32(round_idx))
+  push_u32_le(inout body, to_u32(chunk_idx))
+  push_u32_le(inout body, to_u32(count))
+  var i = 0usize
+  while i < count {
+    push_f32_le(inout body, buf[start + i])
+    i += 1usize
+  }
+  let checksum = ring_crc32(body)
+  var payload = Bytes.with_capacity(total_len)
+  payload.extend(body)
+  push_u32_le(inout payload, checksum)
+  rpc_encode_frame(RPC_MSG_REQUEST, RpcStatus.ok, tag, op_seq, checksum, ref payload)
+}
+
+fn ring_verify_chunk_frame(
+  ref frame: RpcFrame,
+  expected_tag: U16,
+  expected_op_seq: U32,
+  expected_round: USize,
+  expected_chunk: USize,
+  expected_count: USize
+) fails String -> Unit {
+  if frame.msg_type != RPC_MSG_REQUEST || frame.status != RpcStatus.ok || frame.flags != expected_tag || frame.call_id != expected_op_seq {
+    fail "RingAllReduce: unexpected chunk frame header (flags={frame.flags}, call_id={frame.call_id}, expected={expected_tag}/{expected_op_seq})"
+  }
+  let data_bytes = checked_mul(expected_count, 4usize) else { fail "RingAllReduce: expected chunk bytes overflow" }
+  let expected_len = checked_add(RING_CHUNK_META_LEN, data_bytes) else { fail "RingAllReduce: expected payload len overflow" }
+  if frame.payload.len() != expected_len {
+    fail "RingAllReduce: chunk payload length ({frame.payload.len()}) != expected ({expected_len})"
+  }
+  let body_len = expected_len - 4usize
+  let body = frame.payload.copy_range(0usize, body_len)
+  let computed_crc = ring_crc32(body)
+  let wire_crc = read_u32_le(frame.payload, body_len)?
+  if computed_crc != wire_crc || computed_crc != frame.deadline_ms {
+    fail "RingAllReduce: chunk CRC32 verification failed (op={expected_op_seq}, round={expected_round}, chunk={expected_chunk})"
+  }
+  let got_op = read_u32_le(frame.payload, 0usize)?
+  let got_round = to_usize(read_u32_le(frame.payload, 4usize)?)
+  let got_chunk = to_usize(read_u32_le(frame.payload, 8usize)?)
+  let got_count = to_usize(read_u32_le(frame.payload, 12usize)?)
+  if got_op != expected_op_seq || got_round != expected_round || got_chunk != expected_chunk || got_count != expected_count {
+    fail "RingAllReduce: chunk metadata mismatch (got op={got_op}/r={got_round}/c={got_chunk}/n={got_count})"
+  }
+}
+
+fn ring_compact_rx(inout rx_buf: Bytes, inout rx_pos: USize) -> Unit {
+  if rx_pos == 0usize { return }
+  let rem = rx_buf.len() - rx_pos
+  if rem == 0usize {
+    rx_buf = Bytes.empty()
+    rx_pos = 0usize
+  } else if rx_pos >= 8192usize && rx_pos * 2usize >= rx_buf.len() {
+    let tail = rx_buf.copy_range(rx_pos, rem)
+    rx_buf = tail
+    rx_pos = 0usize
+  }
+}
+
+fn ring_chunk_bounds(total_elems: USize, world_size: USize, chunk_idx: USize) -> (USize, USize) {
+  let base = total_elems / world_size
+  let rem = total_elems % world_size
+  let count = if chunk_idx < rem { base + 1usize } else { base }
+  let start = chunk_idx * base + (if chunk_idx < rem { chunk_idx } else { rem })
+  (start, count)
+}
+
+/// Bandwidth-optimal TCP Ring-AllReduce communicator (`2 * (P - 1) / P` volume per rank)
+/// using `net_async.rpc` binary framing, `std.compress.crc32` payload checksums,
+/// `TCP_NODELAY`, bounded reads, and epoll-driven deadlock-free full-duplex peer exchange.
+pub struct RingAllReduce {
+  pub rank: USize
+  pub world_size: USize
+  pub timeout_ms: U64
+  pub max_frame_bytes: USize
+  send_stream: Option[TcpStream]
+  recv_stream: Option[TcpStream]
+  rx_buf: Bytes
+  rx_pos: USize
+  op_seq: U32
+}
+
+impl RingAllReduce {
+  /// Initialize a `RingAllReduce` worker for `cfg`.
+  ///
+  /// When `cfg.world_size == 1`, returns immediately without opening any sockets.
+  /// When `cfg.world_size >= 2`, binds a listener on `cfg.peers[cfg.rank]` and performs
+  /// a deadlock-free ring handshake with `next = (rank + 1) % P` and `prev = (rank + P - 1) % P`.
+  pub fn init(ref cfg: RingConfig) io fails String -> RingAllReduce {
+    cfg.validate()?
+    if cfg.world_size == 1usize {
+      return RingAllReduce(
+        rank: 0usize,
+        world_size: 1usize,
+        timeout_ms: cfg.timeout_ms,
+        max_frame_bytes: cfg.max_frame_bytes,
+        send_stream: Option.none,
+        recv_stream: Option.none,
+        rx_buf: Bytes.empty(),
+        rx_pos: 0usize,
+        op_seq: 0u32
+      )
+    }
+    let me = cfg.peers[cfg.rank]
+    let listener = match TcpListener.bind_ipv4(me.a, me.b, me.c, me.d, me.port) {
+      .ok(l) { l }
+      .err(e) { fail "RingAllReduce.init: bind {me.a}.{me.b}.{me.c}.{me.d}:{me.port} failed: {e.message}" }
+    }
+    RingAllReduce.init_with_listener(cfg, listener)?
+  }
+
+  /// Initialize a `RingAllReduce` worker using a pre-bound `TcpListener` (ideal for
+  /// OS-assigned ephemeral ports in tests and orchestration). Always closes `listener`
+  /// once the predecessor link is accepted or on error.
+  pub fn init_with_listener(ref cfg: RingConfig, listener: TcpListener) io fails String -> RingAllReduce {
+    match cfg.validate() {
+      .ok(_) {}
+      .err(msg) {
+        listener.close()
+        fail msg
+      }
+    }
+    if cfg.world_size == 1usize {
+      listener.close()
+      return RingAllReduce(
+        rank: 0usize,
+        world_size: 1usize,
+        timeout_ms: cfg.timeout_ms,
+        max_frame_bytes: cfg.max_frame_bytes,
+        send_stream: Option.none,
+        recv_stream: Option.none,
+        rx_buf: Bytes.empty(),
+        rx_pos: 0usize,
+        op_seq: 0u32
+      )
+    }
+
+    let deadline_ms = monotonic_ms() + cfg.timeout_ms
+    let next_rank = (cfg.rank + 1usize) % cfg.world_size
+    let prev_rank = (cfg.rank + cfg.world_size - 1usize) % cfg.world_size
+    let next_peer = cfg.peers[next_rank]
+
+    // Asymmetric connect/accept order breaks the ring cycle cleanly for ANY world_size >= 2:
+    // Rank 0 connects to 1 first, then accepts from P-1; ranks 1..P-1 accept first, then connect.
+    var send_opt: Option[TcpStream] = Option.none
+    var recv_opt: Option[TcpStream] = Option.none
+
+    if cfg.rank == 0usize {
+      match ring_connect_with_retry(next_peer, deadline_ms) {
+        .ok(s) { send_opt = Option.some(s) }
+        .err(msg) {
+          listener.close()
+          fail msg
+        }
+      }
+      match ring_accept_with_deadline(listener, deadline_ms) {
+        .ok(r) { recv_opt = Option.some(r) }
+        .err(msg) {
+          listener.close()
+          if let s = send_opt { s.close() }
+          fail msg
+        }
+      }
+    } else {
+      match ring_accept_with_deadline(listener, deadline_ms) {
+        .ok(r) { recv_opt = Option.some(r) }
+        .err(msg) {
+          listener.close()
+          fail msg
+        }
+      }
+      match ring_connect_with_retry(next_peer, deadline_ms) {
+        .ok(s) { send_opt = Option.some(s) }
+        .err(msg) {
+          listener.close()
+          if let r = recv_opt { r.close() }
+          fail msg
+        }
+      }
+    }
+    listener.close()
+
+    let send_s = match send_opt {
+      .some(s) { s }
+      .none { fail "RingAllReduce: internal missing send stream" }
+    }
+    let recv_s = match recv_opt {
+      .some(r) { r }
+      .none {
+        send_s.close()
+        fail "RingAllReduce: internal missing recv stream"
+      }
+    }
+
+    set_tcp_nodelay(send_s.fd, true)
+    set_tcp_nodelay(recv_s.fd, true)
+    match send_s.set_timeout_ms(cfg.timeout_ms) {
+      .ok(_) {}
+      .err(e) {
+        send_s.close()
+        recv_s.close()
+        fail "RingAllReduce: set_timeout_ms(send) failed: {e.message}"
+      }
+    }
+    match recv_s.set_timeout_ms(cfg.timeout_ms) {
+      .ok(_) {}
+      .err(e) {
+        send_s.close()
+        recv_s.close()
+        fail "RingAllReduce: set_timeout_ms(recv) failed: {e.message}"
+      }
+    }
+    match set_nonblocking(send_s.fd) {
+      .ok(_) {}
+      .err(e) {
+        send_s.close()
+        recv_s.close()
+        fail "RingAllReduce: set_nonblocking(send) failed: {e.message}"
+      }
+    }
+    match set_nonblocking(recv_s.fd) {
+      .ok(_) {}
+      .err(e) {
+        send_s.close()
+        recv_s.close()
+        fail "RingAllReduce: set_nonblocking(recv) failed: {e.message}"
+      }
+    }
+
+    var ring = RingAllReduce(
+      rank: cfg.rank,
+      world_size: cfg.world_size,
+      timeout_ms: cfg.timeout_ms,
+      max_frame_bytes: cfg.max_frame_bytes,
+      send_stream: Option.some(send_s),
+      recv_stream: Option.some(recv_s),
+      rx_buf: Bytes.empty(),
+      rx_pos: 0usize,
+      op_seq: 0u32
+    )
+
+    // Full-duplex verified HELLO exchange confirming ring topology & CRC framing
+    let hello_wire = ring_encode_hello(cfg.rank, cfg.world_size)
+    match ring.exchange_frame(hello_wire) {
+      .ok(hello_frame) {
+        match ring_verify_hello(hello_frame, prev_rank, cfg.world_size) {
+          .ok(_) {}
+          .err(msg) {
+            ring.close()
+            fail msg
+          }
+        }
+      }
+      .err(msg) {
+        ring.close()
+        fail msg
+      }
+    }
+
+    ring
+  }
+
+  /// Close both peer TCP sockets cleanly (idempotent; no-op for `world_size == 1`).
+  pub fn close(inout self) io -> Unit {
+    if let s = self.send_stream { s.close() }
+    if let r = self.recv_stream { r.close() }
+    self.send_stream = Option.none
+    self.recv_stream = Option.none
+    self.rx_buf = Bytes.empty()
+    self.rx_pos = 0usize
+  }
+
+  /// Deadlock-free full-duplex exchange: simultaneously transmits `send_wire` to
+  /// `next_rank` and receives one bounded `RpcFrame` from `prev_rank` via `Epoll`,
+  /// preventing TCP send/recv buffer deadlocks for arbitrary frame sizes.
+  fn exchange_frame(inout self, ref send_wire: Bytes) io fails String -> RpcFrame {
+    let send_s = match self.send_stream {
+      .some(s) { s }
+      .none { fail "RingAllReduce: communicator is closed" }
+    }
+    let recv_s = match self.recv_stream {
+      .some(r) { r }
+      .none { fail "RingAllReduce: communicator is closed" }
+    }
+
+    let deadline_ms = monotonic_ms() + self.timeout_ms
+    let send_total = send_wire.len()
+    var send_off = 0usize
+    var got_frame: Option[RpcFrame] = Option.none
+    let max_buf_bytes = checked_add(self.max_frame_bytes, RING_RPC_HDR_LEN) else {
+      fail "RingAllReduce: max_frame_bytes overflow"
+    }
+
+    let ep = match Epoll.new() {
+      .ok(v) { v }
+      .err(e) { fail "RingAllReduce: Epoll.new failed: {e.message}" }
+    }
+    var send_watched = false
+    var recv_watched = false
+    var read_scratch = Bytes.filled(16384usize, 0u8)
+
+    loop {
+      var progressed = false
+
+      // 1. Drain outbound bytes whenever socket accepts writes
+      while send_off < send_total {
+        match send_s.write_bytes(send_wire, send_off, send_total - send_off) {
+          .ok(n) {
+            send_off += n
+            progressed = true
+          }
+          .err(e) {
+            if e.code == 11 { break }
+            ep.close()
+            fail "RingAllReduce: TCP write to next rank failed (errno={e.code}): {e.message}"
+          }
+        }
+      }
+      if send_off == send_total && send_watched {
+        ep.del(send_s.fd)
+        send_watched = false
+      }
+
+      // 2. Try decoding a buffered incoming RPC frame before reading more bytes
+      if got_frame.is_none() {
+        match rpc_try_decode_frame(ref self.rx_buf, inout self.rx_pos, self.max_frame_bytes) {
+          .ok(opt_f) {
+            if let f = opt_f {
+              got_frame = Option.some(f)
+              progressed = true
+            }
+          }
+          .err(re) {
+            ep.close()
+            fail "RingAllReduce: RPC frame decode error: {re.message}"
+          }
+        }
+      }
+
+      // 3. Read available inbound bytes with strict bounded-memory enforcement
+      while got_frame.is_none() {
+        let live_bytes = self.rx_buf.len() - self.rx_pos
+        if live_bytes > max_buf_bytes {
+          ep.close()
+          fail "RingAllReduce: receive buffer ({live_bytes}) exceeded max frame bound ({max_buf_bytes})"
+        }
+        let room = max_buf_bytes - live_bytes
+        if room == 0usize {
+          ep.close()
+          fail "RingAllReduce: incomplete frame reached max frame bound ({max_buf_bytes})"
+        }
+        let to_read = if room < read_scratch.len() { room } else { read_scratch.len() }
+        match recv_s.read_bytes(inout read_scratch, 0usize, to_read) {
+          .ok(n) {
+            if n == 0usize {
+              ep.close()
+              fail "RingAllReduce: unexpected EOF from predecessor rank"
+            }
+            self.rx_buf.extend(read_scratch.copy_range(0usize, n))
+            progressed = true
+            match rpc_try_decode_frame(ref self.rx_buf, inout self.rx_pos, self.max_frame_bytes) {
+              .ok(opt_f) {
+                if let f = opt_f {
+                  got_frame = Option.some(f)
+                  break
+                }
+              }
+              .err(re) {
+                ep.close()
+                fail "RingAllReduce: RPC frame decode error: {re.message}"
+              }
+            }
+          }
+          .err(e) {
+            if e.code == 11 { break }
+            ep.close()
+            fail "RingAllReduce: TCP read from predecessor rank failed (errno={e.code}): {e.message}"
+          }
+        }
+      }
+      if got_frame.is_some() && recv_watched {
+        ep.del(recv_s.fd)
+        recv_watched = false
+      }
+
+      // 4. Completion check: both send and recv must finish before returning
+      if send_off == send_total {
+        if let frame = got_frame {
+          ep.close()
+          ring_compact_rx(inout self.rx_buf, inout self.rx_pos)
+          return frame
+        }
+      }
+
+      if progressed { continue }
+
+      // 5. Register pending fds in Epoll and wait up to deadline
+      if send_off < send_total && !send_watched {
+        match ep.add(send_s.fd, EPOLLOUT | EPOLLERR | EPOLLHUP) {
+          .ok(_) { send_watched = true }
+          .err(e) {
+            ep.close()
+            fail "RingAllReduce: epoll add send fd failed: {e.message}"
+          }
+        }
+      }
+      if got_frame.is_none() && !recv_watched {
+        match ep.add(recv_s.fd, EPOLLIN | EPOLLERR | EPOLLHUP) {
+          .ok(_) { recv_watched = true }
+          .err(e) {
+            ep.close()
+            fail "RingAllReduce: epoll add recv fd failed: {e.message}"
+          }
+        }
+      }
+
+      let rem = ring_remaining_ms(deadline_ms)
+      if rem <= 0i32 {
+        ep.close()
+        fail "RingAllReduce: peer exchange timed out after {self.timeout_ms}ms (sent {send_off}/{send_total})"
+      }
+      let _ = ep.wait_one(rem)
+    }
+
+    ep.close()
+    fail "RingAllReduce: unreachable exchange_frame exit"
+  }
+
+  fn allreduce_stripe_sum_f32(
+    inout self,
+    inout buf: List[F32],
+    stripe_off: USize,
+    stripe_len: USize
+  ) io fails String -> Unit {
+    let p = self.world_size
+    let r = self.rank
+    self.op_seq += 1u32
+    let seq = self.op_seq
+
+    // Phase 1: Scatter-Reduce (P - 1 rounds)
+    var step = 0usize
+    while step + 1usize < p {
+      let send_chunk = (r + p - step) % p
+      let recv_chunk = (r + p - step - 1usize) % p
+      let (s_rel, s_cnt) = ring_chunk_bounds(stripe_len, p, send_chunk)
+      let (r_rel, r_cnt) = ring_chunk_bounds(stripe_len, p, recv_chunk)
+      let send_wire = ring_encode_chunk_frame(
+        RING_TAG_SCATTER_REDUCE,
+        seq,
+        step,
+        send_chunk,
+        buf,
+        stripe_off + s_rel,
+        s_cnt
+      )?
+      let recv_frame = self.exchange_frame(send_wire)?
+      ring_verify_chunk_frame(recv_frame, RING_TAG_SCATTER_REDUCE, seq, step, recv_chunk, r_cnt)?
+
+      let dst_base = stripe_off + r_rel
+      var i = 0usize
+      while i < r_cnt {
+        let v = read_f32_le(recv_frame.payload, 16usize + i * 4usize)?
+        buf[dst_base + i] += v
+        i += 1usize
+      }
+      step += 1usize
+    }
+
+    // Phase 2: AllGather (P - 1 rounds)
+    step = 0usize
+    while step + 1usize < p {
+      let send_chunk = (r + 1usize + p - step) % p
+      let recv_chunk = (r + p - step) % p
+      let (s_rel, s_cnt) = ring_chunk_bounds(stripe_len, p, send_chunk)
+      let (r_rel, r_cnt) = ring_chunk_bounds(stripe_len, p, recv_chunk)
+      let send_wire = ring_encode_chunk_frame(
+        RING_TAG_ALLGATHER,
+        seq,
+        step,
+        send_chunk,
+        buf,
+        stripe_off + s_rel,
+        s_cnt
+      )?
+      let recv_frame = self.exchange_frame(send_wire)?
+      ring_verify_chunk_frame(recv_frame, RING_TAG_ALLGATHER, seq, step, recv_chunk, r_cnt)?
+
+      let dst_base = stripe_off + r_rel
+      var i = 0usize
+      while i < r_cnt {
+        buf[dst_base + i] = read_f32_le(recv_frame.payload, 16usize + i * 4usize)?
+        i += 1usize
+      }
+      step += 1usize
+    }
+  }
+
+  /// Perform an in-place bandwidth-optimal Ring-AllReduce sum over `buf` across all ranks.
+  ///
+  /// - Fast-path no-op when `world_size == 1` or `buf.len() == 0`.
+  /// - Handles arbitrary non-divisible buffer lengths with zero wire padding.
+  /// - Automatically tiles buffers whose per-chunk payload exceeds `max_frame_bytes`.
+  pub fn allreduce_sum_f32(inout self, inout buf: List[F32]) io fails String -> Unit {
+    if self.world_size <= 1usize || buf.len() == 0usize {
+      return
+    }
+    if self.max_frame_bytes < RING_CHUNK_META_LEN + 4usize || self.max_frame_bytes > RING_MAX_ALLOWED_FRAME_BYTES {
+      fail "RingAllReduce: max_frame_bytes ({self.max_frame_bytes}) out of valid range"
+    }
+    let max_chunk_elems = (self.max_frame_bytes - RING_CHUNK_META_LEN) / 4usize
+    if max_chunk_elems == 0usize {
+      fail "RingAllReduce: max_frame_bytes too small to carry F32 chunk data"
+    }
+    let max_stripe_elems = match checked_mul(max_chunk_elems, self.world_size) {
+      .some(v) { v }
+      .none { buf.len() }
+    }
+    var off = 0usize
+    while off < buf.len() {
+      let rem = buf.len() - off
+      let stripe_len = if rem < max_stripe_elems { rem } else { max_stripe_elems }
+      self.allreduce_stripe_sum_f32(inout buf, off, stripe_len)?
+      off += stripe_len
+    }
+  }
+
+  /// Perform an in-place Ring-AllReduce arithmetic mean over `buf` across all ranks.
+  pub fn allreduce_mean_f32(inout self, inout buf: List[F32]) io fails String -> Unit {
+    if self.world_size <= 1usize || buf.len() == 0usize {
+      return
+    }
+    self.allreduce_sum_f32(inout buf)?
+    let inv_world = 1.0f32 / to_f32(to_int(self.world_size))
+    vec_scale_simd_inplace(inout buf, inv_world)
+  }
+
+  /// All-reduce accumulated gradients for all trainable parameters (`requires_grad == true`)
+  /// in `store` in a single coalesced ring bucket. Computes the exact arithmetic mean when
+  /// `average == true`, or the sum when `average == false`.
+  pub fn allreduce_param_grads(inout self, inout store: ParamStore, average: Bool) io fails String -> Unit {
+    if self.world_size <= 1usize {
+      return
+    }
+    let total = store.trainable_numel()
+    if total == 0usize {
+      return
+    }
+    var flat: List[F32] = List.with_capacity(total)
+    var p = 0usize
+    while p < store.params.len() {
+      if store.params[p].requires_grad {
+        let numel = store.params[p].data.numel
+        if store.params[p].grad.len() != numel {
+          fail "RingAllReduce.allreduce_param_grads: param '{store.params[p].name}' grad length ({store.params[p].grad.len()}) != {numel}"
+        }
+        flat.extend(store.params[p].grad)
+      }
+      p += 1usize
+    }
+
+    if average {
+      self.allreduce_mean_f32(inout flat)?
+    } else {
+      self.allreduce_sum_f32(inout flat)?
+    }
+
+    var off = 0usize
+    p = 0usize
+    while p < store.params.len() {
+      if store.params[p].requires_grad {
+        let numel = store.params[p].data.numel
+        var j = 0usize
+        while j < numel {
+          store.params[p].grad[j] = flat[off + j]
+          j += 1usize
+        }
+        off += numel
+      }
+      p += 1usize
+    }
+  }
+}
+
+// =========================================================================
+// Unit Tests
+// =========================================================================
+
+test "CpuDataParallel matches single-threaded sum and average bit-for-bit" {
+  let num_mb = 8usize
+  let w_len = 37usize
+  let b_len = 13usize
+
+  var ps_par = ParamStore.new()
+  let id_wp = ps_par.add("w", Tensor.zeros(List.from([w_len])) else panic("wp"), true) else panic("awp")
+  let id_bp = ps_par.add("b", Tensor.zeros(List.from([b_len])) else panic("bp"), true) else panic("abp")
+  let _id_fp = ps_par.add("frozen", Tensor.zeros(List.from([5usize])) else panic("fp"), false) else panic("afp")
+
+  var ps_seq = ParamStore.new()
+  let id_ws = ps_seq.add("w", Tensor.zeros(List.from([w_len])) else panic("ws"), true) else panic("aws")
+  let id_bs = ps_seq.add("b", Tensor.zeros(List.from([b_len])) else panic("bs"), true) else panic("abs")
+  let _id_fs = ps_seq.add("frozen", Tensor.zeros(List.from([5usize])) else panic("fs"), false) else panic("afs")
+
+  let make_mb = fn(mb: USize) -> MicroBatchGrads {
+    var gw: List[F32] = List.with_capacity(w_len)
+    var i = 0usize
+    while i < w_len {
+      let sign = if ((mb + i) % 2usize) == 0usize { 1.0f32 } else { -1.0f32 }
+      gw.push(sign * (to_f32(to_int(mb + 1usize)) * 0.137f32 + to_f32(to_int(i)) * 0.019f32))
+      i += 1usize
+    }
+    var gb: List[F32] = List.with_capacity(b_len)
+    var j = 0usize
+    while j < b_len {
+      gb.push(to_f32(to_int(mb * 3usize + j + 1usize)) * 0.071f32 - 0.5f32)
+      j += 1usize
+    }
+    let empty_f: List[F32] = List.empty()
+    let loss = 1.25f32 + to_f32(to_int(mb)) * 0.3125f32
+    MicroBatchGrads.new(loss, List.from([gw, gb, empty_f]))
+  }
+
+  let dp = CpuDataParallel.new(4usize)
+
+  // Test 1: Mean mode bit-for-bit parity with sequential 0..num_mb
+  let par_mean_loss = dp.accumulate_microbatches(inout ps_par, num_mb, true, fn(mb: USize) io -> Result[MicroBatchGrads, String] {
+      Result.ok(make_mb(mb))
+  }) else panic("dp mean")
+
+  var seq_loss = 0.0f32
+  var seq_gw = List.filled(w_len, 0.0f32)
+  var seq_gb = List.filled(b_len, 0.0f32)
+  var mb = 0usize
+  while mb < num_mb {
+    let g = make_mb(mb)
+    seq_loss += g.loss
+    vec_add_simd_inplace(inout seq_gw, g.grads[0usize])
+    vec_add_simd_inplace(inout seq_gb, g.grads[1usize])
+    mb += 1usize
+  }
+  let inv_m = 1.0f32 / to_f32(to_int(num_mb))
+  seq_loss *= inv_m
+  vec_scale_simd_inplace(inout seq_gw, inv_m)
+  vec_scale_simd_inplace(inout seq_gb, inv_m)
+  ps_seq.accum_grad(id_ws, seq_gw) else panic("seq acc w")
+  ps_seq.accum_grad(id_bs, seq_gb) else panic("seq acc b")
+
+  assert f32_bits(par_mean_loss) == f32_bits(seq_loss)
+  var i = 0usize
+  while i < w_len {
+    assert f32_bits(ps_par.params[id_wp].grad[i]) == f32_bits(ps_seq.params[id_ws].grad[i])
+    i += 1usize
+  }
+  var j = 0usize
+  while j < b_len {
+    assert f32_bits(ps_par.params[id_bp].grad[j]) == f32_bits(ps_seq.params[id_bs].grad[j])
+    j += 1usize
+  }
+
+  // Test 2: Flat vector sum parity
+  let par_vec = dp.reduce_microbatch_vecs(num_mb, 19usize, false, fn(m: USize) io -> Result[List[F32], String] {
+      var v: List[F32] = List.with_capacity(19usize)
+      var k = 0usize
+      while k < 19usize {
+        v.push(to_f32(to_int(m + 1usize)) * 0.5f32 + to_f32(to_int(k)) * 0.125f32)
+        k += 1usize
+      }
+      Result.ok(v)
+  }) else panic("dp vec")
+  var seq_vec = List.filled(19usize, 0.0f32)
+  mb = 0usize
+  while mb < num_mb {
+    var v: List[F32] = List.with_capacity(19usize)
+    var k = 0usize
+    while k < 19usize {
+      v.push(to_f32(to_int(mb + 1usize)) * 0.5f32 + to_f32(to_int(k)) * 0.125f32)
+      k += 1usize
+    }
+    vec_add_simd_inplace(inout seq_vec, v)
+    mb += 1usize
+  }
+  var k = 0usize
+  while k < 19usize {
+    assert f32_bits(par_vec[k]) == f32_bits(seq_vec[k])
+    k += 1usize
+  }
+
+  // Test 3: Worker error propagation and zero-microbatch rejection
+  assert dp.accumulate_microbatches(inout ps_par, 0usize, true, fn(_m: USize) io -> Result[MicroBatchGrads, String] {
+      Result.err("unreachable")
+  }).is_err()
+  assert dp.accumulate_microbatches(inout ps_par, 4usize, true, fn(m: USize) io -> Result[MicroBatchGrads, String] {
+      if m == 2usize { return Result.err("injected worker error") }
+      Result.ok(make_mb(m))
+  }).is_err()
+
+  dp.shutdown()
+}
+
+test "RingAllReduce single-rank fast-path no-op" {
+  let cfg = RingConfig.single()
+  var ring = RingAllReduce.init(cfg) else panic("single init")
+  var buf: List[F32] = List.from([1.5f32, -2.5f32, 3.25f32])
+  ring.allreduce_sum_f32(inout buf) else panic("single sum")
+  ring.allreduce_mean_f32(inout buf) else panic("single mean")
+  assert buf[0usize] == 1.5f32 && buf[1usize] == -2.5f32 && buf[2usize] == 3.25f32
+
+  var ps = ParamStore.new()
+  let id_w = ps.add("w", Tensor.zeros(List.from([3usize])) else panic("tw"), true) else panic("aw")
+  ps.accum_grad(id_w, buf) else panic("acc")
+  ring.allreduce_param_grads(inout ps, true) else panic("single pg")
+  assert ps.params[id_w].grad[2usize] == 3.25f32
+  ring.close()
+}
+
+test "RingAllReduce 4-rank TCP loopback exact arithmetic mean on 1003 non-divisible floats and ParamStore grads" {
+  let world_size = 4usize
+  let buf_len = 1003usize
+
+  // Pre-bind 4 ephemeral loopback listeners so ports never collide
+  var listeners: List[TcpListener] = List.with_capacity(world_size)
+  var peers: List[RingPeer] = List.with_capacity(world_size)
+  var r = 0usize
+  while r < world_size {
+    let l = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) else panic("bind loopback")
+    let port = l.local_port()
+    peers.push(RingPeer.loopback(port))
+    listeners.push(l)
+    r += 1usize
+  }
+
+  // Deterministic input generator per rank and element index
+  let elem_val = fn(rk: USize, idx: USize) -> F32 {
+    let base = to_f32(to_int(rk + 1usize)) * 1.75f32
+    let wave = to_f32(to_int((idx * 17usize + rk * 13usize) % 97usize)) * 0.0625f32 - 3.0f32
+    base + wave
+  }
+
+  // Compute ground-truth arithmetic mean across all 4 ranks
+  var expected_mean: List[F32] = List.with_capacity(buf_len)
+  var idx = 0usize
+  while idx < buf_len {
+    var s = 0.0f32
+    var rk = 0usize
+    while rk < world_size {
+      s += elem_val(rk, idx)
+      rk += 1usize
+    }
+    expected_mean.push(s * 0.25f32)
+    idx += 1usize
+  }
+
+  let empty_out: List[F32] = List.empty()
+  let out_lock: SyncMutex[List[List[F32]]] = SyncMutex.new(List.filled(world_size, empty_out))
+  let param_out_lock: SyncMutex[List[List[F32]]] = SyncMutex.new(List.filled(world_size, empty_out))
+  let err_lock: SyncMutex[List[String]] = SyncMutex.new(List.filled(world_size, ""))
+
+  // Spawn 4 concurrent OS threads (one per rank) executing RingAllReduce over TCP loopback
+  var threads: List[Thread] = List.with_capacity(world_size)
+  r = 0usize
+  while r < world_size {
+    let my_rank = r
+    let my_peers = peers
+    let my_listener = listeners[r]
+    let my_out_lock = out_lock
+    let my_param_lock = param_out_lock
+    let my_err_lock = err_lock
+
+    let th = Thread.start_io(fn() io -> Int {
+        let cfg = match RingConfig.with_limits(my_rank, my_peers, 10000u64, 4194304usize) {
+          .ok(c) { c }
+          .err(msg) {
+            my_listener.close()
+            my_err_lock.lock()
+            var es = my_err_lock.get()
+            my_err_lock.set(List.empty())
+            es[my_rank] = msg
+            my_err_lock.set(es)
+            my_err_lock.unlock()
+            return 1
+          }
+        }
+        var ring = match RingAllReduce.init_with_listener(cfg, my_listener) {
+          .ok(rg) { rg }
+          .err(msg) {
+            my_err_lock.lock()
+            var es = my_err_lock.get()
+            my_err_lock.set(List.empty())
+            es[my_rank] = msg
+            my_err_lock.set(es)
+            my_err_lock.unlock()
+            return 1
+          }
+        }
+
+        // 1. All-reduce mean on 1,003 non-divisible floats
+        var buf: List[F32] = List.with_capacity(buf_len)
+        var i = 0usize
+        while i < buf_len {
+          buf.push(elem_val(my_rank, i))
+          i += 1usize
+        }
+        match ring.allreduce_mean_f32(inout buf) {
+          .ok(_) {}
+          .err(msg) {
+            ring.close()
+            my_err_lock.lock()
+            var es = my_err_lock.get()
+            my_err_lock.set(List.empty())
+            es[my_rank] = msg
+            my_err_lock.set(es)
+            my_err_lock.unlock()
+            return 1
+          }
+        }
+
+        // 2. Also test edge case: buffer smaller than world_size (3 floats across 4 ranks)
+        var tiny: List[F32] = List.from([
+            to_f32(to_int(my_rank + 1usize)),
+            to_f32(to_int((my_rank + 1usize) * 2usize)),
+            to_f32(to_int((my_rank + 1usize) * 3usize))
+        ])
+        match ring.allreduce_mean_f32(inout tiny) {
+          .ok(_) {}
+          .err(msg) {
+            ring.close()
+            my_err_lock.lock()
+            var es = my_err_lock.get()
+            my_err_lock.set(List.empty())
+            es[my_rank] = msg
+            my_err_lock.set(es)
+            my_err_lock.unlock()
+            return 1
+          }
+        }
+        let tiny_ok = approx_eq_f32(tiny[0usize], 2.5f32, 1.0e-6f32, 1.0e-6f32)
+        && approx_eq_f32(tiny[1usize], 5.0f32, 1.0e-6f32, 1.0e-6f32)
+        && approx_eq_f32(tiny[2usize], 7.5f32, 1.0e-6f32, 1.0e-6f32)
+        if !tiny_ok {
+          ring.close()
+          my_err_lock.lock()
+          var es = my_err_lock.get()
+          my_err_lock.set(List.empty())
+          es[my_rank] = "tiny 3-float allreduce mismatch"
+          my_err_lock.set(es)
+          my_err_lock.unlock()
+          return 1
+        }
+
+        // 3. Test coalesced ParamStore.allreduce_param_grads across 2 trainable + 1 frozen param
+        var ps = ParamStore.new()
+        let p0 = match ps.add("w0", Tensor.zeros(List.from([7usize])) else {
+            ring.close()
+            return 1
+          }, true) {
+          .ok(id) { id }
+          .err(_) {
+            ring.close()
+            return 1
+          }
+        }
+        let p1 = match ps.add("b0", Tensor.zeros(List.from([5usize])) else {
+            ring.close()
+            return 1
+          }, true) {
+          .ok(id) { id }
+          .err(_) {
+            ring.close()
+            return 1
+          }
+        }
+        let _pf = match ps.add("frozen", Tensor.zeros(List.from([4usize])) else {
+            ring.close()
+            return 1
+          }, false) {
+          .ok(id) { id }
+          .err(_) {
+            ring.close()
+            return 1
+          }
+        }
+        let rk_f = to_f32(to_int(my_rank + 1usize))
+        let _ = ps.accum_grad(p0, List.filled(7usize, rk_f * 2.0f32))
+        let _ = ps.accum_grad(p1, List.filled(5usize, rk_f * -1.0f32))
+        match ring.allreduce_param_grads(inout ps, true) {
+          .ok(_) {}
+          .err(msg) {
+            ring.close()
+            my_err_lock.lock()
+            var es = my_err_lock.get()
+            my_err_lock.set(List.empty())
+            es[my_rank] = msg
+            my_err_lock.set(es)
+            my_err_lock.unlock()
+            return 1
+          }
+        }
+
+        var flat_p: List[F32] = List.with_capacity(12usize)
+        flat_p.extend(ps.params[p0].grad)
+        flat_p.extend(ps.params[p1].grad)
+
+        ring.close()
+
+        my_out_lock.lock()
+        var outs = my_out_lock.get()
+        my_out_lock.set(List.empty())
+        outs[my_rank] = buf
+        my_out_lock.set(outs)
+        my_out_lock.unlock()
+
+        my_param_lock.lock()
+        var pouts = my_param_lock.get()
+        my_param_lock.set(List.empty())
+        pouts[my_rank] = flat_p
+        my_param_lock.set(pouts)
+        my_param_lock.unlock()
+        0
+    })
+    threads.push(th)
+    r += 1usize
+  }
+
+  // Join all 4 rank threads
+  r = 0usize
+  while r < world_size {
+    let rc = threads[r].join()
+    err_lock.lock()
+    let errs = err_lock.get()
+    err_lock.unlock()
+    if rc != 0 {
+      panic("RingAllReduce rank {r} failed: {errs[r]}")
+    }
+    r += 1usize
+  }
+
+  out_lock.lock()
+  let all_outs = out_lock.get()
+  out_lock.unlock()
+  param_out_lock.lock()
+  let all_pouts = param_out_lock.get()
+  param_out_lock.unlock()
+
+  // Verify EVERY rank received the EXACT arithmetic mean (atol <= 1e-6) AND bit-identical to rank 0!
+  r = 0usize
+  while r < world_size {
+    assert all_outs[r].len() == buf_len
+    var i = 0usize
+    while i < buf_len {
+      assert abs_f32(all_outs[r][i] - expected_mean[i]) <= 1.0e-6f32
+      assert f32_bits(all_outs[r][i]) == f32_bits(all_outs[0usize][i])
+      i += 1usize
+    }
+    // Mean of [2, 4, 6, 8] = 5.0 for w0; mean of [-1, -2, -3, -4] = -2.5 for b0
+    assert all_pouts[r].len() == 12usize
+    var j = 0usize
+    while j < 7usize {
+      assert abs_f32(all_pouts[r][j] - 5.0f32) <= 1.0e-6f32
+      j += 1usize
+    }
+    while j < 12usize {
+      assert abs_f32(all_pouts[r][j] - (-2.5f32)) <= 1.0e-6f32
+      j += 1usize
+    }
+    r += 1usize
+  }
+}
+
+test "RingAllReduce 3-rank odd ring, multi-stripe large buffer deadlock freedom, and CRC32 corruption rejection" {
+  // 1. Wire-level CRC32 conformance (matches std.compress.crc32), corruption detection & max_frame_bytes enforcement
+  let sample_buf: List[F32] = List.from([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+  let wire = ring_encode_chunk_frame(RING_TAG_SCATTER_REDUCE, 7u32, 0usize, 1usize, sample_buf, 0usize, 4usize) else panic("enc")
+  assert ring_crc32(wire) == crc32(wire)
+  // Valid decode + verify succeeds
+  var pos = 0usize
+  let decoded = (rpc_try_decode_frame(ref wire, inout pos, 4096usize) else panic("dec")) else panic("none")
+  ring_verify_chunk_frame(decoded, RING_TAG_SCATTER_REDUCE, 7u32, 0usize, 1usize, 4usize) else panic("ver")
+  // Frame size cap enforced BEFORE payload allocation
+  var pos_small = 0usize
+  assert rpc_try_decode_frame(ref wire, inout pos_small, 8usize).is_err()
+  // Flip one bit inside payload -> CRC32 verification rejects cleanly
+  var corrupt = wire
+  let flip_idx = corrupt.len() - 6usize
+  corrupt[flip_idx] = corrupt[flip_idx] ^ 0x01u8
+  var pos_cor = 0usize
+  let cor_frame = (rpc_try_decode_frame(ref corrupt, inout pos_cor, 4096usize) else panic("dec cor")) else panic("none cor")
+  assert ring_verify_chunk_frame(cor_frame, RING_TAG_SCATTER_REDUCE, 7u32, 0usize, 1usize, 4usize).is_err()
+
+  // 2. Odd 3-rank ring with 65,537 non-divisible floats (~262 KiB) & 32 KiB max_frame_bytes
+  //    (exercises multi-stripe tiling + epoll full-duplex pump under backpressure)
+  let world_size = 3usize
+  let n_elems = 65537usize
+  var listeners: List[TcpListener] = List.with_capacity(world_size)
+  var peers: List[RingPeer] = List.with_capacity(world_size)
+  var r = 0usize
+  while r < world_size {
+    let l = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) else panic("bind3")
+    peers.push(RingPeer.loopback(l.local_port()))
+    listeners.push(l)
+    r += 1usize
+  }
+
+  let empty_f: List[F32] = List.empty()
+  let outs_lock: SyncMutex[List[List[F32]]] = SyncMutex.new(List.filled(world_size, empty_f))
+  let errs_lock: SyncMutex[List[String]] = SyncMutex.new(List.filled(world_size, ""))
+  var threads: List[Thread] = List.with_capacity(world_size)
+
+  r = 0usize
+  while r < world_size {
+    let my_rank = r
+    let my_peers = peers
+    let my_listener = listeners[r]
+    let my_outs = outs_lock
+    let my_errs = errs_lock
+    let th = Thread.start_io(fn() io -> Int {
+        let cfg = match RingConfig.with_limits(my_rank, my_peers, 10000u64, 32768usize) {
+          .ok(c) { c }
+          .err(msg) {
+            my_listener.close()
+            my_errs.lock()
+            var es = my_errs.get()
+            my_errs.set(List.empty())
+            es[my_rank] = msg
+            my_errs.set(es)
+            my_errs.unlock()
+            return 1
+          }
+        }
+        var ring = match RingAllReduce.init_with_listener(cfg, my_listener) {
+          .ok(rg) { rg }
+          .err(msg) {
+            my_errs.lock()
+            var es = my_errs.get()
+            my_errs.set(List.empty())
+            es[my_rank] = msg
+            my_errs.set(es)
+            my_errs.unlock()
+            return 1
+          }
+        }
+        var buf: List[F32] = List.with_capacity(n_elems)
+        let rk_off = to_f32(to_int(my_rank + 1usize))
+        var i = 0usize
+        while i < n_elems {
+          buf.push(rk_off + to_f32(to_int(i % 64usize)) * 0.125f32)
+          i += 1usize
+        }
+        match ring.allreduce_mean_f32(inout buf) {
+          .ok(_) {}
+          .err(msg) {
+            ring.close()
+            my_errs.lock()
+            var es = my_errs.get()
+            my_errs.set(List.empty())
+            es[my_rank] = msg
+            my_errs.set(es)
+            my_errs.unlock()
+            return 1
+          }
+        }
+        ring.close()
+        my_outs.lock()
+        var os = my_outs.get()
+        my_outs.set(List.empty())
+        os[my_rank] = buf
+        my_outs.set(os)
+        my_outs.unlock()
+        0
+    })
+    threads.push(th)
+    r += 1usize
+  }
+
+  r = 0usize
+  while r < world_size {
+    let rc = threads[r].join()
+    errs_lock.lock()
+    let es = errs_lock.get()
+    errs_lock.unlock()
+    if rc != 0 {
+      panic("3-rank RingAllReduce rank {r} failed: {es[r]}")
+    }
+    r += 1usize
+  }
+
+  outs_lock.lock()
+  let results = outs_lock.get()
+  outs_lock.unlock()
+  // Mean of rk_off in {1, 2, 3} is 2.0, so expected[i] = 2.0 + (i % 64) * 0.125
+  r = 0usize
+  while r < world_size {
+    assert results[r].len() == n_elems
+    var i = 0usize
+    while i < n_elems {
+      let exp = 2.0f32 + to_f32(to_int(i % 64usize)) * 0.125f32
+      assert abs_f32(results[r][i] - exp) <= 1.0e-6f32
+      assert f32_bits(results[r][i]) == f32_bits(results[0usize][i])
+      i += 1usize
+    }
+    r += 1usize
+  }
+}
+
+test "RingConfig and wire verification reject direct-struct bypasses, oversized caps, and header call_id tampering" {
+  // 1. Struct-literal RingConfig bypasses rejected by init() and init_with_listener() (with 0 FD leaks)
+  let zero_ws = RingConfig(
+    rank: 0usize,
+    world_size: 0usize,
+    peers: List.empty(),
+    timeout_ms: 1000u64,
+    max_frame_bytes: 4096usize
+  )
+  assert RingAllReduce.init(zero_ws).is_err()
+
+  let oob_rank = RingConfig(
+    rank: 3usize,
+    world_size: 2usize,
+    peers: List.from([RingPeer.loopback(9001u32), RingPeer.loopback(9002u32)]),
+    timeout_ms: 1000u64,
+    max_frame_bytes: 4096usize
+  )
+  assert RingAllReduce.init(oob_rank).is_err()
+
+  let short_peers = RingConfig(
+    rank: 1usize,
+    world_size: 2usize,
+    peers: List.from([RingPeer.loopback(9001u32)]),
+    timeout_ms: 1000u64,
+    max_frame_bytes: 4096usize
+  )
+  let l_err = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) else panic("bind err test")
+  assert RingAllReduce.init_with_listener(short_peers, l_err).is_err()
+
+  let tiny_cap = RingConfig(
+    rank: 0usize,
+    world_size: 1usize,
+    peers: List.empty(),
+    timeout_ms: 1000u64,
+    max_frame_bytes: 12usize
+  )
+  assert RingAllReduce.init(tiny_cap).is_err()
+
+  let huge_cap = RingConfig(
+    rank: 0usize,
+    world_size: 1usize,
+    peers: List.empty(),
+    timeout_ms: 1000u64,
+    max_frame_bytes: RING_MAX_ALLOWED_FRAME_BYTES + 1usize
+  )
+  assert RingAllReduce.init(huge_cap).is_err()
+  assert RingConfig.with_limits(0usize, List.from([RingPeer.loopback(9001u32)]), 1000u64, RING_MAX_ALLOWED_FRAME_BYTES + 1usize).is_err()
+
+  // 2. Header call_id tampering rejected in BOTH HELLO and CHUNK frames
+  let hello_wire = ring_encode_hello(0usize, 2usize)
+  var hp = 0usize
+  let hello_f = (rpc_try_decode_frame(ref hello_wire, inout hp, 4096usize) else panic("hdec")) else panic("hnone")
+  ring_verify_hello(hello_f, 0usize, 2usize) else panic("hvalid")
+  let bad_hello = RpcFrame(..hello_f, call_id: 99u32)
+  assert ring_verify_hello(bad_hello, 0usize, 2usize).is_err()
+
+  let chunk_wire = ring_encode_chunk_frame(RING_TAG_ALLGATHER, 42u32, 1usize, 0usize, List.from([1.0f32, 2.0f32]), 0usize, 2usize) else panic("cenc")
+  var cp = 0usize
+  let chunk_f = (rpc_try_decode_frame(ref chunk_wire, inout cp, 4096usize) else panic("cdec")) else panic("cnone")
+  ring_verify_chunk_frame(chunk_f, RING_TAG_ALLGATHER, 42u32, 1usize, 0usize, 2usize) else panic("cvalid")
+  let bad_chunk = RpcFrame(..chunk_f, call_id: 43u32)
+  assert ring_verify_chunk_frame(bad_chunk, RING_TAG_ALLGATHER, 42u32, 1usize, 0usize, 2usize).is_err()
+}

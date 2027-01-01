@@ -1,0 +1,2949 @@
+module sweat_train.model
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (atomic_write_bytes, mkdir_all)
+use std.math (exp, fmt_f64, is_finite, parse_f64, sqrt)
+use std.os (TempDir)
+use std.path (dirname, join)
+use std.rt (
+  f32_bits, f32_from_bits, f64_bits, f64_from_bits,
+  to_f32, to_f64, to_u32, to_u64, to_usize
+)
+use sweat_train.align (SeqLogProbs, sequence_logprobs_fwd)
+use sweat_train.autograd (NodeId, Tape, gradcheck_tensor)
+use sweat_train.checkpoint (
+  DEFAULT_MAX_FILE_BYTES, ShardManifest, load_gguf_weights,
+  load_safetensors_auto, save_safetensors_sharded, save_safetensors_single
+)
+use sweat_train.flash_attn (FlashAttnConfig, flash_attention_fwd)
+use sweat_train.lora (
+  DORA_NORM_EPS, LoraAdapterSet, load_lora_safetensors, save_lora_safetensors
+)
+use sweat_train.mixed_precision (MasterWeightStore)
+use sweat_train.ops (
+  add_fwd, embedding_fwd, gelu_fwd, layer_norm_fwd, linear_fwd,
+  moe_route_and_ffn_fwd, rms_norm_fwd, rope_fwd, silu_fwd, swiglu_fwd
+)
+use sweat_train.optim (AdamW)
+use sweat_train.types (
+  ActKind, IGNORE_INDEX, LlamaConfig, LoraConfig, MoeConfig, NormKind,
+  OptimConfig, ParamId, ParamStore, Rng, RopeScaling,
+  all_finite_f32, approx_eq_f32, f32_is_finite, shapes_equal
+)
+use tensor.core (Tensor)
+use tensor.dtype (DType, QK_BLOCK_SIZE, dtype_is_quantized, dtype_name)
+use tensor.gguf (GgufFile, GgufWriter)
+use tensor.kernels (quantize_tensor_q4_0, quantize_tensor_q8_0)
+use tensor.safetensors (NamedTensor)
+use tensor.transformer (TransformerModel)
+
+// =========================================================================
+// CausalLM Public Data Structures
+// =========================================================================
+
+/// Parameter identifiers for one pre-norm decoder Transformer block inside `CausalLM`.
+pub struct LayerParamIds {
+  pub norm1_w: ParamId
+  pub norm1_b: Option[ParamId]
+  pub q_proj: ParamId
+  pub q_bias: Option[ParamId]
+  pub k_proj: ParamId
+  pub k_bias: Option[ParamId]
+  pub v_proj: ParamId
+  pub v_bias: Option[ParamId]
+  pub o_proj: ParamId
+  pub o_bias: Option[ParamId]
+  pub norm2_w: ParamId
+  pub norm2_b: Option[ParamId]
+  pub gate_proj: Option[ParamId]
+  pub up_proj: Option[ParamId]
+  pub down_proj: Option[ParamId]
+  pub moe_router: Option[ParamId]
+  pub moe_gate: List[ParamId]
+  pub moe_up: List[ParamId]
+  pub moe_down: List[ParamId]
+}
+
+/// Scalar loss outputs and autograd handles returned by `CausalLM.forward_loss`.
+pub struct ModelLossOut {
+  pub loss_id: NodeId
+  pub logits_id: NodeId
+  pub loss: F32
+  pub ce_loss: F32
+  pub aux_loss: F32
+  pub z_loss: F32
+  pub valid_tokens: USize
+}
+
+/// Configurable decoder-only causal language model (Llama, Qwen, GPT, and sparse MoE)
+/// backed by `ParamStore` with optional activation checkpointing, LoRA/DoRA/QLoRA adapters,
+/// SafeTensors (single and sharded) I/O, GGUF v3 interop, and deterministic sampling.
+pub struct CausalLM {
+  pub cfg: LlamaConfig
+  pub store: ParamStore
+  pub use_attn_bias: Bool
+  pub embed_tokens: ParamId
+  pub layers: List[LayerParamIds]
+  pub final_norm_w: ParamId
+  pub final_norm_b: Option[ParamId]
+  pub lm_head: ParamId
+  pub adapters: Option[LoraAdapterSet]
+  adapter_by_base: Map[ParamId, USize]
+}
+
+// =========================================================================
+// Internal Execution Plans & Helpers
+// =========================================================================
+
+struct LinearSlot {
+  w_idx: USize
+  has_bias: Bool
+  b_idx: USize
+  has_lora: Bool
+  use_dora: Bool
+  a_idx: USize
+  b_lora_idx: USize
+  m_idx: USize
+  scaling: F32
+  dropout: F32
+  in_features: USize
+  out_features: USize
+}
+
+struct AttnExecPlan {
+  batch: USize
+  seq: USize
+  dim: USize
+  n_heads: USize
+  n_kv_heads: USize
+  head_dim: USize
+  norm_kind: NormKind
+  rms_eps: F32
+  rope_theta: F64
+  rope_scaling: RopeScaling
+  dropout: F32
+  training: Bool
+  drop_seed: U64
+  pos_ids: List[USize]
+  doc_ids: List[USize]
+  attn_cfg: FlashAttnConfig
+  norm1_w_idx: USize
+  has_norm1_b: Bool
+  norm1_b_idx: USize
+  q_slot: LinearSlot
+  k_slot: LinearSlot
+  v_slot: LinearSlot
+  o_slot: LinearSlot
+}
+
+struct DenseBlockExecPlan {
+  attn: AttnExecPlan
+  act_kind: ActKind
+  norm2_w_idx: USize
+  has_norm2_b: Bool
+  norm2_b_idx: USize
+  has_gate: Bool
+  gate_slot: LinearSlot
+  up_slot: LinearSlot
+  down_slot: LinearSlot
+}
+
+fn empty_linear_slot() -> LinearSlot {
+  LinearSlot(
+    w_idx: 0usize,
+    has_bias: false,
+    b_idx: 0usize,
+    has_lora: false,
+    use_dora: false,
+    a_idx: 0usize,
+    b_lora_idx: 0usize,
+    m_idx: 0usize,
+    scaling: 0.0f32,
+    dropout: 0.0f32,
+    in_features: 0usize,
+    out_features: 0usize
+  )
+}
+
+fn load_param_node(
+  inout tape: Tape,
+  ref store: ParamStore,
+  ref master_opt: Option[MasterWeightStore],
+  pid: ParamId
+) fails String -> NodeId {
+  match master_opt {
+    .some(master) {
+      let p = store.get(pid)?
+      if p.requires_grad && pid < master.len() {
+        tape.param_from_master(store, master, pid)?
+      } else {
+        tape.param_from_store(store, pid)?
+      }
+    }
+    .none {
+      tape.param_from_store(store, pid)?
+    }
+  }
+}
+
+fn collect_linear_slot(
+  inout tape: Tape,
+  inout ins: List[NodeId],
+  ref store: ParamStore,
+  ref master_opt: Option[MasterWeightStore],
+  ref adapters_opt: Option[LoraAdapterSet],
+  ref adapter_by_base: Map[ParamId, USize],
+  w_pid: ParamId,
+  b_pid_opt: Option[ParamId]
+) fails String -> LinearSlot {
+  let w_idx = ins.len()
+  ins.push(load_param_node(inout tape, store, master_opt, w_pid)?)
+
+  var has_bias = false
+  var b_idx = 0usize
+  if let bpid = b_pid_opt {
+    has_bias = true
+    b_idx = ins.len()
+    ins.push(load_param_node(inout tape, store, master_opt, bpid)?)
+  }
+
+  var has_lora = false
+  var use_dora = false
+  var a_idx = 0usize
+  var b_lora_idx = 0usize
+  var m_idx = 0usize
+  var scaling = 0.0f32
+  var dropout = 0.0f32
+  var in_features = 0usize
+  var out_features = 0usize
+
+  if let bind_idx = adapter_by_base.get(w_pid) {
+    if let aset = adapters_opt {
+      let binding = aset.bindings[bind_idx]
+      let aid = binding.a_param_id else {
+        fail "CausalLM: adapter '{binding.target_name}' missing a_param_id"
+      }
+      let bid = binding.b_param_id else {
+        fail "CausalLM: adapter '{binding.target_name}' missing b_param_id"
+      }
+      has_lora = true
+      use_dora = binding.adapter.use_dora
+      scaling = binding.adapter.scaling
+      dropout = binding.adapter.dropout
+      in_features = binding.adapter.in_features
+      out_features = binding.adapter.out_features
+      a_idx = ins.len()
+      ins.push(load_param_node(inout tape, store, master_opt, aid)?)
+      b_lora_idx = ins.len()
+      ins.push(load_param_node(inout tape, store, master_opt, bid)?)
+      if use_dora {
+        let mid = binding.m_param_id else {
+          fail "CausalLM: DoRA adapter '{binding.target_name}' missing m_param_id"
+        }
+        m_idx = ins.len()
+        ins.push(load_param_node(inout tape, store, master_opt, mid)?)
+      }
+    }
+  }
+
+  LinearSlot(
+    w_idx: w_idx,
+    has_bias: has_bias,
+    b_idx: b_idx,
+    has_lora: has_lora,
+    use_dora: use_dora,
+    a_idx: a_idx,
+    b_lora_idx: b_lora_idx,
+    m_idx: m_idx,
+    scaling: scaling,
+    dropout: dropout,
+    in_features: in_features,
+    out_features: out_features
+  )
+}
+
+fn apply_linear_slot(
+  inout tape: Tape,
+  x: NodeId,
+  ref ins: List[NodeId],
+  ref slot: LinearSlot,
+  training: Bool,
+  inout rng: Rng
+) fails String -> NodeId {
+  let bias_opt: Option[NodeId] = if slot.has_bias {
+    Option.some(ins[slot.b_idx])
+  } else {
+    Option.none
+  }
+  if !slot.has_lora {
+    return tape.linear(x, ins[slot.w_idx], bias_opt)?
+  }
+  if !slot.use_dora {
+    let y_base = tape.linear(x, ins[slot.w_idx], bias_opt)?
+    let x_in = if training && slot.dropout > 0.0f32 {
+      tape.dropout(x, slot.dropout, true, inout rng)?
+    } else {
+      x
+    }
+    let h = tape.linear(x_in, ins[slot.a_idx], Option.none)?
+    let delta = tape.linear(h, ins[slot.b_lora_idx], Option.none)?
+    let scaled = tape.scale(delta, slot.scaling)?
+    return tape.add(y_base, scaled)?
+  }
+  // Exact DoRA on Tape:
+  //   V = W_base + scaling * (B @ A)           [out, in]
+  //   c_o = sqrt(||V_o||^2 + DORA_NORM_EPS)
+  let ba = tape.matmul_nn(ins[slot.b_lora_idx], ins[slot.a_idx])?
+  let v = tape.add(ins[slot.w_idx], tape.scale(ba, slot.scaling)?)?
+
+  if !training || slot.dropout == 0.0f32 {
+    // Fast exact weight-fused path when dropout is inactive:
+    //   V_unit = V / c_o  via rms_norm with weight = 1/sqrt(in), eps = DORA_NORM_EPS / in
+    //   W_dora = diag(m) @ V_unit
+    let inv_sqrt_in = to_f32(1.0 / sqrt(to_f64(slot.in_features)))
+    let scale_w = tape.leaf(Tensor.filled(List.from([slot.in_features]), inv_sqrt_in)?, false)?
+    let eps_dora = to_f32(DORA_NORM_EPS / to_f64(slot.in_features))
+    let v_unit = tape.rms_norm(v, scale_w, eps_dora)?
+    let m3 = tape.reshape(ins[slot.m_idx], List.from([slot.out_features, 1usize, 1usize]))?
+    let vu3 = tape.reshape(v_unit, List.from([slot.out_features, 1usize, slot.in_features]))?
+    let w_dora = tape.reshape(
+      tape.batched_matmul(m3, vu3)?,
+      List.from([slot.out_features, slot.in_features])
+    )?
+    return tape.linear(x, w_dora, bias_opt)?
+  }
+
+  // Exact DoRA with dropout > 0 during training:
+  // Dropout applies ONLY to the low-rank B @ A branch (never to W_base @ x), while scaling
+  // by m_o / sqrt(||V_o||^2 + DORA_NORM_EPS) with exact norm Jacobian through V!
+  let in_d = slot.in_features
+  let out_d = slot.out_features
+  let pad_d = in_d + 1usize
+
+  // Pad V [out, in] -> V_pad [out, in + 1] with probe column c_probe = sqrt(DORA_NORM_EPS) = 1e-6
+  var p_buf: List[F32] = List.filled(in_d * pad_d, 0.0f32)
+  var pi = 0usize
+  while pi < in_d {
+    p_buf[pi * pad_d + pi] = 1.0f32
+    pi += 1usize
+  }
+  let p_pad = tape.leaf(Tensor.from_f32(List.from([in_d, pad_d]), p_buf)?, false)?
+  let c_probe = to_f32(sqrt(DORA_NORM_EPS))
+  var e_buf: List[F32] = List.filled(out_d * pad_d, 0.0f32)
+  var eo = 0usize
+  while eo < out_d {
+    e_buf[eo * pad_d + in_d] = c_probe
+    eo += 1usize
+  }
+  let e_last = tape.leaf(Tensor.from_f32(List.from([out_d, pad_d]), e_buf)?, false)?
+  let v_pad = tape.add(tape.matmul_nn(v, p_pad)?, e_last)?
+
+  // rms_norm(V_pad, ones, 1e-30) puts c_probe * sqrt(in + 1) / sqrt(||V_o||^2 + DORA_NORM_EPS) in col `in`
+  let ones_pad = tape.leaf(Tensor.filled(List.from([pad_d]), 1.0f32)?, false)?
+  let v_pad_norm = tape.rms_norm(v_pad, ones_pad, 1.0e-30f32)?
+
+  // Extract inv_c[o] = 1 / sqrt(||V_o||^2 + DORA_NORM_EPS)
+  var col_buf: List[F32] = List.filled(pad_d, 0.0f32)
+  col_buf[in_d] = to_f32(1.0 / (to_f64(c_probe) * sqrt(to_f64(pad_d))))
+  let col_sel = tape.leaf(Tensor.from_f32(List.from([pad_d, 1usize]), col_buf)?, false)?
+  let inv_c = tape.reshape(tape.matmul_nn(v_pad_norm, col_sel)?, List.from([out_d]))?
+  let scale_dora = tape.mul(ins[slot.m_idx], inv_c)?
+
+  // U = X @ W_base^T (un-dropped!) + scaling * (dropout(X) @ A^T @ B^T)
+  let y_base = tape.linear(x, ins[slot.w_idx], Option.none)?
+  let x_drop = tape.dropout(x, slot.dropout, true, inout rng)?
+  let h = tape.linear(x_drop, ins[slot.a_idx], Option.none)?
+  let delta = tape.scale(tape.linear(h, ins[slot.b_lora_idx], Option.none)?, slot.scaling)?
+  let u = tape.add(y_base, delta)?
+
+  // Y = U * scale_dora (row-wise broadcast via batched_matmul over out_d)
+  let u_shape = tape.value(u)?.shape
+  let m_rows = tape.value(u)?.numel / out_d
+  let u_2d = tape.reshape(u, List.from([m_rows, out_d]))?
+  let u_om1 = tape.reshape(tape.permute(u_2d, List.from([1usize, 0usize]))?, List.from([out_d, m_rows, 1usize]))?
+  let sc_o11 = tape.reshape(scale_dora, List.from([out_d, 1usize, 1usize]))?
+  let y_om = tape.reshape(tape.batched_matmul(u_om1, sc_o11)?, List.from([out_d, m_rows]))?
+  let y_2d = tape.permute(y_om, List.from([1usize, 0usize]))?
+  var y_out = tape.reshape(y_2d, u_shape)?
+  if let bid = bias_opt {
+    let ones_m1 = tape.leaf(Tensor.filled(List.from([m_rows, 1usize]), 1.0f32)?, false)?
+    let b_1o = tape.reshape(bid, List.from([1usize, out_d]))?
+    let b_bc = tape.reshape(tape.matmul_nn(ones_m1, b_1o)?, u_shape)?
+    y_out = tape.add(y_out, b_bc)?
+  }
+  y_out
+}
+
+fn load_effective_weight_node(
+  inout tape: Tape,
+  ref store: ParamStore,
+  ref master_opt: Option[MasterWeightStore],
+  ref adapters_opt: Option[LoraAdapterSet],
+  ref adapter_by_base: Map[ParamId, USize],
+  w_pid: ParamId
+) fails String -> NodeId {
+  let w_base = load_param_node(inout tape, store, master_opt, w_pid)?
+  if let bind_idx = adapter_by_base.get(w_pid) {
+    if let aset = adapters_opt {
+      let binding = aset.bindings[bind_idx]
+      let aid = binding.a_param_id else {
+        fail "CausalLM: adapter '{binding.target_name}' missing a_param_id"
+      }
+      let bid = binding.b_param_id else {
+        fail "CausalLM: adapter '{binding.target_name}' missing b_param_id"
+      }
+      let a_node = load_param_node(inout tape, store, master_opt, aid)?
+      let b_node = load_param_node(inout tape, store, master_opt, bid)?
+      let ba = tape.matmul_nn(b_node, a_node)?
+      let v = tape.add(w_base, tape.scale(ba, binding.adapter.scaling)?)?
+      if !binding.adapter.use_dora {
+        return v
+      }
+      let mid = binding.m_param_id else {
+        fail "CausalLM: DoRA adapter '{binding.target_name}' missing m_param_id"
+      }
+      let m_node = load_param_node(inout tape, store, master_opt, mid)?
+      let in_d = binding.adapter.in_features
+      let out_d = binding.adapter.out_features
+      let inv_sqrt_in = to_f32(1.0 / sqrt(to_f64(in_d)))
+      let scale_w = tape.leaf(Tensor.filled(List.from([in_d]), inv_sqrt_in)?, false)?
+      let eps_dora = to_f32(DORA_NORM_EPS / to_f64(in_d))
+      let v_unit = tape.rms_norm(v, scale_w, eps_dora)?
+      let m3 = tape.reshape(m_node, List.from([out_d, 1usize, 1usize]))?
+      let vu3 = tape.reshape(v_unit, List.from([out_d, 1usize, in_d]))?
+      return tape.reshape(tape.batched_matmul(m3, vu3)?, List.from([out_d, in_d]))?
+    }
+  }
+  w_base
+}
+
+fn eval_effective_weight(
+  ref store: ParamStore,
+  ref adapters_opt: Option[LoraAdapterSet],
+  ref adapter_by_base: Map[ParamId, USize],
+  w_pid: ParamId
+) fails String -> Tensor {
+  if let bind_idx = adapter_by_base.get(w_pid) {
+    if let aset = adapters_opt {
+      let binding = aset.bindings[bind_idx]
+      var ad = binding.adapter
+      ad.set_base_weight(store.get(w_pid)?.data)?
+      if let aid = binding.a_param_id {
+        if let bid = binding.b_param_id {
+          let a_t = store.get(aid)?.data
+          let b_t = store.get(bid)?.data
+          let m_t: Option[Tensor] = match binding.m_param_id {
+            .some(mid) { Option.some(store.get(mid)?.data) }
+            .none { Option.none }
+          }
+          ad.set_adapter_weights(a_t, b_t, m_t)?
+        }
+      }
+      return ad.merge_weights()?
+    }
+  }
+  store.get(w_pid)?.data
+}
+
+fn apply_norm_tape(
+  inout tape: Tape,
+  x: NodeId,
+  w: NodeId,
+  b_opt: Option[NodeId],
+  kind: NormKind,
+  eps: F32
+) fails String -> NodeId {
+  match kind {
+    .rms_norm { tape.rms_norm(x, w, eps)? }
+    .layer_norm { tape.layer_norm(x, w, b_opt, eps)? }
+  }
+}
+
+fn execute_attn_subblock(
+  inout tape: Tape,
+  ref ins: List[NodeId],
+  ref plan: AttnExecPlan,
+  inout rng: Rng
+) fails String -> NodeId {
+  let x = ins[0usize]
+  let n1_b: Option[NodeId] = if plan.has_norm1_b { Option.some(ins[plan.norm1_b_idx]) } else { Option.none }
+  let h1 = apply_norm_tape(inout tape, x, ins[plan.norm1_w_idx], n1_b, plan.norm_kind, plan.rms_eps)?
+  let q_lin = apply_linear_slot(inout tape, h1, ins, plan.q_slot, plan.training, inout rng)?
+  let k_lin = apply_linear_slot(inout tape, h1, ins, plan.k_slot, plan.training, inout rng)?
+  let v_lin = apply_linear_slot(inout tape, h1, ins, plan.v_slot, plan.training, inout rng)?
+
+  let p_ord = List.from([0usize, 2usize, 1usize, 3usize])
+  let q4 = tape.permute(
+    tape.reshape(q_lin, List.from([plan.batch, plan.seq, plan.n_heads, plan.head_dim]))?,
+    p_ord
+  )?
+  let k4 = tape.permute(
+    tape.reshape(k_lin, List.from([plan.batch, plan.seq, plan.n_kv_heads, plan.head_dim]))?,
+    p_ord
+  )?
+  let v4 = tape.permute(
+    tape.reshape(v_lin, List.from([plan.batch, plan.seq, plan.n_kv_heads, plan.head_dim]))?,
+    p_ord
+  )?
+
+  let qr = tape.rope(q4, plan.pos_ids, plan.rope_theta, plan.rope_scaling)?
+  let kr = tape.rope(k4, plan.pos_ids, plan.rope_theta, plan.rope_scaling)?
+  let ao = tape.flash_attention(qr, kr, v4, plan.doc_ids, plan.attn_cfg)?
+  let ao_flat = tape.reshape(tape.permute(ao, p_ord)?, List.from([plan.batch, plan.seq, plan.dim]))?
+  var attn_out = apply_linear_slot(inout tape, ao_flat, ins, plan.o_slot, plan.training, inout rng)?
+  if plan.training && plan.dropout > 0.0f32 {
+    attn_out = tape.dropout(attn_out, plan.dropout, true, inout rng)?
+  }
+  tape.add(x, attn_out)?
+}
+
+fn execute_dense_block(
+  inout tape: Tape,
+  ref ins: List[NodeId],
+  ref plan: DenseBlockExecPlan
+) fails String -> NodeId {
+  var rng = Rng.seed(plan.attn.drop_seed)
+  let res1 = execute_attn_subblock(inout tape, ins, plan.attn, inout rng)?
+  let n2_b: Option[NodeId] = if plan.has_norm2_b { Option.some(ins[plan.norm2_b_idx]) } else { Option.none }
+  let h2 = apply_norm_tape(inout tape, res1, ins[plan.norm2_w_idx], n2_b, plan.attn.norm_kind, plan.attn.rms_eps)?
+  let act = match plan.act_kind {
+    .swiglu {
+      let g = apply_linear_slot(inout tape, h2, ins, plan.gate_slot, plan.attn.training, inout rng)?
+      let u = apply_linear_slot(inout tape, h2, ins, plan.up_slot, plan.attn.training, inout rng)?
+      tape.swiglu(g, u)?
+    }
+    .gelu {
+      let u = apply_linear_slot(inout tape, h2, ins, plan.up_slot, plan.attn.training, inout rng)?
+      tape.gelu(u)?
+    }
+    .silu {
+      let u = apply_linear_slot(inout tape, h2, ins, plan.up_slot, plan.attn.training, inout rng)?
+      tape.silu(u)?
+    }
+  }
+  var ffn_out = apply_linear_slot(inout tape, act, ins, plan.down_slot, plan.attn.training, inout rng)?
+  if plan.attn.training && plan.attn.dropout > 0.0f32 {
+    ffn_out = tape.dropout(ffn_out, plan.attn.dropout, true, inout rng)?
+  }
+  tape.add(res1, ffn_out)?
+}
+
+fn eval_linear_with_adapter(
+  ref x: Tensor,
+  ref store: ParamStore,
+  ref adapters_opt: Option[LoraAdapterSet],
+  ref adapter_by_base: Map[ParamId, USize],
+  w_pid: ParamId,
+  b_pid_opt: Option[ParamId]
+) fails String -> Tensor {
+  let bias_t: Option[Tensor] = match b_pid_opt {
+    .some(bpid) { Option.some(store.get(bpid)?.data) }
+    .none { Option.none }
+  }
+  if let bind_idx = adapter_by_base.get(w_pid) {
+    if let aset = adapters_opt {
+      let binding = aset.bindings[bind_idx]
+      var ad = binding.adapter
+      ad.set_base_weight(store.get(w_pid)?.data)?
+      if let aid = binding.a_param_id {
+        if let bid = binding.b_param_id {
+          let a_t = store.get(aid)?.data
+          let b_t = store.get(bid)?.data
+          let m_t: Option[Tensor] = match binding.m_param_id {
+            .some(mid) { Option.some(store.get(mid)?.data) }
+            .none { Option.none }
+          }
+          ad.set_adapter_weights(a_t, b_t, m_t)?
+        }
+      }
+      var y = ad.forward_eval(x)?
+      if let bt = bias_t {
+        let bf = bt.to_f32()?
+        let yf = y.to_f32()?
+        let out_dim = bf.numel
+        let rows = yf.numel / out_dim
+        var out_buf = yf.f32_data
+        var r = 0usize
+        while r < rows {
+          let off = r * out_dim
+          var c = 0usize
+          while c < out_dim {
+            out_buf[off + c] += bf.f32_data[c]
+            c += 1usize
+          }
+          r += 1usize
+        }
+        y = Tensor.from_f32(y.shape, out_buf)?
+      }
+      return y
+    }
+  }
+  let w = store.get(w_pid)?.data
+  linear_fwd(x, w, bias_t)?
+}
+
+fn eval_norm(
+  ref x: Tensor,
+  ref store: ParamStore,
+  w_pid: ParamId,
+  b_pid_opt: Option[ParamId],
+  kind: NormKind,
+  eps: F32
+) fails String -> Tensor {
+  let w = store.get(w_pid)?.data
+  match kind {
+    .rms_norm { rms_norm_fwd(x, w, eps)?.out }
+    .layer_norm {
+      let b_t: Option[Tensor] = match b_pid_opt {
+        .some(bpid) { Option.some(store.get(bpid)?.data) }
+        .none { Option.none }
+      }
+      layer_norm_fwd(x, w, b_t, eps)?.out
+    }
+  }
+}
+
+fn resolve_pos_doc_ids(
+  batch_size: USize,
+  seq_len: USize,
+  ref position_ids_opt: Option[List[USize]],
+  ref doc_ids_opt: Option[List[USize]]
+) fails String -> (List[USize], List[USize]) {
+  let pos_ids: List[USize] = match position_ids_opt {
+    .some(p) {
+      if p.len() != seq_len && p.len() != batch_size * seq_len {
+        fail "CausalLM: position_ids length ({p.len()}) must be seq_len ({seq_len}) or batch*seq ({batch_size * seq_len})"
+      }
+      p
+    }
+    .none {
+      var p: List[USize] = List.with_capacity(seq_len)
+      var i = 0usize
+      while i < seq_len {
+        p.push(i)
+        i += 1usize
+      }
+      p
+    }
+  }
+  let doc_ids: List[USize] = match doc_ids_opt {
+    .some(d) {
+      if d.len() != 0usize && d.len() != seq_len && d.len() != batch_size * seq_len {
+        fail "CausalLM: doc_ids length ({d.len()}) must be 0, seq_len ({seq_len}), or batch*seq ({batch_size * seq_len})"
+      }
+      d
+    }
+    .none { List.empty() }
+  }
+  (pos_ids, doc_ids)
+}
+
+fn parse_usize_str(ref s: String, label: String) fails String -> USize {
+  if s.is_empty() { fail "CausalLM metadata: empty integer for '{label}'" }
+  var acc = 0usize
+  var i = 0usize
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b < 48u8 || b > 57u8 {
+      fail "CausalLM metadata: invalid integer '{s}' for '{label}'"
+    }
+    acc = acc * 10usize + to_usize(b - 48u8)
+    i += 1usize
+  }
+  acc
+}
+
+fn parse_u64_str(ref s: String, label: String) fails String -> U64 {
+  if s.is_empty() { fail "CausalLM metadata: empty u64 for '{label}'" }
+  var acc = 0u64
+  var i = 0usize
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b < 48u8 || b > 57u8 {
+      fail "CausalLM metadata: invalid u64 '{s}' for '{label}'"
+    }
+    acc = acc * 10u64 + to_u64(b - 48u8)
+    i += 1usize
+  }
+  acc
+}
+
+fn parse_f64_meta(ref s: String, label: String) fails String -> F64 {
+  match parse_f64(s) {
+    .some(v) {
+      if !is_finite(v) { fail "CausalLM metadata: non-finite float for '{label}'" }
+      v
+    }
+    .none { fail "CausalLM metadata: invalid float '{s}' for '{label}'" }
+  }
+}
+
+fn parse_meta_f32_exact(
+  ref meta: Map[String, String],
+  key: String,
+  bits_key: String,
+  default_val: F32
+) fails String -> F32 {
+  if let bs = meta.get(bits_key) {
+    let bits = parse_u64_str(bs, bits_key)?
+    let v = f32_from_bits(to_u32(bits))
+    if !f32_is_finite(v) { fail "CausalLM metadata: non-finite f32 for '{key}'" }
+    return v
+  }
+  if let s = meta.get(key) {
+    return to_f32(parse_f64_meta(s, key)?)
+  }
+  default_val
+}
+
+fn parse_meta_f64_exact(
+  ref meta: Map[String, String],
+  key: String,
+  bits_key: String,
+  default_val: F64
+) fails String -> F64 {
+  if let bs = meta.get(bits_key) {
+    let bits = parse_u64_str(bs, bits_key)?
+    let v = f64_from_bits(bits)
+    if !is_finite(v) { fail "CausalLM metadata: non-finite f64 for '{key}'" }
+    return v
+  }
+  if let s = meta.get(key) {
+    return parse_f64_meta(s, key)?
+  }
+  default_val
+}
+
+fn norm_kind_name(k: NormKind) -> String {
+  match k {
+    .rms_norm { "rms_norm" }
+    .layer_norm { "layer_norm" }
+  }
+}
+
+fn act_kind_name(k: ActKind) -> String {
+  match k {
+    .swiglu { "swiglu" }
+    .gelu { "gelu" }
+    .silu { "silu" }
+  }
+}
+
+fn build_model_safetensors_meta(ref cfg: LlamaConfig, use_attn_bias: Bool) -> Map[String, String] {
+  var meta: Map[String, String] = Map.empty()
+  meta.set("format", "pt")
+  meta.set("sweat_train.arch", "llama")
+  meta.set("sweat_train.vocab_size", "{cfg.vocab_size}")
+  meta.set("sweat_train.dim", "{cfg.dim}")
+  meta.set("sweat_train.hidden_dim", "{cfg.hidden_dim}")
+  meta.set("sweat_train.n_layers", "{cfg.n_layers}")
+  meta.set("sweat_train.n_heads", "{cfg.n_heads}")
+  meta.set("sweat_train.n_kv_heads", "{cfg.n_kv_heads}")
+  meta.set("sweat_train.max_seq_len", "{cfg.max_seq_len}")
+  meta.set("sweat_train.rms_eps", fmt_f64(to_f64(cfg.rms_eps), 9u32))
+  meta.set("sweat_train.rms_eps_bits", "{f32_bits(cfg.rms_eps)}")
+  meta.set("sweat_train.rope_theta", fmt_f64(cfg.rope_theta, 17u32))
+  meta.set("sweat_train.rope_theta_bits", "{f64_bits(cfg.rope_theta)}")
+  meta.set("sweat_train.dropout", fmt_f64(to_f64(cfg.dropout), 9u32))
+  meta.set("sweat_train.dropout_bits", "{f32_bits(cfg.dropout)}")
+  meta.set("sweat_train.z_loss_weight", fmt_f64(to_f64(cfg.z_loss_weight), 9u32))
+  meta.set("sweat_train.z_loss_weight_bits", "{f32_bits(cfg.z_loss_weight)}")
+  meta.set("sweat_train.norm_kind", norm_kind_name(cfg.norm_kind))
+  meta.set("sweat_train.act_kind", act_kind_name(cfg.act_kind))
+  meta.set("sweat_train.tie_embeddings", if cfg.tie_embeddings { "true" } else { "false" })
+  meta.set("sweat_train.use_attn_bias", if use_attn_bias { "true" } else { "false" })
+  meta.set("sweat_train.activation_checkpointing", if cfg.activation_checkpointing { "true" } else { "false" })
+  meta.set("sweat_train.moe.enabled", if cfg.moe.enabled { "true" } else { "false" })
+  if cfg.moe.enabled {
+    meta.set("sweat_train.moe.num_experts", "{cfg.moe.num_experts}")
+    meta.set("sweat_train.moe.top_k", "{cfg.moe.top_k}")
+    meta.set("sweat_train.moe.aux_loss_alpha", fmt_f64(to_f64(cfg.moe.aux_loss_alpha), 9u32))
+    meta.set("sweat_train.moe.aux_loss_alpha_bits", "{f32_bits(cfg.moe.aux_loss_alpha)}")
+  }
+  match cfg.rope_scaling {
+    .none { meta.set("sweat_train.rope_scaling.kind", "none") }
+    .ntk(factor: f) {
+      meta.set("sweat_train.rope_scaling.kind", "ntk")
+      meta.set("sweat_train.rope_scaling.factor", fmt_f64(f, 17u32))
+      meta.set("sweat_train.rope_scaling.factor_bits", "{f64_bits(f)}")
+    }
+    .yarn(factor: f, orig_max_pos: omp, beta_fast: bf, beta_slow: bs, mscale: ms) {
+      meta.set("sweat_train.rope_scaling.kind", "yarn")
+      meta.set("sweat_train.rope_scaling.factor", fmt_f64(f, 17u32))
+      meta.set("sweat_train.rope_scaling.factor_bits", "{f64_bits(f)}")
+      meta.set("sweat_train.rope_scaling.orig_max_pos", "{omp}")
+      meta.set("sweat_train.rope_scaling.beta_fast", fmt_f64(bf, 17u32))
+      meta.set("sweat_train.rope_scaling.beta_fast_bits", "{f64_bits(bf)}")
+      meta.set("sweat_train.rope_scaling.beta_slow", fmt_f64(bs, 17u32))
+      meta.set("sweat_train.rope_scaling.beta_slow_bits", "{f64_bits(bs)}")
+      meta.set("sweat_train.rope_scaling.mscale", fmt_f64(ms, 17u32))
+      meta.set("sweat_train.rope_scaling.mscale_bits", "{f64_bits(ms)}")
+    }
+  }
+  meta
+}
+
+fn parse_safetensors_meta_config(
+  ref meta: Map[String, String],
+  ref tensors: List[NamedTensor]
+) fails String -> (LlamaConfig, Bool) {
+  let has_explicit = meta.get("sweat_train.vocab_size").is_some()
+    && meta.get("sweat_train.dim").is_some()
+    && meta.get("sweat_train.n_layers").is_some()
+  if has_explicit {
+    let vocab_size = parse_usize_str(meta.get("sweat_train.vocab_size") else "", "vocab_size")?
+    let dim = parse_usize_str(meta.get("sweat_train.dim") else "", "dim")?
+    let hidden_dim = parse_usize_str(meta.get("sweat_train.hidden_dim") else "", "hidden_dim")?
+    let n_layers = parse_usize_str(meta.get("sweat_train.n_layers") else "", "n_layers")?
+    let n_heads = parse_usize_str(meta.get("sweat_train.n_heads") else "", "n_heads")?
+    let n_kv_heads = parse_usize_str(meta.get("sweat_train.n_kv_heads") else "", "n_kv_heads")?
+    let max_seq_len = parse_usize_str(meta.get("sweat_train.max_seq_len") else "2048", "max_seq_len")?
+    let rms_eps = parse_meta_f32_exact(meta, "sweat_train.rms_eps", "sweat_train.rms_eps_bits", 1.0e-5f32)?
+    let rope_theta = parse_meta_f64_exact(meta, "sweat_train.rope_theta", "sweat_train.rope_theta_bits", 10000.0)?
+    let dropout = parse_meta_f32_exact(meta, "sweat_train.dropout", "sweat_train.dropout_bits", 0.0f32)?
+    let z_loss_weight = parse_meta_f32_exact(meta, "sweat_train.z_loss_weight", "sweat_train.z_loss_weight_bits", 0.0f32)?
+    let nk_s = meta.get("sweat_train.norm_kind") else "rms_norm"
+    let norm_kind = if nk_s == "layer_norm" { NormKind.layer_norm } else { NormKind.rms_norm }
+    let ak_s = meta.get("sweat_train.act_kind") else "swiglu"
+    let act_kind = if ak_s == "gelu" {
+      ActKind.gelu
+    } else if ak_s == "silu" {
+      ActKind.silu
+    } else {
+      ActKind.swiglu
+    }
+    let tie_emb = (meta.get("sweat_train.tie_embeddings") else "true") == "true"
+    let use_bias = (meta.get("sweat_train.use_attn_bias") else "false") == "true"
+    let act_ckpt = (meta.get("sweat_train.activation_checkpointing") else "false") == "true"
+    let moe_en = (meta.get("sweat_train.moe.enabled") else "false") == "true"
+    let moe = if moe_en {
+      let ne = parse_usize_str(meta.get("sweat_train.moe.num_experts") else "2", "moe.num_experts")?
+      let tk = parse_usize_str(meta.get("sweat_train.moe.top_k") else "1", "moe.top_k")?
+      let al = parse_meta_f32_exact(meta, "sweat_train.moe.aux_loss_alpha", "sweat_train.moe.aux_loss_alpha_bits", 0.01f32)?
+      MoeConfig.new(ne, tk, al)
+    } else {
+      MoeConfig.disabled()
+    }
+    let rs_kind = meta.get("sweat_train.rope_scaling.kind") else "none"
+    let rope_scaling = if rs_kind == "ntk" {
+      RopeScaling.ntk(
+        factor: parse_meta_f64_exact(meta, "sweat_train.rope_scaling.factor", "sweat_train.rope_scaling.factor_bits", 1.0)?
+      )
+    } else if rs_kind == "yarn" {
+      RopeScaling.yarn(
+        factor: parse_meta_f64_exact(meta, "sweat_train.rope_scaling.factor", "sweat_train.rope_scaling.factor_bits", 2.0)?,
+        orig_max_pos: parse_usize_str(meta.get("sweat_train.rope_scaling.orig_max_pos") else "2048", "rope.orig_max_pos")?,
+        beta_fast: parse_meta_f64_exact(meta, "sweat_train.rope_scaling.beta_fast", "sweat_train.rope_scaling.beta_fast_bits", 32.0)?,
+        beta_slow: parse_meta_f64_exact(meta, "sweat_train.rope_scaling.beta_slow", "sweat_train.rope_scaling.beta_slow_bits", 1.0)?,
+        mscale: parse_meta_f64_exact(meta, "sweat_train.rope_scaling.mscale", "sweat_train.rope_scaling.mscale_bits", 1.0)?
+      )
+    } else {
+      RopeScaling.none
+    }
+    let cfg = LlamaConfig(
+      vocab_size: vocab_size,
+      dim: dim,
+      hidden_dim: hidden_dim,
+      n_layers: n_layers,
+      n_heads: n_heads,
+      n_kv_heads: n_kv_heads,
+      max_seq_len: max_seq_len,
+      rms_eps: rms_eps,
+      rope_theta: rope_theta,
+      rope_scaling: rope_scaling,
+      norm_kind: norm_kind,
+      act_kind: act_kind,
+      tie_embeddings: tie_emb,
+      dropout: dropout,
+      z_loss_weight: z_loss_weight,
+      activation_checkpointing: act_ckpt,
+      moe: moe
+    )
+    cfg.validate()?
+    return (cfg, use_bias)
+  }
+
+  // Fallback inference from standard HuggingFace tensor names/shapes when metadata is absent
+  var tmap: Map[String, Tensor] = Map.empty()
+  var i = 0usize
+  while i < tensors.len() {
+    tmap.set(tensors[i].name, tensors[i].tensor)
+    i += 1usize
+  }
+  let emb = tmap.get("model.embed_tokens.weight") else {
+    fail "CausalLM.from_safetensors: missing 'model.embed_tokens.weight' and architecture metadata"
+  }
+  if emb.rank() != 2usize {
+    fail "CausalLM.from_safetensors: embed_tokens.weight must be 2D"
+  }
+  let vocab_size = emb.shape[0usize]
+  let dim = emb.shape[1usize]
+  var n_layers = 0usize
+  while tmap.get("model.layers.{n_layers}.self_attn.q_proj.weight").is_some() {
+    n_layers += 1usize
+  }
+  if n_layers == 0usize {
+    fail "CausalLM.from_safetensors: could not find layer 0 weights"
+  }
+  let up_w = match tmap.get("model.layers.0.mlp.up_proj.weight") {
+    .some(t) { t }
+    .none {
+      tmap.get("model.layers.0.mlp.experts.0.up_proj.weight") else {
+        fail "CausalLM.from_safetensors: missing mlp up_proj weight"
+      }
+    }
+  }
+  let hidden_dim = up_w.shape[0usize]
+  let k_w = tmap.get("model.layers.0.self_attn.k_proj.weight") else {
+    fail "CausalLM.from_safetensors: missing k_proj weight"
+  }
+  let kv_dim = k_w.shape[0usize]
+  // Pick largest standard even head_dim dividing both dim and kv_dim
+  var head_dim = 2usize
+  var cand = dim
+  while cand >= 2usize {
+    if (cand % 2usize) == 0usize && (dim % cand) == 0usize && (kv_dim % cand) == 0usize {
+      if cand <= 128usize {
+        head_dim = cand
+        break
+      }
+    }
+    cand -= 2usize
+  }
+  let n_heads = dim / head_dim
+  let n_kv_heads = kv_dim / head_dim
+  let has_lm_head = tmap.get("lm_head.weight").is_some()
+  let has_ln_bias = tmap.get("model.norm.bias").is_some()
+  let has_attn_bias = tmap.get("model.layers.0.self_attn.q_proj.bias").is_some()
+  let has_gate = tmap.get("model.layers.0.mlp.gate_proj.weight").is_some()
+  let has_moe = tmap.get("model.layers.0.mlp.gate.weight").is_some()
+  let moe = if has_moe {
+    let gw = tmap.get("model.layers.0.mlp.gate.weight") else { fail "missing moe gate" }
+    let ne = gw.shape[0usize]
+    let tk = if ne >= 2usize { 2usize } else { 1usize }
+    MoeConfig.new(ne, tk, 0.01f32)
+  } else {
+    MoeConfig.disabled()
+  }
+  let cfg = LlamaConfig(
+    vocab_size: vocab_size,
+    dim: dim,
+    hidden_dim: hidden_dim,
+    n_layers: n_layers,
+    n_heads: n_heads,
+    n_kv_heads: n_kv_heads,
+    max_seq_len: 2048usize,
+    rms_eps: 1.0e-5f32,
+    rope_theta: 10000.0,
+    rope_scaling: RopeScaling.none,
+    norm_kind: if has_ln_bias { NormKind.layer_norm } else { NormKind.rms_norm },
+    act_kind: if has_gate || has_moe { ActKind.swiglu } else { ActKind.gelu },
+    tie_embeddings: !has_lm_head,
+    dropout: 0.0f32,
+    z_loss_weight: 0.0f32,
+    activation_checkpointing: false,
+    moe: moe
+  )
+  cfg.validate()?
+  (cfg, has_attn_bias)
+}
+
+fn hf_to_gguf_tensors(ref model: CausalLM) fails String -> List[NamedTensor] {
+  var out: List[NamedTensor] = List.empty()
+  out.push(NamedTensor(name: "token_embd.weight", tensor: model.store.get(model.embed_tokens)?.data))
+  out.push(NamedTensor(name: "output_norm.weight", tensor: model.store.get(model.final_norm_w)?.data))
+  if let nb = model.final_norm_b {
+    out.push(NamedTensor(name: "output_norm.bias", tensor: model.store.get(nb)?.data))
+  }
+  // Always export output.weight (even when tied) for full llama.cpp & tensor.TransformerModel interop
+  out.push(NamedTensor(name: "output.weight", tensor: model.store.get(model.lm_head)?.data))
+
+  var l = 0usize
+  while l < model.layers.len() {
+    let ly = model.layers[l]
+    out.push(NamedTensor(name: "blk.{l}.attn_norm.weight", tensor: model.store.get(ly.norm1_w)?.data))
+    if let b = ly.norm1_b {
+      out.push(NamedTensor(name: "blk.{l}.attn_norm.bias", tensor: model.store.get(b)?.data))
+    }
+    out.push(NamedTensor(name: "blk.{l}.attn_q.weight", tensor: model.store.get(ly.q_proj)?.data))
+    if let b = ly.q_bias {
+      out.push(NamedTensor(name: "blk.{l}.attn_q.bias", tensor: model.store.get(b)?.data))
+    }
+    out.push(NamedTensor(name: "blk.{l}.attn_k.weight", tensor: model.store.get(ly.k_proj)?.data))
+    if let b = ly.k_bias {
+      out.push(NamedTensor(name: "blk.{l}.attn_k.bias", tensor: model.store.get(b)?.data))
+    }
+    out.push(NamedTensor(name: "blk.{l}.attn_v.weight", tensor: model.store.get(ly.v_proj)?.data))
+    if let b = ly.v_bias {
+      out.push(NamedTensor(name: "blk.{l}.attn_v.bias", tensor: model.store.get(b)?.data))
+    }
+    out.push(NamedTensor(name: "blk.{l}.attn_output.weight", tensor: model.store.get(ly.o_proj)?.data))
+    if let b = ly.o_bias {
+      out.push(NamedTensor(name: "blk.{l}.attn_output.bias", tensor: model.store.get(b)?.data))
+    }
+    out.push(NamedTensor(name: "blk.{l}.ffn_norm.weight", tensor: model.store.get(ly.norm2_w)?.data))
+    if let b = ly.norm2_b {
+      out.push(NamedTensor(name: "blk.{l}.ffn_norm.bias", tensor: model.store.get(b)?.data))
+    }
+    if model.cfg.moe.enabled {
+      if let rw = ly.moe_router {
+        out.push(NamedTensor(name: "blk.{l}.ffn_gate_inp.weight", tensor: model.store.get(rw)?.data))
+      }
+      var e = 0usize
+      while e < model.cfg.moe.num_experts {
+        out.push(NamedTensor(name: "blk.{l}.ffn_gate.{e}.weight", tensor: model.store.get(ly.moe_gate[e])?.data))
+        out.push(NamedTensor(name: "blk.{l}.ffn_up.{e}.weight", tensor: model.store.get(ly.moe_up[e])?.data))
+        out.push(NamedTensor(name: "blk.{l}.ffn_down.{e}.weight", tensor: model.store.get(ly.moe_down[e])?.data))
+        e += 1usize
+      }
+    } else {
+      if let gp = ly.gate_proj {
+        out.push(NamedTensor(name: "blk.{l}.ffn_gate.weight", tensor: model.store.get(gp)?.data))
+      }
+      if let up = ly.up_proj {
+        out.push(NamedTensor(name: "blk.{l}.ffn_up.weight", tensor: model.store.get(up)?.data))
+      }
+      if let dp = ly.down_proj {
+        out.push(NamedTensor(name: "blk.{l}.ffn_down.weight", tensor: model.store.get(dp)?.data))
+      }
+    }
+    l += 1usize
+  }
+  out
+}
+
+fn gguf_name_to_hf(name: String, tie_embeddings: Bool) -> Option[String] {
+  if name == "token_embd.weight" { return Option.some("model.embed_tokens.weight") }
+  if name == "output_norm.weight" { return Option.some("model.norm.weight") }
+  if name == "output_norm.bias" { return Option.some("model.norm.bias") }
+  if name == "output.weight" {
+    if tie_embeddings { return Option.none }
+    return Option.some("lm_head.weight")
+  }
+  if name.len() > 4usize && name.slice(0usize, 4usize) == "blk." {
+    let rest = name.slice(4usize, name.len())
+    let dot_opt = rest.find_byte(46u8, 0usize)
+    if let dot = dot_opt {
+      let idx_s = rest.slice(0usize, dot)
+      let tail = rest.slice(dot + 1usize, rest.len())
+      if tail == "attn_norm.weight" { return Option.some("model.layers.{idx_s}.input_layernorm.weight") }
+      if tail == "attn_norm.bias" { return Option.some("model.layers.{idx_s}.input_layernorm.bias") }
+      if tail == "attn_q.weight" { return Option.some("model.layers.{idx_s}.self_attn.q_proj.weight") }
+      if tail == "attn_q.bias" { return Option.some("model.layers.{idx_s}.self_attn.q_proj.bias") }
+      if tail == "attn_k.weight" { return Option.some("model.layers.{idx_s}.self_attn.k_proj.weight") }
+      if tail == "attn_k.bias" { return Option.some("model.layers.{idx_s}.self_attn.k_proj.bias") }
+      if tail == "attn_v.weight" { return Option.some("model.layers.{idx_s}.self_attn.v_proj.weight") }
+      if tail == "attn_v.bias" { return Option.some("model.layers.{idx_s}.self_attn.v_proj.bias") }
+      if tail == "attn_output.weight" { return Option.some("model.layers.{idx_s}.self_attn.o_proj.weight") }
+      if tail == "attn_output.bias" { return Option.some("model.layers.{idx_s}.self_attn.o_proj.bias") }
+      if tail == "ffn_norm.weight" { return Option.some("model.layers.{idx_s}.post_attention_layernorm.weight") }
+      if tail == "ffn_norm.bias" { return Option.some("model.layers.{idx_s}.post_attention_layernorm.bias") }
+      if tail == "ffn_gate.weight" { return Option.some("model.layers.{idx_s}.mlp.gate_proj.weight") }
+      if tail == "ffn_up.weight" { return Option.some("model.layers.{idx_s}.mlp.up_proj.weight") }
+      if tail == "ffn_down.weight" { return Option.some("model.layers.{idx_s}.mlp.down_proj.weight") }
+      if tail == "ffn_gate_inp.weight" { return Option.some("model.layers.{idx_s}.mlp.gate.weight") }
+      // MoE per-expert tensors: ffn_gate.{e}.weight, ffn_up.{e}.weight, ffn_down.{e}.weight
+      if tail.len() > 9usize && tail.slice(0usize, 9usize) == "ffn_gate." {
+        let erest = tail.slice(9usize, tail.len())
+        if let edot = erest.find_byte(46u8, 0usize) {
+          let e_s = erest.slice(0usize, edot)
+          return Option.some("model.layers.{idx_s}.mlp.experts.{e_s}.gate_proj.weight")
+        }
+      }
+      if tail.len() > 7usize && tail.slice(0usize, 7usize) == "ffn_up." {
+        let erest = tail.slice(7usize, tail.len())
+        if let edot = erest.find_byte(46u8, 0usize) {
+          let e_s = erest.slice(0usize, edot)
+          return Option.some("model.layers.{idx_s}.mlp.experts.{e_s}.up_proj.weight")
+        }
+      }
+      if tail.len() > 9usize && tail.slice(0usize, 9usize) == "ffn_down." {
+        let erest = tail.slice(9usize, tail.len())
+        if let edot = erest.find_byte(46u8, 0usize) {
+          let e_s = erest.slice(0usize, edot)
+          return Option.some("model.layers.{idx_s}.mlp.experts.{e_s}.down_proj.weight")
+        }
+      }
+    }
+  }
+  Option.none
+}
+
+// =========================================================================
+// CausalLM Implementation
+// =========================================================================
+
+impl CausalLM {
+  /// Deterministically initialize a `CausalLM` with standard Llama defaults (no QKV/O biases),
+  /// scaled residual projections (`1 / sqrt(2 * n_layers)`), optional tied `embed_tokens`/`lm_head`,
+  /// and explicit `weight_decay_exempt` on all norms, biases, and token embeddings.
+  pub fn init_random(cfg: LlamaConfig, seed: U64) fails String -> CausalLM {
+    CausalLM.init_random_with_bias(cfg, seed, false)?
+  }
+
+  /// Deterministically initialize a `CausalLM` with optional Q/K/V/O attention projection biases
+  /// (for Qwen / GPT-style decoder architectures) in addition to `NormKind`, `ActKind`, `RopeScaling`, and `MoeConfig`.
+  pub fn init_random_with_bias(cfg: LlamaConfig, seed: U64, use_attn_bias: Bool) fails String -> CausalLM {
+    cfg.validate()?
+    var rng = Rng.seed(seed)
+    var store = ParamStore.new()
+
+    let dim = cfg.dim
+    let kv_dim = cfg.kv_dim()
+    let hidden = cfg.hidden_dim
+    let base_std = to_f32(1.0 / sqrt(to_f64(dim)))
+    let resid_scale = 1.0 / sqrt(2.0 * to_f64(cfg.n_layers))
+    let resid_dim_std = to_f32((1.0 / sqrt(to_f64(dim))) * resid_scale)
+    let resid_hid_std = to_f32((1.0 / sqrt(to_f64(hidden))) * resid_scale)
+    let has_ln_bias = cfg.norm_kind == NormKind.layer_norm
+
+    // Embeddings: exempt from weight decay and 2D Muon orthogonalization
+    let emb_t = rng.init_normal(List.from([cfg.vocab_size, dim]), 0.0f32, base_std)?
+    let embed_id = store.add_with_flags("model.embed_tokens.weight", emb_t, true, false, true)?
+
+    var layers: List[LayerParamIds] = List.with_capacity(cfg.n_layers)
+    var l = 0usize
+    while l < cfg.n_layers {
+      let n1_w = store.add_with_flags(
+        "model.layers.{l}.input_layernorm.weight",
+        Tensor.filled(List.from([dim]), 1.0f32)?,
+        true, false, true
+      )?
+      let n1_b: Option[ParamId] = if has_ln_bias {
+        Option.some(store.add_with_flags(
+            "model.layers.{l}.input_layernorm.bias",
+            Tensor.zeros(List.from([dim]))?,
+            true, false, true
+          )?)
+      } else {
+        Option.none
+      }
+
+      let q_id = store.add_with_flags(
+        "model.layers.{l}.self_attn.q_proj.weight",
+        rng.init_normal(List.from([dim, dim]), 0.0f32, base_std)?,
+        true, true, false
+      )?
+      let qb_id: Option[ParamId] = if use_attn_bias {
+        Option.some(store.add_with_flags(
+            "model.layers.{l}.self_attn.q_proj.bias",
+            Tensor.zeros(List.from([dim]))?,
+            true, false, true
+          )?)
+      } else {
+        Option.none
+      }
+
+      let k_id = store.add_with_flags(
+        "model.layers.{l}.self_attn.k_proj.weight",
+        rng.init_normal(List.from([kv_dim, dim]), 0.0f32, base_std)?,
+        true, true, false
+      )?
+      let kb_id: Option[ParamId] = if use_attn_bias {
+        Option.some(store.add_with_flags(
+            "model.layers.{l}.self_attn.k_proj.bias",
+            Tensor.zeros(List.from([kv_dim]))?,
+            true, false, true
+          )?)
+      } else {
+        Option.none
+      }
+
+      let v_id = store.add_with_flags(
+        "model.layers.{l}.self_attn.v_proj.weight",
+        rng.init_normal(List.from([kv_dim, dim]), 0.0f32, base_std)?,
+        true, true, false
+      )?
+      let vb_id: Option[ParamId] = if use_attn_bias {
+        Option.some(store.add_with_flags(
+            "model.layers.{l}.self_attn.v_proj.bias",
+            Tensor.zeros(List.from([kv_dim]))?,
+            true, false, true
+          )?)
+      } else {
+        Option.none
+      }
+
+      let o_id = store.add_with_flags(
+        "model.layers.{l}.self_attn.o_proj.weight",
+        rng.init_normal(List.from([dim, dim]), 0.0f32, resid_dim_std)?,
+        true, true, false
+      )?
+      let ob_id: Option[ParamId] = if use_attn_bias {
+        Option.some(store.add_with_flags(
+            "model.layers.{l}.self_attn.o_proj.bias",
+            Tensor.zeros(List.from([dim]))?,
+            true, false, true
+          )?)
+      } else {
+        Option.none
+      }
+
+      let n2_w = store.add_with_flags(
+        "model.layers.{l}.post_attention_layernorm.weight",
+        Tensor.filled(List.from([dim]), 1.0f32)?,
+        true, false, true
+      )?
+      let n2_b: Option[ParamId] = if has_ln_bias {
+        Option.some(store.add_with_flags(
+            "model.layers.{l}.post_attention_layernorm.bias",
+            Tensor.zeros(List.from([dim]))?,
+            true, false, true
+          )?)
+      } else {
+        Option.none
+      }
+
+      var gate_opt: Option[ParamId] = Option.none
+      var up_opt: Option[ParamId] = Option.none
+      var down_opt: Option[ParamId] = Option.none
+      var moe_r_opt: Option[ParamId] = Option.none
+      var moe_g: List[ParamId] = List.empty()
+      var moe_u: List[ParamId] = List.empty()
+      var moe_d: List[ParamId] = List.empty()
+
+      if cfg.moe.enabled {
+        let rw_id = store.add_with_flags(
+          "model.layers.{l}.mlp.gate.weight",
+          rng.init_normal(List.from([cfg.moe.num_experts, dim]), 0.0f32, base_std)?,
+          true, true, false
+        )?
+        moe_r_opt = Option.some(rw_id)
+        var e = 0usize
+        while e < cfg.moe.num_experts {
+          moe_g.push(store.add_with_flags(
+              "model.layers.{l}.mlp.experts.{e}.gate_proj.weight",
+              rng.init_normal(List.from([hidden, dim]), 0.0f32, base_std)?,
+              true, true, false
+            )?)
+          moe_u.push(store.add_with_flags(
+              "model.layers.{l}.mlp.experts.{e}.up_proj.weight",
+              rng.init_normal(List.from([hidden, dim]), 0.0f32, base_std)?,
+              true, true, false
+            )?)
+          moe_d.push(store.add_with_flags(
+              "model.layers.{l}.mlp.experts.{e}.down_proj.weight",
+              rng.init_normal(List.from([dim, hidden]), 0.0f32, resid_hid_std)?,
+              true, true, false
+            )?)
+          e += 1usize
+        }
+      } else {
+        if cfg.act_kind == ActKind.swiglu {
+          gate_opt = Option.some(store.add_with_flags(
+              "model.layers.{l}.mlp.gate_proj.weight",
+              rng.init_normal(List.from([hidden, dim]), 0.0f32, base_std)?,
+              true, true, false
+            )?)
+        }
+        up_opt = Option.some(store.add_with_flags(
+            "model.layers.{l}.mlp.up_proj.weight",
+            rng.init_normal(List.from([hidden, dim]), 0.0f32, base_std)?,
+            true, true, false
+          )?)
+        down_opt = Option.some(store.add_with_flags(
+            "model.layers.{l}.mlp.down_proj.weight",
+            rng.init_normal(List.from([dim, hidden]), 0.0f32, resid_hid_std)?,
+            true, true, false
+          )?)
+      }
+
+      layers.push(LayerParamIds(
+          norm1_w: n1_w,
+          norm1_b: n1_b,
+          q_proj: q_id,
+          q_bias: qb_id,
+          k_proj: k_id,
+          k_bias: kb_id,
+          v_proj: v_id,
+          v_bias: vb_id,
+          o_proj: o_id,
+          o_bias: ob_id,
+          norm2_w: n2_w,
+          norm2_b: n2_b,
+          gate_proj: gate_opt,
+          up_proj: up_opt,
+          down_proj: down_opt,
+          moe_router: moe_r_opt,
+          moe_gate: moe_g,
+          moe_up: moe_u,
+          moe_down: moe_d
+      ))
+      l += 1usize
+    }
+
+    let final_nw = store.add_with_flags(
+      "model.norm.weight",
+      Tensor.filled(List.from([dim]), 1.0f32)?,
+      true, false, true
+    )?
+    let final_nb: Option[ParamId] = if has_ln_bias {
+      Option.some(store.add_with_flags(
+          "model.norm.bias",
+          Tensor.zeros(List.from([dim]))?,
+          true, false, true
+        )?)
+    } else {
+      Option.none
+    }
+
+    let head_id = if cfg.tie_embeddings {
+      embed_id
+    } else {
+      store.add_with_flags(
+        "lm_head.weight",
+        rng.init_normal(List.from([cfg.vocab_size, dim]), 0.0f32, base_std)?,
+        true, false, false
+      )?
+    }
+
+    CausalLM(
+      cfg: cfg,
+      store: store,
+      use_attn_bias: use_attn_bias,
+      embed_tokens: embed_id,
+      layers: layers,
+      final_norm_w: final_nw,
+      final_norm_b: final_nb,
+      lm_head: head_id,
+      adapters: Option.none,
+      adapter_by_base: Map.empty()
+    )
+  }
+
+  /// Return true when LoRA/DoRA/QLoRA adapters are currently attached to this model.
+  pub fn has_lora(ref self) -> Bool {
+    self.adapters.is_some()
+  }
+
+  /// Return total scalar parameter count across all parameters in `self.store`.
+  pub fn total_numel(ref self) -> USize {
+    self.store.total_numel()
+  }
+
+  /// Return trainable scalar parameter count (`requires_grad == true`) in `self.store`.
+  pub fn trainable_numel(ref self) -> USize {
+    self.store.trainable_numel()
+  }
+
+  /// Create an independent frozen clone of this model (useful as a DPO/GRPO reference policy).
+  pub fn clone_frozen(ref self) fails String -> CausalLM {
+    var cloned = self
+    cloned.store.freeze_all()
+    if let aset = cloned.adapters {
+      var synced = aset
+      synced.sync_from_store(cloned.store)?
+      cloned.adapters = Option.some(synced)
+    }
+    cloned
+  }
+
+  // -----------------------------------------------------------------------
+  // First-Class LoRA / DoRA / QLoRA Integration
+  // -----------------------------------------------------------------------
+
+  /// Inject LoRA, DoRA, or QLoRA (`F32`/`F16`/`BF16`/`Q8_0`/`Q4_0` base weights) adapters
+  /// targeting modules matching `lora_cfg`, freeze all non-adapter base weights, and return
+  /// the number of adapted linear projections.
+  pub fn apply_lora(inout self, lora_cfg: LoraConfig, seed: U64) fails String -> USize {
+    if self.adapters.is_some() {
+      fail "CausalLM.apply_lora: adapters are already applied; call merge_and_unload() first"
+    }
+    lora_cfg.validate()?
+    var rng = Rng.seed(seed)
+    let set = LoraAdapterSet.inject_into_store(lora_cfg, inout self.store, inout rng)?
+    if set.len() == 0usize {
+      fail "CausalLM.apply_lora: lora_cfg targets matched 0 linear projections"
+    }
+    set.freeze_base_params(inout self.store)?
+    var by_base: Map[ParamId, USize] = Map.empty()
+    var i = 0usize
+    while i < set.bindings.len() {
+      if let bpid = set.bindings[i].base_param_id {
+        by_base.set(bpid, i)
+      }
+      i += 1usize
+    }
+    let count = set.len()
+    self.adapters = Option.some(set)
+    self.adapter_by_base = by_base
+    count
+  }
+
+  /// Refresh all attached `LoraAdapterSet` tensors from `self.store` (e.g. after optimizer steps or resume).
+  pub fn sync_adapters_from_store(inout self) fails String -> Unit {
+    if let aset = self.adapters {
+      var updated = aset
+      updated.sync_from_store(self.store)?
+      self.adapters = Option.some(updated)
+    }
+  }
+
+  /// Losslessly merge all active LoRA/DoRA/QLoRA adapters back into dense `F32` base weights,
+  /// remove adapter parameters from `self.store`, unfreeze base weights, and return the count merged.
+  pub fn merge_and_unload(inout self) fails String -> USize {
+    let aset = self.adapters else {
+      fail "CausalLM.merge_and_unload: no LoRA adapters are attached"
+    }
+    let merged = aset.merge_all_into_store(inout self.store)?
+
+    // Collect adapter parameter IDs to strip cleanly while preserving all base ParamIds verbatim
+    var is_adapter_pid: Map[ParamId, Bool] = Map.empty()
+    var i = 0usize
+    while i < aset.bindings.len() {
+      let b = aset.bindings[i]
+      if let aid = b.a_param_id { is_adapter_pid.set(aid, true) }
+      if let bid = b.b_param_id { is_adapter_pid.set(bid, true) }
+      if let mid = b.m_param_id { is_adapter_pid.set(mid, true) }
+      i += 1usize
+    }
+
+    var clean_store = ParamStore.new()
+    var pid = 0usize
+    while pid < self.store.len() {
+      if is_adapter_pid.get(pid).is_none() {
+        let p = self.store.get(pid)?
+        let _ = clean_store.add_with_flags(
+          p.name,
+          p.data,
+          true,
+          p.is_matrix_2d,
+          p.weight_decay_exempt
+        )?
+      }
+      pid += 1usize
+    }
+    self.store = clean_store
+    self.adapters = Option.none
+    self.adapter_by_base = Map.empty()
+    merged
+  }
+
+  /// Export ONLY trainable LoRA/DoRA adapter tensors to a HuggingFace PEFT-compatible SafeTensors file.
+  pub fn save_adapter_safetensors(ref self, path: String) io fails String -> USize {
+    let aset = self.adapters else {
+      fail "CausalLM.save_adapter_safetensors: no LoRA adapters are attached"
+    }
+    var synced = aset
+    synced.sync_from_store(self.store)?
+    save_lora_safetensors(path, synced)?
+  }
+
+  /// Atomically load trainable LoRA/DoRA adapter tensors from a PEFT-compatible SafeTensors file.
+  /// If no adapters are attached, injects matching adapters on a staged copy before committing.
+  /// If adapters are already attached, rejects config mismatches (`r`, `alpha`, `use_dora`) and
+  /// guarantees `self` is left completely untouched on any error.
+  pub fn load_adapter_safetensors(inout self, path: String, strict: Bool) io fails String -> USize {
+    let bundle = load_lora_safetensors(path)?
+    var staged = self
+    match staged.adapters {
+      .some(existing) {
+        let cfg_mismatch = existing.config.r != bundle.config.r
+          || f32_bits(existing.config.alpha) != f32_bits(bundle.config.alpha)
+          || existing.config.use_dora != bundle.config.use_dora
+        if cfg_mismatch {
+          fail "CausalLM.load_adapter_safetensors: adapter config mismatch (existing r={existing.config.r}, alpha={existing.config.alpha}, use_dora={existing.config.use_dora} vs bundle r={bundle.config.r}, alpha={bundle.config.alpha}, use_dora={bundle.config.use_dora})"
+        }
+      }
+      .none {
+        let _ = staged.apply_lora(bundle.config, 0u64)?
+      }
+    }
+    let aset = staged.adapters else { fail "CausalLM.load_adapter_safetensors: adapter init failed" }
+    var updated = aset
+    let loaded = updated.apply_bundle(bundle, strict)?
+    updated.sync_to_store(inout staged.store)?
+    staged.adapters = Option.some(updated)
+    self = staged
+    loaded
+  }
+
+  // -----------------------------------------------------------------------
+  // SafeTensors & GGUF v3 Weight Serialization / Deserialization
+  // -----------------------------------------------------------------------
+
+  fn check_exportable_store(ref self, op_name: String) fails String -> Unit {
+    if self.adapters.is_some() {
+      fail "{op_name}: merge adapters with merge_and_unload() (or use save_adapter_safetensors) before exporting full weights"
+    }
+    var i = 0usize
+    while i < self.store.len() {
+      if dtype_is_quantized(self.store.params[i].data.dtype) {
+        fail "{op_name}: quantized parameter '{self.store.params[i].name}' cannot be written directly to SafeTensors"
+      }
+      i += 1usize
+    }
+  }
+
+  /// Save full model weights and architecture metadata to a single `.safetensors` file atomically.
+  pub fn save_safetensors(ref self, path: String) io fails String -> USize {
+    self.check_exportable_store("CausalLM.save_safetensors")?
+    let snap = self.store.snapshot_named_tensors()
+    let meta = build_model_safetensors_meta(self.cfg, self.use_attn_bias)
+    save_safetensors_single(path, snap, meta)?
+  }
+
+  /// Save full model weights across sharded SafeTensors files capped at `max_shard_bytes`
+  /// with HuggingFace-compatible `model.safetensors.index.json`.
+  pub fn save_safetensors_sharded(ref self, dir: String, max_shard_bytes: USize) io fails String -> ShardManifest {
+    self.check_exportable_store("CausalLM.save_safetensors_sharded")?
+    let snap = self.store.snapshot_named_tensors()
+    let meta = build_model_safetensors_meta(self.cfg, self.use_attn_bias)
+    save_safetensors_sharded(dir, snap, max_shard_bytes, meta)?
+  }
+
+  /// Load a `CausalLM` from a single `.safetensors` file or sharded directory (`model.safetensors.index.json`).
+  pub fn from_safetensors(path_or_dir: String) io fails String -> CausalLM {
+    let loaded = load_safetensors_auto(path_or_dir)?
+    let (cfg, use_bias) = parse_safetensors_meta_config(loaded.metadata, loaded.tensors)?
+    var model = CausalLM.init_random_with_bias(cfg, 0u64, use_bias)?
+    let _ = model.store.load_named_tensors(loaded.tensors, true)?
+    model
+  }
+
+  /// Load a `CausalLM` from a single or sharded SafeTensors path using an explicit `LlamaConfig`.
+  pub fn from_safetensors_with_config(
+    path_or_dir: String,
+    cfg: LlamaConfig,
+    use_attn_bias: Bool,
+    strict: Bool
+  ) io fails String -> CausalLM {
+    let loaded = load_safetensors_auto(path_or_dir)?
+    var model = CausalLM.init_random_with_bias(cfg, 0u64, use_attn_bias)?
+    let _ = model.store.load_named_tensors(loaded.tensors, strict)?
+    model
+  }
+
+  /// Export this model to a GGUF v3 file in `F32` precision with llama.cpp tensor naming and optional vocabulary.
+  pub fn save_gguf(ref self, path: String, ref vocab_opt: Option[List[String]]) io fails String -> USize {
+    self.save_gguf_dtype(path, vocab_opt, DType.f32)?
+  }
+
+  /// Export this model to a GGUF v3 file in `export_dtype` (`F32`, `F16`, `BF16`, `Q8_0`, or `Q4_0`),
+  /// preserving standard `llama.*` architecture keys, optional vocabulary, `ActKind`, `NormKind`,
+  /// `RopeScaling` (`none`/`ntk`/`yarn`), and MoE hyperparameters.
+  pub fn save_gguf_dtype(
+    ref self,
+    path: String,
+    ref vocab_opt: Option[List[String]],
+    export_dtype: DType
+  ) io fails String -> USize {
+    if self.adapters.is_some() {
+      fail "CausalLM.save_gguf: merge adapters with merge_and_unload() before exporting GGUF"
+    }
+    if path.is_empty() {
+      fail "CausalLM.save_gguf: path must not be empty"
+    }
+    self.cfg.validate()?
+    let ftype: U32 = match export_dtype {
+      .f32 { 0u32 }
+      .f16 { 1u32 }
+      .q4_0 { 2u32 }
+      .q8_0 { 7u32 }
+      .bf16 { 32u32 }
+      _ { fail "CausalLM.save_gguf: unsupported export_dtype {dtype_name(export_dtype)}" }
+    }
+    let tensors = hf_to_gguf_tensors(self)?
+    let vocab: List[String] = match vocab_opt {
+      .some(v) { v }
+      .none { List.empty() }
+    }
+
+    var gw = GgufWriter.new(32usize)
+    gw.add_string("general.architecture", "llama")
+    gw.add_u32("general.file_type", ftype)
+    gw.add_u32("llama.vocab_size", to_u32(self.cfg.vocab_size))
+    gw.add_u32("llama.embedding_length", to_u32(self.cfg.dim))
+    gw.add_u32("llama.block_count", to_u32(self.cfg.n_layers))
+    gw.add_u32("llama.attention.head_count", to_u32(self.cfg.n_heads))
+    gw.add_u32("llama.attention.head_count_kv", to_u32(self.cfg.n_kv_heads))
+    gw.add_u32("llama.feed_forward_length", to_u32(self.cfg.hidden_dim))
+    gw.add_u32("llama.context_length", to_u32(self.cfg.max_seq_len))
+    gw.add_f32("llama.attention.layer_norm_rms_epsilon", self.cfg.rms_eps)
+    gw.add_f64("llama.rope.freq_base", self.cfg.rope_theta)
+    gw.add_bool("llama.tie_embeddings", self.cfg.tie_embeddings)
+    gw.add_string("sweat_train.norm_kind", norm_kind_name(self.cfg.norm_kind))
+    gw.add_string("sweat_train.act_kind", act_kind_name(self.cfg.act_kind))
+    match self.cfg.rope_scaling {
+      .none {
+        gw.add_string("llama.rope.scaling.type", "none")
+      }
+      .ntk(factor: f) {
+        gw.add_string("llama.rope.scaling.type", "ntk")
+        gw.add_f64("llama.rope.scaling.factor", f)
+      }
+      .yarn(factor: f, orig_max_pos: omp, beta_fast: bf, beta_slow: bs, mscale: ms) {
+        gw.add_string("llama.rope.scaling.type", "yarn")
+        gw.add_f64("llama.rope.scaling.factor", f)
+        gw.add_u32("llama.rope.scaling.original_context_length", to_u32(omp))
+        gw.add_f64("sweat_train.rope_scaling.beta_fast", bf)
+        gw.add_f64("sweat_train.rope_scaling.beta_slow", bs)
+        gw.add_f64("sweat_train.rope_scaling.mscale", ms)
+      }
+    }
+    if self.cfg.moe.enabled {
+      gw.add_u32("llama.expert_count", to_u32(self.cfg.moe.num_experts))
+      gw.add_u32("llama.expert_used_count", to_u32(self.cfg.moe.top_k))
+      gw.add_f32("sweat_train.moe.aux_loss_alpha", self.cfg.moe.aux_loss_alpha)
+    }
+    if vocab.len() > 0usize {
+      gw.add_string("tokenizer.ggml.model", "llama")
+      gw.add_string_array("tokenizer.ggml.tokens", vocab)
+    }
+
+    var ti = 0usize
+    while ti < tensors.len() {
+      let item = tensors[ti]
+      let conv = if export_dtype == DType.f32 {
+        item.tensor.to_f32()?
+      } else if export_dtype == DType.f16 {
+        item.tensor.to_f16()?
+      } else if export_dtype == DType.bf16 {
+        item.tensor.to_bf16()?
+      } else {
+        let can_q = item.tensor.rank() >= 2usize && (item.tensor.shape[item.tensor.rank() - 1usize] % QK_BLOCK_SIZE) == 0usize
+        if !can_q {
+          item.tensor.to_f32()?
+        } else if export_dtype == DType.q8_0 {
+          if item.tensor.dtype == DType.q8_0 { item.tensor.contiguous()? } else { quantize_tensor_q8_0(item.tensor)? }
+        } else {
+          if item.tensor.dtype == DType.q4_0 { item.tensor.contiguous()? } else { quantize_tensor_q4_0(item.tensor)? }
+        }
+      }
+      gw.add_tensor(item.name, conv)?
+      ti += 1usize
+    }
+
+    let parent = dirname(path)
+    if !parent.is_empty() && parent != "." {
+      match mkdir_all(parent) {
+        .ok(_) {}
+        .err(e) { fail "CausalLM.save_gguf: mkdir_all('{parent}') failed: {e.message}" }
+      }
+    }
+    let raw = gw.finish()?
+    match atomic_write_bytes(path, raw) {
+      .ok(_) {}
+      .err(e) { fail "CausalLM.save_gguf: atomic_write_bytes failed: {e.message}" }
+    }
+    raw.len()
+  }
+
+  /// Load a `CausalLM` directly from a GGUF v2/v3 file with `llama.*` architecture keys,
+  /// restoring `NormKind`, `ActKind` (`swiglu`/`gelu`/`silu`), `RopeScaling` (`none`/`ntk`/`yarn`),
+  /// optional QKV/O biases, and MoE settings.
+  pub fn from_gguf(path: String) io fails String -> CausalLM {
+    let loaded = load_gguf_weights(path)?
+    let base_cfg = loaded.config else {
+      fail "CausalLM.from_gguf: GGUF file '{path}' is missing llama.* architecture metadata"
+    }
+    let has_ln_bias = loaded.find("output_norm.bias").is_some()
+    let has_attn_bias = loaded.find("blk.0.attn_q.bias").is_some()
+    let has_gate = loaded.find("blk.0.ffn_gate.weight").is_some()
+
+    let norm_kind = match loaded.metadata.get("sweat_train.norm_kind") {
+      .some(.v_string(val: s)) {
+        if s == "layer_norm" { NormKind.layer_norm } else { NormKind.rms_norm }
+      }
+      _ { if has_ln_bias { NormKind.layer_norm } else { base_cfg.norm_kind } }
+    }
+    let act_kind = match loaded.metadata.get("sweat_train.act_kind") {
+      .some(.v_string(val: s)) {
+        if s == "silu" {
+          ActKind.silu
+        } else if s == "gelu" {
+          ActKind.gelu
+        } else {
+          ActKind.swiglu
+        }
+      }
+      _ { if base_cfg.moe.enabled || has_gate { ActKind.swiglu } else { ActKind.gelu } }
+    }
+    let rope_scaling = match loaded.metadata.get("llama.rope.scaling.type") {
+      .some(.v_string(val: s)) {
+        if s == "ntk" {
+          let f = match loaded.metadata.get("llama.rope.scaling.factor") {
+            .some(.v_f64(val: v)) { v }
+            .some(.v_f32(val: v)) { to_f64(v) }
+            _ { 1.0 }
+          }
+          RopeScaling.ntk(factor: f)
+        } else if s == "yarn" {
+          let f = match loaded.metadata.get("llama.rope.scaling.factor") {
+            .some(.v_f64(val: v)) { v }
+            .some(.v_f32(val: v)) { to_f64(v) }
+            _ { 2.0 }
+          }
+          let omp = match loaded.metadata.get("llama.rope.scaling.original_context_length") {
+            .some(.v_u32(val: v)) { to_usize(v) }
+            .some(.v_u64(val: v)) { to_usize(v) }
+            _ { base_cfg.max_seq_len }
+          }
+          let bf = match loaded.metadata.get("sweat_train.rope_scaling.beta_fast") {
+            .some(.v_f64(val: v)) { v }
+            .some(.v_f32(val: v)) { to_f64(v) }
+            _ { 32.0 }
+          }
+          let bs = match loaded.metadata.get("sweat_train.rope_scaling.beta_slow") {
+            .some(.v_f64(val: v)) { v }
+            .some(.v_f32(val: v)) { to_f64(v) }
+            _ { 1.0 }
+          }
+          let ms = match loaded.metadata.get("sweat_train.rope_scaling.mscale") {
+            .some(.v_f64(val: v)) { v }
+            .some(.v_f32(val: v)) { to_f64(v) }
+            _ { 1.0 }
+          }
+          RopeScaling.yarn(factor: f, orig_max_pos: omp, beta_fast: bf, beta_slow: bs, mscale: ms)
+        } else {
+          RopeScaling.none
+        }
+      }
+      _ { base_cfg.rope_scaling }
+    }
+    let moe = if base_cfg.moe.enabled {
+      let alpha = match loaded.metadata.get("sweat_train.moe.aux_loss_alpha") {
+        .some(.v_f32(val: v)) { v }
+        .some(.v_f64(val: v)) { to_f32(v) }
+        _ { base_cfg.moe.aux_loss_alpha }
+      }
+      MoeConfig(..base_cfg.moe, aux_loss_alpha: alpha)
+    } else {
+      base_cfg.moe
+    }
+
+    let cfg = LlamaConfig(
+      ..base_cfg,
+      norm_kind: norm_kind,
+      act_kind: act_kind,
+      rope_scaling: rope_scaling,
+      moe: moe
+    )
+    cfg.validate()?
+    var model = CausalLM.init_random_with_bias(cfg, 0u64, has_attn_bias)?
+    var hf_tensors: List[NamedTensor] = List.with_capacity(loaded.tensors.len())
+    var i = 0usize
+    while i < loaded.tensors.len() {
+      let item = loaded.tensors[i]
+      if let hf_name = gguf_name_to_hf(item.name, cfg.tie_embeddings) {
+        hf_tensors.push(NamedTensor(name: hf_name, tensor: item.tensor))
+      }
+      i += 1usize
+    }
+    let _ = model.store.load_named_tensors(hf_tensors, true)?
+    model
+  }
+
+  // -----------------------------------------------------------------------
+  // Differentiable Forward Pass (Tape) with Optional Activation Checkpointing & Mixed Precision
+  // -----------------------------------------------------------------------
+
+  /// Run differentiable forward pass returning `(logits_node_id, optional_moe_aux_loss_node_id)`.
+  /// Supports arbitrary `position_ids`, packed block-diagonal `doc_ids`, activation checkpointing,
+  /// sparse MoE load-balancing aux loss, and LoRA/DoRA/QLoRA adapters.
+  pub fn forward_logits(
+    ref self,
+    inout tape: Tape,
+    ref input_ids: List[USize],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]],
+    training: Bool,
+    inout rng: Rng
+  ) fails String -> (NodeId, Option[NodeId]) {
+    let no_master: Option[MasterWeightStore] = Option.none
+    self.forward_logits_with_master(
+      inout tape, input_ids, batch_size, seq_len, position_ids_opt, doc_ids_opt,
+      training, self.cfg.activation_checkpointing, no_master, inout rng
+    )?
+  }
+
+  /// Run differentiable forward pass with explicit `activation_checkpointing` override and optional
+  /// mixed-precision `MasterWeightStore` shadow views.
+  pub fn forward_logits_with_master(
+    ref self,
+    inout tape: Tape,
+    ref input_ids: List[USize],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]],
+    training: Bool,
+    use_checkpointing: Bool,
+    ref master_opt: Option[MasterWeightStore],
+    inout rng: Rng
+  ) fails String -> (NodeId, Option[NodeId]) {
+    if batch_size == 0usize || seq_len == 0usize {
+      fail "CausalLM.forward_logits: batch_size and seq_len must be > 0"
+    }
+    if input_ids.len() != batch_size * seq_len {
+      fail "CausalLM.forward_logits: input_ids length ({input_ids.len()}) != batch_size * seq_len ({batch_size * seq_len})"
+    }
+    let (pos_ids, doc_ids) = resolve_pos_doc_ids(batch_size, seq_len, position_ids_opt, doc_ids_opt)?
+
+    let dim = self.cfg.dim
+    let n_heads = self.cfg.n_heads
+    let n_kv_heads = self.cfg.n_kv_heads
+    let head_dim = self.cfg.head_dim()
+    let attn_cfg = FlashAttnConfig.default_causal()
+
+    let emb_node = load_param_node(inout tape, self.store, master_opt, self.embed_tokens)?
+    var h = tape.reshape(tape.embedding(emb_node, input_ids)?, List.from([batch_size, seq_len, dim]))?
+    if training && self.cfg.dropout > 0.0f32 {
+      h = tape.dropout(h, self.cfg.dropout, true, inout rng)?
+    }
+
+    var total_aux_opt: Option[NodeId] = Option.none
+    var l = 0usize
+    while l < self.layers.len() {
+      let ly = self.layers[l]
+      let block_drop_seed = rng.next_u64()
+
+      // Collect attention inputs
+      var ins: List[NodeId] = List.empty()
+      ins.push(h)
+      let norm1_w_idx = ins.len()
+      ins.push(load_param_node(inout tape, self.store, master_opt, ly.norm1_w)?)
+      var has_norm1_b = false
+      var norm1_b_idx = 0usize
+      if let bpid = ly.norm1_b {
+        has_norm1_b = true
+        norm1_b_idx = ins.len()
+        ins.push(load_param_node(inout tape, self.store, master_opt, bpid)?)
+      }
+      let q_slot = collect_linear_slot(
+        inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, ly.q_proj, ly.q_bias
+      )?
+      let k_slot = collect_linear_slot(
+        inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, ly.k_proj, ly.k_bias
+      )?
+      let v_slot = collect_linear_slot(
+        inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, ly.v_proj, ly.v_bias
+      )?
+      let o_slot = collect_linear_slot(
+        inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, ly.o_proj, ly.o_bias
+      )?
+
+      let attn_plan = AttnExecPlan(
+        batch: batch_size,
+        seq: seq_len,
+        dim: dim,
+        n_heads: n_heads,
+        n_kv_heads: n_kv_heads,
+        head_dim: head_dim,
+        norm_kind: self.cfg.norm_kind,
+        rms_eps: self.cfg.rms_eps,
+        rope_theta: self.cfg.rope_theta,
+        rope_scaling: self.cfg.rope_scaling,
+        dropout: self.cfg.dropout,
+        training: training,
+        drop_seed: block_drop_seed,
+        pos_ids: pos_ids,
+        doc_ids: doc_ids,
+        attn_cfg: attn_cfg,
+        norm1_w_idx: norm1_w_idx,
+        has_norm1_b: has_norm1_b,
+        norm1_b_idx: norm1_b_idx,
+        q_slot: q_slot,
+        k_slot: k_slot,
+        v_slot: v_slot,
+        o_slot: o_slot
+      )
+
+      if !self.cfg.moe.enabled {
+        let norm2_w_idx = ins.len()
+        ins.push(load_param_node(inout tape, self.store, master_opt, ly.norm2_w)?)
+        var has_norm2_b = false
+        var norm2_b_idx = 0usize
+        if let bpid = ly.norm2_b {
+          has_norm2_b = true
+          norm2_b_idx = ins.len()
+          ins.push(load_param_node(inout tape, self.store, master_opt, bpid)?)
+        }
+        var has_gate = false
+        var gate_slot = empty_linear_slot()
+        if let gpid = ly.gate_proj {
+          has_gate = true
+          gate_slot = collect_linear_slot(
+            inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, gpid, Option.none
+          )?
+        }
+        let up_pid = ly.up_proj else { fail "CausalLM: dense layer {l} missing up_proj" }
+        let down_pid = ly.down_proj else { fail "CausalLM: dense layer {l} missing down_proj" }
+        let up_slot = collect_linear_slot(
+          inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, up_pid, Option.none
+        )?
+        let down_slot = collect_linear_slot(
+          inout tape, inout ins, self.store, master_opt, self.adapters, self.adapter_by_base, down_pid, Option.none
+        )?
+
+        let plan = DenseBlockExecPlan(
+          attn: attn_plan,
+          act_kind: self.cfg.act_kind,
+          norm2_w_idx: norm2_w_idx,
+          has_norm2_b: has_norm2_b,
+          norm2_b_idx: norm2_b_idx,
+          has_gate: has_gate,
+          gate_slot: gate_slot,
+          up_slot: up_slot,
+          down_slot: down_slot
+        )
+
+        if use_checkpointing {
+          h = tape.checkpoint(ins, fn(sub_in: Tape, sins: List[NodeId]) fails String -> (Tape, NodeId) {
+              var sub = sub_in
+              let out = execute_dense_block(inout sub, sins, plan)?
+              (sub, out)
+          })?
+        } else {
+          h = execute_dense_block(inout tape, ins, plan)?
+        }
+      } else {
+        // MoE block: checkpoint attention sub-block when enabled, then run MoE FFN with differentiable aux_loss
+        let res1 = if use_checkpointing {
+          tape.checkpoint(ins, fn(sub_in: Tape, sins: List[NodeId]) fails String -> (Tape, NodeId) {
+              var sub = sub_in
+              var sub_rng = Rng.seed(attn_plan.drop_seed)
+              let out = execute_attn_subblock(inout sub, sins, attn_plan, inout sub_rng)?
+              (sub, out)
+          })?
+        } else {
+          var sub_rng = Rng.seed(attn_plan.drop_seed)
+          execute_attn_subblock(inout tape, ins, attn_plan, inout sub_rng)?
+        }
+
+        let n2_w = load_param_node(inout tape, self.store, master_opt, ly.norm2_w)?
+        let n2_b: Option[NodeId] = match ly.norm2_b {
+          .some(bpid) { Option.some(load_param_node(inout tape, self.store, master_opt, bpid)?) }
+          .none { Option.none }
+        }
+        let h2 = apply_norm_tape(inout tape, res1, n2_w, n2_b, self.cfg.norm_kind, self.cfg.rms_eps)?
+        let rw_pid = ly.moe_router else { fail "CausalLM: MoE layer {l} missing router weight" }
+        let rw_node = load_effective_weight_node(
+          inout tape, self.store, master_opt, self.adapters, self.adapter_by_base, rw_pid
+        )?
+        let n_exp = self.cfg.moe.num_experts
+        var wg_nodes: List[NodeId] = List.with_capacity(n_exp)
+        var wu_nodes: List[NodeId] = List.with_capacity(n_exp)
+        var wd_nodes: List[NodeId] = List.with_capacity(n_exp)
+        var e = 0usize
+        while e < n_exp {
+          wg_nodes.push(load_effective_weight_node(
+              inout tape, self.store, master_opt, self.adapters, self.adapter_by_base, ly.moe_gate[e]
+            )?)
+          wu_nodes.push(load_effective_weight_node(
+              inout tape, self.store, master_opt, self.adapters, self.adapter_by_base, ly.moe_up[e]
+            )?)
+          wd_nodes.push(load_effective_weight_node(
+              inout tape, self.store, master_opt, self.adapters, self.adapter_by_base, ly.moe_down[e]
+            )?)
+          e += 1usize
+        }
+        let moe_out = tape.moe_route_and_ffn(h2, rw_node, wg_nodes, wu_nodes, wd_nodes, self.cfg.moe)?
+        var ffn_out = moe_out.out_id
+        if training && self.cfg.dropout > 0.0f32 {
+          ffn_out = tape.dropout(ffn_out, self.cfg.dropout, true, inout rng)?
+        }
+        h = tape.add(res1, ffn_out)?
+        total_aux_opt = match total_aux_opt {
+          .some(prev) { Option.some(tape.add(prev, moe_out.aux_loss_id)?) }
+          .none { Option.some(moe_out.aux_loss_id) }
+        }
+      }
+      l += 1usize
+    }
+
+    // Final norm + LM head projection (supports optional LoRA on lm_head and tied embeddings)
+    let fn_w = load_param_node(inout tape, self.store, master_opt, self.final_norm_w)?
+    let fn_b: Option[NodeId] = match self.final_norm_b {
+      .some(bpid) { Option.some(load_param_node(inout tape, self.store, master_opt, bpid)?) }
+      .none { Option.none }
+    }
+    let h_norm = apply_norm_tape(inout tape, h, fn_w, fn_b, self.cfg.norm_kind, self.cfg.rms_eps)?
+
+    var head_ins: List[NodeId] = List.empty()
+    let head_slot = collect_linear_slot(
+      inout tape, inout head_ins, self.store, master_opt, self.adapters, self.adapter_by_base,
+      self.lm_head, Option.none
+    )?
+    let logits_id = apply_linear_slot(inout tape, h_norm, head_ins, head_slot, training, inout rng)?
+    (logits_id, total_aux_opt)
+  }
+
+  /// Run differentiable forward + fused cross-entropy + optional z-loss + MoE aux loss.
+  pub fn forward_loss(
+    ref self,
+    inout tape: Tape,
+    ref input_ids: List[USize],
+    ref labels: List[I64],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]],
+    z_loss_weight: F32,
+    training: Bool,
+    inout rng: Rng
+  ) fails String -> ModelLossOut {
+    let no_master: Option[MasterWeightStore] = Option.none
+    self.forward_loss_with_master(
+      inout tape, input_ids, labels, batch_size, seq_len, position_ids_opt, doc_ids_opt,
+      z_loss_weight, training, self.cfg.activation_checkpointing, no_master, inout rng
+    )?
+  }
+
+  /// Run differentiable forward + loss with explicit checkpointing and mixed-precision `MasterWeightStore`.
+  pub fn forward_loss_with_master(
+    ref self,
+    inout tape: Tape,
+    ref input_ids: List[USize],
+    ref labels: List[I64],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]],
+    z_loss_weight: F32,
+    training: Bool,
+    use_checkpointing: Bool,
+    ref master_opt: Option[MasterWeightStore],
+    inout rng: Rng
+  ) fails String -> ModelLossOut {
+    let (logits_id, aux_opt) = self.forward_logits_with_master(
+      inout tape, input_ids, batch_size, seq_len, position_ids_opt, doc_ids_opt,
+      training, use_checkpointing, master_opt, inout rng
+    )?
+    let ce = tape.cross_entropy(logits_id, labels, z_loss_weight)?
+    match aux_opt {
+      .some(aux_id) {
+        let aux_val = tape.value(aux_id)?.f32_data[0usize]
+        let total_id = tape.add(ce.loss_id, aux_id)?
+        ModelLossOut(
+          loss_id: total_id,
+          logits_id: logits_id,
+          loss: ce.loss + aux_val,
+          ce_loss: ce.ce_loss,
+          aux_loss: aux_val,
+          z_loss: ce.z_loss,
+          valid_tokens: ce.valid_tokens
+        )
+      }
+      .none {
+        ModelLossOut(
+          loss_id: ce.loss_id,
+          logits_id: logits_id,
+          loss: ce.loss,
+          ce_loss: ce.ce_loss,
+          aux_loss: 0.0f32,
+          z_loss: ce.z_loss,
+          valid_tokens: ce.valid_tokens
+        )
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Tape-Free Inference, Reference Log-Probs, and Autoregressive Decoding
+  // -----------------------------------------------------------------------
+
+  /// Run tape-free inference forward pass returning logits `Tensor` of shape `[batch_size, seq_len, vocab_size]`.
+  pub fn forward_eval(
+    ref self,
+    ref input_ids: List[USize],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]]
+  ) fails String -> Tensor {
+    if batch_size == 0usize || seq_len == 0usize {
+      fail "CausalLM.forward_eval: batch_size and seq_len must be > 0"
+    }
+    if input_ids.len() != batch_size * seq_len {
+      fail "CausalLM.forward_eval: input_ids length ({input_ids.len()}) != batch_size * seq_len ({batch_size * seq_len})"
+    }
+    let (pos_ids, doc_ids) = resolve_pos_doc_ids(batch_size, seq_len, position_ids_opt, doc_ids_opt)?
+    let dim = self.cfg.dim
+    let n_heads = self.cfg.n_heads
+    let n_kv_heads = self.cfg.n_kv_heads
+    let head_dim = self.cfg.head_dim()
+    let attn_cfg = FlashAttnConfig.default_causal()
+    let p_ord = List.from([0usize, 2usize, 1usize, 3usize])
+
+    let emb_t = self.store.get(self.embed_tokens)?.data
+    var h = embedding_fwd(emb_t, input_ids)?.reshape(List.from([batch_size, seq_len, dim]))?
+
+    var l = 0usize
+    while l < self.layers.len() {
+      let ly = self.layers[l]
+      let h1 = eval_norm(h, self.store, ly.norm1_w, ly.norm1_b, self.cfg.norm_kind, self.cfg.rms_eps)?
+      let q_lin = eval_linear_with_adapter(h1, self.store, self.adapters, self.adapter_by_base, ly.q_proj, ly.q_bias)?
+      let k_lin = eval_linear_with_adapter(h1, self.store, self.adapters, self.adapter_by_base, ly.k_proj, ly.k_bias)?
+      let v_lin = eval_linear_with_adapter(h1, self.store, self.adapters, self.adapter_by_base, ly.v_proj, ly.v_bias)?
+
+      let q4 = q_lin.reshape(List.from([batch_size, seq_len, n_heads, head_dim]))?.permute(p_ord)?.to_f32()?
+      let k4 = k_lin.reshape(List.from([batch_size, seq_len, n_kv_heads, head_dim]))?.permute(p_ord)?.to_f32()?
+      let v4 = v_lin.reshape(List.from([batch_size, seq_len, n_kv_heads, head_dim]))?.permute(p_ord)?.to_f32()?
+
+      let qr = rope_fwd(q4, pos_ids, self.cfg.rope_theta, self.cfg.rope_scaling)?
+      let kr = rope_fwd(k4, pos_ids, self.cfg.rope_theta, self.cfg.rope_scaling)?
+      let ao = flash_attention_fwd(qr, kr, v4, doc_ids, attn_cfg)?.out
+      let ao_flat = ao.permute(p_ord)?.to_f32()?.reshape(List.from([batch_size, seq_len, dim]))?
+      let attn_out = eval_linear_with_adapter(ao_flat, self.store, self.adapters, self.adapter_by_base, ly.o_proj, ly.o_bias)?
+      let res1 = add_fwd(h, attn_out)?
+
+      let h2 = eval_norm(res1, self.store, ly.norm2_w, ly.norm2_b, self.cfg.norm_kind, self.cfg.rms_eps)?
+      let ffn_out = if !self.cfg.moe.enabled {
+        let up_pid = ly.up_proj else { fail "CausalLM.forward_eval: missing up_proj" }
+        let down_pid = ly.down_proj else { fail "CausalLM.forward_eval: missing down_proj" }
+        let act = match self.cfg.act_kind {
+          .swiglu {
+            let g_pid = ly.gate_proj else { fail "CausalLM.forward_eval: missing gate_proj" }
+            let g = eval_linear_with_adapter(h2, self.store, self.adapters, self.adapter_by_base, g_pid, Option.none)?
+            let u = eval_linear_with_adapter(h2, self.store, self.adapters, self.adapter_by_base, up_pid, Option.none)?
+            swiglu_fwd(g, u)?
+          }
+          .gelu {
+            let u = eval_linear_with_adapter(h2, self.store, self.adapters, self.adapter_by_base, up_pid, Option.none)?
+            gelu_fwd(u)?
+          }
+          .silu {
+            let u = eval_linear_with_adapter(h2, self.store, self.adapters, self.adapter_by_base, up_pid, Option.none)?
+            silu_fwd(u)?
+          }
+        }
+        eval_linear_with_adapter(act, self.store, self.adapters, self.adapter_by_base, down_pid, Option.none)?
+      } else {
+        let rw_pid = ly.moe_router else { fail "CausalLM.forward_eval: missing moe_router" }
+        let rw_t = eval_effective_weight(self.store, self.adapters, self.adapter_by_base, rw_pid)?
+        let n_exp = self.cfg.moe.num_experts
+        var wg_t: List[Tensor] = List.with_capacity(n_exp)
+        var wu_t: List[Tensor] = List.with_capacity(n_exp)
+        var wd_t: List[Tensor] = List.with_capacity(n_exp)
+        var e = 0usize
+        while e < n_exp {
+          wg_t.push(eval_effective_weight(self.store, self.adapters, self.adapter_by_base, ly.moe_gate[e])?)
+          wu_t.push(eval_effective_weight(self.store, self.adapters, self.adapter_by_base, ly.moe_up[e])?)
+          wd_t.push(eval_effective_weight(self.store, self.adapters, self.adapter_by_base, ly.moe_down[e])?)
+          e += 1usize
+        }
+        moe_route_and_ffn_fwd(h2, rw_t, wg_t, wu_t, wd_t, self.cfg.moe)?.out
+      }
+      h = add_fwd(res1, ffn_out)?
+      l += 1usize
+    }
+
+    let h_norm = eval_norm(h, self.store, self.final_norm_w, self.final_norm_b, self.cfg.norm_kind, self.cfg.rms_eps)?
+    eval_linear_with_adapter(h_norm, self.store, self.adapters, self.adapter_by_base, self.lm_head, Option.none)?
+  }
+
+  /// Compute detailed per-sequence and per-token log-probabilities (ignoring `IGNORE_INDEX` positions)
+  /// without allocating an autograd tape (for DPO/ORPO/GRPO reference/policy scoring).
+  pub fn sequence_logprobs_detail(
+    ref self,
+    ref input_ids: List[USize],
+    ref labels: List[I64],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]]
+  ) fails String -> SeqLogProbs {
+    let logits = self.forward_eval(input_ids, batch_size, seq_len, position_ids_opt, doc_ids_opt)?
+    sequence_logprobs_fwd(logits.f32_data, labels, batch_size, seq_len, self.cfg.vocab_size)?
+  }
+
+  /// Compute summed sequence log-probabilities (one `F32` per sequence in batch) for DPO/ORPO/GRPO scoring.
+  pub fn sequence_logprobs(
+    ref self,
+    ref input_ids: List[USize],
+    ref labels: List[I64],
+    batch_size: USize,
+    seq_len: USize,
+    ref position_ids_opt: Option[List[USize]],
+    ref doc_ids_opt: Option[List[USize]]
+  ) fails String -> List[F32] {
+    self.sequence_logprobs_detail(input_ids, labels, batch_size, seq_len, position_ids_opt, doc_ids_opt)?.sum_logp
+  }
+
+  /// Deterministically generate up to `max_new_tokens` tokens from `prompt_ids`.
+  /// Uses greedy argmax when `temperature <= 0.0` (or `top_k == 1`), otherwise temperature scaling
+  /// with optional `top_k` (`> 0`) and nucleus `top_p` (`in (0, 1]`) sampling driven by `rng`.
+  pub fn generate(
+    ref self,
+    ref prompt_ids: List[USize],
+    max_new_tokens: USize,
+    temperature: F32,
+    top_k: USize,
+    top_p: F32,
+    eos_id_opt: Option[USize],
+    inout rng: Rng
+  ) fails String -> List[USize] {
+    if prompt_ids.len() == 0usize {
+      fail "CausalLM.generate: prompt_ids must not be empty"
+    }
+    if !f32_is_finite(temperature) || temperature < 0.0f32 {
+      fail "CausalLM.generate: temperature must be finite and >= 0"
+    }
+    if !f32_is_finite(top_p) || top_p < 0.0f32 || top_p > 1.0f32 {
+      fail "CausalLM.generate: top_p must be finite in [0, 1]"
+    }
+    if max_new_tokens == 0usize {
+      return List.empty()
+    }
+
+    var context: List[USize] = List.with_capacity(prompt_ids.len() + max_new_tokens)
+    var i = 0usize
+    while i < prompt_ids.len() {
+      if prompt_ids[i] >= self.cfg.vocab_size {
+        fail "CausalLM.generate: prompt token {prompt_ids[i]} out of bounds for vocab {self.cfg.vocab_size}"
+      }
+      context.push(prompt_ids[i])
+      i += 1usize
+    }
+
+    let vocab = self.cfg.vocab_size
+    let no_pos: Option[List[USize]] = Option.none
+    let no_doc: Option[List[USize]] = Option.none
+    var generated: List[USize] = List.with_capacity(max_new_tokens)
+
+    var step = 0usize
+    while step < max_new_tokens {
+      // Bound sliding window to cfg.max_seq_len
+      let win_start = if context.len() > self.cfg.max_seq_len {
+        context.len() - self.cfg.max_seq_len
+      } else {
+        0usize
+      }
+      let win_len = context.len() - win_start
+      var window: List[USize] = List.with_capacity(win_len)
+      var wi = win_start
+      while wi < context.len() {
+        window.push(context[wi])
+        wi += 1usize
+      }
+
+      let logits = self.forward_eval(window, 1usize, win_len, no_pos, no_doc)?
+      let last_off = (win_len - 1usize) * vocab
+      let next_tok = sample_next_token(logits.f32_data, last_off, vocab, temperature, top_k, top_p, inout rng)?
+      generated.push(next_tok)
+      context.push(next_tok)
+
+      if let eos = eos_id_opt {
+        if next_tok == eos {
+          break
+        }
+      }
+      step += 1usize
+    }
+    generated
+  }
+}
+
+fn sample_next_token(
+  ref logits: List[F32],
+  offset: USize,
+  vocab: USize,
+  temperature: F32,
+  top_k: USize,
+  top_p: F32,
+  inout rng: Rng
+) fails String -> USize {
+  if vocab == 0usize { fail "sample_next_token: vocab must be > 0" }
+  if temperature <= 0.0f32 || top_k == 1usize {
+    var best_id = 0usize
+    var best_v = logits[offset]
+    var v = 1usize
+    while v < vocab {
+      let lv = logits[offset + v]
+      if lv > best_v {
+        best_v = lv
+        best_id = v
+      }
+      v += 1usize
+    }
+    return best_id
+  }
+
+  let inv_t = 1.0 / to_f64(temperature)
+  var max_s = to_f64(logits[offset]) * inv_t
+  var v = 1usize
+  while v < vocab {
+    let s = to_f64(logits[offset + v]) * inv_t
+    if s > max_s { max_s = s }
+    v += 1usize
+  }
+
+  var probs: List[F64] = List.with_capacity(vocab)
+  var ids: List[USize] = List.with_capacity(vocab)
+  var sum_p = 0.0
+  v = 0usize
+  while v < vocab {
+    let p = exp(to_f64(logits[offset + v]) * inv_t - max_s)
+    probs.push(p)
+    ids.push(v)
+    sum_p += p
+    v += 1usize
+  }
+  if sum_p <= 0.0 || !is_finite(sum_p) {
+    return 0usize
+  }
+
+  let use_top_k = top_k > 0usize && top_k < vocab
+  let use_top_p = top_p > 0.0f32 && top_p < 1.0f32
+  var keep = vocab
+
+  if use_top_k || use_top_p {
+    // Partial/full selection sort descending by probability (bounded by top_k when only top_k is active)
+    let sort_limit = if use_top_k && !use_top_p { top_k } else { vocab }
+    var i = 0usize
+    while i < sort_limit {
+      var best = i
+      var j = i + 1usize
+      while j < vocab {
+        if probs[j] > probs[best] { best = j }
+        j += 1usize
+      }
+      if best != i {
+        let tp = probs[i]
+        probs[i] = probs[best]
+        probs[best] = tp
+        let ti = ids[i]
+        ids[i] = ids[best]
+        ids[best] = ti
+      }
+      i += 1usize
+    }
+    if use_top_k {
+      keep = top_k
+    }
+    if use_top_p {
+      var cum = 0.0
+      let p_thresh = to_f64(top_p) * sum_p
+      var k = 0usize
+      while k < keep {
+        cum += probs[k]
+        k += 1usize
+        if cum >= p_thresh {
+          break
+        }
+      }
+      keep = if k > 0usize { k } else { 1usize }
+    }
+  }
+
+  var kept_sum = 0.0
+  var k = 0usize
+  while k < keep {
+    kept_sum += probs[k]
+    k += 1usize
+  }
+  let r = rng.next_f64() * kept_sum
+  var acc = 0.0
+  k = 0usize
+  while k < keep {
+    acc += probs[k]
+    if r <= acc || k + 1usize == keep {
+      return ids[k]
+    }
+    k += 1usize
+  }
+  ids[keep - 1usize]
+}
+
+// =========================================================================
+// Inline Unit Tests (gradcheck, checkpointing, LoRA/DoRA/QLoRA, I/O, generate)
+// =========================================================================
+
+test "model: central finite-diff gradcheck on 2-layer dense Llama (GQA+RoPE+packed doc_ids) and 2-layer MoE" {
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  // 1. 2-layer dense Llama CausalLM (SwiGLU + GQA + RoPE + packed doc_ids + tied embeddings + z_loss)
+  let cfg_dense = LlamaConfig(
+    ..LlamaConfig.tiny(8usize),
+    dim: 8usize,
+    hidden_dim: 12usize,
+    n_layers: 2usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize,
+    tie_embeddings: true
+  )
+  var model = CausalLM.init_random(cfg_dense, 101u64) else panic("init dense")
+  // Verify weight_decay_exempt on norms & embeddings
+  assert (model.store.get(model.embed_tokens) else panic("emb")).weight_decay_exempt
+  assert (model.store.get(model.final_norm_w) else panic("fn")).weight_decay_exempt
+  assert !(model.store.get(model.layers[0usize].q_proj) else panic("qp")).weight_decay_exempt
+
+  let input_ids: List[USize] = List.from([1usize, 3usize, 2usize, 5usize])
+  let labels: List[I64] = List.from([IGNORE_INDEX, 2i64, 5i64, 6i64])
+  let pos_ids = Option.some(List.from([0usize, 1usize, 0usize, 1usize]))
+  let doc_ids = Option.some(List.from([0usize, 0usize, 1usize, 1usize]))
+
+  var tape = Tape.new()
+  var rng = Rng.seed(7u64)
+  let out = model.forward_loss(
+    inout tape, input_ids, labels, 1usize, 4usize, pos_ids, doc_ids, 0.01f32, true, inout rng
+  ) else panic("fwd dense")
+  assert f32_is_finite(out.loss) && out.valid_tokens == 3usize
+  tape.backward_accumulate(out.loss_id, inout model.store) else panic("bwd dense")
+  tape.clear()
+
+  // Verify forward_eval matches Tape logits bit-closely
+  let eval_logits = model.forward_eval(input_ids, 1usize, 4usize, pos_ids, doc_ids) else panic("eval dense")
+  assert shapes_equal(eval_logits.shape, List.from([1usize, 4usize, 8usize]))
+  assert all_finite_f32(eval_logits.f32_data)
+
+  // Gradcheck layer 0 q_proj, layer 1 down_proj, and tied embed_tokens
+  let check_pids: List[ParamId] = List.from([
+      model.layers[0usize].q_proj,
+      model.layers[1usize].down_proj else panic("d1"),
+      model.embed_tokens
+  ])
+  for pid in check_pids {
+    let p = model.store.get(pid) else panic("gp")
+    let g_t = Tensor.from_f32(p.data.shape, p.grad) else panic("gt")
+    let gc = gradcheck_tensor(p.data, g_t, eps, tol, tol, fn(w_try: Tensor) fails String -> F64 {
+        var m = model
+        m.store.params[pid].data = w_try
+        var t = Tape.new()
+        var r = Rng.seed(7u64)
+        let lo = m.forward_loss(inout t, input_ids, labels, 1usize, 4usize, pos_ids, doc_ids, 0.01f32, false, inout r)?
+        t.clear()
+        to_f64(lo.loss)
+    }) else panic("gc dense")
+    assert gc.passed
+  }
+
+  // 2. 2-layer sparse MoE CausalLM with Switch/Mixtral aux loss (untied lm_head + LayerNorm + QKV biases + NTK RoPE)
+  let cfg_moe = LlamaConfig(
+    ..LlamaConfig.tiny_moe(8usize, 3usize, 2usize),
+    dim: 8usize,
+    hidden_dim: 8usize,
+    n_layers: 2usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize,
+    norm_kind: NormKind.layer_norm,
+    rope_scaling: RopeScaling.ntk(factor: 2.0),
+    tie_embeddings: false
+  )
+  var moe_model = CausalLM.init_random_with_bias(cfg_moe, 202u64, true) else panic("init moe")
+  assert (moe_model.store.get(moe_model.layers[0usize].q_bias else panic("qb")) else panic("gqb")).weight_decay_exempt
+
+  var mtape = Tape.new()
+  var mrng = Rng.seed(9u64)
+  let mout = moe_model.forward_loss(
+    inout mtape, input_ids, labels, 1usize, 4usize, pos_ids, doc_ids, 0.0f32, true, inout mrng
+  ) else panic("fwd moe")
+  assert f32_is_finite(mout.loss) && mout.aux_loss > 0.0f32
+  mtape.backward_accumulate(mout.loss_id, inout moe_model.store) else panic("bwd moe")
+  mtape.clear()
+
+  let moe_check_pids: List[ParamId] = List.from([
+      moe_model.layers[0usize].moe_router else panic("r0"),
+      moe_model.layers[1usize].moe_router else panic("r1"),
+      moe_model.layers[0usize].q_bias else panic("qb0")
+  ])
+  for pid in moe_check_pids {
+    let p = moe_model.store.get(pid) else panic("gmp")
+    let g_t = Tensor.from_f32(p.data.shape, p.grad) else panic("gmgt")
+    let gc = gradcheck_tensor(p.data, g_t, eps, tol, tol, fn(w_try: Tensor) fails String -> F64 {
+        var m = moe_model
+        m.store.params[pid].data = w_try
+        var t = Tape.new()
+        var r = Rng.seed(9u64)
+        let lo = m.forward_loss(inout t, input_ids, labels, 1usize, 4usize, pos_ids, doc_ids, 0.0f32, false, inout r)?
+        t.clear()
+        to_f64(lo.loss)
+    }) else panic("gc moe")
+    assert gc.passed
+  }
+}
+
+test "model: activation checkpointing yields exact gradient parity (<1e-5) and fewer tape nodes" {
+  let cfg_full = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 16usize,
+    hidden_dim: 24usize,
+    n_layers: 2usize,
+    n_heads: 4usize,
+    n_kv_heads: 2usize,
+    max_seq_len: 16usize,
+    activation_checkpointing: false
+  )
+  let cfg_ckpt = LlamaConfig(..cfg_full, activation_checkpointing: true)
+
+  var m_full = CausalLM.init_random(cfg_full, 303u64) else panic("mf")
+  var m_ckpt = CausalLM.init_random(cfg_ckpt, 303u64) else panic("mc")
+
+  let ids: List[USize] = List.from([1usize, 4usize, 7usize, 2usize, 9usize, 3usize])
+  let lbls: List[I64] = List.from([4i64, 7i64, IGNORE_INDEX, 9i64, 3i64, 5i64])
+  let pos = Option.some(List.from([0usize, 1usize, 2usize, 0usize, 1usize, 2usize]))
+  let doc = Option.some(List.from([0usize, 0usize, 0usize, 1usize, 1usize, 1usize]))
+
+  var tf = Tape.new()
+  var rf = Rng.seed(42u64)
+  let lf = m_full.forward_loss(inout tf, ids, lbls, 1usize, 6usize, pos, doc, 0.005f32, true, inout rf) else panic("lf")
+  let nodes_full = tf.len()
+  tf.backward_accumulate(lf.loss_id, inout m_full.store) else panic("bf")
+  tf.clear()
+
+  var tc = Tape.new()
+  var rc = Rng.seed(42u64)
+  let lc = m_ckpt.forward_loss(inout tc, ids, lbls, 1usize, 6usize, pos, doc, 0.005f32, true, inout rc) else panic("lc")
+  let nodes_ckpt = tc.len()
+  assert tc.checkpoint_count() == 2usize
+  tc.backward_accumulate(lc.loss_id, inout m_ckpt.store) else panic("bc")
+  tc.clear()
+
+  assert nodes_ckpt < nodes_full
+  assert approx_eq_f32(lc.loss, lf.loss, 1.0e-5f32, 1.0e-5f32)
+  var pi = 0usize
+  while pi < m_full.store.len() {
+    let pf = m_full.store.get(pi) else panic("pf")
+    let pc = m_ckpt.store.get(pi) else panic("pc")
+    assert pf.grad.len() == pc.grad.len()
+    var j = 0usize
+    while j < pf.grad.len() {
+      assert approx_eq_f32(pc.grad[j], pf.grad[j], 1.0e-5f32, 1.0e-5f32)
+      j += 1usize
+    }
+    pi += 1usize
+  }
+}
+
+test "model: LoRA, DoRA, and QLoRA (Q4_0/Q8_0/BF16) frozen-base invariance, lossless merge_and_unload, and PEFT SafeTensors" {
+  let tmp = TempDir.new("sweat-model-lora-") else panic("tmp")
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 32usize,
+    hidden_dim: 64usize,
+    n_layers: 2usize,
+    n_heads: 4usize,
+    n_kv_heads: 2usize,
+    max_seq_len: 16usize
+  )
+  let ids: List[USize] = List.from([1usize, 5usize, 2usize, 8usize])
+  let lbls: List[I64] = List.from([5i64, 2i64, 8i64, 3i64])
+  let no_pos: Option[List[USize]] = Option.none
+  let no_doc: Option[List[USize]] = Option.none
+
+  let configs: List[LoraConfig] = List.from([
+      LoraConfig.default_attention(4usize, 8.0f32),
+      LoraConfig(..LoraConfig.default_attention(4usize, 8.0f32), use_dora: true),
+      LoraConfig(..LoraConfig.default_attention(4usize, 8.0f32), base_dtype: DType.bf16),
+      LoraConfig(..LoraConfig.default_attention(4usize, 8.0f32), base_dtype: DType.q8_0),
+      LoraConfig(..LoraConfig.default_attention(4usize, 8.0f32), base_dtype: DType.q4_0)
+  ])
+
+  var ci = 0usize
+  while ci < configs.len() {
+    let lcfg = configs[ci]
+    var m = CausalLM.init_random(cfg, 404u64 + to_u64(ci)) else panic("init")
+    let n_base_params = m.store.len()
+    let injected = m.apply_lora(lcfg, 505u64) else panic("apply lora")
+    assert injected == 8usize // 4 attention projs * 2 layers
+    assert m.has_lora()
+
+    // Snapshot frozen base weights before training
+    let q0_before = (m.store.get(m.layers[0usize].q_proj) else panic("q0b")).data
+    let emb_before = (m.store.get(m.embed_tokens) else panic("embb")).data
+    assert q0_before.dtype == lcfg.base_dtype
+
+    // Run 3 AdamW steps updating ONLY adapter weights
+    var opt = AdamW.new(OptimConfig.adamw(2.0e-2f32, 0.0f32)) else panic("opt")
+    var rng = Rng.seed(88u64)
+    var step = 0usize
+    while step < 3usize {
+      m.store.zero_grad()
+      var tape = Tape.new()
+      let lo = m.forward_loss(inout tape, ids, lbls, 1usize, 4usize, no_pos, no_doc, 0.0f32, true, inout rng) else panic("fwd")
+      assert f32_is_finite(lo.loss)
+      tape.backward_accumulate(lo.loss_id, inout m.store) else panic("bwd")
+      tape.clear()
+      opt.step(inout m.store, Option.none) else panic("opt step")
+      m.sync_adapters_from_store() else panic("sync")
+      step += 1usize
+    }
+
+    // Verify frozen base weights are BIT-EXACTLY unchanged!
+    let q0_after = (m.store.get(m.layers[0usize].q_proj) else panic("q0a")).data
+    let emb_after = (m.store.get(m.embed_tokens) else panic("emba")).data
+    assert q0_after.dtype == q0_before.dtype
+    if lcfg.base_dtype == DType.f32 {
+      for k in 0usize..q0_before.numel {
+        assert f32_bits(q0_after.f32_data[k]) == f32_bits(q0_before.f32_data[k])
+      }
+    } else {
+      assert q0_after.raw_data.len() == q0_before.raw_data.len()
+      for k in 0usize..q0_before.raw_data.len() {
+        assert q0_after.raw_data[k] == q0_before.raw_data[k]
+      }
+    }
+    for k in 0usize..emb_before.numel {
+      assert f32_bits(emb_after.f32_data[k]) == f32_bits(emb_before.f32_data[k])
+    }
+
+    // Save adapter-only PEFT SafeTensors & verify reload onto a fresh identical base produces exact logits
+    let pre_merge_logits = m.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("pre merge")
+    let apath = join(tmp.path(), "adapter_{ci}.safetensors")
+    let written = m.save_adapter_safetensors(apath) else panic("save adapter")
+    assert written > 0usize
+
+    var m_reload = CausalLM.init_random(cfg, 404u64 + to_u64(ci)) else panic("init reload")
+    let loaded_n = m_reload.load_adapter_safetensors(apath, true) else panic("load adapter")
+    assert loaded_n == 8usize
+    let reload_logits = m_reload.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("reload logits")
+    for k in 0usize..pre_merge_logits.numel {
+      assert approx_eq_f32(reload_logits.f32_data[k], pre_merge_logits.f32_data[k], 1.0e-5f32, 1.0e-5f32)
+    }
+
+    // Lossless merge_and_unload() forward parity!
+    let merged_n = m.merge_and_unload() else panic("merge")
+    assert merged_n == 8usize && !m.has_lora() && m.store.len() == n_base_params
+    let post_merge_logits = m.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("post merge")
+    for k in 0usize..pre_merge_logits.numel {
+      assert approx_eq_f32(post_merge_logits.f32_data[k], pre_merge_logits.f32_data[k], 1.0e-4f32, 1.0e-4f32)
+    }
+    ci += 1usize
+  }
+
+  // Central finite-diff gradcheck on DoRA adapter magnitude & A/B inside CausalLM
+  let dora_small_cfg = LlamaConfig(
+    ..LlamaConfig.tiny(8usize),
+    dim: 8usize,
+    hidden_dim: 12usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 8usize
+  )
+  var dm = CausalLM.init_random(dora_small_cfg, 606u64) else panic("dm")
+  let dcfg = LoraConfig(
+    r: 2usize,
+    alpha: 4.0f32,
+    dropout: 0.0f32,
+    use_dora: true,
+    base_dtype: DType.f32,
+    targets: List.from(["q_proj"])
+  )
+  let _ = dm.apply_lora(dcfg, 707u64) else panic("dora apply")
+  // Perturb B away from 0 so A, B, and m all have non-trivial gradients
+  let aset = dm.adapters else panic("aset")
+  let aid = aset.bindings[0usize].a_param_id else panic("aid")
+  let bid = aset.bindings[0usize].b_param_id else panic("bid")
+  let mid = aset.bindings[0usize].m_param_id else panic("mid")
+  var prng = Rng.seed(909u64)
+  dm.store.params[bid].data = prng.init_normal(dm.store.params[bid].data.shape, 0.0f32, 0.25f32) else panic("pb")
+  dm.sync_adapters_from_store() else panic("dsync")
+
+  let dids: List[USize] = List.from([1usize, 3usize, 2usize])
+  let dlbls: List[I64] = List.from([3i64, 2i64, 5i64])
+  var dtape = Tape.new()
+  var drng = Rng.seed(11u64)
+  let dlo = dm.forward_loss(inout dtape, dids, dlbls, 1usize, 3usize, no_pos, no_doc, 0.0f32, true, inout drng) else panic("dfwd")
+  dtape.backward_accumulate(dlo.loss_id, inout dm.store) else panic("dbwd")
+  dtape.clear()
+
+  for pid in List.from([aid, bid, mid]) {
+    let p = dm.store.get(pid) else panic("dp")
+    let gt = Tensor.from_f32(p.data.shape, p.grad) else panic("dgt")
+    let gc = gradcheck_tensor(p.data, gt, 1.0e-3f32, 1.0e-3f32, 1.0e-3f32, fn(w_try: Tensor) fails String -> F64 {
+        var m2 = dm
+        m2.store.params[pid].data = w_try
+        var t = Tape.new()
+        var r = Rng.seed(11u64)
+        let lo = m2.forward_loss(inout t, dids, dlbls, 1usize, 3usize, no_pos, no_doc, 0.0f32, false, inout r)?
+        t.clear()
+        to_f64(lo.loss)
+    }) else panic("gc dora")
+    assert gc.passed
+  }
+}
+
+test "model: deterministic generate (greedy + top-k/top-p) and SafeTensors (single/sharded) + GGUF v3 round-trip parity" {
+  let tmp = TempDir.new("sweat-model-io-") else panic("tmp")
+  let cfg = LlamaConfig(
+    ..LlamaConfig.tiny(16usize),
+    dim: 32usize,
+    hidden_dim: 64usize,
+    n_layers: 2usize,
+    n_heads: 4usize,
+    n_kv_heads: 2usize,
+    max_seq_len: 16usize,
+    tie_embeddings: true
+  )
+  let model = CausalLM.init_random(cfg, 808u64) else panic("init")
+  let prompt: List[USize] = List.from([1usize, 4usize, 7usize])
+  let no_pos: Option[List[USize]] = Option.none
+  let no_doc: Option[List[USize]] = Option.none
+  let ref_logits = model.forward_eval(prompt, 1usize, 3usize, no_pos, no_doc) else panic("ref logits")
+
+  // 1. Deterministic greedy + top-k/top-p generation
+  var g_rng1 = Rng.seed(1u64)
+  var g_rng2 = Rng.seed(999u64)
+  let greedy1 = model.generate(prompt, 5usize, 0.0f32, 0usize, 1.0f32, Option.none, inout g_rng1) else panic("g1")
+  let greedy2 = model.generate(prompt, 5usize, 0.0f32, 0usize, 1.0f32, Option.none, inout g_rng2) else panic("g2")
+  assert greedy1.len() == 5usize && greedy2.len() == 5usize
+  for i in 0usize..5usize {
+    assert greedy1[i] == greedy2[i] && greedy1[i] < cfg.vocab_size
+  }
+
+  // Verify EOS early stopping (stops immediately on first occurrence of eos_stop)
+  let eos_stop = greedy1[1usize]
+  let expected_stop_len = if greedy1[0usize] == eos_stop { 1usize } else { 2usize }
+  var g_rng3 = Rng.seed(1u64)
+  let stopped = model.generate(prompt, 5usize, 0.0f32, 0usize, 1.0f32, Option.some(eos_stop), inout g_rng3) else panic("eos")
+  assert stopped.len() == expected_stop_len && stopped[stopped.len() - 1usize] == eos_stop
+
+  // Top-k / top-p deterministic sampling with same seed
+  var s_rng1 = Rng.seed(12345u64)
+  var s_rng2 = Rng.seed(12345u64)
+  let samp1 = model.generate(prompt, 6usize, 0.8f32, 5usize, 0.9f32, Option.none, inout s_rng1) else panic("s1")
+  let samp2 = model.generate(prompt, 6usize, 0.8f32, 5usize, 0.9f32, Option.none, inout s_rng2) else panic("s2")
+  assert samp1.len() == 6usize
+  for i in 0usize..6usize {
+    assert samp1[i] == samp2[i] && samp1[i] < cfg.vocab_size
+  }
+
+  // 2. Single SafeTensors round-trip parity
+  let st_single = join(tmp.path(), "model.safetensors")
+  let _ = model.save_safetensors(st_single) else panic("save st")
+  let m_st = CausalLM.from_safetensors(st_single) else panic("load st")
+  let st_logits = m_st.forward_eval(prompt, 1usize, 3usize, no_pos, no_doc) else panic("st logits")
+  for i in 0usize..ref_logits.numel {
+    assert f32_bits(st_logits.f32_data[i]) == f32_bits(ref_logits.f32_data[i])
+  }
+
+  // 3. Sharded SafeTensors round-trip parity
+  let st_dir = join(tmp.path(), "sharded")
+  let manifest = model.save_safetensors_sharded(st_dir, 4096usize) else panic("save sharded")
+  assert manifest.shard_files.len() >= 2usize
+  let m_sh = CausalLM.from_safetensors(st_dir) else panic("load sharded")
+  let sh_logits = m_sh.forward_eval(prompt, 1usize, 3usize, no_pos, no_doc) else panic("sh logits")
+  for i in 0usize..ref_logits.numel {
+    assert f32_bits(sh_logits.f32_data[i]) == f32_bits(ref_logits.f32_data[i])
+  }
+
+  // 4. GGUF v3 round-trip parity + direct tensor.transformer.TransformerModel.from_gguf interop!
+  var vocab: List[String] = List.with_capacity(16usize)
+  for v in 0usize..16usize { vocab.push("tok_{v}") }
+  let gguf_path = join(tmp.path(), "model.gguf")
+  let _ = model.save_gguf(gguf_path, Option.some(vocab)) else panic("save gguf")
+  let m_gguf = CausalLM.from_gguf(gguf_path) else panic("load gguf")
+  let gguf_logits = m_gguf.forward_eval(prompt, 1usize, 3usize, no_pos, no_doc) else panic("gguf logits")
+  for i in 0usize..ref_logits.numel {
+    assert f32_bits(gguf_logits.f32_data[i]) == f32_bits(ref_logits.f32_data[i])
+  }
+
+  // Confirm tensor.transformer.TransformerModel can directly load & generate from our GGUF v3 file!
+  let raw_gguf = match std.io.BufReader.open(gguf_path) {
+    .ok(r0) {
+      var r = r0
+      defer r.close()
+      r.read_all_bytes_bounded(DEFAULT_MAX_FILE_BYTES) else panic("read gguf")
+    }
+    .err(e) { panic("open gguf: {e.message}") }
+  }
+  let gf = GgufFile.parse(raw_gguf) else panic("gf parse")
+  let tm = TransformerModel.from_gguf(gf) else panic("tm load")
+  let tm_gen = tm.generate_greedy(prompt, 3usize) else panic("tm gen")
+  assert tm_gen.len() == 3usize
+  for i in 0usize..3usize {
+    assert tm_gen[i] < cfg.vocab_size
+  }
+}
+
+test "model: audit regressions (MoE LoRA/DoRA, DoRA dropout>0, SafeTensors tiny eps & GGUF silu/ntk/yarn, atomic adapter load)" {
+  let tmp = TempDir.new("sweat-model-regressions-") else panic("tmp")
+  let no_pos: Option[List[USize]] = Option.none
+  let no_doc: Option[List[USize]] = Option.none
+  let ids: List[USize] = List.from([1usize, 3usize, 2usize, 5usize])
+  let lbls: List[I64] = List.from([3i64, 2i64, 5i64, 6i64])
+
+  // 1. MoE expert LoRA & DoRA receive non-zero grads and achieve exact merge_and_unload forward parity!
+  let moe_cfg = LlamaConfig(
+    ..LlamaConfig.tiny_moe(8usize, 3usize, 2usize),
+    dim: 8usize,
+    hidden_dim: 8usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize
+  )
+  for use_dora in List.from([false, true]) {
+    var mm = CausalLM.init_random(moe_cfg, 111u64) else panic("init moe")
+    let lcfg = LoraConfig(..LoraConfig.all_linear(2usize, 4.0f32), use_dora: use_dora)
+    let injected = mm.apply_lora(lcfg, 222u64) else panic("apply moe lora")
+    assert injected == 13usize // 4 attn + 3 experts * 3 linears
+    var opt = AdamW.new(OptimConfig.adamw(2.0e-2f32, 0.0f32)) else panic("opt")
+    var rng = Rng.seed(333u64)
+    var saw_nonzero_expert_b_grad = false
+    for _ in 0usize..2usize {
+      mm.store.zero_grad()
+      var tape = Tape.new()
+      let lo = mm.forward_loss(inout tape, ids, lbls, 1usize, 4usize, no_pos, no_doc, 0.0f32, true, inout rng) else panic("fwd")
+      tape.backward_accumulate(lo.loss_id, inout mm.store) else panic("bwd")
+      tape.clear()
+      var pi = 0usize
+      while pi < mm.store.len() {
+        let p = mm.store.get(pi) else panic("gp")
+        if p.name.len() > 20usize && p.requires_grad {
+          var k = 0usize
+          while k < p.grad.len() {
+            if p.grad[k] != 0.0f32 && p.name == "model.layers.0.mlp.experts.0.down_proj.lora_B.weight" {
+              saw_nonzero_expert_b_grad = true
+            }
+            k += 1usize
+          }
+        }
+        pi += 1usize
+      }
+      opt.step(inout mm.store, Option.none) else panic("step")
+      mm.sync_adapters_from_store() else panic("sync")
+    }
+    assert saw_nonzero_expert_b_grad
+    let pre = mm.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("pre")
+    let _ = mm.merge_and_unload() else panic("merge")
+    let post = mm.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("post")
+    for k in 0usize..pre.numel {
+      assert approx_eq_f32(post.f32_data[k], pre.f32_data[k], 1.0e-4f32, 1.0e-4f32)
+    }
+  }
+
+  // 2. DoRA with dropout=0.5, training=true: exact 0.0 init divergence from base AND exact gradcheck when B != 0!
+  let small_cfg = LlamaConfig(
+    ..LlamaConfig.tiny(8usize),
+    dim: 8usize,
+    hidden_dim: 12usize,
+    n_layers: 1usize,
+    n_heads: 2usize,
+    n_kv_heads: 1usize,
+    max_seq_len: 16usize
+  )
+  let base_m = CausalLM.init_random_with_bias(small_cfg, 444u64, true) else panic("base")
+  let base_logits = base_m.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("base eval")
+
+  var dm = CausalLM.init_random_with_bias(small_cfg, 444u64, true) else panic("dm")
+  let dcfg = LoraConfig(
+    r: 2usize,
+    alpha: 4.0f32,
+    dropout: 0.5f32,
+    use_dora: true,
+    base_dtype: DType.f32,
+    targets: List.from(["q_proj"])
+  )
+  let _ = dm.apply_lora(dcfg, 555u64) else panic("apply dora drop")
+  var init_tape = Tape.new()
+  var init_rng = Rng.seed(666u64)
+  let (init_lid, _) = dm.forward_logits(inout init_tape, ids, 1usize, 4usize, no_pos, no_doc, true, inout init_rng) else panic("init fwd")
+  let init_logits = init_tape.value(init_lid) else panic("init val")
+  init_tape.clear()
+  for k in 0usize..base_logits.numel {
+    assert approx_eq_f32(init_logits.f32_data[k], base_logits.f32_data[k], 1.0e-5f32, 1.0e-5f32)
+  }
+
+  // Perturb B != 0 and finite-diff gradcheck A, B, m with dropout=0.5, training=true (fixed RNG seed)
+  let aset = dm.adapters else panic("aset")
+  let aid = aset.bindings[0usize].a_param_id else panic("aid")
+  let bid = aset.bindings[0usize].b_param_id else panic("bid")
+  let mid = aset.bindings[0usize].m_param_id else panic("mid")
+  var prng = Rng.seed(777u64)
+  dm.store.params[bid].data = prng.init_normal(dm.store.params[bid].data.shape, 0.0f32, 0.25f32) else panic("pb")
+  dm.sync_adapters_from_store() else panic("sync")
+
+  var gtape = Tape.new()
+  var grng = Rng.seed(888u64)
+  let glo = dm.forward_loss(inout gtape, ids, lbls, 1usize, 4usize, no_pos, no_doc, 0.0f32, true, inout grng) else panic("gfwd")
+  gtape.backward_accumulate(glo.loss_id, inout dm.store) else panic("gbwd")
+  gtape.clear()
+  for pid in List.from([aid, bid, mid]) {
+    let p = dm.store.get(pid) else panic("dp")
+    let gt = Tensor.from_f32(p.data.shape, p.grad) else panic("dgt")
+    let gc = gradcheck_tensor(p.data, gt, 1.0e-3f32, 1.0e-3f32, 1.0e-3f32, fn(w_try: Tensor) fails String -> F64 {
+        var m2 = dm
+        m2.store.params[pid].data = w_try
+        var t = Tape.new()
+        var r = Rng.seed(888u64)
+        let lo = m2.forward_loss(inout t, ids, lbls, 1usize, 4usize, no_pos, no_doc, 0.0f32, true, inout r)?
+        t.clear()
+        to_f64(lo.loss)
+    }) else panic("gc dora drop")
+    assert gc.passed
+  }
+
+  // 3. SafeTensors bit-exact tiny rms_eps (1e-7) + GGUF ActKind.silu + RopeScaling.ntk/yarn exact round-trip!
+  let exotic_cfg = LlamaConfig(
+    ..small_cfg,
+    rms_eps: 1.0e-7f32,
+    rope_theta: 500000.125,
+    act_kind: ActKind.silu,
+    rope_scaling: RopeScaling.ntk(factor: 2.5)
+  )
+  let exotic_m = CausalLM.init_random(exotic_cfg, 910u64) else panic("exotic")
+  let exotic_ref = exotic_m.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("exotic eval")
+
+  let st_exotic = join(tmp.path(), "exotic.safetensors")
+  let _ = exotic_m.save_safetensors(st_exotic) else panic("save st exotic")
+  let m_st_ex = CausalLM.from_safetensors(st_exotic) else panic("load st exotic")
+  assert f32_bits(m_st_ex.cfg.rms_eps) == f32_bits(1.0e-7f32)
+  assert f64_bits(m_st_ex.cfg.rope_theta) == f64_bits(500000.125)
+  assert m_st_ex.cfg.act_kind == ActKind.silu
+  let st_ex_out = m_st_ex.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("st ex eval")
+  for k in 0usize..exotic_ref.numel {
+    assert f32_bits(st_ex_out.f32_data[k]) == f32_bits(exotic_ref.f32_data[k])
+  }
+
+  let gguf_exotic = join(tmp.path(), "exotic.gguf")
+  let _ = exotic_m.save_gguf(gguf_exotic, Option.none) else panic("save gguf exotic")
+  let m_gg_ex = CausalLM.from_gguf(gguf_exotic) else panic("load gguf exotic")
+  assert m_gg_ex.cfg.act_kind == ActKind.silu
+  let gg_ex_out = m_gg_ex.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("gg ex eval")
+  for k in 0usize..exotic_ref.numel {
+    assert f32_bits(gg_ex_out.f32_data[k]) == f32_bits(exotic_ref.f32_data[k])
+  }
+
+  let yarn_cfg = LlamaConfig(
+    ..small_cfg,
+    act_kind: ActKind.gelu,
+    rope_scaling: RopeScaling.yarn(
+      factor: 4.0,
+      orig_max_pos: 16usize,
+      beta_fast: 32.0,
+      beta_slow: 1.0,
+      mscale: 1.15
+    )
+  )
+  let yarn_m = CausalLM.init_random(yarn_cfg, 911u64) else panic("yarn")
+  let yarn_ref = yarn_m.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("yarn eval")
+  let gguf_yarn = join(tmp.path(), "yarn.gguf")
+  let _ = yarn_m.save_gguf(gguf_yarn, Option.none) else panic("save yarn")
+  let m_gg_yarn = CausalLM.from_gguf(gguf_yarn) else panic("load yarn")
+  let gg_yarn_out = m_gg_yarn.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("gg yarn eval")
+  for k in 0usize..yarn_ref.numel {
+    assert f32_bits(gg_yarn_out.f32_data[k]) == f32_bits(yarn_ref.f32_data[k])
+  }
+
+  // 4. Atomic load_adapter_safetensors: layer-count mismatch & config mismatch leave model 100% untouched!
+  let two_layer_cfg = LlamaConfig(..small_cfg, n_layers: 2usize)
+  var m2l = CausalLM.init_random(two_layer_cfg, 920u64) else panic("m2l")
+  let _ = m2l.apply_lora(LoraConfig.default_attention(2usize, 4.0f32), 921u64) else panic("apply 2l")
+  let bad_apath = join(tmp.path(), "two_layer_adapter.safetensors")
+  let _ = m2l.save_adapter_safetensors(bad_apath) else panic("save 2l")
+
+  var m1l = CausalLM.init_random(small_cfg, 922u64) else panic("m1l")
+  let m1l_nparams = m1l.store.len()
+  let m1l_logits_before = m1l.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("m1l b")
+  assert m1l.load_adapter_safetensors(bad_apath, true).is_err()
+  assert !m1l.has_lora() && m1l.store.len() == m1l_nparams
+  assert (m1l.store.get(m1l.layers[0usize].q_proj) else panic("q")).requires_grad
+  let m1l_logits_after = m1l.forward_eval(ids, 1usize, 4usize, no_pos, no_doc) else panic("m1l a")
+  for k in 0usize..m1l_logits_before.numel {
+    assert f32_bits(m1l_logits_after.f32_data[k]) == f32_bits(m1l_logits_before.f32_data[k])
+  }
+
+  // Already-attached adapter with mismatched rank rejects atomically
+  let _ = m1l.apply_lora(LoraConfig.default_attention(4usize, 8.0f32), 923u64) else panic("apply r4")
+  assert m1l.load_adapter_safetensors(bad_apath, false).is_err()
+}

@@ -1,0 +1,2763 @@
+module sweat_train.ops
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (
+  cos, dot_f32, erf, exp, is_finite, is_nan_f32,
+  ln, pi, pow, sin, sqrt
+)
+use std.par (MutChunk, ParPool, par_chunks_mut)
+use std.rt (checked_mul, to_f32, to_f64, to_int, to_usize)
+use std.simd (F32x4, F32x8, f32_add, f32_dot, f32_mul, f32_saxpy, f32_scale, f32_sub)
+use tensor.core (Tensor, checked_numel)
+use sweat_train.types (
+  IGNORE_INDEX, MoeConfig, Rng, RopeScaling,
+  approx_eq_f32, f32_is_finite, shapes_equal
+)
+
+// =========================================================================
+// Return Gradient & Forward Cache Containers
+// =========================================================================
+
+/// Analytical gradients `(da, db)` produced by matrix multiplication backward kernels.
+pub struct MatmulGrad {
+  pub da: Tensor
+  pub db: Tensor
+}
+
+/// Analytical gradients produced by `linear_bwd` (`X @ W^T + bias`).
+pub struct LinearGrad {
+  pub dx: Tensor
+  pub dw: Tensor
+  pub dbias: Option[Tensor]
+}
+
+/// Forward result of `rms_norm_fwd`, caching per-row reciprocal RMS `rstd` for exact backward.
+pub struct RmsNormFwd {
+  pub out: Tensor
+  pub rstd: List[F32]
+}
+
+/// Forward result of `layer_norm_fwd`, caching per-row `mean` and reciprocal std `rstd`.
+pub struct LayerNormFwd {
+  pub out: Tensor
+  pub mean: List[F32]
+  pub rstd: List[F32]
+}
+
+/// Analytical gradients produced by `rms_norm_bwd` and `layer_norm_bwd`.
+pub struct NormGrad {
+  pub dx: Tensor
+  pub dw: Tensor
+  pub dbias: Option[Tensor]
+}
+
+/// Analytical gradients `(dgate, dup)` produced by `swiglu_bwd`.
+pub struct SwigluGrad {
+  pub dgate: Tensor
+  pub dup: Tensor
+}
+
+/// Output of `cross_entropy_fwd_bwd` carrying scalar total/CE/z-loss, exact `dlogits`, and active token count.
+pub struct CrossEntropyOut {
+  pub loss: F32
+  pub ce_loss: F32
+  pub z_loss: F32
+  pub dlogits: Tensor
+  pub valid_tokens: USize
+}
+
+/// Forward result of inverted `dropout_fwd`, retaining compact byte mask and scaling factor.
+pub struct DropoutFwd {
+  pub out: Tensor
+  pub mask: List[U8]
+  pub scale: F32
+}
+
+/// Cached routing tensors produced by `moe_route_and_ffn_fwd` for exact analytical backward.
+pub struct MoeFwdCache {
+  pub num_tokens: USize
+  pub dim: USize
+  pub hidden_dim: USize
+  pub num_experts: USize
+  pub top_k: USize
+  pub router_probs: List[F32]
+  pub topk_indices: List[USize]
+  pub topk_weights: List[F32]
+  pub expert_fracs: List[F32]
+}
+
+/// Forward output of `moe_route_and_ffn_fwd`, carrying routed FFN output, Switch/Mixtral aux loss, and backward cache.
+pub struct MoeFwdOut {
+  pub out: Tensor
+  pub aux_loss: F32
+  pub cache: MoeFwdCache
+}
+
+/// Analytical gradients produced by `moe_route_and_ffn_bwd` for input, router gate, and all expert projections.
+pub struct MoeGrad {
+  pub dx: Tensor
+  pub drouter_w: Tensor
+  pub dw_gate: List[Tensor]
+  pub dw_up: List[Tensor]
+  pub dw_down: List[Tensor]
+}
+
+// =========================================================================
+// Internal SIMD Micro-Kernels (F32x8 / dot_f32 / f32_saxpy)
+// =========================================================================
+
+fn matmul_nn_slice(
+  ref a: List[F32],
+  a_base: USize,
+  ref b: List[F32],
+  b_base: USize,
+  inout out: List[F32],
+  o_base: USize,
+  m: USize,
+  k: USize,
+  n: USize
+) -> Unit {
+  let kc = 64usize
+  let nc = 64usize
+  var k0 = 0usize
+  while k0 < k {
+    let k1 = if k0 + kc < k { k0 + kc } else { k }
+    var j0 = 0usize
+    while j0 < n {
+      let j1 = if j0 + nc < n { j0 + nc } else { n }
+      var i = 0usize
+      while i < m {
+        let a_row = a_base + i * k
+        let c_row = o_base + i * n
+        var j = j0
+        while j + 8usize <= j1 {
+          var acc = F32x8.load(out, c_row + j)
+          var p = k0
+          while p < k1 {
+            let av = F32x8.splat(a[a_row + p])
+            let bv = F32x8.load(b, b_base + p * n + j)
+            acc = av.fma(bv, acc)
+            p += 1usize
+          }
+          acc.store(inout out, c_row + j)
+          j += 8usize
+        }
+        while j < j1 {
+          var acc = out[c_row + j]
+          var p = k0
+          while p < k1 {
+            acc += a[a_row + p] * b[b_base + p * n + j]
+            p += 1usize
+          }
+          out[c_row + j] = acc
+          j += 1usize
+        }
+        i += 1usize
+      }
+      j0 += nc
+    }
+    k0 += kc
+  }
+}
+
+fn matmul_nt_slice(
+  ref a: List[F32],
+  a_base: USize,
+  ref b: List[F32],
+  b_base: USize,
+  inout out: List[F32],
+  o_base: USize,
+  m: USize,
+  k: USize,
+  n: USize
+) -> Unit {
+  let mc = 32usize
+  let nc = 32usize
+  var ii = 0usize
+  while ii < m {
+    let i_end = if ii + mc < m { ii + mc } else { m }
+    var jj = 0usize
+    while jj < n {
+      let j_end = if jj + nc < n { jj + nc } else { n }
+      var i = ii
+      while i + 1usize < i_end {
+        let a_off0 = a_base + i * k
+        let a_off1 = a_base + (i + 1usize) * k
+        let c_off0 = o_base + i * n
+        let c_off1 = o_base + (i + 1usize) * n
+        var j = jj
+        while j + 3usize < j_end {
+          let b_off0 = b_base + j * k
+          let b_off1 = b_base + (j + 1usize) * k
+          let b_off2 = b_base + (j + 2usize) * k
+          let b_off3 = b_base + (j + 3usize) * k
+          let v0 = F32x4.new(
+            dot_f32(a, a_off0, b, b_off0, k),
+            dot_f32(a, a_off0, b, b_off1, k),
+            dot_f32(a, a_off0, b, b_off2, k),
+            dot_f32(a, a_off0, b, b_off3, k)
+          )
+          let v1 = F32x4.new(
+            dot_f32(a, a_off1, b, b_off0, k),
+            dot_f32(a, a_off1, b, b_off1, k),
+            dot_f32(a, a_off1, b, b_off2, k),
+            dot_f32(a, a_off1, b, b_off3, k)
+          )
+          v0.store(inout out, c_off0 + j)
+          v1.store(inout out, c_off1 + j)
+          j += 4usize
+        }
+        while j < j_end {
+          let b_off = b_base + j * k
+          out[c_off0 + j] = dot_f32(a, a_off0, b, b_off, k)
+          out[c_off1 + j] = dot_f32(a, a_off1, b, b_off, k)
+          j += 1usize
+        }
+        i += 2usize
+      }
+      while i < i_end {
+        let a_off = a_base + i * k
+        let c_off = o_base + i * n
+        var j = jj
+        while j < j_end {
+          out[c_off + j] = dot_f32(a, a_off, b, b_base + j * k, k)
+          j += 1usize
+        }
+        i += 1usize
+      }
+      jj += nc
+    }
+    ii += mc
+  }
+}
+
+fn matmul_tn_slice(
+  ref a: List[F32],
+  a_base: USize,
+  ref b: List[F32],
+  b_base: USize,
+  inout out: List[F32],
+  o_base: USize,
+  m: USize,
+  k: USize,
+  n: USize
+) -> Unit {
+  // Computes C[m, n] = A[k, m]^T @ B[k, n]
+  let kc = 64usize
+  let nc = 64usize
+  var k0 = 0usize
+  while k0 < k {
+    let k1 = if k0 + kc < k { k0 + kc } else { k }
+    var j0 = 0usize
+    while j0 < n {
+      let j1 = if j0 + nc < n { j0 + nc } else { n }
+      var i = 0usize
+      while i < m {
+        let c_row = o_base + i * n
+        var j = j0
+        while j + 8usize <= j1 {
+          var acc = F32x8.load(out, c_row + j)
+          var p = k0
+          while p < k1 {
+            let av = F32x8.splat(a[a_base + p * m + i])
+            let bv = F32x8.load(b, b_base + p * n + j)
+            acc = av.fma(bv, acc)
+            p += 1usize
+          }
+          acc.store(inout out, c_row + j)
+          j += 8usize
+        }
+        while j < j1 {
+          var acc = out[c_row + j]
+          var p = k0
+          while p < k1 {
+            acc += a[a_base + p * m + i] * b[b_base + p * n + j]
+            p += 1usize
+          }
+          out[c_row + j] = acc
+          j += 1usize
+        }
+        i += 1usize
+      }
+      j0 += nc
+    }
+    k0 += kc
+  }
+}
+
+fn simd_saxpy_offset(inout dst: List[F32], d_off: USize, alpha: F32, ref src: List[F32], s_off: USize, len: USize) -> Unit {
+  let av = F32x8.splat(alpha)
+  var i = 0usize
+  while i + 8usize <= len {
+    let dv = F32x8.load(dst, d_off + i)
+    let sv = F32x8.load(src, s_off + i)
+    av.fma(sv, dv).store(inout dst, d_off + i)
+    i += 8usize
+  }
+  while i < len {
+    dst[d_off + i] += alpha * src[s_off + i]
+    i += 1usize
+  }
+}
+
+fn simd_add_offset(inout dst: List[F32], d_off: USize, ref src: List[F32], s_off: USize, len: USize) -> Unit {
+  var i = 0usize
+  while i + 8usize <= len {
+    let dv = F32x8.load(dst, d_off + i)
+    let sv = F32x8.load(src, s_off + i)
+    dv.add(sv).store(inout dst, d_off + i)
+    i += 8usize
+  }
+  while i < len {
+    dst[d_off + i] += src[s_off + i]
+    i += 1usize
+  }
+}
+
+// =========================================================================
+// Elementwise, Reduction & SIMD Vector Ops
+// =========================================================================
+
+/// Compute full-vector SIMD dot product `sum_i a[i] * b[i]` via `std.simd.f32_dot`.
+pub fn vec_dot_f32(ref a: List[F32], ref b: List[F32]) fails String -> F32 {
+  if a.len() != b.len() {
+    fail "vec_dot_f32: length mismatch ({a.len()} != {b.len()})"
+  }
+  f32_dot(a, b)
+}
+
+/// Compute SIMD SAXPY `out[i] = alpha * a[i] + b[i]` via `std.simd.f32_saxpy`.
+pub fn vec_saxpy_f32(ref a: List[F32], alpha: F32, ref b: List[F32]) fails String -> List[F32] {
+  if a.len() != b.len() {
+    fail "vec_saxpy_f32: length mismatch ({a.len()} != {b.len()})"
+  }
+  var out: List[F32] = List.filled(a.len(), 0.0f32)
+  f32_saxpy(inout out, a, alpha, b)
+  out
+}
+
+/// Elementwise tensor addition `a + b` using SIMD `f32_add`.
+pub fn add_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if !shapes_equal(a.shape, b.shape) { fail "add_fwd: shape mismatch" }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(af.numel, 0.0f32)
+  f32_add(inout out, af.f32_data, bf.f32_data)
+  Tensor.from_f32(a.shape, out)?
+}
+
+/// Elementwise tensor subtraction `a - b` using SIMD `f32_sub`.
+pub fn sub_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if !shapes_equal(a.shape, b.shape) { fail "sub_fwd: shape mismatch" }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(af.numel, 0.0f32)
+  f32_sub(inout out, af.f32_data, bf.f32_data)
+  Tensor.from_f32(a.shape, out)?
+}
+
+/// Elementwise tensor multiplication `a * b` using SIMD `f32_mul`.
+pub fn mul_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if !shapes_equal(a.shape, b.shape) { fail "mul_fwd: shape mismatch" }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(af.numel, 0.0f32)
+  f32_mul(inout out, af.f32_data, bf.f32_data)
+  Tensor.from_f32(a.shape, out)?
+}
+
+/// Analytical backward of elementwise multiplication `a * b`.
+pub fn mul_bwd(ref dout: Tensor, ref a: Tensor, ref b: Tensor) fails String -> MatmulGrad {
+  if !shapes_equal(dout.shape, a.shape) || !shapes_equal(a.shape, b.shape) {
+    fail "mul_bwd: shape mismatch"
+  }
+  let da = mul_fwd(dout, b)?
+  let db = mul_fwd(dout, a)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// Scalar multiplication `x * factor` using SIMD `f32_scale`.
+pub fn scale_fwd(ref x: Tensor, factor: F32) fails String -> Tensor {
+  let xf = x.to_f32()?
+  var out: List[F32] = List.filled(xf.numel, 0.0f32)
+  f32_scale(inout out, xf.f32_data, factor)
+  Tensor.from_f32(x.shape, out)?
+}
+
+/// Analytical backward of scalar multiplication `x * factor`.
+pub fn scale_bwd(ref dout: Tensor, factor: F32) fails String -> Tensor {
+  scale_fwd(dout, factor)?
+}
+
+/// Sum all elements of `x` into a scalar `[1]` tensor using `F64` accumulation.
+pub fn sum_all_fwd(ref x: Tensor) fails String -> Tensor {
+  let xf = x.to_f32()?
+  var acc = 0.0
+  var i = 0usize
+  while i < xf.numel {
+    acc += to_f64(xf.f32_data[i])
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([1usize]), List.from([to_f32(acc)]))?
+}
+
+/// Analytical backward of `sum_all_fwd`, broadcasting `dout[0]` to `in_shape`.
+pub fn sum_all_bwd(ref dout: Tensor, ref in_shape: List[USize]) fails String -> Tensor {
+  if dout.numel != 1usize { fail "sum_all_bwd: dout must have numel == 1" }
+  let g = dout.to_f32()?.f32_data[0usize]
+  Tensor.filled(in_shape, g)?
+}
+
+/// Mean of all elements of `x` into a scalar `[1]` tensor using `F64` accumulation.
+pub fn mean_all_fwd(ref x: Tensor) fails String -> Tensor {
+  if x.numel == 0usize { fail "mean_all_fwd: empty tensor" }
+  let xf = x.to_f32()?
+  var acc = 0.0
+  var i = 0usize
+  while i < xf.numel {
+    acc += to_f64(xf.f32_data[i])
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([1usize]), List.from([to_f32(acc / to_f64(to_int(xf.numel)))]))?
+}
+
+/// Analytical backward of `mean_all_fwd`, broadcasting `dout[0] / numel` to `in_shape`.
+pub fn mean_all_bwd(ref dout: Tensor, ref in_shape: List[USize]) fails String -> Tensor {
+  if dout.numel != 1usize { fail "mean_all_bwd: dout must have numel == 1" }
+  let n = checked_numel(in_shape)?
+  if n == 0usize { fail "mean_all_bwd: empty shape" }
+  let g = dout.to_f32()?.f32_data[0usize] / to_f32(to_int(n))
+  Tensor.filled(in_shape, g)?
+}
+
+/// Numerically stable softmax along the last dimension of `x`.
+pub fn softmax_fwd(ref x: Tensor) fails String -> Tensor {
+  if x.rank() == 0usize { fail "softmax_fwd requires rank >= 1" }
+  let cols = x.shape[x.rank() - 1usize]
+  if cols == 0usize { fail "softmax_fwd requires non-empty last dimension" }
+  let xf = x.to_f32()?
+  let rows = xf.numel / cols
+  var out: List[F32] = List.filled(xf.numel, 0.0f32)
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    var rmax = xf.f32_data[base]
+    var c = 1usize
+    while c < cols {
+      let v = xf.f32_data[base + c]
+      if v > rmax { rmax = v }
+      c += 1usize
+    }
+    var sum = 0.0
+    c = 0usize
+    while c < cols {
+      let e = exp(to_f64(xf.f32_data[base + c] - rmax))
+      out[base + c] = to_f32(e)
+      sum += e
+      c += 1usize
+    }
+    let inv = to_f32(1.0 / sum)
+    c = 0usize
+    while c < cols {
+      out[base + c] = out[base + c] * inv
+      c += 1usize
+    }
+    r += 1usize
+  }
+  Tensor.from_f32(x.shape, out)?
+}
+
+/// Analytical backward of last-dimension softmax given `dout` and forward probabilities `probs`.
+pub fn softmax_bwd(ref dout: Tensor, ref probs: Tensor) fails String -> Tensor {
+  if !shapes_equal(dout.shape, probs.shape) { fail "softmax_bwd: shape mismatch" }
+  if probs.rank() == 0usize { fail "softmax_bwd requires rank >= 1" }
+  let cols = probs.shape[probs.rank() - 1usize]
+  if cols == 0usize { fail "softmax_bwd requires non-empty last dimension" }
+  let df = dout.to_f32()?
+  let pf = probs.to_f32()?
+  let rows = pf.numel / cols
+  var dx: List[F32] = List.filled(pf.numel, 0.0f32)
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    var dot = 0.0
+    var c = 0usize
+    while c < cols {
+      dot += to_f64(pf.f32_data[base + c]) * to_f64(df.f32_data[base + c])
+      c += 1usize
+    }
+    c = 0usize
+    while c < cols {
+      dx[base + c] = to_f32(to_f64(pf.f32_data[base + c]) * (to_f64(df.f32_data[base + c]) - dot))
+      c += 1usize
+    }
+    r += 1usize
+  }
+  Tensor.from_f32(probs.shape, dx)?
+}
+
+// =========================================================================
+// Matrix Multiplication Kernels (NN, NT, TN, Batched + ParPool MT Variants)
+// =========================================================================
+
+/// SIMD matrix multiply `C[M, N] = A[M, K] @ B[K, N]`.
+pub fn matmul_nn_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_nn_fwd requires 2D tensors, got ranks {a.rank()} and {b.rank()}"
+  }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb { fail "matmul_nn_fwd dim mismatch: ({m}, {k}) @ ({kb}, {n})" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  matmul_nn_slice(af.f32_data, 0usize, bf.f32_data, 0usize, inout out, 0usize, m, k, n)
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Analytical backward of `C = A @ B`: `dA = dOut @ B^T`, `dB = A^T @ dOut`.
+pub fn matmul_nn_bwd(ref dout: Tensor, ref a: Tensor, ref b: Tensor) fails String -> MatmulGrad {
+  if dout.rank() != 2usize || a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_nn_bwd requires 2D tensors"
+  }
+  if dout.shape[0usize] != a.shape[0usize] || dout.shape[1usize] != b.shape[1usize] || a.shape[1usize] != b.shape[0usize] {
+    fail "matmul_nn_bwd shape mismatch"
+  }
+  let da = matmul_nt_fwd(dout, b)?
+  let db = matmul_tn_fwd(a, dout)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// SIMD matrix multiply `C[M, N] = A[M, K] @ B[N, K]^T` using contiguous row dot products.
+pub fn matmul_nt_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_nt_fwd requires 2D tensors, got ranks {a.rank()} and {b.rank()}"
+  }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let n = b.shape[0usize]
+  let kb = b.shape[1usize]
+  if k != kb { fail "matmul_nt_fwd dim mismatch: ({m}, {k}) @ ({n}, {kb})^T" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  matmul_nt_slice(af.f32_data, 0usize, bf.f32_data, 0usize, inout out, 0usize, m, k, n)
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Analytical backward of `C = A @ B^T`: `dA = dOut @ B`, `dB = dOut^T @ A`.
+pub fn matmul_nt_bwd(ref dout: Tensor, ref a: Tensor, ref b: Tensor) fails String -> MatmulGrad {
+  if dout.rank() != 2usize || a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_nt_bwd requires 2D tensors"
+  }
+  if dout.shape[0usize] != a.shape[0usize] || dout.shape[1usize] != b.shape[0usize] || a.shape[1usize] != b.shape[1usize] {
+    fail "matmul_nt_bwd shape mismatch"
+  }
+  let da = matmul_nn_fwd(dout, b)?
+  let db = matmul_tn_fwd(dout, a)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// SIMD matrix multiply `C[M, N] = A[K, M]^T @ B[K, N]`.
+pub fn matmul_tn_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_tn_fwd requires 2D tensors, got ranks {a.rank()} and {b.rank()}"
+  }
+  let k = a.shape[0usize]
+  let m = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb { fail "matmul_tn_fwd dim mismatch: ({k}, {m})^T @ ({kb}, {n})" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(List.from([m, n]))?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  matmul_tn_slice(af.f32_data, 0usize, bf.f32_data, 0usize, inout out, 0usize, m, k, n)
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Analytical backward of `C = A^T @ B`: `dA = B @ dOut^T`, `dB = A @ dOut`.
+pub fn matmul_tn_bwd(ref dout: Tensor, ref a: Tensor, ref b: Tensor) fails String -> MatmulGrad {
+  if dout.rank() != 2usize || a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_tn_bwd requires 2D tensors"
+  }
+  if a.shape[0usize] != b.shape[0usize] || dout.shape[0usize] != a.shape[1usize] || dout.shape[1usize] != b.shape[1usize] {
+    fail "matmul_tn_bwd shape mismatch"
+  }
+  let da = matmul_nt_fwd(b, dout)?
+  let db = matmul_nn_fwd(a, dout)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// Multi-threaded `ParPool` SIMD `C[M, N] = A[M, K] @ B[K, N]` using zero-contention row chunks.
+pub fn matmul_nn_fwd_par(ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize { fail "matmul_nn_fwd_par requires 2D tensors" }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb { fail "matmul_nn_fwd_par dim mismatch" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize { return Tensor.zeros(List.from([m, n]))? }
+  if m < 4usize || out_numel * k < 8192usize { return matmul_nn_fwd(a, b)? }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let ad = af.f32_data
+  let bd = bf.f32_data
+  let workers = pool.worker_count()
+  let w = if workers == 0usize { 1usize } else { workers }
+  let rows_per_chunk = (m + w - 1usize) / w
+  let chunk_elems = rows_per_chunk * n
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  par_chunks_mut(ref pool, inout out, chunk_elems, fn(chunk: MutChunk[F32]) -> Unit {
+      let r0 = chunk.start() / n
+      let nrows = chunk.len() / n
+      var i = 0usize
+      while i < nrows {
+        let a_row = (r0 + i) * k
+        let local_row = i * n
+        var j = 0usize
+        while j < n {
+          var acc = 0.0f32
+          var p = 0usize
+          while p < k {
+            acc += ad[a_row + p] * bd[p * n + j]
+            p += 1usize
+          }
+          chunk.set(local_row + j, acc)
+          j += 1usize
+        }
+        i += 1usize
+      }
+  })
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Multi-threaded `ParPool` SIMD `C[M, N] = A[M, K] @ B[N, K]^T` using zero-contention row chunks.
+pub fn matmul_nt_fwd_par(ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize { fail "matmul_nt_fwd_par requires 2D tensors" }
+  let m = a.shape[0usize]
+  let k = a.shape[1usize]
+  let n = b.shape[0usize]
+  let kb = b.shape[1usize]
+  if k != kb { fail "matmul_nt_fwd_par dim mismatch" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize { return Tensor.zeros(List.from([m, n]))? }
+  if m < 4usize || out_numel * k < 8192usize { return matmul_nt_fwd(a, b)? }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let ad = af.f32_data
+  let bd = bf.f32_data
+  let workers = pool.worker_count()
+  let w = if workers == 0usize { 1usize } else { workers }
+  let rows_per_chunk = (m + w - 1usize) / w
+  let chunk_elems = rows_per_chunk * n
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  par_chunks_mut(ref pool, inout out, chunk_elems, fn(chunk: MutChunk[F32]) -> Unit {
+      let r0 = chunk.start() / n
+      let nrows = chunk.len() / n
+      var i = 0usize
+      while i < nrows {
+        let a_off = (r0 + i) * k
+        let local_row = i * n
+        var j = 0usize
+        while j < n {
+          chunk.set(local_row + j, dot_f32(ad, a_off, bd, j * k, k))
+          j += 1usize
+        }
+        i += 1usize
+      }
+  })
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Multi-threaded `ParPool` SIMD `C[M, N] = A[K, M]^T @ B[K, N]` using zero-contention row chunks.
+pub fn matmul_tn_fwd_par(ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> Tensor {
+  if a.rank() != 2usize || b.rank() != 2usize { fail "matmul_tn_fwd_par requires 2D tensors" }
+  let k = a.shape[0usize]
+  let m = a.shape[1usize]
+  let kb = b.shape[0usize]
+  let n = b.shape[1usize]
+  if k != kb { fail "matmul_tn_fwd_par dim mismatch" }
+  let out_numel = checked_numel(List.from([m, n]))?
+  if m == 0usize || n == 0usize || k == 0usize { return Tensor.zeros(List.from([m, n]))? }
+  if m < 4usize || out_numel * k < 8192usize { return matmul_tn_fwd(a, b)? }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let ad = af.f32_data
+  let bd = bf.f32_data
+  let workers = pool.worker_count()
+  let w = if workers == 0usize { 1usize } else { workers }
+  let rows_per_chunk = (m + w - 1usize) / w
+  let chunk_elems = rows_per_chunk * n
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  par_chunks_mut(ref pool, inout out, chunk_elems, fn(chunk: MutChunk[F32]) -> Unit {
+      let r0 = chunk.start() / n
+      let nrows = chunk.len() / n
+      var i = 0usize
+      while i < nrows {
+        let col_a = r0 + i
+        let local_row = i * n
+        var j = 0usize
+        while j < n {
+          var acc = 0.0f32
+          var p = 0usize
+          while p < k {
+            acc += ad[p * m + col_a] * bd[p * n + j]
+            p += 1usize
+          }
+          chunk.set(local_row + j, acc)
+          j += 1usize
+        }
+        i += 1usize
+      }
+  })
+  Tensor.from_f32(List.from([m, n]), out)?
+}
+
+/// Multi-threaded `ParPool` analytical backward of `matmul_nn_fwd`.
+pub fn matmul_nn_bwd_par(ref dout: Tensor, ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> MatmulGrad {
+  if dout.rank() != 2usize || a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_nn_bwd_par requires 2D tensors"
+  }
+  if dout.shape[0usize] != a.shape[0usize] || dout.shape[1usize] != b.shape[1usize] || a.shape[1usize] != b.shape[0usize] {
+    fail "matmul_nn_bwd_par shape mismatch"
+  }
+  let da = matmul_nt_fwd_par(dout, b, ref pool)?
+  let db = matmul_tn_fwd_par(a, dout, ref pool)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// Multi-threaded `ParPool` analytical backward of `matmul_nt_fwd`.
+pub fn matmul_nt_bwd_par(ref dout: Tensor, ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> MatmulGrad {
+  if dout.rank() != 2usize || a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_nt_bwd_par requires 2D tensors"
+  }
+  if dout.shape[0usize] != a.shape[0usize] || dout.shape[1usize] != b.shape[0usize] || a.shape[1usize] != b.shape[1usize] {
+    fail "matmul_nt_bwd_par shape mismatch"
+  }
+  let da = matmul_nn_fwd_par(dout, b, ref pool)?
+  let db = matmul_tn_fwd_par(dout, a, ref pool)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// Multi-threaded `ParPool` analytical backward of `matmul_tn_fwd`.
+pub fn matmul_tn_bwd_par(ref dout: Tensor, ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> MatmulGrad {
+  if dout.rank() != 2usize || a.rank() != 2usize || b.rank() != 2usize {
+    fail "matmul_tn_bwd_par requires 2D tensors"
+  }
+  if a.shape[0usize] != b.shape[0usize] || dout.shape[0usize] != a.shape[1usize] || dout.shape[1usize] != b.shape[1usize] {
+    fail "matmul_tn_bwd_par shape mismatch"
+  }
+  let da = matmul_nt_fwd_par(b, dout, ref pool)?
+  let db = matmul_nn_fwd_par(a, dout, ref pool)?
+  MatmulGrad(da: da, db: db)
+}
+
+/// Batched matrix multiplication `[..., M, K] @ [..., K, N] -> [..., M, N]` (supports rank >= 2).
+pub fn batched_matmul_fwd(ref a: Tensor, ref b: Tensor) fails String -> Tensor {
+  let r = a.rank()
+  if r < 2usize || b.rank() != r {
+    fail "batched_matmul_fwd requires equal rank >= 2, got {r} and {b.rank()}"
+  }
+  var batch = 1usize
+  var out_shape: List[USize] = List.with_capacity(r)
+  var d = 0usize
+  while d + 2usize < r {
+    if a.shape[d] != b.shape[d] {
+      fail "batched_matmul_fwd batch dim {d} mismatch: {a.shape[d]} != {b.shape[d]}"
+    }
+    batch = checked_mul(batch, a.shape[d]) else { fail "batched_matmul_fwd batch overflow" }
+    out_shape.push(a.shape[d])
+    d += 1usize
+  }
+  let m = a.shape[r - 2usize]
+  let k = a.shape[r - 1usize]
+  let kb = b.shape[r - 2usize]
+  let n = b.shape[r - 1usize]
+  if k != kb { fail "batched_matmul_fwd inner dim mismatch: {k} != {kb}" }
+  out_shape.push(m)
+  out_shape.push(n)
+  let out_numel = checked_numel(out_shape)?
+  if batch == 0usize || m == 0usize || n == 0usize || k == 0usize {
+    return Tensor.zeros(out_shape)?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  let a_stride = m * k
+  let b_stride = k * n
+  let o_stride = m * n
+  var bi = 0usize
+  while bi < batch {
+    matmul_nn_slice(
+      af.f32_data, bi * a_stride,
+      bf.f32_data, bi * b_stride,
+      inout out, bi * o_stride,
+      m, k, n
+    )
+    bi += 1usize
+  }
+  Tensor.from_f32(out_shape, out)?
+}
+
+/// Analytical backward of `batched_matmul_fwd`, returning exact `(dA, dB)` per batch slice.
+pub fn batched_matmul_bwd(ref dout: Tensor, ref a: Tensor, ref b: Tensor) fails String -> MatmulGrad {
+  let r = a.rank()
+  if r < 2usize || b.rank() != r || dout.rank() != r {
+    fail "batched_matmul_bwd requires equal rank >= 2"
+  }
+  var batch = 1usize
+  var d = 0usize
+  while d + 2usize < r {
+    if a.shape[d] != b.shape[d] || dout.shape[d] != a.shape[d] {
+      fail "batched_matmul_bwd batch dim mismatch"
+    }
+    batch = checked_mul(batch, a.shape[d]) else { fail "batched_matmul_bwd batch overflow" }
+    d += 1usize
+  }
+  let m = a.shape[r - 2usize]
+  let k = a.shape[r - 1usize]
+  let n = b.shape[r - 1usize]
+  if b.shape[r - 2usize] != k || dout.shape[r - 2usize] != m || dout.shape[r - 1usize] != n {
+    fail "batched_matmul_bwd matrix dim mismatch"
+  }
+  if batch == 0usize || m == 0usize || n == 0usize || k == 0usize {
+    return MatmulGrad(da: Tensor.zeros(a.shape)?, db: Tensor.zeros(b.shape)?)
+  }
+  let df = dout.to_f32()?
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  var da_buf: List[F32] = List.filled(a.numel, 0.0f32)
+  var db_buf: List[F32] = List.filled(b.numel, 0.0f32)
+  let a_stride = m * k
+  let b_stride = k * n
+  let o_stride = m * n
+  var bi = 0usize
+  while bi < batch {
+    // dA[b] = dOut[b] @ B[b]^T
+    matmul_nt_slice(
+      df.f32_data, bi * o_stride,
+      bf.f32_data, bi * b_stride,
+      inout da_buf, bi * a_stride,
+      m, n, k
+    )
+    // dB[b] = A[b]^T @ dOut[b]
+    matmul_tn_slice(
+      af.f32_data, bi * a_stride,
+      df.f32_data, bi * o_stride,
+      inout db_buf, bi * b_stride,
+      k, m, n
+    )
+    bi += 1usize
+  }
+  MatmulGrad(
+    da: Tensor.from_f32(a.shape, da_buf)?,
+    db: Tensor.from_f32(b.shape, db_buf)?
+  )
+}
+
+/// Multi-threaded `ParPool` batched matrix multiplication `[..., M, K] @ [..., K, N] -> [..., M, N]`.
+pub fn batched_matmul_fwd_par(ref a: Tensor, ref b: Tensor, ref pool: ParPool) io fails String -> Tensor {
+  let r = a.rank()
+  if r < 2usize || b.rank() != r {
+    fail "batched_matmul_fwd_par requires equal rank >= 2"
+  }
+  var batch = 1usize
+  var out_shape: List[USize] = List.with_capacity(r)
+  var d = 0usize
+  while d + 2usize < r {
+    if a.shape[d] != b.shape[d] { fail "batched_matmul_fwd_par batch dim mismatch" }
+    batch = checked_mul(batch, a.shape[d]) else { fail "batched_matmul_fwd_par batch overflow" }
+    out_shape.push(a.shape[d])
+    d += 1usize
+  }
+  let m = a.shape[r - 2usize]
+  let k = a.shape[r - 1usize]
+  let kb = b.shape[r - 2usize]
+  let n = b.shape[r - 1usize]
+  if k != kb { fail "batched_matmul_fwd_par inner dim mismatch" }
+  out_shape.push(m)
+  out_shape.push(n)
+  let out_numel = checked_numel(out_shape)?
+  if batch <= 1usize || m == 0usize || n == 0usize || k == 0usize {
+    return batched_matmul_fwd(a, b)?
+  }
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let ad = af.f32_data
+  let bd = bf.f32_data
+  let a_stride = m * k
+  let b_stride = k * n
+  let o_stride = m * n
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  par_chunks_mut(ref pool, inout out, o_stride, fn(chunk: MutChunk[F32]) -> Unit {
+      let bi = chunk.start() / o_stride
+      let a_base = bi * a_stride
+      let b_base = bi * b_stride
+      var local_c: List[F32] = List.filled(o_stride, 0.0f32)
+      matmul_nn_slice(ad, a_base, bd, b_base, inout local_c, 0usize, m, k, n)
+      var i = 0usize
+      while i < o_stride {
+        chunk.set(i, local_c[i])
+        i += 1usize
+      }
+  })
+  Tensor.from_f32(out_shape, out)?
+}
+
+/// Multi-threaded `ParPool` analytical backward of `batched_matmul_fwd`.
+pub fn batched_matmul_bwd_par(
+  ref dout: Tensor,
+  ref a: Tensor,
+  ref b: Tensor,
+  ref pool: ParPool
+) io fails String -> MatmulGrad {
+  let r = a.rank()
+  if r < 2usize || b.rank() != r || dout.rank() != r {
+    fail "batched_matmul_bwd_par requires equal rank >= 2"
+  }
+  var batch = 1usize
+  var d = 0usize
+  while d + 2usize < r {
+    if a.shape[d] != b.shape[d] || dout.shape[d] != a.shape[d] {
+      fail "batched_matmul_bwd_par batch dim mismatch"
+    }
+    batch = checked_mul(batch, a.shape[d]) else { fail "batched_matmul_bwd_par batch overflow" }
+    d += 1usize
+  }
+  let m = a.shape[r - 2usize]
+  let k = a.shape[r - 1usize]
+  let n = b.shape[r - 1usize]
+  if b.shape[r - 2usize] != k || dout.shape[r - 2usize] != m || dout.shape[r - 1usize] != n {
+    fail "batched_matmul_bwd_par matrix dim mismatch"
+  }
+  if batch <= 1usize || m == 0usize || n == 0usize || k == 0usize {
+    return batched_matmul_bwd(dout, a, b)?
+  }
+  let df = dout.to_f32()?
+  let af = a.to_f32()?
+  let bf = b.to_f32()?
+  let dd = df.f32_data
+  let ad = af.f32_data
+  let bd = bf.f32_data
+  let a_stride = m * k
+  let b_stride = k * n
+  let o_stride = m * n
+  var da_buf: List[F32] = List.filled(a.numel, 0.0f32)
+  var db_buf: List[F32] = List.filled(b.numel, 0.0f32)
+  par_chunks_mut(ref pool, inout da_buf, a_stride, fn(chunk: MutChunk[F32]) -> Unit {
+      let bi = chunk.start() / a_stride
+      var local_da: List[F32] = List.filled(a_stride, 0.0f32)
+      matmul_nt_slice(dd, bi * o_stride, bd, bi * b_stride, inout local_da, 0usize, m, n, k)
+      var i = 0usize
+      while i < a_stride {
+        chunk.set(i, local_da[i])
+        i += 1usize
+      }
+  })
+  par_chunks_mut(ref pool, inout db_buf, b_stride, fn(chunk: MutChunk[F32]) -> Unit {
+      let bi = chunk.start() / b_stride
+      var local_db: List[F32] = List.filled(b_stride, 0.0f32)
+      matmul_tn_slice(ad, bi * a_stride, dd, bi * o_stride, inout local_db, 0usize, k, m, n)
+      var i = 0usize
+      while i < b_stride {
+        chunk.set(i, local_db[i])
+        i += 1usize
+      }
+  })
+  MatmulGrad(
+    da: Tensor.from_f32(a.shape, da_buf)?,
+    db: Tensor.from_f32(b.shape, db_buf)?
+  )
+}
+
+// =========================================================================
+// Linear Projection (X @ W^T + optional bias)
+// =========================================================================
+
+fn checked_leading_rows(ref shape: List[USize]) fails String -> USize {
+  var rows = 1usize
+  var d = 0usize
+  while d + 1usize < shape.len() {
+    rows = checked_mul(rows, shape[d]) else { fail "linear: leading batch rows overflow" }
+    d += 1usize
+  }
+  rows
+}
+
+/// Linear projection `Y[..., out_dim] = X[..., in_dim] @ W[out_dim, in_dim]^T + bias[out_dim]`.
+pub fn linear_fwd(ref x: Tensor, ref w: Tensor, ref bias: Option[Tensor]) fails String -> Tensor {
+  if x.rank() == 0usize { fail "linear_fwd requires x rank >= 1" }
+  if w.rank() != 2usize { fail "linear_fwd requires 2D weight [out, in], got rank {w.rank()}" }
+  let in_dim = x.shape[x.rank() - 1usize]
+  let out_dim = w.shape[0usize]
+  if w.shape[1usize] != in_dim {
+    fail "linear_fwd dim mismatch: x last dim {in_dim} != W[1] {w.shape[1usize]}"
+  }
+  match bias {
+    .some(b) {
+      if b.rank() != 1usize || b.shape[0usize] != out_dim {
+        fail "linear_fwd bias must have shape [{out_dim}]"
+      }
+    }
+    .none {}
+  }
+  let rows = checked_leading_rows(x.shape)?
+  var out_shape: List[USize] = List.with_capacity(x.rank())
+  var d = 0usize
+  while d + 1usize < x.rank() {
+    out_shape.push(x.shape[d])
+    d += 1usize
+  }
+  out_shape.push(out_dim)
+  let out_numel = checked_numel(out_shape)?
+  if rows == 0usize || out_dim == 0usize {
+    return Tensor.zeros(out_shape)?
+  }
+  var out: List[F32] = List.filled(out_numel, 0.0f32)
+  if in_dim > 0usize {
+    let xf = x.to_f32()?
+    let wf = w.to_f32()?
+    matmul_nt_slice(xf.f32_data, 0usize, wf.f32_data, 0usize, inout out, 0usize, rows, in_dim, out_dim)
+  }
+  match bias {
+    .some(b) {
+      let bf = b.to_f32()?
+      var r = 0usize
+      while r < rows {
+        simd_add_offset(inout out, r * out_dim, bf.f32_data, 0usize, out_dim)
+        r += 1usize
+      }
+    }
+    .none {}
+  }
+  Tensor.from_f32(out_shape, out)?
+}
+
+/// Analytical backward of `linear_fwd`: returns `dx` (shape `x.shape`), `dw` (`[out, in]`), and optional `dbias` (`[out]`).
+pub fn linear_bwd(ref dout: Tensor, ref x: Tensor, ref w: Tensor, has_bias: Bool) fails String -> LinearGrad {
+  if x.rank() == 0usize || dout.rank() != x.rank() || w.rank() != 2usize {
+    fail "linear_bwd: rank mismatch"
+  }
+  let in_dim = x.shape[x.rank() - 1usize]
+  let out_dim = w.shape[0usize]
+  if w.shape[1usize] != in_dim || dout.shape[dout.rank() - 1usize] != out_dim {
+    fail "linear_bwd: inner dimension mismatch"
+  }
+  var d = 0usize
+  while d + 1usize < x.rank() {
+    if dout.shape[d] != x.shape[d] { fail "linear_bwd: batch dimension mismatch" }
+    d += 1usize
+  }
+  let rows = checked_leading_rows(x.shape)?
+  let df = dout.to_f32()?
+  let xf = x.to_f32()?
+  let wf = w.to_f32()?
+
+  var dx_buf: List[F32] = List.filled(x.numel, 0.0f32)
+  var dw_buf: List[F32] = List.filled(out_dim * in_dim, 0.0f32)
+  if rows > 0usize && out_dim > 0usize && in_dim > 0usize {
+    // dx[rows, in] = dout[rows, out] @ w[out, in]
+    matmul_nn_slice(df.f32_data, 0usize, wf.f32_data, 0usize, inout dx_buf, 0usize, rows, out_dim, in_dim)
+    // dw[out, in] = dout[rows, out]^T @ x[rows, in]
+    matmul_tn_slice(df.f32_data, 0usize, xf.f32_data, 0usize, inout dw_buf, 0usize, out_dim, rows, in_dim)
+  }
+  let dbias: Option[Tensor] = if has_bias {
+    var db_buf: List[F32] = List.filled(out_dim, 0.0f32)
+    if out_dim > 0usize {
+      var r = 0usize
+      while r < rows {
+        simd_add_offset(inout db_buf, 0usize, df.f32_data, r * out_dim, out_dim)
+        r += 1usize
+      }
+    }
+    Option.some(Tensor.from_f32(List.from([out_dim]), db_buf)?)
+  } else {
+    Option.none
+  }
+  LinearGrad(
+    dx: Tensor.from_f32(x.shape, dx_buf)?,
+    dw: Tensor.from_f32(w.shape, dw_buf)?,
+    dbias: dbias
+  )
+}
+
+/// Multi-threaded `ParPool` forward pass of `linear_fwd`.
+pub fn linear_fwd_par(
+  ref x: Tensor,
+  ref w: Tensor,
+  ref bias: Option[Tensor],
+  ref pool: ParPool
+) io fails String -> Tensor {
+  if x.rank() == 0usize || w.rank() != 2usize { fail "linear_fwd_par: invalid ranks" }
+  let in_dim = x.shape[x.rank() - 1usize]
+  let out_dim = w.shape[0usize]
+  if w.shape[1usize] != in_dim { fail "linear_fwd_par: dim mismatch" }
+  match bias {
+    .some(b) {
+      if b.rank() != 1usize || b.shape[0usize] != out_dim { fail "linear_fwd_par: bias shape mismatch" }
+    }
+    .none {}
+  }
+  let rows = checked_leading_rows(x.shape)?
+  var out_shape: List[USize] = List.with_capacity(x.rank())
+  var d = 0usize
+  while d + 1usize < x.rank() {
+    out_shape.push(x.shape[d])
+    d += 1usize
+  }
+  out_shape.push(out_dim)
+  let out_numel = checked_numel(out_shape)?
+  if rows == 0usize || out_dim == 0usize {
+    return Tensor.zeros(out_shape)?
+  }
+  var ybuf: List[F32] = if in_dim == 0usize {
+    List.filled(out_numel, 0.0f32)
+  } else {
+    let x2d = x.reshape(List.from([rows, in_dim]))?
+    let y2d = matmul_nt_fwd_par(x2d, w, ref pool)?
+    y2d.f32_data
+  }
+  match bias {
+    .some(b) {
+      let bf = b.to_f32()?
+      var r = 0usize
+      while r < rows {
+        simd_add_offset(inout ybuf, r * out_dim, bf.f32_data, 0usize, out_dim)
+        r += 1usize
+      }
+    }
+    .none {}
+  }
+  Tensor.from_f32(out_shape, ybuf)?
+}
+
+/// Multi-threaded `ParPool` analytical backward pass of `linear_fwd`.
+pub fn linear_bwd_par(
+  ref dout: Tensor,
+  ref x: Tensor,
+  ref w: Tensor,
+  has_bias: Bool,
+  ref pool: ParPool
+) io fails String -> LinearGrad {
+  if x.rank() == 0usize || dout.rank() != x.rank() || w.rank() != 2usize {
+    fail "linear_bwd_par: rank mismatch"
+  }
+  let in_dim = x.shape[x.rank() - 1usize]
+  let out_dim = w.shape[0usize]
+  if w.shape[1usize] != in_dim || dout.shape[dout.rank() - 1usize] != out_dim {
+    fail "linear_bwd_par: inner dimension mismatch"
+  }
+  var d = 0usize
+  while d + 1usize < x.rank() {
+    if dout.shape[d] != x.shape[d] { fail "linear_bwd_par: batch dimension mismatch" }
+    d += 1usize
+  }
+  let rows = checked_leading_rows(x.shape)?
+  let dx = if rows == 0usize || out_dim == 0usize || in_dim == 0usize {
+    Tensor.zeros(x.shape)?
+  } else {
+    let d2d = dout.reshape(List.from([rows, out_dim]))?
+    matmul_nn_fwd_par(d2d, w, ref pool)?.view(x.shape)?
+  }
+  let dw = if rows == 0usize || out_dim == 0usize || in_dim == 0usize {
+    Tensor.zeros(w.shape)?
+  } else {
+    let d2d = dout.reshape(List.from([rows, out_dim]))?
+    let x2d = x.reshape(List.from([rows, in_dim]))?
+    matmul_tn_fwd_par(d2d, x2d, ref pool)?
+  }
+  let dbias: Option[Tensor] = if has_bias {
+    let df = dout.to_f32()?
+    var db_buf: List[F32] = List.filled(out_dim, 0.0f32)
+    if out_dim > 0usize {
+      var r = 0usize
+      while r < rows {
+        simd_add_offset(inout db_buf, 0usize, df.f32_data, r * out_dim, out_dim)
+        r += 1usize
+      }
+    }
+    Option.some(Tensor.from_f32(List.from([out_dim]), db_buf)?)
+  } else {
+    Option.none
+  }
+  LinearGrad(dx: dx, dw: dw, dbias: dbias)
+}
+
+// =========================================================================
+// Embedding Lookup & Scatter-Add Backward
+// =========================================================================
+
+/// Gather embedding rows from `table[vocab, dim]` for flat `token_ids`, returning `[token_ids.len(), dim]`.
+pub fn embedding_fwd(ref table: Tensor, ref token_ids: List[USize]) fails String -> Tensor {
+  if table.rank() != 2usize { fail "embedding_fwd requires 2D table [vocab, dim]" }
+  let vocab = table.shape[0usize]
+  let dim = table.shape[1usize]
+  let n = token_ids.len()
+  let out_numel = checked_numel(List.from([n, dim]))?
+  if n == 0usize || dim == 0usize {
+    return Tensor.zeros(List.from([n, dim]))?
+  }
+  let tf = table.to_f32()?
+  var out: List[F32] = List.with_capacity(out_numel)
+  var i = 0usize
+  while i < n {
+    let tid = token_ids[i]
+    if tid >= vocab { fail "embedding_fwd: token id {tid} out of bounds for vocab {vocab}" }
+    let src_off = tid * dim
+    var c = 0usize
+    while c < dim {
+      out.push(tf.f32_data[src_off + c])
+      c += 1usize
+    }
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([n, dim]), out)?
+}
+
+/// Scatter-add `dout[..., dim]` gradients into a `[vocab_size, dim]` embedding gradient table.
+pub fn embedding_bwd(ref dout: Tensor, ref token_ids: List[USize], vocab_size: USize) fails String -> Tensor {
+  if dout.rank() == 0usize { fail "embedding_bwd requires dout rank >= 1" }
+  let dim = dout.shape[dout.rank() - 1usize]
+  let n = token_ids.len()
+  let expected_numel = checked_mul(n, dim) else { fail "embedding_bwd size overflow" }
+  if dout.numel != expected_numel {
+    fail "embedding_bwd: dout numel ({dout.numel}) != token_ids.len() * dim ({expected_numel})"
+  }
+  let table_numel = checked_numel(List.from([vocab_size, dim]))?
+  let df = dout.to_f32()?
+  var dtable: List[F32] = List.filled(table_numel, 0.0f32)
+  var i = 0usize
+  while i < n {
+    let tid = token_ids[i]
+    if tid >= vocab_size {
+      fail "embedding_bwd: token id {tid} out of bounds for vocab {vocab_size}"
+    }
+    simd_add_offset(inout dtable, tid * dim, df.f32_data, i * dim, dim)
+    i += 1usize
+  }
+  Tensor.from_f32(List.from([vocab_size, dim]), dtable)?
+}
+
+// =========================================================================
+// RMSNorm & LayerNorm Forward / Analytical Backward
+// =========================================================================
+
+/// RMSNorm forward along the last dimension: `y = x * rstd * weight`, caching per-row `rstd`.
+pub fn rms_norm_fwd(ref x: Tensor, ref weight: Tensor, eps: F32) fails String -> RmsNormFwd {
+  if x.rank() == 0usize { fail "rms_norm_fwd requires x rank >= 1" }
+  if !f32_is_finite(eps) || eps <= 0.0f32 { fail "rms_norm_fwd eps must be finite and > 0" }
+  let cols = x.shape[x.rank() - 1usize]
+  if cols == 0usize { fail "rms_norm_fwd requires non-empty last dimension" }
+  if weight.rank() != 1usize || weight.shape[0usize] != cols {
+    fail "rms_norm_fwd weight shape must be [{cols}]"
+  }
+  let xf = x.to_f32()?
+  let wf = weight.to_f32()?
+  let rows = xf.numel / cols
+  let inv_cols = 1.0 / to_f64(to_int(cols))
+  let eps_f64 = to_f64(eps)
+  var out: List[F32] = List.with_capacity(xf.numel)
+  var rstd: List[F32] = List.with_capacity(rows)
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    var sq = 0.0
+    var c = 0usize
+    while c < cols {
+      let v = to_f64(xf.f32_data[base + c])
+      sq += v * v
+      c += 1usize
+    }
+    let inv_rms = 1.0 / sqrt(sq * inv_cols + eps_f64)
+    rstd.push(to_f32(inv_rms))
+    c = 0usize
+    while c < cols {
+      out.push(to_f32(to_f64(xf.f32_data[base + c]) * inv_rms * to_f64(wf.f32_data[c])))
+      c += 1usize
+    }
+    r += 1usize
+  }
+  RmsNormFwd(out: Tensor.from_f32(x.shape, out)?, rstd: rstd)
+}
+
+/// Analytical backward of `rms_norm_fwd`, computing exact `dx` and `dw`.
+pub fn rms_norm_bwd(
+  ref dout: Tensor,
+  ref x: Tensor,
+  ref weight: Tensor,
+  ref rstd: List[F32]
+) fails String -> NormGrad {
+  if !shapes_equal(dout.shape, x.shape) { fail "rms_norm_bwd: dout/x shape mismatch" }
+  if x.rank() == 0usize { fail "rms_norm_bwd requires rank >= 1" }
+  let cols = x.shape[x.rank() - 1usize]
+  if cols == 0usize { fail "rms_norm_bwd requires non-empty last dimension" }
+  if weight.rank() != 1usize || weight.shape[0usize] != cols {
+    fail "rms_norm_bwd weight shape mismatch"
+  }
+  let df = dout.to_f32()?
+  let xf = x.to_f32()?
+  let wf = weight.to_f32()?
+  let rows = xf.numel / cols
+  if rstd.len() != rows { fail "rms_norm_bwd: rstd length ({rstd.len()}) != rows ({rows})" }
+  let inv_cols = 1.0 / to_f64(to_int(cols))
+
+  var dx: List[F32] = List.filled(xf.numel, 0.0f32)
+  var dw_acc: List[F64] = List.filled(cols, 0.0)
+
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    let inv_rms = to_f64(rstd[r])
+    let inv_rms2 = inv_rms * inv_rms
+    var mean_gx = 0.0
+    var c = 0usize
+    while c < cols {
+      let xv = to_f64(xf.f32_data[base + c])
+      let dy = to_f64(df.f32_data[base + c])
+      let wv = to_f64(wf.f32_data[c])
+      dw_acc[c] += dy * xv * inv_rms
+      mean_gx += (dy * wv) * xv
+      c += 1usize
+    }
+    mean_gx = mean_gx * inv_cols
+    c = 0usize
+    while c < cols {
+      let xv = to_f64(xf.f32_data[base + c])
+      let g = to_f64(df.f32_data[base + c]) * to_f64(wf.f32_data[c])
+      dx[base + c] = to_f32(inv_rms * (g - xv * inv_rms2 * mean_gx))
+      c += 1usize
+    }
+    r += 1usize
+  }
+  var dw: List[F32] = List.with_capacity(cols)
+  var c = 0usize
+  while c < cols {
+    dw.push(to_f32(dw_acc[c]))
+    c += 1usize
+  }
+  NormGrad(
+    dx: Tensor.from_f32(x.shape, dx)?,
+    dw: Tensor.from_f32(weight.shape, dw)?,
+    dbias: Option.none
+  )
+}
+
+/// LayerNorm forward along the last dimension: `y = ((x - mean) * rstd) * weight + bias`, caching `mean` and `rstd`.
+pub fn layer_norm_fwd(
+  ref x: Tensor,
+  ref weight: Tensor,
+  ref bias: Option[Tensor],
+  eps: F32
+) fails String -> LayerNormFwd {
+  if x.rank() == 0usize { fail "layer_norm_fwd requires x rank >= 1" }
+  if !f32_is_finite(eps) || eps <= 0.0f32 { fail "layer_norm_fwd eps must be finite and > 0" }
+  let cols = x.shape[x.rank() - 1usize]
+  if cols == 0usize { fail "layer_norm_fwd requires non-empty last dimension" }
+  if weight.rank() != 1usize || weight.shape[0usize] != cols {
+    fail "layer_norm_fwd weight shape must be [{cols}]"
+  }
+  let has_bias = bias.is_some()
+  let bf_data: List[F32] = match bias {
+    .some(b) {
+      if b.rank() != 1usize || b.shape[0usize] != cols {
+        fail "layer_norm_fwd bias shape must be [{cols}]"
+      }
+      b.to_f32()?.f32_data
+    }
+    .none { List.empty() }
+  }
+  let xf = x.to_f32()?
+  let wf = weight.to_f32()?
+  let rows = xf.numel / cols
+  let inv_cols = 1.0 / to_f64(to_int(cols))
+  let eps_f64 = to_f64(eps)
+
+  var out: List[F32] = List.with_capacity(xf.numel)
+  var mean_out: List[F32] = List.with_capacity(rows)
+  var rstd_out: List[F32] = List.with_capacity(rows)
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    var sum = 0.0
+    var c = 0usize
+    while c < cols {
+      sum += to_f64(xf.f32_data[base + c])
+      c += 1usize
+    }
+    let mu = sum * inv_cols
+    var var_sum = 0.0
+    c = 0usize
+    while c < cols {
+      let d = to_f64(xf.f32_data[base + c]) - mu
+      var_sum += d * d
+      c += 1usize
+    }
+    let inv_std = 1.0 / sqrt(var_sum * inv_cols + eps_f64)
+    mean_out.push(to_f32(mu))
+    rstd_out.push(to_f32(inv_std))
+    c = 0usize
+    while c < cols {
+      let xhat = (to_f64(xf.f32_data[base + c]) - mu) * inv_std
+      let yv = xhat * to_f64(wf.f32_data[c]) + (if has_bias { to_f64(bf_data[c]) } else { 0.0 })
+      out.push(to_f32(yv))
+      c += 1usize
+    }
+    r += 1usize
+  }
+  LayerNormFwd(out: Tensor.from_f32(x.shape, out)?, mean: mean_out, rstd: rstd_out)
+}
+
+/// Analytical backward of `layer_norm_fwd`, computing exact `dx`, `dw`, and optional `dbias`.
+pub fn layer_norm_bwd(
+  ref dout: Tensor,
+  ref x: Tensor,
+  ref weight: Tensor,
+  ref mean: List[F32],
+  ref rstd: List[F32],
+  has_bias: Bool
+) fails String -> NormGrad {
+  if !shapes_equal(dout.shape, x.shape) { fail "layer_norm_bwd: dout/x shape mismatch" }
+  if x.rank() == 0usize { fail "layer_norm_bwd requires rank >= 1" }
+  let cols = x.shape[x.rank() - 1usize]
+  if cols == 0usize { fail "layer_norm_bwd requires non-empty last dimension" }
+  if weight.rank() != 1usize || weight.shape[0usize] != cols {
+    fail "layer_norm_bwd weight shape mismatch"
+  }
+  let df = dout.to_f32()?
+  let xf = x.to_f32()?
+  let wf = weight.to_f32()?
+  let rows = xf.numel / cols
+  if mean.len() != rows || rstd.len() != rows {
+    fail "layer_norm_bwd: mean/rstd length mismatch with rows ({rows})"
+  }
+  let inv_cols = 1.0 / to_f64(to_int(cols))
+
+  var dx: List[F32] = List.filled(xf.numel, 0.0f32)
+  var dw_acc: List[F64] = List.filled(cols, 0.0)
+  var db_acc: List[F64] = if has_bias { List.filled(cols, 0.0) } else { List.empty() }
+
+  var r = 0usize
+  while r < rows {
+    let base = r * cols
+    let mu = to_f64(mean[r])
+    let inv_std = to_f64(rstd[r])
+    var sum_g = 0.0
+    var sum_gxhat = 0.0
+    var c = 0usize
+    while c < cols {
+      let xhat = (to_f64(xf.f32_data[base + c]) - mu) * inv_std
+      let dy = to_f64(df.f32_data[base + c])
+      let g = dy * to_f64(wf.f32_data[c])
+      dw_acc[c] += dy * xhat
+      if has_bias { db_acc[c] += dy }
+      sum_g += g
+      sum_gxhat += g * xhat
+      c += 1usize
+    }
+    let m1 = sum_g * inv_cols
+    let m2 = sum_gxhat * inv_cols
+    c = 0usize
+    while c < cols {
+      let xhat = (to_f64(xf.f32_data[base + c]) - mu) * inv_std
+      let g = to_f64(df.f32_data[base + c]) * to_f64(wf.f32_data[c])
+      dx[base + c] = to_f32(inv_std * (g - m1 - xhat * m2))
+      c += 1usize
+    }
+    r += 1usize
+  }
+  var dw: List[F32] = List.with_capacity(cols)
+  var c = 0usize
+  while c < cols {
+    dw.push(to_f32(dw_acc[c]))
+    c += 1usize
+  }
+  let dbias: Option[Tensor] = if has_bias {
+    var db: List[F32] = List.with_capacity(cols)
+    c = 0usize
+    while c < cols {
+      db.push(to_f32(db_acc[c]))
+      c += 1usize
+    }
+    Option.some(Tensor.from_f32(List.from([cols]), db)?)
+  } else {
+    Option.none
+  }
+  NormGrad(
+    dx: Tensor.from_f32(x.shape, dx)?,
+    dw: Tensor.from_f32(weight.shape, dw)?,
+    dbias: dbias
+  )
+}
+
+// =========================================================================
+// Rotary Positional Embedding (RoPE) with Arbitrary position_ids + NTK / YaRN
+// =========================================================================
+
+struct RopeFreqTable {
+  inv_freq: List[F64]
+  attn_scale: F64
+}
+
+fn rope_build_freqs(head_dim: USize, theta: F64, scaling: RopeScaling) fails String -> RopeFreqTable {
+  if head_dim < 2usize || (head_dim % 2usize) != 0usize {
+    fail "rope: head_dim ({head_dim}) must be an even integer >= 2"
+  }
+  if !is_finite(theta) || theta <= 0.0 {
+    fail "rope: theta must be finite and > 0"
+  }
+  let half = head_dim / 2usize
+  let d_f = to_f64(to_int(head_dim))
+  var inv_freq: List[F64] = List.with_capacity(half)
+  var attn_scale = 1.0
+
+  match scaling {
+    .none {
+      var p = 0usize
+      while p < half {
+        let exponent = to_f64(to_int(p * 2usize)) / d_f
+        inv_freq.push(1.0 / pow(theta, exponent))
+        p += 1usize
+      }
+    }
+    .ntk(factor: f) {
+      if !is_finite(f) || f <= 0.0 { fail "rope: NTK factor must be finite and > 0" }
+      let eff_theta = if head_dim == 2usize || f == 1.0 {
+        theta * f
+      } else {
+        theta * pow(f, d_f / (d_f - 2.0))
+      }
+      var p = 0usize
+      while p < half {
+        let exponent = to_f64(to_int(p * 2usize)) / d_f
+        inv_freq.push(1.0 / pow(eff_theta, exponent))
+        p += 1usize
+      }
+    }
+    .yarn(factor: f, orig_max_pos: omp, beta_fast: bf, beta_slow: bs, mscale: ms) {
+      if theta <= 1.0 { fail "rope: YaRN requires theta > 1.0" }
+      if !is_finite(f) || f <= 0.0 { fail "rope: YaRN factor must be finite and > 0" }
+      if omp == 0usize { fail "rope: YaRN orig_max_pos must be > 0" }
+      if !is_finite(bf) || !is_finite(bs) || bs <= 0.0 || bf <= bs {
+        fail "rope: YaRN requires finite beta_fast > beta_slow > 0"
+      }
+      if !is_finite(ms) || ms <= 0.0 { fail "rope: YaRN mscale must be finite and > 0" }
+      if f > 1.0 {
+        attn_scale = 0.1 * ms * ln(f) + 1.0
+      }
+      let two_pi = 2.0 * pi()
+      let ln_theta = ln(theta)
+      let orig_f = to_f64(to_int(omp))
+      let low = (d_f * ln(orig_f / (bf * two_pi))) / (2.0 * ln_theta)
+      let high = (d_f * ln(orig_f / (bs * two_pi))) / (2.0 * ln_theta)
+      let raw_span = high - low
+      let span = if raw_span > 1.0e-12 { raw_span } else { 1.0e-12 }
+      var p = 0usize
+      while p < half {
+        let exponent = to_f64(to_int(p * 2usize)) / d_f
+        let base_freq = 1.0 / pow(theta, exponent)
+        let pf = to_f64(to_int(p))
+        var ramp = (pf - low) / span
+        if ramp < 0.0 { ramp = 0.0 }
+        if ramp > 1.0 { ramp = 1.0 }
+        let freq = (1.0 - ramp) * base_freq + ramp * (base_freq / f)
+        inv_freq.push(freq)
+        p += 1usize
+      }
+    }
+  }
+  RopeFreqTable(inv_freq: inv_freq, attn_scale: attn_scale)
+}
+
+fn rope_apply_bhsd(
+  ref x: Tensor,
+  ref position_ids: List[USize],
+  theta: F64,
+  scaling: RopeScaling,
+  is_backward: Bool
+) fails String -> Tensor {
+  if x.rank() != 4usize {
+    fail "rope expects 4D tensor [B, H, S, D], got rank {x.rank()}"
+  }
+  let b_sz = x.shape[0usize]
+  let h_sz = x.shape[1usize]
+  let s_sz = x.shape[2usize]
+  let d_sz = x.shape[3usize]
+  let shared_pos = if position_ids.len() == b_sz * s_sz {
+    false
+  } else if position_ids.len() == s_sz {
+    true
+  } else {
+    fail "rope position_ids length ({position_ids.len()}) must be B*S ({b_sz * s_sz}) or S ({s_sz})"
+  }
+  let freqs = rope_build_freqs(d_sz, theta, scaling)?
+  let half = d_sz / 2usize
+  let xf = x.to_f32()?
+  var out: List[F32] = List.filled(xf.numel, 0.0f32)
+
+  var b = 0usize
+  while b < b_sz {
+    var s = 0usize
+    while s < s_sz {
+      let pos = if shared_pos { position_ids[s] } else { position_ids[b * s_sz + s] }
+      let fpos = to_f64(to_int(pos))
+      var p = 0usize
+      while p < half {
+        let angle = fpos * freqs.inv_freq[p]
+        let c = to_f32(freqs.attn_scale * cos(angle))
+        let sv = to_f32(freqs.attn_scale * sin(angle))
+        var h = 0usize
+        while h < h_sz {
+          let base = (((b * h_sz + h) * s_sz + s) * d_sz) + p * 2usize
+          let x0 = xf.f32_data[base]
+          let x1 = xf.f32_data[base + 1usize]
+          if !is_backward {
+            out[base] = x0 * c - x1 * sv
+            out[base + 1usize] = x0 * sv + x1 * c
+          } else {
+            // Exact transpose VJP (preserves YaRN attn_scale!)
+            out[base] = x0 * c + x1 * sv
+            out[base + 1usize] = x1 * c - x0 * sv
+          }
+          h += 1usize
+        }
+        p += 1usize
+      }
+      s += 1usize
+    }
+    b += 1usize
+  }
+  Tensor.from_f32(x.shape, out)?
+}
+
+fn rope_apply_bshd(
+  ref x: Tensor,
+  ref position_ids: List[USize],
+  theta: F64,
+  scaling: RopeScaling,
+  is_backward: Bool
+) fails String -> Tensor {
+  if x.rank() != 4usize {
+    fail "rope_bshd expects 4D tensor [B, S, H, D], got rank {x.rank()}"
+  }
+  let b_sz = x.shape[0usize]
+  let s_sz = x.shape[1usize]
+  let h_sz = x.shape[2usize]
+  let d_sz = x.shape[3usize]
+  let shared_pos = if position_ids.len() == b_sz * s_sz {
+    false
+  } else if position_ids.len() == s_sz {
+    true
+  } else {
+    fail "rope_bshd position_ids length ({position_ids.len()}) must be B*S ({b_sz * s_sz}) or S ({s_sz})"
+  }
+  let freqs = rope_build_freqs(d_sz, theta, scaling)?
+  let half = d_sz / 2usize
+  let xf = x.to_f32()?
+  var out: List[F32] = List.filled(xf.numel, 0.0f32)
+
+  var b = 0usize
+  while b < b_sz {
+    var s = 0usize
+    while s < s_sz {
+      let pos = if shared_pos { position_ids[s] } else { position_ids[b * s_sz + s] }
+      let fpos = to_f64(to_int(pos))
+      var p = 0usize
+      while p < half {
+        let angle = fpos * freqs.inv_freq[p]
+        let c = to_f32(freqs.attn_scale * cos(angle))
+        let sv = to_f32(freqs.attn_scale * sin(angle))
+        var h = 0usize
+        while h < h_sz {
+          let base = (((b * s_sz + s) * h_sz + h) * d_sz) + p * 2usize
+          let x0 = xf.f32_data[base]
+          let x1 = xf.f32_data[base + 1usize]
+          if !is_backward {
+            out[base] = x0 * c - x1 * sv
+            out[base + 1usize] = x0 * sv + x1 * c
+          } else {
+            out[base] = x0 * c + x1 * sv
+            out[base + 1usize] = x1 * c - x0 * sv
+          }
+          h += 1usize
+        }
+        p += 1usize
+      }
+      s += 1usize
+    }
+    b += 1usize
+  }
+  Tensor.from_f32(x.shape, out)?
+}
+
+/// Apply Rotary Positional Embedding (RoPE) to `x: [B, H, S, D]` using arbitrary `position_ids` and `RopeScaling`.
+pub fn rope_fwd(
+  ref x: Tensor,
+  ref position_ids: List[USize],
+  theta: F64,
+  scaling: RopeScaling
+) fails String -> Tensor {
+  rope_apply_bhsd(x, position_ids, theta, scaling, false)?
+}
+
+/// Analytical backward of `rope_fwd` for `dout: [B, H, S, D]` (exact transpose Jacobian, including YaRN `mscale`).
+pub fn rope_bwd(
+  ref dout: Tensor,
+  ref position_ids: List[USize],
+  theta: F64,
+  scaling: RopeScaling
+) fails String -> Tensor {
+  rope_apply_bhsd(dout, position_ids, theta, scaling, true)?
+}
+
+/// Apply Rotary Positional Embedding (RoPE) to `x: [B, S, H, D]` using arbitrary `position_ids` and `RopeScaling`.
+pub fn rope_bshd_fwd(
+  ref x: Tensor,
+  ref position_ids: List[USize],
+  theta: F64,
+  scaling: RopeScaling
+) fails String -> Tensor {
+  rope_apply_bshd(x, position_ids, theta, scaling, false)?
+}
+
+/// Analytical backward of `rope_bshd_fwd` for `dout: [B, S, H, D]`.
+pub fn rope_bshd_bwd(
+  ref dout: Tensor,
+  ref position_ids: List[USize],
+  theta: F64,
+  scaling: RopeScaling
+) fails String -> Tensor {
+  rope_apply_bshd(dout, position_ids, theta, scaling, true)?
+}
+
+// =========================================================================
+// Activations: SiLU, SwiGLU, GELU, ReLU (Forward + Analytical Backward)
+// =========================================================================
+
+fn stable_sigmoid_f64(x: F64) -> F64 {
+  if x >= 0.0 {
+    1.0 / (1.0 + exp(-x))
+  } else {
+    let e = exp(x)
+    e / (1.0 + e)
+  }
+}
+
+/// Elementwise SiLU (Swish) activation `x * sigmoid(x)`.
+pub fn silu_fwd(ref x: Tensor) fails String -> Tensor {
+  let xf = x.to_f32()?
+  var out: List[F32] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    let v = to_f64(xf.f32_data[i])
+    out.push(to_f32(v * stable_sigmoid_f64(v)))
+    i += 1usize
+  }
+  Tensor.from_f32(x.shape, out)?
+}
+
+/// Analytical backward of `silu_fwd`: `dx = dout * sig(x) * (1 + x * (1 - sig(x)))`.
+pub fn silu_bwd(ref dout: Tensor, ref x: Tensor) fails String -> Tensor {
+  if !shapes_equal(dout.shape, x.shape) { fail "silu_bwd: shape mismatch" }
+  let df = dout.to_f32()?
+  let xf = x.to_f32()?
+  var dx: List[F32] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    let v = to_f64(xf.f32_data[i])
+    let s = stable_sigmoid_f64(v)
+    let deriv = s * (1.0 + v * (1.0 - s))
+    dx.push(to_f32(to_f64(df.f32_data[i]) * deriv))
+    i += 1usize
+  }
+  Tensor.from_f32(x.shape, dx)?
+}
+
+/// Fused SwiGLU activation: `silu(gate) * up`.
+pub fn swiglu_fwd(ref gate: Tensor, ref up: Tensor) fails String -> Tensor {
+  if !shapes_equal(gate.shape, up.shape) { fail "swiglu_fwd: gate/up shape mismatch" }
+  let gf = gate.to_f32()?
+  let uf = up.to_f32()?
+  var out: List[F32] = List.with_capacity(gf.numel)
+  var i = 0usize
+  while i < gf.numel {
+    let g = to_f64(gf.f32_data[i])
+    let sg = g * stable_sigmoid_f64(g)
+    out.push(to_f32(sg * to_f64(uf.f32_data[i])))
+    i += 1usize
+  }
+  Tensor.from_f32(gate.shape, out)?
+}
+
+/// Analytical backward of `swiglu_fwd`, returning exact `(dgate, dup)`.
+pub fn swiglu_bwd(ref dout: Tensor, ref gate: Tensor, ref up: Tensor) fails String -> SwigluGrad {
+  if !shapes_equal(dout.shape, gate.shape) || !shapes_equal(gate.shape, up.shape) {
+    fail "swiglu_bwd: shape mismatch"
+  }
+  let df = dout.to_f32()?
+  let gf = gate.to_f32()?
+  let uf = up.to_f32()?
+  var dgate: List[F32] = List.with_capacity(gf.numel)
+  var dup: List[F32] = List.with_capacity(gf.numel)
+  var i = 0usize
+  while i < gf.numel {
+    let dy = to_f64(df.f32_data[i])
+    let g = to_f64(gf.f32_data[i])
+    let u = to_f64(uf.f32_data[i])
+    let s = stable_sigmoid_f64(g)
+    let silu_g = g * s
+    let dsilu_g = s * (1.0 + g * (1.0 - s))
+    dgate.push(to_f32(dy * u * dsilu_g))
+    dup.push(to_f32(dy * silu_g))
+    i += 1usize
+  }
+  SwigluGrad(
+    dgate: Tensor.from_f32(gate.shape, dgate)?,
+    dup: Tensor.from_f32(up.shape, dup)?
+  )
+}
+
+/// Exact Gaussian Error Linear Unit (GELU): `0.5 * x * (1 + erf(x / sqrt(2)))`.
+pub fn gelu_fwd(ref x: Tensor) fails String -> Tensor {
+  let xf = x.to_f32()?
+  let inv_sqrt2 = 0.7071067811865475
+  var out: List[F32] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    let v = to_f64(xf.f32_data[i])
+    out.push(to_f32(0.5 * v * (1.0 + erf(v * inv_sqrt2))))
+    i += 1usize
+  }
+  Tensor.from_f32(x.shape, out)?
+}
+
+/// Analytical backward of exact `gelu_fwd`: `dx = dout * (0.5 * (1 + erf(x/sqrt(2))) + x * exp(-0.5*x^2) / sqrt(2*pi))`.
+pub fn gelu_bwd(ref dout: Tensor, ref x: Tensor) fails String -> Tensor {
+  if !shapes_equal(dout.shape, x.shape) { fail "gelu_bwd: shape mismatch" }
+  let df = dout.to_f32()?
+  let xf = x.to_f32()?
+  let inv_sqrt2 = 0.7071067811865475
+  let inv_sqrt2pi = 0.3989422804014327
+  var dx: List[F32] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    let v = to_f64(xf.f32_data[i])
+    let cdf = 0.5 * (1.0 + erf(v * inv_sqrt2))
+    let pdf = inv_sqrt2pi * exp(-0.5 * v * v)
+    dx.push(to_f32(to_f64(df.f32_data[i]) * (cdf + v * pdf)))
+    i += 1usize
+  }
+  Tensor.from_f32(x.shape, dx)?
+}
+
+/// Elementwise ReLU activation `max(x, 0)` (propagating NaN).
+pub fn relu_fwd(ref x: Tensor) fails String -> Tensor {
+  let xf = x.to_f32()?
+  var out: List[F32] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    let v = xf.f32_data[i]
+    out.push(if is_nan_f32(v) { v } else if v > 0.0f32 { v } else { 0.0f32 })
+    i += 1usize
+  }
+  Tensor.from_f32(x.shape, out)?
+}
+
+/// Analytical backward of `relu_fwd`: `dx = dout` where `x > 0`, else `0`.
+pub fn relu_bwd(ref dout: Tensor, ref x: Tensor) fails String -> Tensor {
+  if !shapes_equal(dout.shape, x.shape) { fail "relu_bwd: shape mismatch" }
+  let df = dout.to_f32()?
+  let xf = x.to_f32()?
+  var dx: List[F32] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    dx.push(if xf.f32_data[i] > 0.0f32 { df.f32_data[i] } else { 0.0f32 })
+    i += 1usize
+  }
+  Tensor.from_f32(x.shape, dx)?
+}
+
+// =========================================================================
+// Numerically Stable Fused Cross-Entropy + Z-Loss + IGNORE_INDEX Masking
+// =========================================================================
+
+/// Numerically stable fused cross-entropy forward + backward over `logits[..., vocab]` and `targets`.
+/// Tokens with `targets[i] == IGNORE_INDEX` (`-100`) are masked out (0 loss and 0 gradient).
+/// When `z_loss_weight > 0`, adds `z_loss_weight * logsumexp(logits)^2` averaged over active tokens
+/// with exact analytical gradient `(1 + 2 * z_loss_weight * lse) * p - one_hot(target)` divided by `valid_tokens`.
+pub fn cross_entropy_fwd_bwd(
+  ref logits: Tensor,
+  ref targets: List[I64],
+  z_loss_weight: F32
+) fails String -> CrossEntropyOut {
+  if logits.rank() == 0usize { fail "cross_entropy_fwd_bwd requires logits rank >= 1" }
+  if !f32_is_finite(z_loss_weight) || z_loss_weight < 0.0f32 {
+    fail "cross_entropy_fwd_bwd: z_loss_weight must be finite and >= 0"
+  }
+  let vocab = logits.shape[logits.rank() - 1usize]
+  if vocab == 0usize { fail "cross_entropy_fwd_bwd requires vocab > 0" }
+  let n = logits.numel / vocab
+  if targets.len() != n {
+    fail "cross_entropy_fwd_bwd: targets length ({targets.len()}) != token rows ({n})"
+  }
+  let lf = logits.to_f32()?
+  var valid_count = 0usize
+  var i = 0usize
+  while i < n {
+    let t = targets[i]
+    if t != IGNORE_INDEX {
+      if t < 0i64 || to_usize(t) >= vocab {
+        fail "cross_entropy_fwd_bwd: target[{i}]={t} out of bounds for vocab {vocab}"
+      }
+      valid_count += 1usize
+    }
+    i += 1usize
+  }
+  var dlogits: List[F32] = List.filled(lf.numel, 0.0f32)
+  if valid_count == 0usize {
+    return CrossEntropyOut(
+      loss: 0.0f32,
+      ce_loss: 0.0f32,
+      z_loss: 0.0f32,
+      dlogits: Tensor.from_f32(logits.shape, dlogits)?,
+      valid_tokens: 0usize
+    )
+  }
+
+  let inv_valid = 1.0 / to_f64(to_int(valid_count))
+  let zw = to_f64(z_loss_weight)
+  var ce_sum = 0.0
+  var z_sum = 0.0
+  var probs: List[F64] = List.filled(vocab, 0.0)
+
+  i = 0usize
+  while i < n {
+    let t = targets[i]
+    if t != IGNORE_INDEX {
+      let tid = to_usize(t)
+      let base = i * vocab
+      var rmax = to_f64(lf.f32_data[base])
+      var v = 1usize
+      while v < vocab {
+        let lv = to_f64(lf.f32_data[base + v])
+        if lv > rmax { rmax = lv }
+        v += 1usize
+      }
+      var sum_exp = 0.0
+      v = 0usize
+      while v < vocab {
+        let e = exp(to_f64(lf.f32_data[base + v]) - rmax)
+        probs[v] = e
+        sum_exp += e
+        v += 1usize
+      }
+      let lse = rmax + ln(sum_exp)
+      let inv_sum = 1.0 / sum_exp
+      ce_sum += lse - to_f64(lf.f32_data[base + tid])
+      if zw > 0.0 {
+        z_sum += zw * lse * lse
+      }
+      let p_scale = (1.0 + 2.0 * zw * lse) * inv_valid
+      v = 0usize
+      while v < vocab {
+        let p = probs[v] * inv_sum
+        var g = p * p_scale
+        if v == tid { g -= inv_valid }
+        dlogits[base + v] = to_f32(g)
+        v += 1usize
+      }
+    }
+    i += 1usize
+  }
+
+  let ce_mean = to_f32(ce_sum * inv_valid)
+  let z_mean = to_f32(z_sum * inv_valid)
+  let total_loss = to_f32((ce_sum + z_sum) * inv_valid)
+  CrossEntropyOut(
+    loss: total_loss,
+    ce_loss: ce_mean,
+    z_loss: z_mean,
+    dlogits: Tensor.from_f32(logits.shape, dlogits)?,
+    valid_tokens: valid_count
+  )
+}
+
+// =========================================================================
+// Inverted Dropout (Deterministic Rng Mask)
+// =========================================================================
+
+/// Inverted dropout forward pass using deterministic `Rng`.
+/// When `!training` or `p == 0.0`, acts as exact identity (`scale = 1.0`).
+pub fn dropout_fwd(ref x: Tensor, p: F32, training: Bool, inout rng: Rng) fails String -> DropoutFwd {
+  if !f32_is_finite(p) || p < 0.0f32 || p >= 1.0f32 {
+    fail "dropout_fwd: p ({p}) must be finite in [0, 1)"
+  }
+  let xf = x.to_f32()?
+  if !training || p == 0.0f32 {
+    return DropoutFwd(out: xf, mask: List.empty(), scale: 1.0f32)
+  }
+  let scale = 1.0f32 / (1.0f32 - p)
+  var out: List[F32] = List.with_capacity(xf.numel)
+  var mask: List[U8] = List.with_capacity(xf.numel)
+  var i = 0usize
+  while i < xf.numel {
+    if rng.next_f32() >= p {
+      mask.push(1u8)
+      out.push(xf.f32_data[i] * scale)
+    } else {
+      mask.push(0u8)
+      out.push(0.0f32)
+    }
+    i += 1usize
+  }
+  DropoutFwd(out: Tensor.from_f32(x.shape, out)?, mask: mask, scale: scale)
+}
+
+/// Analytical backward of inverted `dropout_fwd`.
+pub fn dropout_bwd(ref dout: Tensor, ref mask: List[U8], scale: F32) fails String -> Tensor {
+  let df = dout.to_f32()?
+  if mask.len() == 0usize {
+    if scale == 1.0f32 { return df }
+    return scale_fwd(df, scale)?
+  }
+  if mask.len() != df.numel {
+    fail "dropout_bwd: mask length ({mask.len()}) != dout numel ({df.numel})"
+  }
+  var dx: List[F32] = List.with_capacity(df.numel)
+  var i = 0usize
+  while i < df.numel {
+    dx.push(if mask[i] != 0u8 { df.f32_data[i] * scale } else { 0.0f32 })
+    i += 1usize
+  }
+  Tensor.from_f32(dout.shape, dx)?
+}
+
+// =========================================================================
+// Sparse Mixture-of-Experts (Top-K Router + SwiGLU Experts + Load-Balancing Aux Loss)
+// =========================================================================
+
+fn select_topk_row(ref logits: List[F32], row_off: USize, num_experts: USize, top_k: USize) -> List[USize] {
+  var chosen: List[USize] = List.with_capacity(top_k)
+  var used: List[Bool] = List.filled(num_experts, false)
+  var k = 0usize
+  while k < top_k {
+    var best_e = 0usize
+    var found = false
+    var best_v = -3.4028234e38f32
+    var e = 0usize
+    while e < num_experts {
+      if !used[e] {
+        let v = logits[row_off + e]
+        if !found || v > best_v {
+          best_v = v
+          best_e = e
+          found = true
+        }
+      }
+      e += 1usize
+    }
+    used[best_e] = true
+    chosen.push(best_e)
+    k += 1usize
+  }
+  chosen
+}
+
+/// Sparse MoE forward pass: top-k softmax router, per-expert SwiGLU FFN dispatch, and Switch/Mixtral
+/// load-balancing auxiliary loss `alpha * E * sum_e (f_e * mean_P_e)`.
+pub fn moe_route_and_ffn_fwd(
+  ref x: Tensor,
+  ref router_w: Tensor,
+  ref w_gate: List[Tensor],
+  ref w_up: List[Tensor],
+  ref w_down: List[Tensor],
+  ref cfg: MoeConfig
+) fails String -> MoeFwdOut {
+  cfg.validate()?
+  if !cfg.enabled { fail "moe_route_and_ffn_fwd: MoeConfig must be enabled" }
+  if x.rank() == 0usize { fail "moe_route_and_ffn_fwd: x rank must be >= 1" }
+  let dim = x.shape[x.rank() - 1usize]
+  if dim == 0usize { fail "moe_route_and_ffn_fwd: dim must be > 0" }
+  let n_tok = x.numel / dim
+  let n_exp = cfg.num_experts
+  let top_k = cfg.top_k
+
+  if router_w.rank() != 2usize || router_w.shape[0usize] != n_exp || router_w.shape[1usize] != dim {
+    fail "moe_route_and_ffn_fwd: router_w must have shape [{n_exp}, {dim}]"
+  }
+  if w_gate.len() != n_exp || w_up.len() != n_exp || w_down.len() != n_exp {
+    fail "moe_route_and_ffn_fwd: expert weight list lengths must equal num_experts ({n_exp})"
+  }
+  if w_gate[0usize].rank() != 2usize {
+    fail "moe_route_and_ffn_fwd: w_gate[0] must be 2D [hidden, dim], got rank {w_gate[0usize].rank()}"
+  }
+  let hidden_dim = w_gate[0usize].shape[0usize]
+  var e = 0usize
+  while e < n_exp {
+    if w_gate[e].rank() != 2usize || w_gate[e].shape[0usize] != hidden_dim || w_gate[e].shape[1usize] != dim {
+      fail "moe_route_and_ffn_fwd: w_gate[{e}] shape mismatch"
+    }
+    if w_up[e].rank() != 2usize || w_up[e].shape[0usize] != hidden_dim || w_up[e].shape[1usize] != dim {
+      fail "moe_route_and_ffn_fwd: w_up[{e}] shape mismatch"
+    }
+    if w_down[e].rank() != 2usize || w_down[e].shape[0usize] != dim || w_down[e].shape[1usize] != hidden_dim {
+      fail "moe_route_and_ffn_fwd: w_down[{e}] shape mismatch"
+    }
+    e += 1usize
+  }
+
+  let xf = x.to_f32()?
+  let rwf = router_w.to_f32()?
+  var r_logits: List[F32] = List.filled(n_tok * n_exp, 0.0f32)
+  if n_tok > 0usize {
+    matmul_nt_slice(xf.f32_data, 0usize, rwf.f32_data, 0usize, inout r_logits, 0usize, n_tok, dim, n_exp)
+  }
+
+  var router_probs: List[F32] = List.filled(n_tok * n_exp, 0.0f32)
+  var topk_indices: List[USize] = List.with_capacity(n_tok * top_k)
+  var topk_weights: List[F32] = List.with_capacity(n_tok * top_k)
+  var exp_counts: List[USize] = List.filled(n_exp, 0usize)
+  var exp_prob_sums: List[F64] = List.filled(n_exp, 0.0)
+
+  var t = 0usize
+  while t < n_tok {
+    let r_off = t * n_exp
+    // Full router softmax probabilities for load-balancing aux loss
+    var rmax = r_logits[r_off]
+    e = 1usize
+    while e < n_exp {
+      if r_logits[r_off + e] > rmax { rmax = r_logits[r_off + e] }
+      e += 1usize
+    }
+    var rsum = 0.0
+    e = 0usize
+    while e < n_exp {
+      let ev = exp(to_f64(r_logits[r_off + e] - rmax))
+      router_probs[r_off + e] = to_f32(ev)
+      rsum += ev
+      e += 1usize
+    }
+    let inv_rsum = 1.0 / rsum
+    e = 0usize
+    while e < n_exp {
+      let p = to_f64(router_probs[r_off + e]) * inv_rsum
+      router_probs[r_off + e] = to_f32(p)
+      exp_prob_sums[e] += p
+      e += 1usize
+    }
+
+    // Top-k expert selection + renormalized top-k softmax weights
+    let top_e = select_topk_row(r_logits, r_off, n_exp, top_k)
+    var tmax = r_logits[r_off + top_e[0usize]]
+    var k = 1usize
+    while k < top_k {
+      let lv = r_logits[r_off + top_e[k]]
+      if lv > tmax { tmax = lv }
+      k += 1usize
+    }
+    var tsum = 0.0
+    var texp: List[F64] = List.with_capacity(top_k)
+    k = 0usize
+    while k < top_k {
+      let ev = exp(to_f64(r_logits[r_off + top_e[k]] - tmax))
+      texp.push(ev)
+      tsum += ev
+      k += 1usize
+    }
+    let inv_tsum = 1.0 / tsum
+    k = 0usize
+    while k < top_k {
+      let eid = top_e[k]
+      topk_indices.push(eid)
+      topk_weights.push(to_f32(texp[k] * inv_tsum))
+      exp_counts[eid] += 1usize
+      k += 1usize
+    }
+    t += 1usize
+  }
+
+  // Switch / Mixtral load-balancing auxiliary loss: alpha * E * sum_e (f_e * mean_P_e)
+  var expert_fracs: List[F32] = List.filled(n_exp, 0.0f32)
+  var aux_loss_f64 = 0.0
+  if n_tok > 0usize {
+    let inv_nk = 1.0 / to_f64(to_int(n_tok * top_k))
+    let inv_n = 1.0 / to_f64(to_int(n_tok))
+    e = 0usize
+    while e < n_exp {
+      let f_e = to_f64(to_int(exp_counts[e])) * inv_nk
+      let p_e = exp_prob_sums[e] * inv_n
+      expert_fracs[e] = to_f32(f_e)
+      aux_loss_f64 += f_e * p_e
+      e += 1usize
+    }
+    aux_loss_f64 = aux_loss_f64 * to_f64(cfg.aux_loss_alpha) * to_f64(to_int(n_exp))
+  }
+
+  // Dispatch tokens per expert in dense batches using SIMD matmul_nt_slice
+  var out_buf: List[F32] = List.filled(xf.numel, 0.0f32)
+  e = 0usize
+  while e < n_exp {
+    var tok_list: List[USize] = List.empty()
+    var wgt_list: List[F32] = List.empty()
+    t = 0usize
+    while t < n_tok {
+      var k = 0usize
+      while k < top_k {
+        let slot = t * top_k + k
+        if topk_indices[slot] == e {
+          tok_list.push(t)
+          wgt_list.push(topk_weights[slot])
+        }
+        k += 1usize
+      }
+      t += 1usize
+    }
+    let m_e = tok_list.len()
+    if m_e > 0usize {
+      var xe: List[F32] = List.with_capacity(m_e * dim)
+      var ti = 0usize
+      while ti < m_e {
+        let x_off = tok_list[ti] * dim
+        var c = 0usize
+        while c < dim {
+          xe.push(xf.f32_data[x_off + c])
+          c += 1usize
+        }
+        ti += 1usize
+      }
+      let wgf = w_gate[e].to_f32()?
+      let wuf = w_up[e].to_f32()?
+      let wdf = w_down[e].to_f32()?
+      var u_buf: List[F32] = List.filled(m_e * hidden_dim, 0.0f32)
+      var v_buf: List[F32] = List.filled(m_e * hidden_dim, 0.0f32)
+      matmul_nt_slice(xe, 0usize, wgf.f32_data, 0usize, inout u_buf, 0usize, m_e, dim, hidden_dim)
+      matmul_nt_slice(xe, 0usize, wuf.f32_data, 0usize, inout v_buf, 0usize, m_e, dim, hidden_dim)
+      var h_buf: List[F32] = List.with_capacity(m_e * hidden_dim)
+      var idx = 0usize
+      while idx < m_e * hidden_dim {
+        let gv = to_f64(u_buf[idx])
+        h_buf.push(to_f32(gv * stable_sigmoid_f64(gv) * to_f64(v_buf[idx])))
+        idx += 1usize
+      }
+      var o_buf: List[F32] = List.filled(m_e * dim, 0.0f32)
+      matmul_nt_slice(h_buf, 0usize, wdf.f32_data, 0usize, inout o_buf, 0usize, m_e, hidden_dim, dim)
+      ti = 0usize
+      while ti < m_e {
+        simd_saxpy_offset(inout out_buf, tok_list[ti] * dim, wgt_list[ti], o_buf, ti * dim, dim)
+        ti += 1usize
+      }
+    }
+    e += 1usize
+  }
+
+  let cache = MoeFwdCache(
+    num_tokens: n_tok,
+    dim: dim,
+    hidden_dim: hidden_dim,
+    num_experts: n_exp,
+    top_k: top_k,
+    router_probs: router_probs,
+    topk_indices: topk_indices,
+    topk_weights: topk_weights,
+    expert_fracs: expert_fracs
+  )
+  MoeFwdOut(out: Tensor.from_f32(x.shape, out_buf)?, aux_loss: to_f32(aux_loss_f64), cache: cache)
+}
+
+/// Analytical backward of `moe_route_and_ffn_fwd` propagating both `dout` and `aux_loss_grad`
+/// through all expert FFN projections, top-k softmax router weights, load-balancing aux loss, and `x`.
+pub fn moe_route_and_ffn_bwd(
+  ref dout: Tensor,
+  aux_loss_grad: F32,
+  ref x: Tensor,
+  ref router_w: Tensor,
+  ref w_gate: List[Tensor],
+  ref w_up: List[Tensor],
+  ref w_down: List[Tensor],
+  ref cfg: MoeConfig,
+  ref cache: MoeFwdCache
+) fails String -> MoeGrad {
+  cfg.validate()?
+  if !cfg.enabled { fail "moe_route_and_ffn_bwd: MoeConfig must be enabled" }
+  if !f32_is_finite(aux_loss_grad) { fail "moe_route_and_ffn_bwd: aux_loss_grad must be finite" }
+  if x.rank() == 0usize { fail "moe_route_and_ffn_bwd: x rank must be >= 1" }
+  if !shapes_equal(dout.shape, x.shape) { fail "moe_route_and_ffn_bwd: dout/x shape mismatch" }
+  let dim = x.shape[x.rank() - 1usize]
+  if dim == 0usize { fail "moe_route_and_ffn_bwd: dim must be > 0" }
+  let n_tok = x.numel / dim
+  let n_exp = cfg.num_experts
+  let top_k = cfg.top_k
+  let hidden_dim = cache.hidden_dim
+
+  if cache.num_tokens != n_tok || cache.dim != dim || cache.num_experts != n_exp || cache.top_k != top_k {
+    fail "moe_route_and_ffn_bwd: cache dimensions do not match inputs/config"
+  }
+  let need_probs = checked_mul(n_tok, n_exp) else { fail "moe_route_and_ffn_bwd: router_probs size overflow" }
+  let need_topk = checked_mul(n_tok, top_k) else { fail "moe_route_and_ffn_bwd: topk size overflow" }
+  if cache.router_probs.len() != need_probs || cache.topk_indices.len() != need_topk || cache.topk_weights.len() != need_topk || cache.expert_fracs.len() != n_exp {
+    fail "moe_route_and_ffn_bwd: cache buffer length mismatch"
+  }
+  var slot_check = 0usize
+  while slot_check < need_topk {
+    if cache.topk_indices[slot_check] >= n_exp {
+      fail "moe_route_and_ffn_bwd: cache.topk_indices[{slot_check}]={cache.topk_indices[slot_check]} out of bounds ({n_exp})"
+    }
+    slot_check += 1usize
+  }
+  if router_w.rank() != 2usize || router_w.shape[0usize] != n_exp || router_w.shape[1usize] != dim {
+    fail "moe_route_and_ffn_bwd: router_w must have shape [{n_exp}, {dim}]"
+  }
+  if w_gate.len() != n_exp || w_up.len() != n_exp || w_down.len() != n_exp {
+    fail "moe_route_and_ffn_bwd: expert weight list lengths must equal num_experts ({n_exp})"
+  }
+  var e_chk = 0usize
+  while e_chk < n_exp {
+    if w_gate[e_chk].rank() != 2usize || w_gate[e_chk].shape[0usize] != hidden_dim || w_gate[e_chk].shape[1usize] != dim {
+      fail "moe_route_and_ffn_bwd: w_gate[{e_chk}] shape mismatch"
+    }
+    if w_up[e_chk].rank() != 2usize || w_up[e_chk].shape[0usize] != hidden_dim || w_up[e_chk].shape[1usize] != dim {
+      fail "moe_route_and_ffn_bwd: w_up[{e_chk}] shape mismatch"
+    }
+    if w_down[e_chk].rank() != 2usize || w_down[e_chk].shape[0usize] != dim || w_down[e_chk].shape[1usize] != hidden_dim {
+      fail "moe_route_and_ffn_bwd: w_down[{e_chk}] shape mismatch"
+    }
+    e_chk += 1usize
+  }
+
+  let xf = x.to_f32()?
+  let df = dout.to_f32()?
+  let rwf = router_w.to_f32()?
+
+  var dx_buf: List[F32] = List.filled(xf.numel, 0.0f32)
+  var dtopk_weights: List[F32] = List.filled(n_tok * top_k, 0.0f32)
+  var dw_gate_out: List[Tensor] = List.with_capacity(n_exp)
+  var dw_up_out: List[Tensor] = List.with_capacity(n_exp)
+  var dw_down_out: List[Tensor] = List.with_capacity(n_exp)
+
+  var e = 0usize
+  while e < n_exp {
+    var tok_list: List[USize] = List.empty()
+    var slot_list: List[USize] = List.empty()
+    var wgt_list: List[F32] = List.empty()
+    var t = 0usize
+    while t < n_tok {
+      var k = 0usize
+      while k < top_k {
+        let slot = t * top_k + k
+        if cache.topk_indices[slot] == e {
+          tok_list.push(t)
+          slot_list.push(slot)
+          wgt_list.push(cache.topk_weights[slot])
+        }
+        k += 1usize
+      }
+      t += 1usize
+    }
+    let m_e = tok_list.len()
+    var dwg_buf: List[F32] = List.filled(hidden_dim * dim, 0.0f32)
+    var dwu_buf: List[F32] = List.filled(hidden_dim * dim, 0.0f32)
+    var dwd_buf: List[F32] = List.filled(dim * hidden_dim, 0.0f32)
+
+    if m_e > 0usize {
+      var xe: List[F32] = List.with_capacity(m_e * dim)
+      var dye: List[F32] = List.with_capacity(m_e * dim)
+      var ti = 0usize
+      while ti < m_e {
+        let tok_off = tok_list[ti] * dim
+        var c = 0usize
+        while c < dim {
+          xe.push(xf.f32_data[tok_off + c])
+          dye.push(df.f32_data[tok_off + c])
+          c += 1usize
+        }
+        ti += 1usize
+      }
+      let wgf = w_gate[e].to_f32()?
+      let wuf = w_up[e].to_f32()?
+      let wdf = w_down[e].to_f32()?
+
+      // Recompute expert forward intermediates (u, v, h, o) for this expert batch
+      var u_buf: List[F32] = List.filled(m_e * hidden_dim, 0.0f32)
+      var v_buf: List[F32] = List.filled(m_e * hidden_dim, 0.0f32)
+      matmul_nt_slice(xe, 0usize, wgf.f32_data, 0usize, inout u_buf, 0usize, m_e, dim, hidden_dim)
+      matmul_nt_slice(xe, 0usize, wuf.f32_data, 0usize, inout v_buf, 0usize, m_e, dim, hidden_dim)
+      var h_buf: List[F32] = List.with_capacity(m_e * hidden_dim)
+      var idx = 0usize
+      while idx < m_e * hidden_dim {
+        let gv = to_f64(u_buf[idx])
+        h_buf.push(to_f32(gv * stable_sigmoid_f64(gv) * to_f64(v_buf[idx])))
+        idx += 1usize
+      }
+      var o_buf: List[F32] = List.filled(m_e * dim, 0.0f32)
+      matmul_nt_slice(h_buf, 0usize, wdf.f32_data, 0usize, inout o_buf, 0usize, m_e, hidden_dim, dim)
+
+      // Gate scalar gradients dG = <dout_t, o_e> and scaled expert upstream dO = G * dout_t
+      var do_buf: List[F32] = List.with_capacity(m_e * dim)
+      ti = 0usize
+      while ti < m_e {
+        let off = ti * dim
+        let dg = dot_f32(dye, off, o_buf, off, dim)
+        dtopk_weights[slot_list[ti]] = dg
+        let gw = wgt_list[ti]
+        var c = 0usize
+        while c < dim {
+          do_buf.push(dye[off + c] * gw)
+          c += 1usize
+        }
+        ti += 1usize
+      }
+
+      // Backward through down_proj: dH = dO @ W_down, dW_down = dO^T @ H
+      var dh_buf: List[F32] = List.filled(m_e * hidden_dim, 0.0f32)
+      matmul_nn_slice(do_buf, 0usize, wdf.f32_data, 0usize, inout dh_buf, 0usize, m_e, dim, hidden_dim)
+      matmul_tn_slice(do_buf, 0usize, h_buf, 0usize, inout dwd_buf, 0usize, dim, m_e, hidden_dim)
+
+      // Backward through SwiGLU: dU, dV
+      var du_buf: List[F32] = List.with_capacity(m_e * hidden_dim)
+      var dv_buf: List[F32] = List.with_capacity(m_e * hidden_dim)
+      idx = 0usize
+      while idx < m_e * hidden_dim {
+        let dh = to_f64(dh_buf[idx])
+        let gv = to_f64(u_buf[idx])
+        let uv = to_f64(v_buf[idx])
+        let s = stable_sigmoid_f64(gv)
+        let silu_g = gv * s
+        let dsilu_g = s * (1.0 + gv * (1.0 - s))
+        du_buf.push(to_f32(dh * uv * dsilu_g))
+        dv_buf.push(to_f32(dh * silu_g))
+        idx += 1usize
+      }
+
+      // Backward through gate_proj & up_proj: dW_gate, dW_up, dX_e
+      matmul_tn_slice(du_buf, 0usize, xe, 0usize, inout dwg_buf, 0usize, hidden_dim, m_e, dim)
+      matmul_tn_slice(dv_buf, 0usize, xe, 0usize, inout dwu_buf, 0usize, hidden_dim, m_e, dim)
+      var dxe_buf: List[F32] = List.filled(m_e * dim, 0.0f32)
+      matmul_nn_slice(du_buf, 0usize, wgf.f32_data, 0usize, inout dxe_buf, 0usize, m_e, hidden_dim, dim)
+      matmul_nn_slice(dv_buf, 0usize, wuf.f32_data, 0usize, inout dxe_buf, 0usize, m_e, hidden_dim, dim)
+      ti = 0usize
+      while ti < m_e {
+        simd_add_offset(inout dx_buf, tok_list[ti] * dim, dxe_buf, ti * dim, dim)
+        ti += 1usize
+      }
+    }
+
+    dw_gate_out.push(Tensor.from_f32(List.from([hidden_dim, dim]), dwg_buf)?)
+    dw_up_out.push(Tensor.from_f32(List.from([hidden_dim, dim]), dwu_buf)?)
+    dw_down_out.push(Tensor.from_f32(List.from([dim, hidden_dim]), dwd_buf)?)
+    e += 1usize
+  }
+
+  // Backward through top-k softmax router + Switch/Mixtral aux loss -> dRouterLogits [n_tok, n_exp]
+  var dr_logits: List[F32] = List.filled(n_tok * n_exp, 0.0f32)
+  let aux_scale = if n_tok > 0usize && aux_loss_grad != 0.0f32 && cfg.aux_loss_alpha > 0.0f32 {
+    to_f64(aux_loss_grad) * to_f64(cfg.aux_loss_alpha) * to_f64(to_int(n_exp)) / to_f64(to_int(n_tok))
+  } else {
+    0.0
+  }
+  var t = 0usize
+  while t < n_tok {
+    let slot_base = t * top_k
+    let r_off = t * n_exp
+    // Top-k softmax VJP: dR[e_k] += G_k * (dG_k - sum_j G_j * dG_j)
+    var s_dot = 0.0
+    var k = 0usize
+    while k < top_k {
+      s_dot += to_f64(cache.topk_weights[slot_base + k]) * to_f64(dtopk_weights[slot_base + k])
+      k += 1usize
+    }
+    k = 0usize
+    while k < top_k {
+      let eid = cache.topk_indices[slot_base + k]
+      let g = to_f64(cache.topk_weights[slot_base + k])
+      let dg = to_f64(dtopk_weights[slot_base + k])
+      dr_logits[r_off + eid] += to_f32(g * (dg - s_dot))
+      k += 1usize
+    }
+    // Aux load-balancing softmax VJP: dR[e] += P_e * (c_e - sum_j P_j * c_j), c_e = aux_scale * f_e
+    if aux_scale != 0.0 {
+      var p_dot_c = 0.0
+      e = 0usize
+      while e < n_exp {
+        p_dot_c += to_f64(cache.router_probs[r_off + e]) * (aux_scale * to_f64(cache.expert_fracs[e]))
+        e += 1usize
+      }
+      e = 0usize
+      while e < n_exp {
+        let pe = to_f64(cache.router_probs[r_off + e])
+        let ce = aux_scale * to_f64(cache.expert_fracs[e])
+        dr_logits[r_off + e] += to_f32(pe * (ce - p_dot_c))
+        e += 1usize
+      }
+    }
+    t += 1usize
+  }
+
+  // Backward through router linear R = X @ router_w^T
+  var drw_buf: List[F32] = List.filled(n_exp * dim, 0.0f32)
+  if n_tok > 0usize {
+    matmul_tn_slice(dr_logits, 0usize, xf.f32_data, 0usize, inout drw_buf, 0usize, n_exp, n_tok, dim)
+    matmul_nn_slice(dr_logits, 0usize, rwf.f32_data, 0usize, inout dx_buf, 0usize, n_tok, n_exp, dim)
+  }
+
+  MoeGrad(
+    dx: Tensor.from_f32(x.shape, dx_buf)?,
+    drouter_w: Tensor.from_f32(router_w.shape, drw_buf)?,
+    dw_gate: dw_gate_out,
+    dw_up: dw_up_out,
+    dw_down: dw_down_out
+  )
+}
+
+// =========================================================================
+// Unit Tests (SIMD, ParPool MT Parity, Edge Cases)
+// =========================================================================
+
+test "ops: matmul NN/NT/TN ParPool parity and SIMD vector ops" {
+  var rng = Rng.seed(101u64)
+  let a = rng.init_normal(List.from([20usize, 17usize]), 0.0f32, 0.5f32) else panic("a")
+  let b = rng.init_normal(List.from([17usize, 19usize]), 0.0f32, 0.5f32) else panic("b")
+  let bt = rng.init_normal(List.from([19usize, 17usize]), 0.0f32, 0.5f32) else panic("bt")
+  let at = rng.init_normal(List.from([17usize, 20usize]), 0.0f32, 0.5f32) else panic("at")
+  let dout = rng.init_normal(List.from([20usize, 19usize]), 0.0f32, 0.5f32) else panic("dout")
+
+  let pool = ParPool.with_workers(2usize)
+  let c_nn = matmul_nn_fwd(a, b) else panic("nn")
+  let c_nn_par = matmul_nn_fwd_par(a, b, ref pool) else panic("nn par")
+  let c_nt = matmul_nt_fwd(a, bt) else panic("nt")
+  let c_nt_par = matmul_nt_fwd_par(a, bt, ref pool) else panic("nt par")
+  let c_tn = matmul_tn_fwd(at, b) else panic("tn")
+  let c_tn_par = matmul_tn_fwd_par(at, b, ref pool) else panic("tn par")
+
+  var i = 0usize
+  while i < c_nn.numel {
+    assert approx_eq_f32(c_nn.f32_data[i], c_nn_par.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    assert approx_eq_f32(c_nt.f32_data[i], c_nt_par.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    assert approx_eq_f32(c_tn.f32_data[i], c_tn_par.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+
+  let g_nn = matmul_nn_bwd(dout, a, b) else panic("g nn")
+  let g_nn_par = matmul_nn_bwd_par(dout, a, b, ref pool) else panic("g nn par")
+  i = 0usize
+  while i < g_nn.da.numel {
+    assert approx_eq_f32(g_nn.da.f32_data[i], g_nn_par.da.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+  i = 0usize
+  while i < g_nn.db.numel {
+    assert approx_eq_f32(g_nn.db.f32_data[i], g_nn_par.db.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+
+  // Linear ParPool parity
+  let bias = rng.init_normal(List.from([19usize]), 0.0f32, 0.2f32) else panic("bias")
+  let lin = linear_fwd(a, bt, Option.some(bias)) else panic("lin")
+  let lin_par = linear_fwd_par(a, bt, Option.some(bias), ref pool) else panic("lin par")
+  i = 0usize
+  while i < lin.numel {
+    assert approx_eq_f32(lin.f32_data[i], lin_par.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+  let lg = linear_bwd(dout, a, bt, true) else panic("lg")
+  let lg_par = linear_bwd_par(dout, a, bt, true, ref pool) else panic("lg par")
+  i = 0usize
+  while i < lg.dw.numel {
+    assert approx_eq_f32(lg.dw.f32_data[i], lg_par.dw.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+
+  // Batched matmul ParPool parity
+  let ba = rng.init_normal(List.from([3usize, 6usize, 8usize]), 0.0f32, 0.5f32) else panic("ba")
+  let bb = rng.init_normal(List.from([3usize, 8usize, 5usize]), 0.0f32, 0.5f32) else panic("bb")
+  let bdo = rng.init_normal(List.from([3usize, 6usize, 5usize]), 0.0f32, 0.5f32) else panic("bdo")
+  let bc = batched_matmul_fwd(ba, bb) else panic("bc")
+  let bc_par = batched_matmul_fwd_par(ba, bb, ref pool) else panic("bc par")
+  let bg = batched_matmul_bwd(bdo, ba, bb) else panic("bg")
+  let bg_par = batched_matmul_bwd_par(bdo, ba, bb, ref pool) else panic("bg par")
+  i = 0usize
+  while i < bc.numel {
+    assert approx_eq_f32(bc.f32_data[i], bc_par.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+  i = 0usize
+  while i < bg.da.numel {
+    assert approx_eq_f32(bg.da.f32_data[i], bg_par.da.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+  i = 0usize
+  while i < bg.db.numel {
+    assert approx_eq_f32(bg.db.f32_data[i], bg_par.db.f32_data[i], 1.0e-5f32, 1.0e-5f32)
+    i += 1usize
+  }
+  pool.shutdown()
+
+  // vec_dot_f32 & vec_saxpy_f32
+  let u: List[F32] = List.from([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+  let v: List[F32] = List.from([0.5f32, -1.0f32, 2.0f32, 0.25f32])
+  let dp = vec_dot_f32(u, v) else panic("dot")
+  assert approx_eq_f32(dp, 5.5f32, 1.0e-6f32, 1.0e-6f32)
+  let sp = vec_saxpy_f32(u, 2.0f32, v) else panic("saxpy")
+  assert approx_eq_f32(sp[0usize], 2.5f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(sp[3usize], 8.25f32, 1.0e-6f32, 1.0e-6f32)
+}
+
+test "ops: cross_entropy all-ignored tokens and dropout deterministic mask" {
+  let logits = Tensor.from_f32(List.from([2usize, 3usize]), List.from([
+        1.0f32, 2.0f32, 3.0f32,
+        4.0f32, 5.0f32, 6.0f32
+  ])) else panic("logits")
+  let all_ign: List[I64] = List.from([IGNORE_INDEX, IGNORE_INDEX])
+  let ce = cross_entropy_fwd_bwd(logits, all_ign, 0.01f32) else panic("ce ign")
+  assert ce.valid_tokens == 0usize && ce.loss == 0.0f32
+  for g in ce.dlogits.f32_data { assert g == 0.0f32 }
+
+  // Dropout eval mode is identity, training mode scales kept elements by 1/(1-p)
+  var rng = Rng.seed(77u64)
+  let x = Tensor.filled(List.from([64usize]), 2.0f32) else panic("x")
+  let d_eval = dropout_fwd(x, 0.5f32, false, inout rng) else panic("eval")
+  assert d_eval.mask.len() == 0usize && d_eval.out.f32_data[0usize] == 2.0f32
+  let d_tr = dropout_fwd(x, 0.5f32, true, inout rng) else panic("tr")
+  var kept = 0usize
+  var i = 0usize
+  while i < 64usize {
+    if d_tr.mask[i] != 0u8 {
+      kept += 1usize
+      assert approx_eq_f32(d_tr.out.f32_data[i], 4.0f32, 1.0e-6f32, 1.0e-6f32)
+    } else {
+      assert d_tr.out.f32_data[i] == 0.0f32
+    }
+    i += 1usize
+  }
+  assert kept > 10usize && kept < 54usize
+  let dx = dropout_bwd(Tensor.filled(List.from([64usize]), 1.0f32) else panic("ones"), d_tr.mask, d_tr.scale) else panic("dbwd")
+  i = 0usize
+  while i < 64usize {
+    let expected = if d_tr.mask[i] != 0u8 { 2.0f32 } else { 0.0f32 }
+    assert approx_eq_f32(dx.f32_data[i], expected, 1.0e-6f32, 1.0e-6f32)
+    i += 1usize
+  }
+}
+
+test "ops: validation regressions for par matmul/linear bwd, zero-in_dim linear, YaRN edge cases, and MoE shape/cache checks" {
+  let pool = ParPool.with_workers(2usize)
+
+  // 1. matmul_{nn,nt,tn}_bwd_par shape validation
+  let a34 = Tensor.zeros(List.from([3usize, 4usize])) else panic("a34")
+  let b75 = Tensor.zeros(List.from([7usize, 5usize])) else panic("b75")
+  let d35 = Tensor.zeros(List.from([3usize, 5usize])) else panic("d35")
+  assert matmul_nn_bwd_par(d35, a34, b75, ref pool).is_err()
+  assert matmul_nt_bwd_par(d35, a34, b75, ref pool).is_err()
+  assert matmul_tn_bwd_par(d35, a34, b75, ref pool).is_err()
+
+  // 2. linear_bwd_par rejects mismatched batch/inner shapes
+  let lx = Tensor.zeros(List.from([2usize, 3usize, 4usize])) else panic("lx")
+  let lw = Tensor.zeros(List.from([5usize, 4usize])) else panic("lw")
+  let bad_dout_batch = Tensor.zeros(List.from([3usize, 2usize, 5usize])) else panic("bdb")
+  let bad_dout_out = Tensor.zeros(List.from([2usize, 3usize, 6usize])) else panic("bdo")
+  let bad_w = Tensor.zeros(List.from([5usize, 3usize])) else panic("bw")
+  assert linear_bwd_par(bad_dout_batch, lx, lw, true, ref pool).is_err()
+  assert linear_bwd_par(bad_dout_out, lx, lw, true, ref pool).is_err()
+  assert linear_bwd_par(Tensor.zeros(List.from([2usize, 3usize, 5usize])) else panic("okd"), lx, bad_w, true, ref pool).is_err()
+
+  // 3. Zero in_dim linear: x[2, 0], w[3, 0], bias=[1, 2, 3]
+  let x_z = Tensor.zeros(List.from([2usize, 0usize])) else panic("xz")
+  let w_z = Tensor.zeros(List.from([3usize, 0usize])) else panic("wz")
+  let b_z = Tensor.from_f32(List.from([3usize]), List.from([1.0f32, 2.0f32, 3.0f32])) else panic("bz")
+  let y_z = linear_fwd(x_z, w_z, Option.some(b_z)) else panic("yz")
+  let y_z_par = linear_fwd_par(x_z, w_z, Option.some(b_z), ref pool) else panic("yzp")
+  assert y_z.shape[0usize] == 2usize && y_z.shape[1usize] == 3usize
+  assert approx_eq_f32(y_z.f32_data[0usize], 1.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(y_z.f32_data[5usize], 3.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(y_z_par.f32_data[3usize], 1.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(y_z_par.f32_data[5usize], 3.0f32, 1.0e-6f32, 1.0e-6f32)
+
+  let dout_z = Tensor.from_f32(List.from([2usize, 3usize]), List.from([
+        1.0f32, 2.0f32, 3.0f32,
+        4.0f32, 5.0f32, 6.0f32
+  ])) else panic("dz")
+  let gz = linear_bwd(dout_z, x_z, w_z, true) else panic("gz")
+  let gzp = linear_bwd_par(dout_z, x_z, w_z, true, ref pool) else panic("gzp")
+  let dbz = gz.dbias else panic("dbz")
+  let dbzp = gzp.dbias else panic("dbzp")
+  assert approx_eq_f32(dbz.f32_data[0usize], 5.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(dbz.f32_data[1usize], 7.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(dbz.f32_data[2usize], 9.0f32, 1.0e-6f32, 1.0e-6f32)
+  assert approx_eq_f32(dbzp.f32_data[2usize], 9.0f32, 1.0e-6f32, 1.0e-6f32)
+  pool.shutdown()
+
+  // 4. YaRN RoPE rejects theta <= 1.0 and interpolates p=0 when high < 0 (small orig_max_pos)
+  let rx = Tensor.from_f32(List.from([1usize, 1usize, 1usize, 4usize]), List.from([1.0f32, 0.0f32, 1.0f32, 0.0f32])) else panic("rx")
+  let pos1: List[USize] = List.from([1usize])
+  let yarn_small = RopeScaling.yarn(factor: 4.0, orig_max_pos: 4usize, beta_fast: 32.0, beta_slow: 1.0, mscale: 1.0)
+  assert rope_fwd(rx, pos1, 1.0, yarn_small).is_err()
+  assert rope_fwd(rx, pos1, 0.5, yarn_small).is_err()
+  // With orig_max_pos=4 < 2*pi*1.0 (~6.28), both low and high < 0, so p=0 has ramp=1.0 -> freq = 1/4 = 0.25 rad
+  let ry = rope_fwd(rx, pos1, 10000.0, yarn_small) else panic("ry")
+  let attn_sc = 0.1 * ln(4.0) + 1.0
+  let exp_x0 = to_f32(attn_sc * cos(0.25))
+  let exp_x1 = to_f32(attn_sc * sin(0.25))
+  assert approx_eq_f32(ry.f32_data[0usize], exp_x0, 1.0e-5f32, 1.0e-5f32)
+  assert approx_eq_f32(ry.f32_data[1usize], exp_x1, 1.0e-5f32, 1.0e-5f32)
+
+  // 5. MoE fwd rejects 0D w_gate[0] without panic; bwd rejects mismatched weights/cache cleanly
+  let mcfg = MoeConfig.new(2usize, 1usize, 0.1f32)
+  let mx = Tensor.filled(List.from([2usize, 3usize]), 0.5f32) else panic("mx")
+  let mrw = Tensor.filled(List.from([2usize, 3usize]), 0.5f32) else panic("mrw")
+  let scalar0d = Tensor.from_f32(List.empty(), List.from([1.0f32])) else panic("s0d")
+  let ok_wg = Tensor.filled(List.from([4usize, 3usize]), 0.5f32) else panic("okwg")
+  let ok_wd = Tensor.filled(List.from([3usize, 4usize]), 0.5f32) else panic("okwd")
+  assert moe_route_and_ffn_fwd(
+    mx, mrw,
+    List.from([scalar0d, ok_wg]),
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wd, ok_wd]),
+    mcfg
+  ).is_err()
+
+  let mf = moe_route_and_ffn_fwd(
+    mx, mrw,
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wd, ok_wd]),
+    mcfg
+  ) else panic("mf ok")
+  let bad_rw = Tensor.filled(List.from([3usize, 3usize]), 0.5f32) else panic("brw")
+  assert moe_route_and_ffn_bwd(
+    mx, 1.0f32, mx, bad_rw,
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wd, ok_wd]),
+    mcfg, mf.cache
+  ).is_err()
+  assert moe_route_and_ffn_bwd(
+    mx, 1.0f32, mx, mrw,
+    List.from([ok_wg]),
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wd, ok_wd]),
+    mcfg, mf.cache
+  ).is_err()
+  let bad_cache = MoeFwdCache(..mf.cache, topk_indices: List.from([99usize, 0usize]))
+  assert moe_route_and_ffn_bwd(
+    mx, 1.0f32, mx, mrw,
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wg, ok_wg]),
+    List.from([ok_wd, ok_wd]),
+    mcfg, bad_cache
+  ).is_err()
+}

@@ -2,11 +2,14 @@ module sreq.runner
 
 @forbid(unsafe)
 
+use std.dns (parse_ipv4)
 use std.http (HttpClientConfig, HttpResponse, http_request_headers)
 use std.json (parse_unique_bounded)
-use std.rt (to_u64)
+use std.net (TcpStream)
+use std.rt (to_i32, to_u64, to_usize)
 use std.strings (Builder)
 use std.time (monotonic_ms)
+use std.tls (TlsConfig, TlsStream)
 use sreq.collection (
   EnvSources, init_runtime_vars, interpolate, resolve_request
 )
@@ -19,21 +22,346 @@ use sreq.model (
   RequestResult, RequestSpec, RunOptions, RunReport, SnapshotDiff
 )
 use sreq.security (
-  MAX_SAFE_FILE_BYTES, NetPolicy, SecretVault, SreqError,
+  MAX_SAFE_FILE_BYTES, NetPolicy, SecretVault, SreqError, ValidatedUrl,
   json_quote_html_safe, resolve_and_validate_redirect, safe_atomic_write,
   safe_read_file_bounded, same_origin, validate_header_pair, validate_method,
   validate_url_for_connect, xml_escape
 )
 
-/// Executes a single validated HTTP hop via `std.http.http_request_headers`.
-fn execute_validated_hop(
+fn build_pinned_request_wire(
   method: String,
-  url: String,
+  ref vu: ValidatedUrl,
+  ref headers: List[(String, String)],
+  body: String
+) fails SreqError -> String {
+  let host_hdr = vu.host_header()
+  validate_header_pair("Host", host_hdr)?
+  var b = Builder.with_capacity(256usize + body.len())
+  (inout b).push_str(method)
+  (inout b).push_str(" ")
+  (inout b).push_str(vu.path_and_query)
+  (inout b).push_str(" HTTP/1.1\r\nHost: ")
+  (inout b).push_str(host_hdr)
+  (inout b).push_str("\r\nConnection: close\r\n")
+  var has_ua = false
+  for pair in headers {
+    let (k, v) = pair
+    validate_header_pair(k, v)?
+    let kl = k.to_lower()
+    if kl == "user-agent" { has_ua = true }
+    if kl == "host" || kl == "connection" || kl == "content-length" || kl == "transfer-encoding" {
+      continue
+    }
+    (inout b).push_str(k)
+    (inout b).push_str(": ")
+    (inout b).push_str(v)
+    (inout b).push_str("\r\n")
+  }
+  if !has_ua {
+    (inout b).push_str("User-Agent: sreq/0.1.0\r\n")
+  }
+  if body.len() > 0usize {
+    (inout b).push_str("Content-Length: ")
+    (inout b).push_str(String.from_u64(to_u64(body.len())))
+    (inout b).push_str("\r\n")
+  }
+  (inout b).push_str("\r\n")
+  if body.len() > 0usize {
+    (inout b).push_str(body)
+  }
+  b.as_string()
+}
+
+fn find_header_sep(ref raw: Bytes) -> (USize, USize) {
+  let n = raw.len()
+  var i: USize = 0usize
+  while i + 3usize < n {
+    if raw[i] == 13u8 && raw[i + 1usize] == 10u8 && raw[i + 2usize] == 13u8 && raw[i + 3usize] == 10u8 {
+      return (i, 4usize)
+    }
+    i += 1usize
+  }
+  i = 0usize
+  while i + 1usize < n {
+    if raw[i] == 10u8 && raw[i + 1usize] == 10u8 {
+      return (i, 2usize)
+    }
+    i += 1usize
+  }
+  (0usize, 0usize)
+}
+
+fn parse_hex_usize(s: String) fails SreqError -> USize {
+  let t = s.trim()
+  if t.is_empty() || t.len() > 16usize {
+    fail SreqError.http_err("invalid chunked transfer size")
+  }
+  var acc: USize = 0usize
+  for i in 0usize..t.len() {
+    let c = t.byte_at(i)
+    let d: USize = if c >= 48u8 && c <= 57u8 {
+      to_usize(c - 48u8)
+    } else if c >= 97u8 && c <= 102u8 {
+      to_usize(c - 87u8)
+    } else if c >= 65u8 && c <= 70u8 {
+      to_usize(c - 55u8)
+    } else {
+      fail SreqError.http_err("invalid hex digit in chunked transfer size")
+    }
+    acc = (acc << 4usize) | d
+  }
+  acc
+}
+
+fn decode_chunked_body(ref raw: Bytes, start: USize, max_body_bytes: USize) fails SreqError -> Bytes {
+  var out = Bytes.empty()
+  var pos = start
+  let n = raw.len()
+  loop {
+    var line_end = pos
+    while line_end < n && raw[line_end] != 10u8 {
+      line_end += 1usize
+    }
+    if line_end >= n {
+      fail SreqError.http_err("truncated chunked response size line")
+    }
+    var trim_end = line_end
+    if trim_end > pos && raw[trim_end - 1usize] == 13u8 {
+      trim_end -= 1usize
+    }
+    let size_line = String.from_bytes(raw.copy_range(pos, trim_end - pos))
+    let size_part = match size_line.split_once(";") {
+      .some(p) { p.0 }
+      .none { size_line }
+    }
+    let chunk_len = parse_hex_usize(size_part)?
+    pos = line_end + 1usize
+    if chunk_len == 0usize {
+      break
+    }
+    if chunk_len > max_body_bytes || out.len() > max_body_bytes - chunk_len {
+      fail SreqError.http_err(
+        "response body exceeds --max-bytes limit (" + String.from_u64(to_u64(max_body_bytes)) + " B)"
+      )
+    }
+    if pos > n || chunk_len > n - pos {
+      fail SreqError.http_err("truncated chunked response payload")
+    }
+    (inout out).extend(raw.copy_range(pos, chunk_len))
+    pos += chunk_len
+    if pos + 1usize < n && raw[pos] == 13u8 && raw[pos + 1usize] == 10u8 {
+      pos += 2usize
+    } else if pos < n && raw[pos] == 10u8 {
+      pos += 1usize
+    } else {
+      fail SreqError.http_err("missing CRLF after chunk payload")
+    }
+  }
+  out
+}
+
+fn parse_pinned_http_response(method: String, ref raw: Bytes, max_body_bytes: USize) fails SreqError -> HttpResponse {
+  let (hdr_end, sep_len) = find_header_sep(raw)
+  if sep_len == 0usize {
+    fail SreqError.http_err("malformed HTTP response (missing header terminator)")
+  }
+  if hdr_end > 65536usize {
+    fail SreqError.http_err("HTTP response headers exceed 64 KiB limit")
+  }
+  let hdr_str = String.from_bytes(raw.copy_range(0usize, hdr_end))
+  let lines = hdr_str.split("\n")
+  if lines.is_empty() {
+    fail SreqError.http_err("empty HTTP response")
+  }
+  let status_line = lines[0usize].trim()
+  let first_sp = status_line.index_of(" ") else {
+    fail SreqError.http_err("malformed HTTP status line")
+  }
+  let proto = status_line.slice(0usize, first_sp)
+  if !proto.starts_with("HTTP/") {
+    fail SreqError.http_err("invalid HTTP protocol prefix")
+  }
+  let after_sp = status_line.slice(first_sp + 1usize, status_line.len()).trim()
+  let (code_s, reason) = match after_sp.split_once(" ") {
+    .some(p) { (p.0, p.1.trim()) }
+    .none { (after_sp, "") }
+  }
+  let status = match code_s.parse_int() {
+    .some(v) {
+      if v < 100 || v > 599 { fail SreqError.http_err("invalid HTTP status code") }
+      v
+    }
+    .none { fail SreqError.http_err("non-numeric HTTP status code") }
+  }
+  var hmap: Map[String, String] = Map.empty()
+  var is_chunked = false
+  var content_len_opt: Option[USize] = Option.none
+  for i in 1usize..lines.len() {
+    let ln = lines[i].trim()
+    if ln.is_empty() { continue }
+    match ln.split_once(":") {
+      .some(pair) {
+        let k = pair.0.trim().to_lower()
+        let v = pair.1.trim()
+        if !k.is_empty() {
+          if k == "transfer-encoding" && v.to_lower().contains("chunked") {
+            is_chunked = true
+          } else if k == "content-length" {
+            match v.parse_int() {
+              .some(cl) {
+                if cl < 0 { fail SreqError.http_err("negative Content-Length") }
+                content_len_opt = Option.some(to_usize(cl))
+              }
+              .none { fail SreqError.http_err("invalid Content-Length header") }
+            }
+          }
+          (inout hmap).set(k, v)
+        }
+      }
+      .none {}
+    }
+  }
+  let body_start = hdr_end + sep_len
+  let body_bytes = if method == "HEAD" || status == 204 || status == 304 || (status >= 100 && status < 200) {
+    Bytes.empty()
+  } else if is_chunked {
+    decode_chunked_body(raw, body_start, max_body_bytes)?
+  } else {
+    let avail = if body_start <= raw.len() { raw.len() - body_start } else { 0usize }
+    let take = match content_len_opt {
+      .some(cl) {
+        if cl > max_body_bytes {
+          fail SreqError.http_err(
+            "response body (" + String.from_u64(to_u64(cl)) +
+            " B) exceeds --max-bytes limit (" + String.from_u64(to_u64(max_body_bytes)) + " B)"
+          )
+        }
+        if cl > avail { fail SreqError.http_err("truncated HTTP response body") }
+        cl
+      }
+      .none { avail }
+    }
+    if take > max_body_bytes {
+      fail SreqError.http_err(
+        "response body (" + String.from_u64(to_u64(take)) +
+        " B) exceeds --max-bytes limit (" + String.from_u64(to_u64(max_body_bytes)) + " B)"
+      )
+    }
+    raw.copy_range(body_start, take)
+  }
+  HttpResponse(status: status, status_text: reason, headers: hmap, body: String.from_bytes(body_bytes))
+}
+
+/// Executes a single HTTP/HTTPS hop connecting directly to `vu.pinned_ip` with explicit
+/// `Host` header and TLS SNI = `vu.host` (zero second DNS lookup; immune to DNS rebinding).
+pub fn execute_pinned_hop(
+  method: String,
+  ref vu: ValidatedUrl,
   ref headers: List[(String, String)],
   body: String,
   timeout_ms: U64,
   max_body_bytes: USize
 ) io fails SreqError -> HttpResponse {
+  let wire = build_pinned_request_wire(method, vu, headers, body)?
+  let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { 15000u64 }
+  let conn_timeout_i32 = if eff_timeout > 2147483647u64 { 2147483647i32 } else { to_i32(eff_timeout) }
+  let wire_cap = if max_body_bytes > 1073741824usize { 1073741824usize } else { max_body_bytes + 65536usize }
+
+  var tcp = if vu.pinned_is_v6 {
+    match TcpStream.connect_ipv6(vu.pinned_ip, vu.port) {
+      .ok(s) { s }
+      .err(e) { fail SreqError.http_err("HTTP connect failed: " + e.message) }
+    }
+  } else {
+    let ip4 = parse_ipv4(vu.pinned_ip) else {
+      fail SreqError.security("invalid pinned IPv4 address: " + vu.pinned_ip)
+    }
+    match TcpStream.connect_ipv4_timeout(ip4.a, ip4.b, ip4.c, ip4.d, vu.port, conn_timeout_i32) {
+      .ok(s) { s }
+      .err(e) { fail SreqError.http_err("HTTP connect failed: " + e.message) }
+    }
+  }
+  let _ = tcp.set_timeout_ms(eff_timeout)
+
+  var raw_buf = Bytes.empty()
+  if vu.scheme == "https" {
+    let tcfg = match TlsConfig.with_system_roots(vu.host) {
+      .ok(c) { c }
+      .err(e) {
+        tcp.close()
+        fail SreqError.http_err("TLS config failed: " + e.message)
+      }
+    }
+    var tls = match TlsStream.upgrade(inout tcp, tcfg) {
+      .ok(s) { s }
+      .err(e) { fail SreqError.http_err("TLS handshake failed: " + e.message) }
+    }
+    match (inout tls).write_all(wire) {
+      .ok(_) {}
+      .err(e) {
+        (inout tls).close()
+        fail SreqError.http_err("HTTPS write failed: " + e.message)
+      }
+    }
+    loop {
+      match (inout tls).read_bytes() {
+        .err(e) {
+          (inout tls).close()
+          fail SreqError.http_err("HTTPS read failed: " + e.message)
+        }
+        .ok(chunk) {
+          if chunk.is_empty() { break }
+          if chunk.len() > wire_cap || raw_buf.len() > wire_cap - chunk.len() {
+            (inout tls).close()
+            fail SreqError.http_err("response exceeds --max-bytes limit")
+          }
+          (inout raw_buf).extend(chunk)
+        }
+      }
+    }
+    (inout tls).close()
+  } else {
+    match tcp.write_all(wire) {
+      .ok(_) {}
+      .err(e) {
+        tcp.close()
+        fail SreqError.http_err("HTTP write failed: " + e.message)
+      }
+    }
+    var rbuf = Bytes.filled(8192usize, 0u8)
+    loop {
+      match tcp.read_bytes(inout rbuf, 0usize, 8192usize) {
+        .err(e) {
+          tcp.close()
+          fail SreqError.http_err("HTTP read failed: " + e.message)
+        }
+        .ok(got) {
+          if got == 0usize { break }
+          if got > wire_cap || raw_buf.len() > wire_cap - got {
+            tcp.close()
+            fail SreqError.http_err("response exceeds --max-bytes limit")
+          }
+          (inout raw_buf).extend(rbuf.copy_range(0usize, got))
+        }
+      }
+    }
+    tcp.close()
+  }
+  parse_pinned_http_response(method, raw_buf, max_body_bytes)?
+}
+
+/// Executes a single validated HTTP hop (connecting directly to `vu.pinned_ip` when pinned).
+fn execute_validated_hop(
+  method: String,
+  ref vu: ValidatedUrl,
+  ref headers: List[(String, String)],
+  body: String,
+  timeout_ms: U64,
+  max_body_bytes: USize
+) io fails SreqError -> HttpResponse {
+  if !vu.pinned_ip.is_empty() {
+    return execute_pinned_hop(method, vu, headers, body, timeout_ms, max_body_bytes)?
+  }
   var hmap: Map[String, String] = Map.empty()
   var has_ua = false
   for pair in headers {
@@ -51,7 +379,7 @@ fn execute_validated_hop(
   // Add header headroom above body cap, then check exact body length below.
   let wire_cap = if max_body_bytes > 1073741824usize { 1073741824usize } else { max_body_bytes + 65536usize }
   ccfg.max_response_bytes = wire_cap
-  let resp = match http_request_headers(method, url, hmap, body, Option.none, ccfg) {
+  let resp = match http_request_headers(method, vu.raw, hmap, body, Option.none, ccfg) {
     .ok(r) { r }
     .err(e) { fail SreqError.http_err("HTTP request failed: " + e.message) }
   }
@@ -83,10 +411,9 @@ fn strip_cross_origin_headers(ref headers: List[(String, String)], ref extra_sen
   out
 }
 
-/// Executes an HTTP request with per-hop URL/SSRF validation, bounded redirects, and cross-origin secret stripping.
-pub fn send_http_checked(
+fn send_http_validated(
   method_in: String,
-  url_in: String,
+  initial_vu: ValidatedUrl,
   ref headers_in: List[(String, String)],
   ref extra_sensitive_headers: List[String],
   body_in: String,
@@ -95,14 +422,14 @@ pub fn send_http_checked(
   ref policy: NetPolicy
 ) io fails SreqError -> (HttpResponse, U64) {
   var cur_method = validate_method(method_in)?
-  var cur_vu = validate_url_for_connect(url_in, policy)?
+  var cur_vu = initial_vu
   var cur_headers = headers_in
   var cur_body = body_in
   var redirects: USize = 0usize
   let max_redir = if policy.max_redirects > 0usize { policy.max_redirects } else { 5usize }
   let start_ms = monotonic_ms()
   loop {
-    let resp = execute_validated_hop(cur_method, cur_vu.raw, cur_headers, cur_body, timeout_ms, policy.max_bytes)?
+    let resp = execute_validated_hop(cur_method, cur_vu, cur_headers, cur_body, timeout_ms, policy.max_bytes)?
     if !follow_redirects {
       let elapsed = monotonic_ms() - start_ms
       return (resp, elapsed)
@@ -131,6 +458,21 @@ pub fn send_http_checked(
     cur_vu = next_vu
     redirects += 1usize
   }
+}
+
+/// Executes an HTTP request with per-hop URL/SSRF validation, IP pinning, bounded redirects, and cross-origin secret stripping.
+pub fn send_http_checked(
+  method_in: String,
+  url_in: String,
+  ref headers_in: List[(String, String)],
+  ref extra_sensitive_headers: List[String],
+  body_in: String,
+  timeout_ms: U64,
+  follow_redirects: Bool,
+  ref policy: NetPolicy
+) io fails SreqError -> (HttpResponse, U64) {
+  let initial_vu = validate_url_for_connect(url_in, policy)?
+  send_http_validated(method_in, initial_vu, headers_in, extra_sensitive_headers, body_in, timeout_ms, follow_redirects, policy)?
 }
 
 fn response_headers_sorted(ref hmap: Map[String, String]) -> List[(String, String)] {
@@ -444,9 +786,9 @@ pub fn run_collection(
       .ok(r) { r }
       .err(e) { fail vault.redact_error(e) }
     }
-    // Validate security policy (SSRF, allow-host, header injection) before sending; exit code 2 on violation.
-    match validate_url_for_connect(resolved.url, effective_policy) {
-      .ok(_) {}
+    // Validate security policy (SSRF, allow-host, header injection) once and reuse the pinned IP!
+    let initial_vu = match validate_url_for_connect(resolved.url, effective_policy) {
+      .ok(v) { v }
       .err(e) { fail vault.redact_error(e) }
     }
     for hpair in resolved.headers {
@@ -460,9 +802,9 @@ pub fn run_collection(
     let req_body_red = vault.redact_text(resolved.body)
     let url_red = vault.redact_text(resolved.url)
 
-    match send_http_checked(
+    match send_http_validated(
       resolved.method,
-      resolved.url,
+      initial_vu,
       resolved.headers,
       resolved.sensitive_headers,
       resolved.body,

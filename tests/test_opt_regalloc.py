@@ -4108,6 +4108,1226 @@ fn main() io {
     check_target_modes(compiler, td, "callbacks", source, "drop 7\ndrop 9\ndrop 11\ndrop 13\ndrop 5\n", check_calls)
 
 
+def test_r4_regalloc_opt_invariants(compiler, td):
+    print("\n--- R4 RegAlloc (MAX_SROA=96, leaf RSI/RDI) & Opt (BCE, DFS, inline, b\"...\" guard) ---")
+
+    # 1. MAX_SROA > 32: 40 distinct 3-field Copy structs in one function
+    sroa_lines = [
+        "module r4_sroa96",
+        "use std.io (println)",
+        "struct V3 { x: F64, y: F64, z: F64 }",
+        "@inline(always) fn vadd(a: V3, b: V3) -> V3 { V3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z) }",
+        "@inline(never)",
+        "fn work(seed: F64) -> F64 {",
+        "  var acc = V3(x: seed, y: seed + 1.0, z: seed + 2.0)",
+        "  var k = 0",
+        "  while k < 4 {",
+    ]
+    for idx in range(40):
+        sroa_lines.append(
+            f"    let t{idx} = V3(x: acc.x + {idx + 1}.0, y: acc.y + {idx + 2}.0, z: acc.z + {idx + 3}.0)"
+        )
+        sroa_lines.append(f"    acc = vadd(acc, t{idx})")
+    sroa_lines.extend([
+        "    k += 1",
+        "  }",
+        "  acc.x + acc.y + acc.z",
+        "}",
+        "fn main() io {",
+        "  let r = work(1.5)",
+        '  println("{r}")',
+        "}",
+    ])
+    _, out_sroa, err = build_and_compare(
+        compiler, td, "r4_sroa96", "\n".join(sroa_lines) + "\n",
+        extra_opt=["--release", "--verify-codegen"],
+    )
+    check(err is None, "MAX_SROA=96: 40 Copy structs opt==no-opt & verify-codegen", err or "")
+    r_notes = run_cmd([compiler, "build", os.path.join(td, "r4_sroa96.swt"), "--release", "--no-cache", "--opt-notes", "-o", os.path.join(td, "r4_sroa96_n")])
+    m_sroa = re.search(r"opt-note\[regalloc\] work:.* (\d+) SROA fields", r_notes.stderr + r_notes.stdout)
+    check(m_sroa is not None and int(m_sroa.group(1)) > 96,
+          "MAX_SROA=96: promotes > 96 SROA fields in single function",
+          f"match={m_sroa.group(0) if m_sroa else None}")
+
+    # 2. Leaf RSI/RDI split across zero-literal NK_EX_ARRAY_REP & <=16B flat scalar Copy ctor (incl. --valgrind)
+    src_leaf = """module r4_leaf_si_di
+use std.io (println)
+use std.rt (wrapping_add, wrapping_mul)
+struct Pair { a: U64, b: U64 }
+@inline(never)
+fn leaf_heavy(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64, n: USize) -> U64 {
+  var v0 = a0
+  var v1 = a1
+  var v2 = a2
+  var v3 = a3
+  var v4 = a4
+  var v5 = a0 ^ a1
+  var v6 = a1 ^ a2
+  var v7 = a2 ^ a3
+  var scratch: [U64; 16] = [0u64; 16]
+  var i: USize = 0usize
+  while i < n {
+    let p = Pair(a: wrapping_add(v0, v4), b: wrapping_add(v1, v5))
+    scratch[i & 15usize] = wrapping_add(p.a, p.b)
+    v0 = wrapping_add(v0, v6)
+    v1 = wrapping_add(v1, v7)
+    v2 = wrapping_add(v2, scratch[i & 15usize])
+    v3 = wrapping_add(v3, v0)
+    v4 = wrapping_add(v4, v1)
+    v5 = wrapping_add(v5, v2)
+    v6 = wrapping_add(v6, v3)
+    v7 = wrapping_add(v7, v4)
+    i += 1usize
+  }
+  wrapping_add(wrapping_add(v0 ^ v1, v2 ^ v3), wrapping_add(v4 ^ v5, v6 ^ v7))
+}
+fn main() io {
+  let r = leaf_heavy(3u64, 7u64, 11u64, 19u64, 29u64, 64usize)
+  println("{r}")
+}
+"""
+    _, out_leaf, err = build_and_compare(
+        compiler, td, "r4_leaf_si_di", src_leaf,
+        extra_opt=["--release", "--verify-codegen"],
+    )
+    check(err is None, "Leaf RSI/RDI across zero-init array + <=16B ctor (--verify-codegen)", err or "")
+    _, out_leaf_vg, err_vg = build_and_compare(
+        compiler, td, "r4_leaf_si_di_vg", src_leaf,
+        extra_opt=["--release", "--valgrind", "--verify-codegen"],
+        expect_stdout=out_leaf,
+    )
+    check(err_vg is None, "Leaf RSI/RDI sound under --valgrind (rep stos clobbers RDI only)", err_vg or "")
+
+    # 3. Single-callsite 1-loop helper with trailing external call inlines cleanly
+    src_inl = """module r4_inl_ext1
+use std.io (println)
+@inline(never)
+fn sink(inout acc: [U64; 8]) {
+  var k: USize = 0usize
+  while k < 8usize {
+    acc[k] = acc[k] ^ (acc[(k + 1usize) & 7usize] * 3u64 + 1u64)
+    k += 1usize
+  }
+}
+fn prep_and_sink(inout acc: [U64; 8], ref data: Bytes, off: USize) {
+  var i: USize = 0usize
+  while i < 8usize {
+    acc[i] = acc[i] + std.rt.to_u64(data[off + i])
+    i += 1usize
+  }
+  sink(inout acc)
+}
+fn driver(ref data: Bytes) -> U64 {
+  var acc: [U64; 8] = [1u64; 8]
+  var off: USize = 0usize
+  while off + 8usize <= data.len() {
+    prep_and_sink(inout acc, data, off)
+    off += 8usize
+  }
+  acc[0usize] + acc[7usize]
+}
+fn main() io {
+  var b = Bytes.filled(64usize, 5u8)
+  let r = driver(b)
+  println("{r}")
+}
+"""
+    _, _, err = build_and_compare(
+        compiler, td, "r4_inl_ext1", src_inl,
+        extra_opt=["--release", "--verify-codegen"],
+    )
+    check(err is None, "Single-callsite 1-loop ext-call helper opt==no-opt", err or "")
+    r_inln = run_cmd([compiler, "build", os.path.join(td, "r4_inl_ext1.swt"), "--release", "--no-cache", "--opt-notes", "-o", os.path.join(td, "r4_inl_ext1_n")])
+    check("inlined) callee=prep_and_sink" in (r_inln.stdout + r_inln.stderr),
+          "Single-callsite 1-loop helper with trailing external call is inlined",
+          (r_inln.stdout + r_inln.stderr)[-400:])
+
+    # 4. Prover A: fixed-length List.filled + nested bounded while + geometric-decay digit loop
+    src_pa = """module r4_prover_a
+use std.io (println)
+use std.rt (to_f64, to_u8)
+@inline(never)
+fn fmt_digits(v0: Int) -> Int {
+  var v = v0
+  var tmp: [U8; 32] = [0u8; 32]
+  var n: USize = 0usize
+  while v > 0 {
+    tmp[n] = to_u8(48 + (v % 10))
+    v = v / 10
+    n += 1usize
+  }
+  var sum = 0
+  while n > 0usize {
+    n -= 1usize
+    sum += std.rt.to_int(tmp[n])
+  }
+  sum
+}
+@inline(never)
+fn fill_mat() -> Int {
+  let n: USize = 32usize
+  let nn = n * n
+  var a: List[F64] = List.filled(nn, 0.0)
+  var i: USize = 0usize
+  while i < n {
+    var j: USize = 0usize
+    while j < n {
+      let av = (i * 131usize + j * 17usize) & 1023usize
+      a[i * n + j] = to_f64(av)
+      j += 1usize
+    }
+    i += 1usize
+  }
+  std.rt.f64_to_int(a[0usize] + a[nn - 1usize])
+}
+fn main() io {
+  println("{fill_mat()}:{fmt_digits(9876543210)}")
+}
+"""
+    _, _, err = build_and_compare(
+        compiler, td, "r4_prover_a", src_pa,
+        extra_opt=["--release", "--verify-codegen"],
+    )
+    check(err is None, "Prover A: List.filled + nested while + geom-decay opt==no-opt", err or "")
+    r_pan = run_cmd([compiler, "build", os.path.join(td, "r4_prover_a.swt"), "--release", "--no-cache", "--opt-notes", "-o", os.path.join(td, "r4_prover_a_n")])
+    pan_txt = r_pan.stdout + r_pan.stderr
+    check("bounds-check] fmt_digits:" not in pan_txt,
+          "Prover A: geometric-decay eliminates all tmp[n] bounds checks in fmt_digits", pan_txt)
+    check("bounds-check] fill_mat:" not in pan_txt,
+          "Prover A: fixed-length List.filled eliminates a[i*n+j] bounds checks in fill_mat", pan_txt)
+
+    # 4b. Negative soundness tests for Prover A (MUST STILL TRAP!)
+    for neg_name, neg_src in [
+        ("r4_neg_trunc", """module r4_neg_trunc
+fn main() io {
+  let n: USize = 16usize
+  var a: List[Int] = List.filled(n, 0)
+  a.truncate(2usize)
+  var i: USize = 0usize
+  while i < n {
+    a[i] = 1
+    i += 1usize
+  }
+}
+"""),
+        ("r4_neg_geom_small", """module r4_neg_geom_small
+use std.rt (to_u8)
+@inline(never)
+fn bad_digits(v0: Int) -> Int {
+  var v = v0
+  var tmp: [U8; 4] = [0u8; 4]
+  var n: USize = 0usize
+  while v > 0 {
+    tmp[n] = to_u8(48 + (v % 10))
+    v = v / 10
+    n += 1usize
+  }
+  std.rt.to_int(tmp[0usize])
+}
+fn main() io {
+  let _ = bad_digits(1234567)
+}
+"""),
+    ]:
+        sf = os.path.join(td, f"{neg_name}.swt")
+        bf = os.path.join(td, f"{neg_name}_bin")
+        with open(sf, "w") as f:
+            f.write(neg_src)
+        rb = run_cmd([compiler, "build", sf, "--release", "--no-cache", "-o", bf])
+        check(rb.returncode == 0, f"Prover A negative {neg_name}: builds", rb.stderr)
+        rr = run_cmd([bf])
+        check(rr.returncode != 0, f"Prover A negative {neg_name}: MUST trap on OOB", f"rc={rr.returncode}")
+
+    # 5. Prover B: Const-array element bounds + visited-DFS worklist BCE (positive + negative)
+    src_dfs_ok = """module r4_dfs_ok
+use std.io (println)
+use std.rt (wrapping_add)
+struct St { op: U8, x: USize, y: USize }
+fn make_tbl() -> [St; 6] {
+  [
+    St(op: 3u8, x: 1usize, y: 3usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 5u8, x: 0usize, y: 0usize)
+  ]
+}
+fn add_st(ref tbl: [St; 6], inout list: [USize; 6], inout len: USize, inout vis: [U32; 6], gen: U32, pc: USize) {
+  var stack: [USize; 16] = [0usize; 16]
+  var sp: USize = 0usize
+  stack[sp] = pc
+  sp += 1usize
+  while sp > 0usize {
+    sp -= 1usize
+    let s = stack[sp]
+    if vis[s] == gen { continue }
+    vis[s] = gen
+    let st = tbl[s]
+    if st.op == 3u8 {
+      stack[sp] = st.y
+      sp += 1usize
+      stack[sp] = st.x
+      sp += 1usize
+    } else if st.op == 4u8 {
+      stack[sp] = st.x
+      sp += 1usize
+    } else {
+      list[len] = s
+      len += 1usize
+    }
+  }
+}
+@inline(never)
+fn run_dfs(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var nxt: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  gen_io = wrapping_add(gen_io, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  var nxt_len: USize = 0usize
+  gen_io = wrapping_add(gen_io, 1u32)
+  var k: USize = 0usize
+  while k < cur_len {
+    let s = cur[k]
+    let st = tbl[s]
+    if st.op == 0u8 {
+      add_st(tbl, inout nxt, inout nxt_len, inout vis, gen_io, s + 1usize)
+    }
+    k += 1usize
+  }
+  nxt_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 0u32
+  println("{run_dfs(tbl, inout vis, inout gen)}")
+}
+"""
+    _, _, err = build_and_compare(
+        compiler, td, "r4_dfs_ok", src_dfs_ok,
+        extra_opt=["--release", "--verify-codegen"],
+        expect_stdout="1",
+    )
+    check(err is None, "Prover B: const-DFS worklist BCE opt==no-opt", err or "")
+    r_dfsn = run_cmd([compiler, "build", os.path.join(td, "r4_dfs_ok.swt"), "--release", "--no-cache", "--opt-notes", "-o", os.path.join(td, "r4_dfs_ok_n")])
+    dfsn_txt = r_dfsn.stdout + r_dfsn.stderr
+    check("bounds-check] add_st:" not in dfsn_txt and "bounds-check] run_dfs:" not in dfsn_txt,
+          "Prover B: eliminates all bounds checks in add_st and run_dfs", dfsn_txt)
+
+    # 5b. Negative soundness tests for Prover B (MUST STILL TRAP!)
+    for neg_name, bad_patch in [
+        ("r4_dfs_bad_edge", ("St(op: 4u8, x: 5usize, y: 0usize)", "St(op: 4u8, x: 9usize, y: 0usize)")),
+        ("r4_dfs_bad_stack", ("var stack: [USize; 16] = [0usize; 16]", "var stack: [USize; 1] = [0usize; 1]")),
+        ("r4_dfs_bad_pc", ("St(op: 5u8, x: 0usize, y: 0usize)", "St(op: 0u8, x: 0usize, y: 0usize)")),
+    ]:
+        bad_src = src_dfs_ok.replace("module r4_dfs_ok", f"module {neg_name}").replace(bad_patch[0], bad_patch[1], 1)
+        if neg_name == "r4_dfs_bad_pc":
+            bad_src = bad_src.replace("add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)",
+                                      "add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 5usize)")
+        sf = os.path.join(td, f"{neg_name}.swt")
+        bf = os.path.join(td, f"{neg_name}_bin")
+        with open(sf, "w") as f:
+            f.write(bad_src)
+        rb = run_cmd([compiler, "build", sf, "--release", "--no-cache", "-o", bf])
+        check(rb.returncode == 0, f"Prover B negative {neg_name}: builds", rb.stderr)
+        rr = run_cmd([bf])
+        check(rr.returncode != 0, f"Prover B negative {neg_name}: MUST trap on OOB", f"rc={rr.returncode}")
+
+    # 6. Track (3c): Immortal b"..." literal guard in opt_unique_list (CoW safety!)
+    src_bytes_guard = """module r4_immortal_bytes_guard
+use std.io (println)
+@inline(never)
+fn mutate_lit(k: USize) -> Int {
+  var b = b"hello world"
+  let orig = b"hello world"
+  var i: USize = 0usize
+  while i < k {
+    b[i] = b[i] + 1u8
+    i += 1usize
+  }
+  std.rt.to_int(orig[0usize]) * 1000 + std.rt.to_int(b[0usize])
+}
+fn main() io {
+  let r1 = mutate_lit(5usize)
+  let r2 = mutate_lit(5usize)
+  println("{r1}:{r2}")
+}
+"""
+    _, _, err = build_and_compare(
+        compiler, td, "r4_immortal_bytes_guard", src_bytes_guard,
+        extra_opt=["--release", "--verify-codegen", "--check-leaks"],
+        expect_stdout="104105:104105",
+    )
+    check(err is None, "Track (3c): b\"...\" literal mutation preserves CoW immutability", err or "")
+
+    # 7. Adversarial Soundness Regressions for #620 (All 14 P0 bugs: Prover A, Prover B, T2 Leaf RSI/RDI)
+    dfs_hdr = """use std.rt (wrapping_add)
+struct St { op: U8, x: USize, y: USize }
+fn make_tbl() -> [St; 6] {
+  [
+    St(op: 3u8, x: 1usize, y: 3usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 5u8, x: 0usize, y: 0usize)
+  ]
+}
+fn add_st(ref tbl: [St; 6], inout list: [USize; 6], inout len: USize, inout vis: [U32; 6], gen: U32, pc: USize) {
+  var stack: [USize; 16] = [0usize; 16]
+  var sp: USize = 0usize
+  stack[sp] = pc
+  sp += 1usize
+  while sp > 0usize {
+    sp -= 1usize
+    let s = stack[sp]
+    if vis[s] == gen { continue }
+    vis[s] = gen
+    let st = tbl[s]
+    if st.op == 3u8 {
+      stack[sp] = st.y
+      sp += 1usize
+      stack[sp] = st.x
+      sp += 1usize
+    } else if st.op == 4u8 {
+      stack[sp] = st.x
+      sp += 1usize
+    } else {
+      list[len] = s
+      len += 1usize
+    }
+  }
+}
+"""
+
+    adv_trap_cases = [
+        # Bug #1: BIN_BITAND exactness
+        ("r4_adv_bitand_sub", """module r4_adv_bitand_sub
+@inline(never)
+fn f() -> USize {
+  let a: USize = 1usize
+  let b: USize = 2usize
+  (a & b) - 1usize
+}
+fn main() io { let _ = f() }
+"""),
+        ("r4_adv_bitand_filled", """module r4_adv_bitand_filled
+@inline(never)
+fn f() -> Int {
+  let a: USize = 1usize
+  let b: USize = 2usize
+  var xs: List[Int] = List.filled((a & b) + 1usize, 7)
+  var i: USize = 0usize
+  var sum = 0
+  while i < 2usize {
+    sum += xs[i]
+    i += 1usize
+  }
+  sum
+}
+fn main() io { let _ = f() }
+"""),
+        # Bug #2: NK_EX_ARG is_inout (flags & 2) + SF_ADDR_TAKEN on List.filled / zeroed_bytes
+        ("r4_adv_inout_list_shrink", """module r4_adv_inout_list_shrink
+@inline(never)
+fn shrink(inout xs: List[Int]) { xs.truncate(2usize) }
+fn main() io {
+  var a: List[Int] = List.filled(16usize, 1)
+  shrink(inout a)
+  var i: USize = 0usize
+  while i < 16usize {
+    a[i] = 2
+    i += 1usize
+  }
+}
+"""),
+        ("r4_adv_inout_bytes_shrink", """module r4_adv_inout_bytes_shrink
+use std.rt (zeroed_bytes)
+@inline(never)
+fn shrink_b(inout bs: Bytes) { bs.truncate(2usize) }
+fn main() io {
+  var b: Bytes = zeroed_bytes(16usize)
+  shrink_b(inout b)
+  var i: USize = 0usize
+  while i < 16usize {
+    b[i] = 1u8
+    i += 1usize
+  }
+}
+"""),
+        # Bug #3: Non-dfs_fn calls mutating vis/gen between add_st calls
+        ("r4_adv_dfs_reset_vis", "module r4_adv_dfs_reset_vis\n" + dfs_hdr + """
+@inline(never)
+fn reset_vis(inout v: [U32; 6]) {
+  var i: USize = 0usize
+  while i < 6usize { v[i] = 0u32; i += 1usize }
+}
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  reset_vis(inout vis)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  reset_vis(inout vis)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  reset_vis(inout vis)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_bump_gen", "module r4_adv_dfs_bump_gen\n" + dfs_hdr + """
+@inline(never)
+fn bump_gen(inout g: U32) { g = wrapping_add(g, 1u32) }
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  bump_gen(inout gen)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  bump_gen(inout gen)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  bump_gen(inout gen)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 1u32
+  let _ = run(tbl, inout vis, inout gen)
+}
+"""),
+        # Bug #4: Loop back-edge epoch unsoundness (4 variants including branch-alternating)
+        ("r4_adv_dfs_loop_gen", "module r4_adv_dfs_loop_gen\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var it = 0
+  while it < 4 {
+    gen_io = wrapping_add(gen_io, 1u32)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    it += 1
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 0u32
+  let _ = run(tbl, inout vis, inout gen)
+}
+"""),
+        ("r4_adv_dfs_loop_vis", "module r4_adv_dfs_loop_vis\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var it = 0
+  while it < 4 {
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    vis[0usize] = 0u32
+    vis[1usize] = 0u32
+    vis[3usize] = 0u32
+    it += 1
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_loop_clear_v", "module r4_adv_dfs_loop_clear_v\n" + dfs_hdr + """
+@inline(never)
+fn clear_v(inout v: [U32; 6]) {
+  var i: USize = 0usize
+  while i < 6usize { v[i] = 0u32; i += 1usize }
+}
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var it = 0
+  while it < 4 {
+    clear_v(inout vis)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    it += 1
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_loop_branch_gen", "module r4_adv_dfs_loop_branch_gen\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var it = 0
+  while it < 8 {
+    if (it & 1) == 1 {
+      gen_io = wrapping_add(gen_io, 1u32)
+    } else {
+      add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    }
+    it += 1
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 1u32
+  let _ = run(tbl, inout vis, inout gen)
+}
+"""),
+        # Bug #5: NK_EX_IF branch leak + skipped AST nodes (for / match in other fn)
+        ("r4_adv_dfs_if_leak", "module r4_adv_dfs_if_leak\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32, flag: Bool) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  gen_io = wrapping_add(gen_io, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  if flag { cur_len = 0usize }
+  gen_io = wrapping_add(gen_io, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  if flag { cur_len = 0usize }
+  gen_io = wrapping_add(gen_io, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  if flag { cur_len = 0usize }
+  gen_io = wrapping_add(gen_io, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 0u32
+  let _ = run(tbl, inout vis, inout gen, false)
+}
+"""),
+        ("r4_adv_dfs_for_bad_pc", "module r4_adv_dfs_for_bad_pc\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  for _i in 0usize..1usize {
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 99usize)
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_match_other_fn", "module r4_adv_dfs_match_other_fn\n" + dfs_hdr + """
+@inline(never)
+fn good(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  cur_len
+}
+@inline(never)
+fn sneaky(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32, x: Int) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  match x {
+    0 { add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 99usize) }
+    _ {}
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = good(tbl, inout vis, 1u32)
+  let _ = sneaky(tbl, inout vis, 2u32, 0)
+}
+"""),
+        # Bug #6: Param inout cur / inout cur_len + corrupt_cur / corrupt_len
+        ("r4_adv_dfs_param_cur", "module r4_adv_dfs_param_cur\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout cur: [USize; 6], inout vis: [U32; 6], gen_io: U32) -> U8 {
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  tbl[cur[5usize]].op
+}
+fn main() io {
+  let tbl = make_tbl()
+  var cur: [USize; 6] = [99usize; 6]
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout cur, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_param_len", "module r4_adv_dfs_param_len\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout cur_len: USize, inout vis: [U32; 6], gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var k: USize = 0usize
+  var acc: USize = 0usize
+  while k < cur_len {
+    acc += cur[k]
+    k += 1usize
+  }
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  acc
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var cur_len: USize = 100usize
+  let _ = run(tbl, inout cur_len, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_corrupt_len", "module r4_adv_dfs_corrupt_len\n" + dfs_hdr + """
+@inline(never)
+fn corrupt_len(inout n: USize) { n = 100usize }
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  corrupt_len(inout cur_len)
+  var k: USize = 0usize
+  var acc: USize = 0usize
+  while k < cur_len {
+    acc += cur[k]
+    k += 1usize
+  }
+  acc
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+        ("r4_adv_dfs_corrupt_cur", "module r4_adv_dfs_corrupt_cur\n" + dfs_hdr + """
+@inline(never)
+fn corrupt_cur(inout c: [USize; 6]) { c[0usize] = 99usize }
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen_io: U32) -> U8 {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+  corrupt_cur(inout cur)
+  tbl[cur[0usize]].op
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+        # Bug #7: Unguarded if conditions in dfs_fn (mutating call + OOB index in cond)
+        ("r4_adv_dfs_evil_cond", """module r4_adv_dfs_evil_cond
+struct St { op: U8, x: USize, y: USize }
+fn make_tbl() -> [St; 6] {
+  [
+    St(op: 3u8, x: 1usize, y: 3usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 5u8, x: 0usize, y: 0usize)
+  ]
+}
+@inline(never)
+fn evil_cond(inout n: USize) -> Bool { n = 100usize; false }
+fn add_st(ref tbl: [St; 6], inout list: [USize; 6], inout len: USize, inout vis: [U32; 6], gen: U32, pc: USize) {
+  var stack: [USize; 16] = [0usize; 16]
+  var sp: USize = 0usize
+  stack[sp] = pc
+  sp += 1usize
+  while sp > 0usize {
+    sp -= 1usize
+    let s = stack[sp]
+    if vis[s] == gen { continue }
+    vis[s] = gen
+    let st = tbl[s]
+    if st.op == 3u8 {
+      stack[sp] = st.y
+      sp += 1usize
+      stack[sp] = st.x
+      sp += 1usize
+    } else if evil_cond(inout len) {
+      stack[sp] = st.x
+      sp += 1usize
+    } else {
+      list[len] = s
+      len += 1usize
+    }
+  }
+}
+fn main() io {
+  let tbl = make_tbl()
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var vis: [U32; 6] = [0u32; 6]
+  add_st(tbl, inout cur, inout cur_len, inout vis, 1u32, 0usize)
+}
+"""),
+        ("r4_adv_dfs_cond_oob", """module r4_adv_dfs_cond_oob
+struct St { op: U8, x: USize, y: USize }
+fn make_tbl() -> [St; 6] {
+  [
+    St(op: 3u8, x: 1usize, y: 3usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 0u8, x: 0usize, y: 0usize),
+    St(op: 4u8, x: 5usize, y: 0usize),
+    St(op: 5u8, x: 0usize, y: 0usize)
+  ]
+}
+fn add_st(ref tbl: [St; 6], inout list: [USize; 6], inout len: USize, inout vis: [U32; 6], gen: U32, pc: USize) {
+  var stack: [USize; 16] = [0usize; 16]
+  var sp: USize = 0usize
+  stack[sp] = pc
+  sp += 1usize
+  while sp > 0usize {
+    sp -= 1usize
+    let s = stack[sp]
+    if vis[s] == gen { continue }
+    vis[s] = gen
+    let st = tbl[s]
+    if vis[s + 99usize] == 12345u32 {
+      stack[sp] = st.x
+      sp += 1usize
+    } else {
+      list[len] = s
+      len += 1usize
+    }
+  }
+}
+fn main() io {
+  let tbl = make_tbl()
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var vis: [U32; 6] = [0u32; 6]
+  add_st(tbl, inout cur, inout cur_len, inout vis, 1u32, 0usize)
+}
+"""),
+        # Bug #8: Stale cs.elem_sym after cs.s_sym update
+        ("r4_adv_dfs_stale_elem", "module r4_adv_dfs_stale_elem\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var nxt: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  gen_io = wrapping_add(gen_io, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 1usize)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 5usize)
+  var nxt_len: USize = 0usize
+  gen_io = wrapping_add(gen_io, 1u32)
+  let s1 = cur[0usize]
+  let st1 = tbl[s1]
+  let s2 = cur[1usize]
+  if st1.op == 0u8 {
+    add_st(tbl, inout nxt, inout nxt_len, inout vis, gen_io, s2 + 1usize)
+  }
+  nxt_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 0u32
+  let _ = run(tbl, inout vis, inout gen)
+}
+"""),
+        # Bug #9: Overwritten cs.gen_sym with two distinct gen vars
+        ("r4_adv_dfs_two_gens", "module r4_adv_dfs_two_gens\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6]) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var g1: U32 = 1u32
+  var g2: U32 = 100u32
+  add_st(tbl, inout cur, inout cur_len, inout vis, g1, 0usize)
+  g1 = wrapping_add(g1, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, g1, 0usize)
+  g1 = wrapping_add(g1, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, g1, 0usize)
+  g1 = wrapping_add(g1, 1u32)
+  add_st(tbl, inout cur, inout cur_len, inout vis, g1, 0usize)
+  var tmp: [USize; 6] = [0usize; 6]
+  var tmp_len: USize = 0usize
+  add_st(tbl, inout tmp, inout tmp_len, inout vis, g2, 0usize)
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis)
+}
+"""),
+        # #625 Bug 1: NK_ST_CONT in NK_EX_WHILE fixpoint
+        ("r4_adv_dfs_while_continue", "module r4_adv_dfs_while_continue\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var it = 0
+  while it < 4 {
+    gen_io = wrapping_add(gen_io, 1u32)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    if it < 3 {
+      it += 1
+      continue
+    }
+    cur_len = 0usize
+    it += 1
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 0u32
+  let _ = run(tbl, inout vis, inout gen)
+}
+"""),
+        # #625 Bug 2: NK_ST_BREAK in NK_EX_WHILE exit state
+        ("r4_adv_dfs_while_break", "module r4_adv_dfs_while_break\n" + dfs_hdr + """
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], inout gen_io: U32, b: Bool) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  var it = 0
+  while it < 1 {
+    gen_io = wrapping_add(gen_io, 1u32)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    if b { break }
+    cur_len = 0usize
+    it += 1
+  }
+  it = 0
+  while it < 1 {
+    gen_io = wrapping_add(gen_io, 1u32)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    if b { break }
+    cur_len = 0usize
+    it += 1
+  }
+  it = 0
+  while it < 1 {
+    gen_io = wrapping_add(gen_io, 1u32)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    if b { break }
+    cur_len = 0usize
+    it += 1
+  }
+  it = 0
+  while it < 1 {
+    gen_io = wrapping_add(gen_io, 1u32)
+    add_st(tbl, inout cur, inout cur_len, inout vis, gen_io, 0usize)
+    if b { break }
+    cur_len = 0usize
+    it += 1
+  }
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  var gen: U32 = 0u32
+  let _ = run(tbl, inout vis, inout gen, true)
+}
+"""),
+        # #625 Bug 3a: unsafe fn addr_of(vis) aliasing
+        ("r4_adv_dfs_unsafe_fn_addr", "module r4_adv_dfs_unsafe_fn_addr\nuse std.rt (addr_of, store_u32)\n" + dfs_hdr + """
+@inline(never)
+fn wipe(vp: RawPtr) unsafe {
+  var i: USize = 0usize
+  while i < 6usize {
+    store_u32(vp, i * 4usize, 0u32)
+    i += 1usize
+  }
+}
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen: U32) unsafe -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  let vp = addr_of(vis[0usize])
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  wipe(vp)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  wipe(vp)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  wipe(vp)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  unsafe { let _ = run(tbl, inout vis, 1u32) }
+}
+"""),
+        # #625 Bug 3b: sneaky ref-helper mutating vis via internal unsafe block
+        ("r4_adv_dfs_ref_unsafe_wipe", "module r4_adv_dfs_ref_unsafe_wipe\nuse std.rt (addr_of, store_u32)\n" + dfs_hdr + """
+@inline(never)
+fn sneaky_wipe(ref v: [U32; 6]) {
+  unsafe {
+    let vp = addr_of(v[0usize])
+    var i: USize = 0usize
+    while i < 6usize {
+      store_u32(vp, i * 4usize, 0u32)
+      i += 1usize
+    }
+  }
+}
+@inline(never)
+fn run(ref tbl: [St; 6], inout vis: [U32; 6], gen: U32) -> USize {
+  var cur: [USize; 6] = [0usize; 6]
+  var cur_len: USize = 0usize
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  sneaky_wipe(vis)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  sneaky_wipe(vis)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  sneaky_wipe(vis)
+  add_st(tbl, inout cur, inout cur_len, inout vis, gen, 0usize)
+  cur_len
+}
+fn main() io {
+  let tbl = make_tbl()
+  var vis: [U32; 6] = [0u32; 6]
+  let _ = run(tbl, inout vis, 1u32)
+}
+"""),
+    ]
+    for adv_name, adv_src in adv_trap_cases:
+        sf = os.path.join(td, f"{adv_name}.swt")
+        bf = os.path.join(td, f"{adv_name}_bin")
+        with open(sf, "w") as f:
+            f.write(adv_src)
+        rb = run_cmd([compiler, "build", sf, "--release", "--no-cache", "-o", bf])
+        check(rb.returncode == 0, f"Adversarial trap {adv_name}: builds", rb.stderr)
+        rr = run_cmd([bf])
+        check(rr.returncode == 101, f"Adversarial trap {adv_name}: MUST trap with rc=101 (no OOB/SIGSEGV)", f"rc={rr.returncode}")
+
+    # Bugs #10..#14: T2 Regalloc leaf RSI/RDI silent-clobber regressions (opt == no-opt + --verify-codegen)
+    src_t2_adv = """module r4_adv_t2_leaf_clobbers
+use std.io (println)
+use std.rt (wrapping_add, wrapping_mul, f64_to_int)
+
+struct Pair { a: U64, b: U64 }
+struct Holder { arr: [U64; 16], p: Pair }
+struct Big { a: U64, b: U64, c: U64 }
+
+// Bug #10: [true; 4], [0.0; 4], [1.5; 4], ['\\0'; 16] hit nonzero array_rep clobbering RSI
+@inline(never)
+fn leaf_array_rep_types(x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64) -> U64 {
+  var a = x0
+  var b = x1
+  var c = x2
+  var d = x3
+  var e = x4
+  var f = x5
+  var g = wrapping_add(x0, 1u64)
+  var h = wrapping_add(x1, 2u64)
+  var k = wrapping_add(x2, 3u64)
+  var i = 0
+  while i < 8 {
+    let ba: [Bool; 4] = [true; 4]
+    let bf: [Bool; 4] = [false; 4]
+    let fa: [F64; 4] = [0.0; 4]
+    let fb: [F64; 4] = [1.5; 4]
+    let ca: [Char; 16] = ['\\0'; 16]
+    a = wrapping_add(a, if ba[0usize] { 1u64 } else { 0u64 })
+    b = wrapping_add(b, if bf[0usize] { 1u64 } else { 2u64 })
+    c = wrapping_add(c, std.rt.to_u64(f64_to_int(fa[0usize] + fb[1usize] * 2.0)))
+    d = wrapping_add(d, if ca[0usize] == '\\0' { 3u64 } else { 0u64 })
+    e = wrapping_add(e, a ^ b)
+    f = wrapping_add(f, c ^ d)
+    g = wrapping_add(g, e ^ f)
+    h = wrapping_add(h, g ^ k)
+    k = wrapping_add(k, h ^ a)
+    i += 1
+  }
+  a ^ wrapping_mul(b, 3u64) ^ wrapping_mul(c, 5u64) ^ wrapping_mul(d, 7u64) ^ wrapping_mul(e, 11u64) ^ wrapping_mul(f, 13u64) ^ wrapping_mul(g, 17u64) ^ wrapping_mul(h, 19u64) ^ wrapping_mul(k, 23u64)
+}
+
+// Bug #11: @align(64) var scratch = [0u64; 16] and @align(64) let p = Pair(...)
+@inline(never)
+fn leaf_overaligned(x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64) -> U64 {
+  var a = x0
+  var b = x1
+  var c = x2
+  var d = x3
+  var e = x4
+  var f = x5
+  var g = wrapping_add(x0, 7u64)
+  var h = wrapping_add(x1, 11u64)
+  var k = wrapping_add(x2, 13u64)
+  var i = 0
+  while i < 8 {
+    @align(64) var scratch: [U64; 16] = [0u64; 16]
+    @align(64) let p = Pair(a: a, b: b)
+    scratch[std.rt.to_usize(a & 15u64)] = p.a ^ p.b
+    a = wrapping_add(a, scratch[std.rt.to_usize(a & 15u64)] ^ 1u64)
+    b = wrapping_add(b, a ^ c)
+    c = wrapping_add(c, b ^ d)
+    d = wrapping_add(d, c ^ e)
+    e = wrapping_add(e, d ^ f)
+    f = wrapping_add(f, e ^ g)
+    g = wrapping_add(g, f ^ h)
+    h = wrapping_add(h, g ^ k)
+    k = wrapping_add(k, h ^ a)
+    i += 1
+  }
+  a ^ wrapping_mul(b, 3u64) ^ wrapping_mul(c, 5u64) ^ wrapping_mul(d, 7u64) ^ wrapping_mul(e, 11u64) ^ wrapping_mul(f, 13u64) ^ wrapping_mul(g, 17u64) ^ wrapping_mul(h, 19u64) ^ wrapping_mul(k, 23u64)
+}
+
+// Bug #12: Aggregate field assign h.arr = [0u64; 16] and h.p = Pair(...)
+@inline(never)
+fn leaf_agg_field_assign(x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64) -> U64 {
+  var hld = Holder(arr: [0u64; 16], p: Pair(a: 0u64, b: 0u64))
+  var a = x0
+  var b = x1
+  var c = x2
+  var d = x3
+  var e = x4
+  var f = x5
+  var g = wrapping_add(x0, 5u64)
+  var h = wrapping_add(x1, 9u64)
+  var k = wrapping_add(x2, 15u64)
+  var i = 0
+  while i < 8 {
+    hld.arr = [0u64; 16]
+    hld.p = Pair(a: a, b: b)
+    hld.arr[0usize] = hld.p.a ^ hld.p.b
+    a = wrapping_add(a, hld.arr[0usize] ^ 3u64)
+    b = wrapping_add(b, a ^ c)
+    c = wrapping_add(c, b ^ d)
+    d = wrapping_add(d, c ^ e)
+    e = wrapping_add(e, d ^ f)
+    f = wrapping_add(f, e ^ g)
+    g = wrapping_add(g, f ^ h)
+    h = wrapping_add(h, g ^ k)
+    k = wrapping_add(k, h ^ a)
+    i += 1
+  }
+  a ^ wrapping_mul(b, 3u64) ^ wrapping_mul(c, 5u64) ^ wrapping_mul(d, 7u64) ^ wrapping_mul(e, 11u64) ^ wrapping_mul(f, 13u64) ^ wrapping_mul(g, 17u64) ^ wrapping_mul(h, 19u64) ^ wrapping_mul(k, 23u64)
+}
+
+// Bug #13: in_addr_only on NK_EX_FIELD(NK_EX_INDEX) with rvalue aggregate base
+@inline(never)
+fn leaf_rval_idx_field(x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64) -> U64 {
+  let a1: [Big; 4] = [
+    Big(a: 1u64, b: 10u64, c: 100u64),
+    Big(a: 2u64, b: 20u64, c: 200u64),
+    Big(a: 3u64, b: 30u64, c: 300u64),
+    Big(a: 4u64, b: 40u64, c: 400u64)
+  ]
+  let a2: [Big; 4] = [
+    Big(a: 5u64, b: 50u64, c: 500u64),
+    Big(a: 6u64, b: 60u64, c: 600u64),
+    Big(a: 7u64, b: 70u64, c: 700u64),
+    Big(a: 8u64, b: 80u64, c: 800u64)
+  ]
+  var a = x0
+  var b = x1
+  var c = x2
+  var d = x3
+  var e = x4
+  var f = x5
+  var g = wrapping_add(x0, 1u64)
+  var h = wrapping_add(x1, 2u64)
+  var k = wrapping_add(x2, 3u64)
+  var i: USize = 0usize
+  while i < 8usize {
+    let v = (if (a & 1u64) == 0u64 { a1 } else { a2 })[i & 3usize].b
+    a = wrapping_add(a, v)
+    b = wrapping_add(b, a ^ c)
+    c = wrapping_add(c, b ^ d)
+    d = wrapping_add(d, c ^ e)
+    e = wrapping_add(e, d ^ f)
+    f = wrapping_add(f, e ^ g)
+    g = wrapping_add(g, f ^ h)
+    h = wrapping_add(h, g ^ k)
+    k = wrapping_add(k, h ^ a)
+    i += 1usize
+  }
+  a ^ wrapping_mul(b, 3u64) ^ wrapping_mul(c, 5u64) ^ wrapping_mul(d, 7u64) ^ wrapping_mul(e, 11u64) ^ wrapping_mul(f, 13u64) ^ wrapping_mul(g, 17u64) ^ wrapping_mul(h, 19u64) ^ wrapping_mul(k, 23u64)
+}
+
+// Bug #14: pure_scalar_inl (>5 stmts) with direct ref agg arg + internal nonzero array_rep
+fn long_pure_helper(ref arr: [U64; 16], idx: USize) -> U64 {
+  let tmp: [U64; 16] = [7u64; 16]
+  let v0 = arr[idx & 15usize]
+  let v1 = tmp[idx & 15usize]
+  let v2 = wrapping_add(v0, v1)
+  let v3 = v2 ^ 0x55u64
+  let v4 = wrapping_mul(v3, 3u64)
+  wrapping_add(v4, v0)
+}
+@inline(never)
+fn leaf_pure_inl_skip(x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64) -> U64 {
+  var arr: [U64; 16] = [0u64; 16]
+  arr[0usize] = x0
+  arr[1usize] = x1
+  var a = x0
+  var b = x1
+  var c = x2
+  var d = x3
+  var e = x4
+  var f = x5
+  var g = wrapping_add(x0, 2u64)
+  var h = wrapping_add(x1, 4u64)
+  var k = wrapping_add(x2, 6u64)
+  var i: USize = 0usize
+  while i < 8usize {
+    let v = long_pure_helper(arr, i)
+    a = wrapping_add(a, v)
+    b = wrapping_add(b, a ^ c)
+    c = wrapping_add(c, b ^ d)
+    d = wrapping_add(d, c ^ e)
+    e = wrapping_add(e, d ^ f)
+    f = wrapping_add(f, e ^ g)
+    g = wrapping_add(g, f ^ h)
+    h = wrapping_add(h, g ^ k)
+    k = wrapping_add(k, h ^ a)
+    i += 1usize
+  }
+  a ^ wrapping_mul(b, 3u64) ^ wrapping_mul(c, 5u64) ^ wrapping_mul(d, 7u64) ^ wrapping_mul(e, 11u64) ^ wrapping_mul(f, 13u64) ^ wrapping_mul(g, 17u64) ^ wrapping_mul(h, 19u64) ^ wrapping_mul(k, 23u64)
+}
+
+fn main() io {
+  let r10 = leaf_array_rep_types(11u64, 22u64, 33u64, 44u64, 55u64, 66u64)
+  let r11 = leaf_overaligned(11u64, 22u64, 33u64, 44u64, 55u64, 66u64)
+  let r12 = leaf_agg_field_assign(11u64, 22u64, 33u64, 44u64, 55u64, 66u64)
+  let r13 = leaf_rval_idx_field(11u64, 22u64, 33u64, 44u64, 55u64, 66u64)
+  let r14 = leaf_pure_inl_skip(11u64, 22u64, 33u64, 44u64, 55u64, 66u64)
+  println("{r10}:{r11}:{r12}:{r13}:{r14}")
+}
+"""
+    _, _, err = build_and_compare(
+        compiler, td, "r4_adv_t2_leaf_clobbers", src_t2_adv,
+        extra_opt=["--release", "--verify-codegen"],
+    )
+    check(err is None, "Adversarial T2 (#10..#14): leaf RSI/RDI clobbers opt==no-opt", err or "")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=os.path.join(ROOT, "build", "sweat-stage2"))
@@ -4160,6 +5380,7 @@ def main():
         test_deferred_intervals(compiler, td)
         test_deep_float_expr_scratch_regs(compiler, td)
         test_scaled_offsets(compiler, td)
+        test_r4_regalloc_opt_invariants(compiler, td)
 
     print(f"\n=== Optimizer & RegAlloc Test Summary: {passed} passed, {failed} failed ===")
     return 0 if failed == 0 else 1

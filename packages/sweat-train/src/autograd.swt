@@ -1,0 +1,1895 @@
+module sweat_train.autograd
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.math (abs_f32, is_finite)
+use std.rt (f32_from_bits, to_f32, to_f64)
+use std.simd (F32x8)
+use tensor.core (Tensor)
+use sweat_train.types (
+  IGNORE_INDEX, MoeConfig, ParamId, ParamStore, PrecisionMode, Rng, RopeScaling,
+  approx_eq_f32, f32_is_finite, shapes_equal
+)
+use sweat_train.ops (
+  MoeFwdCache,
+  add_fwd, batched_matmul_bwd, batched_matmul_fwd, cross_entropy_fwd_bwd,
+  dropout_bwd, dropout_fwd, embedding_bwd, embedding_fwd,
+  gelu_bwd, gelu_fwd, layer_norm_bwd, layer_norm_fwd,
+  linear_bwd, linear_fwd, matmul_nn_bwd, matmul_nn_fwd,
+  matmul_nt_bwd, matmul_nt_fwd, matmul_tn_bwd, matmul_tn_fwd,
+  mean_all_bwd, mean_all_fwd, moe_route_and_ffn_bwd, moe_route_and_ffn_fwd,
+  mul_bwd, mul_fwd, relu_bwd, relu_fwd, rms_norm_bwd, rms_norm_fwd,
+  rope_bshd_bwd, rope_bshd_fwd, rope_bwd, rope_fwd,
+  scale_bwd, scale_fwd, silu_bwd, silu_fwd, softmax_bwd, softmax_fwd,
+  sub_fwd, sum_all_bwd, sum_all_fwd, swiglu_bwd, swiglu_fwd
+)
+use sweat_train.flash_attn (
+  FlashAttnConfig, flash_attention_bwd, flash_attention_fwd
+)
+use sweat_train.mixed_precision (GradScaler, MasterWeightStore)
+
+// =========================================================================
+// Arena Reverse-Mode Autograd Tape Types
+// =========================================================================
+
+/// O(1) arena index identifying a node recorded on a `Tape`.
+pub type NodeId = USize
+
+/// Saved arena watermark returned by `Tape.mark()` for zero-leak `reset_to_mark()`.
+pub struct TapeMark {
+  pub node_len: USize
+  pub checkpoint_len: USize
+}
+
+/// Output of `Tape.cross_entropy` returning the scalar loss `NodeId` and breakdown metrics.
+pub struct CeTapeOut {
+  pub loss_id: NodeId
+  pub loss: F32
+  pub ce_loss: F32
+  pub z_loss: F32
+  pub valid_tokens: USize
+}
+
+/// Output of `Tape.moe_route_and_ffn` returning the routed FFN output node and differentiable aux-loss node.
+pub struct MoeTapeOut {
+  pub out_id: NodeId
+  pub aux_loss_id: NodeId
+  pub aux_loss: F32
+}
+
+/// Activation-checkpointed subgraph closure re-executed on a fresh local sub-tape during backward.
+/// Takes ownership of the fresh sub-tape and leaf input `NodeId`s, returning `(populated_sub_tape, output_node_id)`.
+pub struct CheckpointSegment {
+  pub inputs: List[NodeId]
+  pub recompute: fn(Tape, List[NodeId]) fails String -> (Tape, NodeId)
+}
+
+/// Differentiable operation descriptor stored inline inside each arena `TapeNode`.
+pub enum OpKind {
+  leaf_const
+  leaf_param(param_id: ParamId)
+  add(a: NodeId, b: NodeId)
+  sub(a: NodeId, b: NodeId)
+  mul(a: NodeId, b: NodeId)
+  scale(x: NodeId, factor: F32)
+  sum_all(x: NodeId)
+  mean_all(x: NodeId)
+  reshape(x: NodeId)
+  permute(x: NodeId, order: List[USize])
+  matmul_nn(a: NodeId, b: NodeId)
+  matmul_nt(a: NodeId, b: NodeId)
+  matmul_tn(a: NodeId, b: NodeId)
+  batched_matmul(a: NodeId, b: NodeId)
+  linear(x: NodeId, w: NodeId, bias: Option[NodeId])
+  embedding(table: NodeId, token_ids: List[USize])
+  rms_norm(x: NodeId, weight: NodeId, eps: F32, rstd: List[F32])
+  layer_norm(x: NodeId, weight: NodeId, bias: Option[NodeId], eps: F32, mean: List[F32], rstd: List[F32])
+  rope(x: NodeId, position_ids: List[USize], theta: F64, scaling: RopeScaling)
+  rope_bshd(x: NodeId, position_ids: List[USize], theta: F64, scaling: RopeScaling)
+  swiglu(gate: NodeId, up: NodeId)
+  silu(x: NodeId)
+  gelu(x: NodeId)
+  relu(x: NodeId)
+  softmax(x: NodeId)
+  dropout(x: NodeId, mask: List[U8], scale: F32)
+  cross_entropy(logits: NodeId, dlogits_cached: Tensor, valid_tokens: USize)
+  flash_attention(q: NodeId, k: NodeId, v: NodeId, lse: Tensor, doc_ids: List[USize], cfg: FlashAttnConfig)
+  moe_route_and_ffn(
+    x: NodeId,
+    router_w: NodeId,
+    w_gate: List[NodeId],
+    w_up: List[NodeId],
+    w_down: List[NodeId],
+    cfg: MoeConfig,
+    cache: MoeFwdCache
+  )
+  moe_aux_loss(moe_node: NodeId)
+  checkpoint_segment(segment_id: USize, inputs: List[NodeId])
+}
+
+/// Single node stored in the arena-backed `Tape`.
+pub struct TapeNode {
+  pub value: Tensor
+  pub op: OpKind
+  pub requires_grad: Bool
+}
+
+/// Arena-backed reverse-mode automatic differentiation tape with O(1) reverse-index topological
+/// backward traversal, zero-leak `clear`/`reset_to_mark`, and sub-tape activation checkpointing.
+pub struct Tape {
+  pub nodes: List[TapeNode]
+  grads: List[List[F32]]
+  has_grad_flags: List[Bool]
+  moe_aux_grads: List[F32]
+  checkpoints: List[CheckpointSegment]
+}
+
+fn invert_permutation(ref order: List[USize]) -> List[USize] {
+  let r = order.len()
+  var inv: List[USize] = List.filled(r, 0usize)
+  var i = 0usize
+  while i < r {
+    inv[order[i]] = i
+    i += 1usize
+  }
+  inv
+}
+
+fn accum_vec_simd(inout dst: List[F32], ref src: List[F32]) -> Unit {
+  let n = dst.len()
+  var i = 0usize
+  while i + 8usize <= n {
+    let dv = F32x8.load(dst, i)
+    let sv = F32x8.load(src, i)
+    dv.add(sv).store(inout dst, i)
+    i += 8usize
+  }
+  while i < n {
+    dst[i] += src[i]
+    i += 1usize
+  }
+}
+
+fn sub_vec_simd(inout dst: List[F32], ref src: List[F32]) -> Unit {
+  let n = dst.len()
+  var i = 0usize
+  while i + 8usize <= n {
+    let dv = F32x8.load(dst, i)
+    let sv = F32x8.load(src, i)
+    dv.sub(sv).store(inout dst, i)
+    i += 8usize
+  }
+  while i < n {
+    dst[i] -= src[i]
+    i += 1usize
+  }
+}
+
+impl Tape {
+  /// Create an empty arena-backed reverse-mode autograd tape.
+  pub fn new() -> Tape {
+    Tape(
+      nodes: List.empty(),
+      grads: List.empty(),
+      has_grad_flags: List.empty(),
+      moe_aux_grads: List.empty(),
+      checkpoints: List.empty()
+    )
+  }
+
+  /// Create an empty tape with pre-allocated node arena capacity.
+  pub fn with_capacity(cap: USize) -> Tape {
+    Tape(
+      nodes: List.with_capacity(cap),
+      grads: List.empty(),
+      has_grad_flags: List.empty(),
+      moe_aux_grads: List.empty(),
+      checkpoints: List.empty()
+    )
+  }
+
+  /// Return the number of recorded nodes on the tape.
+  pub fn len(ref self) -> USize { self.nodes.len() }
+
+  /// Return the number of checkpointed segments registered on the tape.
+  pub fn checkpoint_count(ref self) -> USize { self.checkpoints.len() }
+
+  /// Capture a zero-cost arena watermark for later `reset_to_mark`.
+  pub fn mark(ref self) -> TapeMark {
+    TapeMark(node_len: self.nodes.len(), checkpoint_len: self.checkpoints.len())
+  }
+
+  /// Truncate the tape arena back to `mark`, releasing all subsequently recorded activations and gradients.
+  pub fn reset_to_mark(inout self, mark: TapeMark) -> Unit {
+    if mark.node_len < self.nodes.len() {
+      self.nodes.truncate(mark.node_len)
+    }
+    if mark.checkpoint_len < self.checkpoints.len() {
+      self.checkpoints.truncate(mark.checkpoint_len)
+    }
+    self.grads = List.empty()
+    self.has_grad_flags = List.empty()
+    self.moe_aux_grads = List.empty()
+  }
+
+  /// Release all recorded nodes, checkpoints, and gradient buffers (0 leaks).
+  pub fn clear(inout self) -> Unit {
+    self.nodes = List.empty()
+    self.grads = List.empty()
+    self.has_grad_flags = List.empty()
+    self.moe_aux_grads = List.empty()
+    self.checkpoints = List.empty()
+  }
+
+  fn check_id(ref self, id: NodeId) fails String -> Unit {
+    if id >= self.nodes.len() {
+      fail "Tape: node id {id} out of bounds ({self.nodes.len()})"
+    }
+  }
+
+  fn push_node(inout self, value: Tensor, op: OpKind, requires_grad: Bool) -> NodeId {
+    let id = self.nodes.len()
+    self.nodes.push(TapeNode(value: value, op: op, requires_grad: requires_grad))
+    id
+  }
+
+  /// Return the forward tensor value recorded at `id`.
+  pub fn value(ref self, id: NodeId) fails String -> Tensor {
+    self.check_id(id)?
+    self.nodes[id].value
+  }
+
+  /// Return whether node `id` requires gradient computation.
+  pub fn requires_grad(ref self, id: NodeId) fails String -> Bool {
+    self.check_id(id)?
+    self.nodes[id].requires_grad
+  }
+
+  /// Return whether a non-empty gradient was computed for node `id` during the last `backward`.
+  pub fn has_grad(ref self, id: NodeId) -> Bool {
+    id < self.has_grad_flags.len() && self.has_grad_flags[id]
+  }
+
+  /// Retrieve the computed flat `List[F32]` gradient for node `id` (returns zeros if no gradient flowed).
+  pub fn grad_list(ref self, id: NodeId) fails String -> List[F32] {
+    self.check_id(id)?
+    if self.has_grad(id) {
+      return self.grads[id]
+    }
+    List.filled(self.nodes[id].value.numel, 0.0f32)
+  }
+
+  /// Retrieve the computed gradient `Tensor` shaped identically to node `id`'s forward value.
+  pub fn grad(ref self, id: NodeId) fails String -> Tensor {
+    let gl = self.grad_list(id)?
+    Tensor.from_f32(self.nodes[id].value.shape, gl)?
+  }
+
+  // -----------------------------------------------------------------------
+  // Leaf & Parameter Registration
+  // -----------------------------------------------------------------------
+
+  /// Record a constant or input leaf tensor on the tape.
+  pub fn leaf(inout self, data: Tensor, requires_grad: Bool) fails String -> NodeId {
+    let f = data.to_f32()?
+    self.push_node(f, OpKind.leaf_const, requires_grad)
+  }
+
+  /// Record a parameter leaf tensor linked to `param_id` in a `ParamStore`.
+  pub fn param(inout self, param_id: ParamId, data: Tensor, requires_grad: Bool) fails String -> NodeId {
+    let f = data.to_f32()?
+    self.push_node(f, OpKind.leaf_param(param_id: param_id), requires_grad)
+  }
+
+  /// Register parameter `id` from `store` onto the tape.
+  pub fn param_from_store(inout self, ref store: ParamStore, id: ParamId) fails String -> NodeId {
+    let p = store.get(id)?
+    let f = p.data.to_f32()?
+    self.push_node(f, OpKind.leaf_param(param_id: id), p.requires_grad)
+  }
+
+  /// Register parameter `id` using its mixed-precision `MasterWeightStore` cast compute view
+  /// while keeping `param_id` bound to `store` for FP32 gradient accumulation.
+  pub fn param_from_master(
+    inout self,
+    ref store: ParamStore,
+    ref master: MasterWeightStore,
+    id: ParamId
+  ) fails String -> NodeId {
+    let p = store.get(id)?
+    let v = master.compute_view_as_f32(id)?
+    self.push_node(v, OpKind.leaf_param(param_id: id), p.requires_grad)
+  }
+
+  // -----------------------------------------------------------------------
+  // Differentiable Forward Ops Recorded on the Tape
+  // -----------------------------------------------------------------------
+
+  /// Record elementwise addition `a + b`.
+  pub fn add(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = add_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.add(a: a, b: b), req)
+  }
+
+  /// Record elementwise subtraction `a - b`.
+  pub fn sub(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = sub_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.sub(a: a, b: b), req)
+  }
+
+  /// Record elementwise multiplication `a * b`.
+  pub fn mul(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = mul_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.mul(a: a, b: b), req)
+  }
+
+  /// Record scalar multiplication `x * factor`.
+  pub fn scale(inout self, x: NodeId, factor: F32) fails String -> NodeId {
+    self.check_id(x)?
+    let out = scale_fwd(self.nodes[x].value, factor)?
+    self.push_node(out, OpKind.scale(x: x, factor: factor), self.nodes[x].requires_grad)
+  }
+
+  /// Record scalar reduction `sum(x)` producing shape `[1]`.
+  pub fn sum_all(inout self, x: NodeId) fails String -> NodeId {
+    self.check_id(x)?
+    let out = sum_all_fwd(self.nodes[x].value)?
+    self.push_node(out, OpKind.sum_all(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record scalar reduction `mean(x)` producing shape `[1]`.
+  pub fn mean_all(inout self, x: NodeId) fails String -> NodeId {
+    self.check_id(x)?
+    let out = mean_all_fwd(self.nodes[x].value)?
+    self.push_node(out, OpKind.mean_all(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record differentiable reshape of `x` to `new_shape`.
+  pub fn reshape(inout self, x: NodeId, new_shape: List[USize]) fails String -> NodeId {
+    self.check_id(x)?
+    let out = self.nodes[x].value.reshape(new_shape)?.to_f32()?
+    self.push_node(out, OpKind.reshape(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record differentiable axis permutation of `x` according to `order`.
+  pub fn permute(inout self, x: NodeId, order: List[USize]) fails String -> NodeId {
+    self.check_id(x)?
+    let out = self.nodes[x].value.permute(order)?.to_f32()?
+    self.push_node(out, OpKind.permute(x: x, order: order), self.nodes[x].requires_grad)
+  }
+
+  /// Record matrix multiplication `A[M, K] @ B[K, N]`.
+  pub fn matmul_nn(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = matmul_nn_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.matmul_nn(a: a, b: b), req)
+  }
+
+  /// Record matrix multiplication `A[M, K] @ B[N, K]^T`.
+  pub fn matmul_nt(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = matmul_nt_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.matmul_nt(a: a, b: b), req)
+  }
+
+  /// Record matrix multiplication `A[K, M]^T @ B[K, N]`.
+  pub fn matmul_tn(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = matmul_tn_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.matmul_tn(a: a, b: b), req)
+  }
+
+  /// Record batched matrix multiplication `A[..., M, K] @ B[..., K, N]`.
+  pub fn batched_matmul(inout self, a: NodeId, b: NodeId) fails String -> NodeId {
+    self.check_id(a)?
+    self.check_id(b)?
+    let out = batched_matmul_fwd(self.nodes[a].value, self.nodes[b].value)?
+    let req = self.nodes[a].requires_grad || self.nodes[b].requires_grad
+    self.push_node(out, OpKind.batched_matmul(a: a, b: b), req)
+  }
+
+  /// Record linear projection `X @ W^T + bias`.
+  pub fn linear(inout self, x: NodeId, w: NodeId, bias: Option[NodeId]) fails String -> NodeId {
+    self.check_id(x)?
+    self.check_id(w)?
+    let bias_t: Option[Tensor] = match bias {
+      .some(bid) {
+        self.check_id(bid)?
+        Option.some(self.nodes[bid].value)
+      }
+      .none { Option.none }
+    }
+    let out = linear_fwd(self.nodes[x].value, self.nodes[w].value, bias_t)?
+    let bias_req = match bias {
+      .some(bid) { self.nodes[bid].requires_grad }
+      .none { false }
+    }
+    let req = self.nodes[x].requires_grad || self.nodes[w].requires_grad || bias_req
+    self.push_node(out, OpKind.linear(x: x, w: w, bias: bias), req)
+  }
+
+  /// Record embedding gather from `table[vocab, dim]` for `token_ids`.
+  pub fn embedding(inout self, table: NodeId, token_ids: List[USize]) fails String -> NodeId {
+    self.check_id(table)?
+    let out = embedding_fwd(self.nodes[table].value, token_ids)?
+    self.push_node(out, OpKind.embedding(table: table, token_ids: token_ids), self.nodes[table].requires_grad)
+  }
+
+  /// Record RMSNorm along the last dimension, caching only per-row `rstd`.
+  pub fn rms_norm(inout self, x: NodeId, weight: NodeId, eps: F32) fails String -> NodeId {
+    self.check_id(x)?
+    self.check_id(weight)?
+    let fwd = rms_norm_fwd(self.nodes[x].value, self.nodes[weight].value, eps)?
+    let req = self.nodes[x].requires_grad || self.nodes[weight].requires_grad
+    self.push_node(fwd.out, OpKind.rms_norm(x: x, weight: weight, eps: eps, rstd: fwd.rstd), req)
+  }
+
+  /// Record LayerNorm along the last dimension, caching per-row `mean` and `rstd`.
+  pub fn layer_norm(
+    inout self,
+    x: NodeId,
+    weight: NodeId,
+    bias: Option[NodeId],
+    eps: F32
+  ) fails String -> NodeId {
+    self.check_id(x)?
+    self.check_id(weight)?
+    let bias_t: Option[Tensor] = match bias {
+      .some(bid) {
+        self.check_id(bid)?
+        Option.some(self.nodes[bid].value)
+      }
+      .none { Option.none }
+    }
+    let fwd = layer_norm_fwd(self.nodes[x].value, self.nodes[weight].value, bias_t, eps)?
+    let bias_req = match bias {
+      .some(bid) { self.nodes[bid].requires_grad }
+      .none { false }
+    }
+    let req = self.nodes[x].requires_grad || self.nodes[weight].requires_grad || bias_req
+    self.push_node(
+      fwd.out,
+      OpKind.layer_norm(x: x, weight: weight, bias: bias, eps: eps, mean: fwd.mean, rstd: fwd.rstd),
+      req
+    )
+  }
+
+  /// Record RoPE on `[B, H, S, D]` with arbitrary `position_ids` and `RopeScaling`.
+  pub fn rope(
+    inout self,
+    x: NodeId,
+    position_ids: List[USize],
+    theta: F64,
+    scaling: RopeScaling
+  ) fails String -> NodeId {
+    self.check_id(x)?
+    let out = rope_fwd(self.nodes[x].value, position_ids, theta, scaling)?
+    self.push_node(
+      out,
+      OpKind.rope(x: x, position_ids: position_ids, theta: theta, scaling: scaling),
+      self.nodes[x].requires_grad
+    )
+  }
+
+  /// Record RoPE on `[B, S, H, D]` with arbitrary `position_ids` and `RopeScaling`.
+  pub fn rope_bshd(
+    inout self,
+    x: NodeId,
+    position_ids: List[USize],
+    theta: F64,
+    scaling: RopeScaling
+  ) fails String -> NodeId {
+    self.check_id(x)?
+    let out = rope_bshd_fwd(self.nodes[x].value, position_ids, theta, scaling)?
+    self.push_node(
+      out,
+      OpKind.rope_bshd(x: x, position_ids: position_ids, theta: theta, scaling: scaling),
+      self.nodes[x].requires_grad
+    )
+  }
+
+  /// Record fused SwiGLU activation `silu(gate) * up`.
+  pub fn swiglu(inout self, gate: NodeId, up: NodeId) fails String -> NodeId {
+    self.check_id(gate)?
+    self.check_id(up)?
+    let out = swiglu_fwd(self.nodes[gate].value, self.nodes[up].value)?
+    let req = self.nodes[gate].requires_grad || self.nodes[up].requires_grad
+    self.push_node(out, OpKind.swiglu(gate: gate, up: up), req)
+  }
+
+  /// Record SiLU activation.
+  pub fn silu(inout self, x: NodeId) fails String -> NodeId {
+    self.check_id(x)?
+    let out = silu_fwd(self.nodes[x].value)?
+    self.push_node(out, OpKind.silu(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record exact GELU activation.
+  pub fn gelu(inout self, x: NodeId) fails String -> NodeId {
+    self.check_id(x)?
+    let out = gelu_fwd(self.nodes[x].value)?
+    self.push_node(out, OpKind.gelu(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record ReLU activation.
+  pub fn relu(inout self, x: NodeId) fails String -> NodeId {
+    self.check_id(x)?
+    let out = relu_fwd(self.nodes[x].value)?
+    self.push_node(out, OpKind.relu(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record last-dimension softmax.
+  pub fn softmax(inout self, x: NodeId) fails String -> NodeId {
+    self.check_id(x)?
+    let out = softmax_fwd(self.nodes[x].value)?
+    self.push_node(out, OpKind.softmax(x: x), self.nodes[x].requires_grad)
+  }
+
+  /// Record inverted dropout with deterministic `Rng`.
+  pub fn dropout(inout self, x: NodeId, p: F32, training: Bool, inout rng: Rng) fails String -> NodeId {
+    self.check_id(x)?
+    let fwd = dropout_fwd(self.nodes[x].value, p, training, inout rng)?
+    self.push_node(fwd.out, OpKind.dropout(x: x, mask: fwd.mask, scale: fwd.scale), self.nodes[x].requires_grad)
+  }
+
+  /// Record fused numerically stable cross-entropy + optional z-loss with `IGNORE_INDEX` masking.
+  pub fn cross_entropy(
+    inout self,
+    logits: NodeId,
+    ref targets: List[I64],
+    z_loss_weight: F32
+  ) fails String -> CeTapeOut {
+    self.check_id(logits)?
+    let res = cross_entropy_fwd_bwd(self.nodes[logits].value, targets, z_loss_weight)?
+    let loss_t = Tensor.from_f32(List.from([1usize]), List.from([res.loss]))?
+    let loss_id = self.push_node(
+      loss_t,
+      OpKind.cross_entropy(logits: logits, dlogits_cached: res.dlogits, valid_tokens: res.valid_tokens),
+      self.nodes[logits].requires_grad
+    )
+    CeTapeOut(
+      loss_id: loss_id,
+      loss: res.loss,
+      ce_loss: res.ce_loss,
+      z_loss: res.z_loss,
+      valid_tokens: res.valid_tokens
+    )
+  }
+
+  /// Record tiled FlashAttention-2 (saving only `O` and `L = logsumexp [B, H_q, S_q]`).
+  pub fn flash_attention(
+    inout self,
+    q: NodeId,
+    k: NodeId,
+    v: NodeId,
+    doc_ids: List[USize],
+    cfg: FlashAttnConfig
+  ) fails String -> NodeId {
+    self.check_id(q)?
+    self.check_id(k)?
+    self.check_id(v)?
+    let fwd = flash_attention_fwd(self.nodes[q].value, self.nodes[k].value, self.nodes[v].value, doc_ids, cfg)?
+    let req = self.nodes[q].requires_grad || self.nodes[k].requires_grad || self.nodes[v].requires_grad
+    self.push_node(
+      fwd.out,
+      OpKind.flash_attention(q: q, k: k, v: v, lse: fwd.lse, doc_ids: doc_ids, cfg: cfg),
+      req
+    )
+  }
+
+  /// Record sparse MoE top-k routing + SwiGLU expert FFN, returning both the output node and
+  /// a differentiable scalar `aux_loss_id` node that propagates exact load-balancing gradients back through `router_w` and `x`.
+  pub fn moe_route_and_ffn(
+    inout self,
+    x: NodeId,
+    router_w: NodeId,
+    w_gate: List[NodeId],
+    w_up: List[NodeId],
+    w_down: List[NodeId],
+    cfg: MoeConfig
+  ) fails String -> MoeTapeOut {
+    self.check_id(x)?
+    self.check_id(router_w)?
+    let n_exp = cfg.num_experts
+    if w_gate.len() != n_exp || w_up.len() != n_exp || w_down.len() != n_exp {
+      fail "Tape.moe_route_and_ffn: expert node list lengths must equal num_experts ({n_exp})"
+    }
+    var wg_t: List[Tensor] = List.with_capacity(n_exp)
+    var wu_t: List[Tensor] = List.with_capacity(n_exp)
+    var wd_t: List[Tensor] = List.with_capacity(n_exp)
+    var any_req = self.nodes[x].requires_grad || self.nodes[router_w].requires_grad
+    var e = 0usize
+    while e < n_exp {
+      self.check_id(w_gate[e])?
+      self.check_id(w_up[e])?
+      self.check_id(w_down[e])?
+      wg_t.push(self.nodes[w_gate[e]].value)
+      wu_t.push(self.nodes[w_up[e]].value)
+      wd_t.push(self.nodes[w_down[e]].value)
+      if self.nodes[w_gate[e]].requires_grad || self.nodes[w_up[e]].requires_grad || self.nodes[w_down[e]].requires_grad {
+        any_req = true
+      }
+      e += 1usize
+    }
+    let fwd = moe_route_and_ffn_fwd(self.nodes[x].value, self.nodes[router_w].value, wg_t, wu_t, wd_t, cfg)?
+    let out_id = self.push_node(
+      fwd.out,
+      OpKind.moe_route_and_ffn(
+        x: x,
+        router_w: router_w,
+        w_gate: w_gate,
+        w_up: w_up,
+        w_down: w_down,
+        cfg: cfg,
+        cache: fwd.cache
+      ),
+      any_req
+    )
+    let aux_t = Tensor.from_f32(List.from([1usize]), List.from([fwd.aux_loss]))?
+    let aux_req = self.nodes[x].requires_grad || self.nodes[router_w].requires_grad
+    let aux_loss_id = self.push_node(aux_t, OpKind.moe_aux_loss(moe_node: out_id), aux_req)
+    MoeTapeOut(out_id: out_id, aux_loss_id: aux_loss_id, aux_loss: fwd.aux_loss)
+  }
+
+  /// Record an activation-checkpointed segment: executes `recompute` on an ephemeral sub-tape to compute
+  /// ONLY the boundary output tensor, immediately frees all intermediate activations, and re-executes
+  /// `recompute` on a fresh sub-tape during backward for exact gradient parity at O(1) activation memory.
+  pub fn checkpoint(
+    inout self,
+    inputs: List[NodeId],
+    recompute: fn(Tape, List[NodeId]) fails String -> (Tape, NodeId)
+  ) fails String -> NodeId {
+    var sub = Tape.new()
+    var sub_inputs: List[NodeId] = List.with_capacity(inputs.len())
+    var any_req = false
+    var i = 0usize
+    while i < inputs.len() {
+      let id = inputs[i]
+      self.check_id(id)?
+      if self.nodes[id].requires_grad { any_req = true }
+      sub_inputs.push(sub.leaf(self.nodes[id].value, false)?)
+      i += 1usize
+    }
+    let res = recompute(sub, sub_inputs)?
+    var sub_done = res.0
+    let sub_out = res.1
+    let out_val = sub_done.value(sub_out)?
+    sub_done.clear()
+
+    let seg_id = self.checkpoints.len()
+    self.checkpoints.push(CheckpointSegment(inputs: inputs, recompute: recompute))
+    self.push_node(out_val, OpKind.checkpoint_segment(segment_id: seg_id, inputs: inputs), any_req)
+  }
+
+  // -----------------------------------------------------------------------
+  // O(1) Reverse-Index Topological Backward & ParamStore Accumulation
+  // -----------------------------------------------------------------------
+
+  fn accum_node_grad(inout self, target: NodeId, ref g: List[F32]) fails String -> Unit {
+    if !self.nodes[target].requires_grad { return }
+    let need = self.nodes[target].value.numel
+    if g.len() != need {
+      fail "Tape.backward: gradient size ({g.len()}) != node {target} numel ({need})"
+    }
+    if !self.has_grad_flags[target] {
+      self.grads[target] = g
+      self.has_grad_flags[target] = true
+    } else {
+      accum_vec_simd(inout self.grads[target], g)
+    }
+  }
+
+  fn accum_node_grad_neg(inout self, target: NodeId, ref g: List[F32]) fails String -> Unit {
+    if !self.nodes[target].requires_grad { return }
+    let need = self.nodes[target].value.numel
+    if g.len() != need {
+      fail "Tape.backward: gradient size ({g.len()}) != node {target} numel ({need})"
+    }
+    if !self.has_grad_flags[target] {
+      var neg: List[F32] = List.with_capacity(need)
+      var i = 0usize
+      while i < need {
+        neg.push(0.0f32 - g[i])
+        i += 1usize
+      }
+      self.grads[target] = neg
+      self.has_grad_flags[target] = true
+    } else {
+      sub_vec_simd(inout self.grads[target], g)
+    }
+  }
+
+  /// Run O(1)-per-node reverse-index topological backward from `loss_id` with explicit upstream `init_grad`.
+  pub fn backward_with_grad(inout self, loss_id: NodeId, ref init_grad: List[F32]) fails String -> Unit {
+    self.check_id(loss_id)?
+    if init_grad.len() != self.nodes[loss_id].value.numel {
+      fail "Tape.backward_with_grad: init_grad length ({init_grad.len()}) != node numel ({self.nodes[loss_id].value.numel})"
+    }
+    let n = self.nodes.len()
+    let empty_g: List[F32] = List.empty()
+    self.grads = List.filled(n, empty_g)
+    self.has_grad_flags = List.filled(n, false)
+    self.moe_aux_grads = List.filled(n, 0.0f32)
+    if !self.nodes[loss_id].requires_grad {
+      return
+    }
+    self.grads[loss_id] = init_grad
+    self.has_grad_flags[loss_id] = true
+
+    var idx = loss_id + 1usize
+    while idx > 0usize {
+      idx -= 1usize
+      let has_g = self.has_grad_flags[idx]
+      let aux_g = self.moe_aux_grads[idx]
+      if !has_g && aux_g == 0.0f32 { continue }
+
+      let op = self.nodes[idx].op
+      let out_shape = self.nodes[idx].value.shape
+      match op {
+        .leaf_const {}
+        .leaf_param(param_id: _) {}
+        .add(a: aid, b: bid) {
+          let g = self.grads[idx]
+          self.accum_node_grad(aid, g)?
+          self.accum_node_grad(bid, g)?
+        }
+        .sub(a: aid, b: bid) {
+          let g = self.grads[idx]
+          self.accum_node_grad(aid, g)?
+          self.accum_node_grad_neg(bid, g)?
+        }
+        .mul(a: aid, b: bid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let mg = mul_bwd(dout, self.nodes[aid].value, self.nodes[bid].value)?
+          self.accum_node_grad(aid, mg.da.f32_data)?
+          self.accum_node_grad(bid, mg.db.f32_data)?
+        }
+        .scale(x: xid, factor: f) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = scale_bwd(dout, f)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .sum_all(x: xid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = sum_all_bwd(dout, self.nodes[xid].value.shape)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .mean_all(x: xid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = mean_all_bwd(dout, self.nodes[xid].value.shape)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .reshape(x: xid) {
+          let g = self.grads[idx]
+          self.accum_node_grad(xid, g)?
+        }
+        .permute(x: xid, order: ord) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let inv = invert_permutation(ord)
+          let dx = dout.permute(inv)?.to_f32()?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .matmul_nn(a: aid, b: bid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let mg = matmul_nn_bwd(dout, self.nodes[aid].value, self.nodes[bid].value)?
+          self.accum_node_grad(aid, mg.da.f32_data)?
+          self.accum_node_grad(bid, mg.db.f32_data)?
+        }
+        .matmul_nt(a: aid, b: bid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let mg = matmul_nt_bwd(dout, self.nodes[aid].value, self.nodes[bid].value)?
+          self.accum_node_grad(aid, mg.da.f32_data)?
+          self.accum_node_grad(bid, mg.db.f32_data)?
+        }
+        .matmul_tn(a: aid, b: bid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let mg = matmul_tn_bwd(dout, self.nodes[aid].value, self.nodes[bid].value)?
+          self.accum_node_grad(aid, mg.da.f32_data)?
+          self.accum_node_grad(bid, mg.db.f32_data)?
+        }
+        .batched_matmul(a: aid, b: bid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let mg = batched_matmul_bwd(dout, self.nodes[aid].value, self.nodes[bid].value)?
+          self.accum_node_grad(aid, mg.da.f32_data)?
+          self.accum_node_grad(bid, mg.db.f32_data)?
+        }
+        .linear(x: xid, w: wid, bias: opt_b) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let has_b = opt_b.is_some()
+          let lg = linear_bwd(dout, self.nodes[xid].value, self.nodes[wid].value, has_b)?
+          self.accum_node_grad(xid, lg.dx.f32_data)?
+          self.accum_node_grad(wid, lg.dw.f32_data)?
+          match opt_b {
+            .some(bid) {
+              match lg.dbias {
+                .some(db) { self.accum_node_grad(bid, db.f32_data)? }
+                .none {}
+              }
+            }
+            .none {}
+          }
+        }
+        .embedding(table: tid, token_ids: tids) {
+          if self.nodes[tid].requires_grad {
+            let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+            let vocab = self.nodes[tid].value.shape[0usize]
+            let dt = embedding_bwd(dout, tids, vocab)?
+            self.accum_node_grad(tid, dt.f32_data)?
+          }
+        }
+        .rms_norm(x: xid, weight: wid, eps: _, rstd: rs) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let ng = rms_norm_bwd(dout, self.nodes[xid].value, self.nodes[wid].value, rs)?
+          self.accum_node_grad(xid, ng.dx.f32_data)?
+          self.accum_node_grad(wid, ng.dw.f32_data)?
+        }
+        .layer_norm(x: xid, weight: wid, bias: opt_b, eps: _, mean: mn, rstd: rs) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let has_b = opt_b.is_some()
+          let ng = layer_norm_bwd(dout, self.nodes[xid].value, self.nodes[wid].value, mn, rs, has_b)?
+          self.accum_node_grad(xid, ng.dx.f32_data)?
+          self.accum_node_grad(wid, ng.dw.f32_data)?
+          match opt_b {
+            .some(bid) {
+              match ng.dbias {
+                .some(db) { self.accum_node_grad(bid, db.f32_data)? }
+                .none {}
+              }
+            }
+            .none {}
+          }
+        }
+        .rope(x: xid, position_ids: pids, theta: th, scaling: sc) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = rope_bwd(dout, pids, th, sc)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .rope_bshd(x: xid, position_ids: pids, theta: th, scaling: sc) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = rope_bshd_bwd(dout, pids, th, sc)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .swiglu(gate: gid, up: uid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let sg = swiglu_bwd(dout, self.nodes[gid].value, self.nodes[uid].value)?
+          self.accum_node_grad(gid, sg.dgate.f32_data)?
+          self.accum_node_grad(uid, sg.dup.f32_data)?
+        }
+        .silu(x: xid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = silu_bwd(dout, self.nodes[xid].value)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .gelu(x: xid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = gelu_bwd(dout, self.nodes[xid].value)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .relu(x: xid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = relu_bwd(dout, self.nodes[xid].value)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .softmax(x: xid) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = softmax_bwd(dout, self.nodes[idx].value)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .dropout(x: xid, mask: m, scale: s) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let dx = dropout_bwd(dout, m, s)?
+          self.accum_node_grad(xid, dx.f32_data)?
+        }
+        .cross_entropy(logits: lid, dlogits_cached: dl, valid_tokens: _) {
+          let upstream = self.grads[idx][0usize]
+          let scaled = if upstream == 1.0f32 { dl } else { scale_fwd(dl, upstream)? }
+          self.accum_node_grad(lid, scaled.f32_data)?
+        }
+        .flash_attention(q: qid, k: kid, v: vid, lse: lse_t, doc_ids: dids, cfg: cfg_f) {
+          let dout = Tensor.from_f32(out_shape, self.grads[idx])?
+          let fg = flash_attention_bwd(
+            dout,
+            self.nodes[qid].value,
+            self.nodes[kid].value,
+            self.nodes[vid].value,
+            self.nodes[idx].value,
+            lse_t,
+            dids,
+            cfg_f
+          )?
+          self.accum_node_grad(qid, fg.dq.f32_data)?
+          self.accum_node_grad(kid, fg.dk.f32_data)?
+          self.accum_node_grad(vid, fg.dv.f32_data)?
+        }
+        .moe_aux_loss(moe_node: mid) {
+          if has_g {
+            self.moe_aux_grads[mid] += self.grads[idx][0usize]
+          }
+        }
+        .moe_route_and_ffn(
+          x: xid,
+          router_w: rwid,
+          w_gate: wg_ids,
+          w_up: wu_ids,
+          w_down: wd_ids,
+          cfg: mcfg,
+          cache: mcache
+        ) {
+          let dout_buf = if has_g { self.grads[idx] } else { List.filled(self.nodes[idx].value.numel, 0.0f32) }
+          let dout = Tensor.from_f32(out_shape, dout_buf)?
+          let n_exp = mcfg.num_experts
+          var wg_t: List[Tensor] = List.with_capacity(n_exp)
+          var wu_t: List[Tensor] = List.with_capacity(n_exp)
+          var wd_t: List[Tensor] = List.with_capacity(n_exp)
+          var e = 0usize
+          while e < n_exp {
+            wg_t.push(self.nodes[wg_ids[e]].value)
+            wu_t.push(self.nodes[wu_ids[e]].value)
+            wd_t.push(self.nodes[wd_ids[e]].value)
+            e += 1usize
+          }
+          let mg = moe_route_and_ffn_bwd(
+            dout,
+            aux_g,
+            self.nodes[xid].value,
+            self.nodes[rwid].value,
+            wg_t,
+            wu_t,
+            wd_t,
+            mcfg,
+            mcache
+          )?
+          self.accum_node_grad(xid, mg.dx.f32_data)?
+          self.accum_node_grad(rwid, mg.drouter_w.f32_data)?
+          e = 0usize
+          while e < n_exp {
+            self.accum_node_grad(wg_ids[e], mg.dw_gate[e].f32_data)?
+            self.accum_node_grad(wu_ids[e], mg.dw_up[e].f32_data)?
+            self.accum_node_grad(wd_ids[e], mg.dw_down[e].f32_data)?
+            e += 1usize
+          }
+        }
+        .checkpoint_segment(segment_id: sid, inputs: in_ids) {
+          let seg = self.checkpoints[sid]
+          let recompute_fn = seg.recompute
+          var sub = Tape.new()
+          var sub_inputs: List[NodeId] = List.with_capacity(in_ids.len())
+          var k = 0usize
+          while k < in_ids.len() {
+            let orig_id = in_ids[k]
+            sub_inputs.push(sub.leaf(self.nodes[orig_id].value, self.nodes[orig_id].requires_grad)?)
+            k += 1usize
+          }
+          let res = recompute_fn(sub, sub_inputs)?
+          var sub_bwd = res.0
+          let sub_out = res.1
+          let upstream_g = self.grads[idx]
+          sub_bwd.backward_with_grad(sub_out, upstream_g)?
+          k = 0usize
+          while k < in_ids.len() {
+            if sub_bwd.has_grad(sub_inputs[k]) {
+              let sg = sub_bwd.grad_list(sub_inputs[k])?
+              self.accum_node_grad(in_ids[k], sg)?
+            }
+            k += 1usize
+          }
+          sub_bwd.clear()
+        }
+      }
+    }
+  }
+
+  /// Run reverse-mode backward from a scalar loss node (`numel == 1`), seeding upstream gradient `1.0`.
+  pub fn backward(inout self, loss_id: NodeId) fails String -> Unit {
+    self.check_id(loss_id)?
+    if self.nodes[loss_id].value.numel != 1usize {
+      fail "Tape.backward requires a scalar loss node (numel == 1), got {self.nodes[loss_id].value.numel}"
+    }
+    let ones: List[F32] = List.from([1.0f32])
+    self.backward_with_grad(loss_id, ones)?
+  }
+
+  /// Run reverse-mode backward from scalar `loss_id` and accumulate gradients into all linked `ParamStore` entries.
+  pub fn backward_accumulate(inout self, loss_id: NodeId, inout store: ParamStore) fails String -> Unit {
+    self.backward_accumulate_scaled(loss_id, 1.0f32, inout store)?
+  }
+
+  /// Run reverse-mode backward from scalar `loss_id` with initial `loss_scale` (for mixed-precision `GradScaler`)
+  /// and accumulate gradients into all linked `ParamStore` entries.
+  pub fn backward_accumulate_scaled(
+    inout self,
+    loss_id: NodeId,
+    loss_scale: F32,
+    inout store: ParamStore
+  ) fails String -> Unit {
+    self.check_id(loss_id)?
+    if self.nodes[loss_id].value.numel != 1usize {
+      fail "Tape.backward_accumulate_scaled requires a scalar loss node (numel == 1)"
+    }
+    let seed: List[F32] = List.from([loss_scale])
+    self.backward_with_grad(loss_id, seed)?
+    var i = 0usize
+    while i <= loss_id {
+      if self.has_grad_flags[i] {
+        match self.nodes[i].op {
+          .leaf_param(param_id: pid) {
+            store.accum_grad(pid, self.grads[i])?
+          }
+          _ {}
+        }
+      }
+      i += 1usize
+    }
+  }
+}
+
+// =========================================================================
+// Central Finite-Difference GradCheck Harness (`gradcheck_f32`)
+// =========================================================================
+
+/// Diagnostic summary returned by `gradcheck_f32` and `gradcheck_tensor`.
+pub struct GradCheckResult {
+  pub passed: Bool
+  pub max_abs_err: F32
+  pub max_rel_err: F32
+  pub worst_index: USize
+  pub analytic_at_worst: F32
+  pub numeric_at_worst: F32
+  pub checked_elems: USize
+}
+
+/// Verify analytical gradients `analytic_grad` against central finite differences
+/// `(loss_fn(x + eps * e_i) - loss_fn(x - eps * e_i)) / (2 * eps)` for every element of `x`.
+/// Passes iff every element satisfies `|a - n| <= atol + rtol * max(|a|, |n|)`.
+pub fn gradcheck_f32(
+  ref x: List[F32],
+  ref analytic_grad: List[F32],
+  eps: F32,
+  atol: F32,
+  rtol: F32,
+  loss_fn: fn(List[F32]) fails String -> F64
+) fails String -> GradCheckResult {
+  if x.len() != analytic_grad.len() {
+    fail "gradcheck_f32: x length ({x.len()}) != analytic_grad length ({analytic_grad.len()})"
+  }
+  if !f32_is_finite(eps) || eps <= 0.0f32 {
+    fail "gradcheck_f32: eps must be finite and > 0"
+  }
+  var work = x
+  var all_ok = true
+  var saw_non_finite = false
+  var max_abs = 0.0f32
+  var max_rel = 0.0f32
+  var worst_idx = 0usize
+  var worst_ana = 0.0f32
+  var worst_num = 0.0f32
+  let inv_2eps = 1.0 / (2.0 * to_f64(eps))
+
+  var i = 0usize
+  while i < x.len() {
+    let orig = work[i]
+    work[i] = orig + eps
+    let lp = loss_fn(work)?
+    work[i] = orig - eps
+    let lm = loss_fn(work)?
+    work[i] = orig
+
+    if !is_finite(lp) || !is_finite(lm) {
+      fail "gradcheck_f32: non-finite loss at index {i}"
+    }
+    let num_f32 = to_f32((lp - lm) * inv_2eps)
+    let ana_f32 = analytic_grad[i]
+    let diff = abs_f32(ana_f32 - num_f32)
+    let ma = abs_f32(ana_f32)
+    let mn = abs_f32(num_f32)
+    let denom = if ma > mn { ma } else { mn }
+    let rel = if denom > 1.0e-7f32 { diff / denom } else { diff }
+    if !f32_is_finite(diff) {
+      if !saw_non_finite {
+        saw_non_finite = true
+        max_abs = diff
+        max_rel = rel
+        worst_idx = i
+        worst_ana = ana_f32
+        worst_num = num_f32
+      }
+    } else if !saw_non_finite {
+      if diff > max_abs {
+        max_abs = diff
+        worst_idx = i
+        worst_ana = ana_f32
+        worst_num = num_f32
+      }
+      if rel > max_rel { max_rel = rel }
+    }
+    if !approx_eq_f32(ana_f32, num_f32, atol, rtol) {
+      all_ok = false
+    }
+    i += 1usize
+  }
+  GradCheckResult(
+    passed: all_ok,
+    max_abs_err: max_abs,
+    max_rel_err: max_rel,
+    worst_index: worst_idx,
+    analytic_at_worst: worst_ana,
+    numeric_at_worst: worst_num,
+    checked_elems: x.len()
+  )
+}
+
+/// Convenience `Tensor` wrapper over `gradcheck_f32` validating matching shapes before checking.
+pub fn gradcheck_tensor(
+  ref x: Tensor,
+  ref analytic_grad: Tensor,
+  eps: F32,
+  atol: F32,
+  rtol: F32,
+  loss_fn: fn(Tensor) fails String -> F64
+) fails String -> GradCheckResult {
+  if !shapes_equal(x.shape, analytic_grad.shape) {
+    fail "gradcheck_tensor: shape mismatch"
+  }
+  let xf = x.to_f32()?
+  let af = analytic_grad.to_f32()?
+  let shape = x.shape
+  gradcheck_f32(xf.f32_data, af.f32_data, eps, atol, rtol, fn(flat: List[F32]) fails String -> F64 {
+      let t = Tensor.from_f32(shape, flat)?
+      loss_fn(t)?
+  })?
+}
+
+// =========================================================================
+// Comprehensive Central Finite-Difference GradCheck & Autograd Test Suite
+// =========================================================================
+
+fn weighted_loss_f64(ref out: Tensor, ref w: List[F32]) -> F64 {
+  var acc = 0.0
+  var i = 0usize
+  while i < out.numel {
+    acc += to_f64(out.f32_data[i]) * to_f64(w[i])
+    i += 1usize
+  }
+  acc
+}
+
+fn assert_gc(res: GradCheckResult, label: String) -> Unit {
+  if !res.passed {
+    panic("gradcheck FAILED for {label}: max_abs={res.max_abs_err}, max_rel={res.max_rel_err}, idx={res.worst_index}, ana={res.analytic_at_worst}, num={res.numeric_at_worst}")
+  }
+}
+
+test "autograd gradcheck: matmul (NN, NT, TN, batched) and linear (with & without bias)" {
+  var rng = Rng.seed(1001u64)
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  // 1. matmul_nn: [3, 4] @ [4, 5]
+  let a = rng.init_normal(List.from([3usize, 4usize]), 0.0f32, 0.6f32) else panic("a")
+  let b = rng.init_normal(List.from([4usize, 5usize]), 0.0f32, 0.6f32) else panic("b")
+  let dout = rng.init_normal(List.from([3usize, 5usize]), 0.0f32, 0.6f32) else panic("dout")
+  let g_nn = matmul_nn_bwd(dout, a, b) else panic("gnn")
+  assert_gc(gradcheck_tensor(a, g_nn.da, eps, tol, tol, fn(ax: Tensor) fails String -> F64 {
+        weighted_loss_f64(matmul_nn_fwd(ax, b)?, dout.f32_data)
+    }) else panic("gc nn a"), "matmul_nn.da")
+  assert_gc(gradcheck_tensor(b, g_nn.db, eps, tol, tol, fn(bx: Tensor) fails String -> F64 {
+        weighted_loss_f64(matmul_nn_fwd(a, bx)?, dout.f32_data)
+    }) else panic("gc nn b"), "matmul_nn.db")
+
+  // 2. matmul_nt: [3, 4] @ [5, 4]^T
+  let b_nt = rng.init_normal(List.from([5usize, 4usize]), 0.0f32, 0.6f32) else panic("bnt")
+  let g_nt = matmul_nt_bwd(dout, a, b_nt) else panic("gnt")
+  assert_gc(gradcheck_tensor(a, g_nt.da, eps, tol, tol, fn(ax: Tensor) fails String -> F64 {
+        weighted_loss_f64(matmul_nt_fwd(ax, b_nt)?, dout.f32_data)
+    }) else panic("gc nt a"), "matmul_nt.da")
+  assert_gc(gradcheck_tensor(b_nt, g_nt.db, eps, tol, tol, fn(bx: Tensor) fails String -> F64 {
+        weighted_loss_f64(matmul_nt_fwd(a, bx)?, dout.f32_data)
+    }) else panic("gc nt b"), "matmul_nt.db")
+
+  // 3. matmul_tn: [4, 3]^T @ [4, 5]
+  let a_tn = rng.init_normal(List.from([4usize, 3usize]), 0.0f32, 0.6f32) else panic("atn")
+  let g_tn = matmul_tn_bwd(dout, a_tn, b) else panic("gtn")
+  assert_gc(gradcheck_tensor(a_tn, g_tn.da, eps, tol, tol, fn(ax: Tensor) fails String -> F64 {
+        weighted_loss_f64(matmul_tn_fwd(ax, b)?, dout.f32_data)
+    }) else panic("gc tn a"), "matmul_tn.da")
+  assert_gc(gradcheck_tensor(b, g_tn.db, eps, tol, tol, fn(bx: Tensor) fails String -> F64 {
+        weighted_loss_f64(matmul_tn_fwd(a_tn, bx)?, dout.f32_data)
+    }) else panic("gc tn b"), "matmul_tn.db")
+
+  // 4. batched_matmul: [2, 3, 4] @ [2, 4, 3]
+  let ba = rng.init_normal(List.from([2usize, 3usize, 4usize]), 0.0f32, 0.6f32) else panic("ba")
+  let bb = rng.init_normal(List.from([2usize, 4usize, 3usize]), 0.0f32, 0.6f32) else panic("bb")
+  let bdout = rng.init_normal(List.from([2usize, 3usize, 3usize]), 0.0f32, 0.6f32) else panic("bdout")
+  let g_bm = batched_matmul_bwd(bdout, ba, bb) else panic("gbm")
+  assert_gc(gradcheck_tensor(ba, g_bm.da, eps, tol, tol, fn(ax: Tensor) fails String -> F64 {
+        weighted_loss_f64(batched_matmul_fwd(ax, bb)?, bdout.f32_data)
+    }) else panic("gc bm a"), "batched_matmul.da")
+  assert_gc(gradcheck_tensor(bb, g_bm.db, eps, tol, tol, fn(bx: Tensor) fails String -> F64 {
+        weighted_loss_f64(batched_matmul_fwd(ba, bx)?, bdout.f32_data)
+    }) else panic("gc bm b"), "batched_matmul.db")
+
+  // 5. linear (3D [2, 3, 4] with bias [5])
+  let lx = rng.init_normal(List.from([2usize, 3usize, 4usize]), 0.0f32, 0.6f32) else panic("lx")
+  let lw = rng.init_normal(List.from([5usize, 4usize]), 0.0f32, 0.6f32) else panic("lw")
+  let lb = rng.init_normal(List.from([5usize]), 0.0f32, 0.4f32) else panic("lb")
+  let ldout = rng.init_normal(List.from([2usize, 3usize, 5usize]), 0.0f32, 0.6f32) else panic("ldout")
+  let lg = linear_bwd(ldout, lx, lw, true) else panic("lg")
+  let ldb = lg.dbias else panic("dbias")
+  assert_gc(gradcheck_tensor(lx, lg.dx, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(linear_fwd(xx, lw, Option.some(lb))?, ldout.f32_data)
+    }) else panic("gc lin x"), "linear.dx")
+  assert_gc(gradcheck_tensor(lw, lg.dw, eps, tol, tol, fn(ww: Tensor) fails String -> F64 {
+        weighted_loss_f64(linear_fwd(lx, ww, Option.some(lb))?, ldout.f32_data)
+    }) else panic("gc lin w"), "linear.dw")
+  assert_gc(gradcheck_tensor(lb, ldb, eps, tol, tol, fn(bb2: Tensor) fails String -> F64 {
+        weighted_loss_f64(linear_fwd(lx, lw, Option.some(bb2))?, ldout.f32_data)
+    }) else panic("gc lin b"), "linear.dbias")
+}
+
+test "autograd gradcheck: embedding, rms_norm, layer_norm, and rope (none, ntk, yarn + bshd)" {
+  var rng = Rng.seed(1002u64)
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  // 1. Embedding scatter-add (including repeated token IDs!)
+  let table = rng.init_normal(List.from([6usize, 4usize]), 0.0f32, 0.7f32) else panic("table")
+  let tids: List[USize] = List.from([2usize, 0usize, 2usize, 5usize, 2usize])
+  let edout = rng.init_normal(List.from([5usize, 4usize]), 0.0f32, 0.7f32) else panic("edout")
+  let dtable = embedding_bwd(edout, tids, 6usize) else panic("ebwd")
+  assert_gc(gradcheck_tensor(table, dtable, eps, tol, tol, fn(tbl: Tensor) fails String -> F64 {
+        weighted_loss_f64(embedding_fwd(tbl, tids)?, edout.f32_data)
+    }) else panic("gc emb"), "embedding.dtable")
+
+  // 2. RMSNorm
+  let nx = rng.init_normal(List.from([3usize, 6usize]), 0.1f32, 0.8f32) else panic("nx")
+  let nw = rng.init_normal(List.from([6usize]), 1.0f32, 0.3f32) else panic("nw")
+  let ndout = rng.init_normal(List.from([3usize, 6usize]), 0.0f32, 0.6f32) else panic("ndout")
+  let rn_fwd = rms_norm_fwd(nx, nw, 1.0e-5f32) else panic("rnf")
+  let rn_g = rms_norm_bwd(ndout, nx, nw, rn_fwd.rstd) else panic("rnb")
+  assert_gc(gradcheck_tensor(nx, rn_g.dx, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(rms_norm_fwd(xx, nw, 1.0e-5f32)?.out, ndout.f32_data)
+    }) else panic("gc rms x"), "rms_norm.dx")
+  assert_gc(gradcheck_tensor(nw, rn_g.dw, eps, tol, tol, fn(ww: Tensor) fails String -> F64 {
+        weighted_loss_f64(rms_norm_fwd(nx, ww, 1.0e-5f32)?.out, ndout.f32_data)
+    }) else panic("gc rms w"), "rms_norm.dw")
+
+  // 3. LayerNorm (with bias)
+  let nb = rng.init_normal(List.from([6usize]), 0.0f32, 0.3f32) else panic("nb")
+  let ln_fwd = layer_norm_fwd(nx, nw, Option.some(nb), 1.0e-5f32) else panic("lnf")
+  let ln_g = layer_norm_bwd(ndout, nx, nw, ln_fwd.mean, ln_fwd.rstd, true) else panic("lnb")
+  let ln_db = ln_g.dbias else panic("lndb")
+  assert_gc(gradcheck_tensor(nx, ln_g.dx, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(layer_norm_fwd(xx, nw, Option.some(nb), 1.0e-5f32)?.out, ndout.f32_data)
+    }) else panic("gc ln x"), "layer_norm.dx")
+  assert_gc(gradcheck_tensor(nw, ln_g.dw, eps, tol, tol, fn(ww: Tensor) fails String -> F64 {
+        weighted_loss_f64(layer_norm_fwd(nx, ww, Option.some(nb), 1.0e-5f32)?.out, ndout.f32_data)
+    }) else panic("gc ln w"), "layer_norm.dw")
+  assert_gc(gradcheck_tensor(nb, ln_db, eps, tol, tol, fn(bb: Tensor) fails String -> F64 {
+        weighted_loss_f64(layer_norm_fwd(nx, nw, Option.some(bb), 1.0e-5f32)?.out, ndout.f32_data)
+    }) else panic("gc ln b"), "layer_norm.dbias")
+
+  // 4. RoPE (none, ntk, yarn with mscale > 1.0, packed arbitrary position_ids, and BSHD)
+  let rx = rng.init_normal(List.from([2usize, 2usize, 4usize, 6usize]), 0.0f32, 0.7f32) else panic("rx")
+  let rdout = rng.init_normal(List.from([2usize, 2usize, 4usize, 6usize]), 0.0f32, 0.7f32) else panic("rdout")
+  let pos_ids: List[USize] = List.from([0usize, 1usize, 0usize, 1usize, 3usize, 4usize, 0usize, 2usize])
+
+  let sc_none = RopeScaling.none
+  let rg_none = rope_bwd(rdout, pos_ids, 10000.0, sc_none) else panic("rg none")
+  assert_gc(gradcheck_tensor(rx, rg_none, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(rope_fwd(xx, pos_ids, 10000.0, sc_none)?, rdout.f32_data)
+    }) else panic("gc rope none"), "rope.none")
+
+  let sc_ntk = RopeScaling.ntk(factor: 2.5)
+  let rg_ntk = rope_bwd(rdout, pos_ids, 10000.0, sc_ntk) else panic("rg ntk")
+  assert_gc(gradcheck_tensor(rx, rg_ntk, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(rope_fwd(xx, pos_ids, 10000.0, sc_ntk)?, rdout.f32_data)
+    }) else panic("gc rope ntk"), "rope.ntk")
+
+  let sc_yarn = RopeScaling.yarn(factor: 4.0, orig_max_pos: 32usize, beta_fast: 32.0, beta_slow: 1.0, mscale: 1.5)
+  let rg_yarn = rope_bwd(rdout, pos_ids, 10000.0, sc_yarn) else panic("rg yarn")
+  assert_gc(gradcheck_tensor(rx, rg_yarn, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(rope_fwd(xx, pos_ids, 10000.0, sc_yarn)?, rdout.f32_data)
+    }) else panic("gc rope yarn"), "rope.yarn")
+
+  // BSHD layout [B=2, S=4, H=2, D=6]
+  let r_bshd = rng.init_normal(List.from([2usize, 4usize, 2usize, 6usize]), 0.0f32, 0.7f32) else panic("rbshd")
+  let rd_bshd = rng.init_normal(List.from([2usize, 4usize, 2usize, 6usize]), 0.0f32, 0.7f32) else panic("rdbshd")
+  let rg_bshd = rope_bshd_bwd(rd_bshd, pos_ids, 10000.0, sc_yarn) else panic("rgbshd")
+  assert_gc(gradcheck_tensor(r_bshd, rg_bshd, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        weighted_loss_f64(rope_bshd_fwd(xx, pos_ids, 10000.0, sc_yarn)?, rd_bshd.f32_data)
+    }) else panic("gc rope bshd"), "rope_bshd.yarn")
+}
+
+test "autograd gradcheck: activations (swiglu, silu, gelu, relu, softmax), dropout, and cross_entropy (-100 + z_loss)" {
+  var rng = Rng.seed(1003u64)
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  // Avoid exact 0.0 for ReLU kink
+  let gate = Tensor.from_f32(List.from([2usize, 4usize]), List.from([
+        -1.2f32, -0.4f32, 0.35f32, 1.4f32,
+        0.8f32, -0.9f32, 0.25f32, -0.55f32
+  ])) else panic("gate")
+  let up = rng.init_normal(List.from([2usize, 4usize]), 0.0f32, 0.7f32) else panic("up")
+  let dout = rng.init_normal(List.from([2usize, 4usize]), 0.0f32, 0.7f32) else panic("dout")
+
+  // SwiGLU
+  let sg = swiglu_bwd(dout, gate, up) else panic("sg")
+  assert_gc(gradcheck_tensor(gate, sg.dgate, eps, tol, tol, fn(g: Tensor) fails String -> F64 {
+        weighted_loss_f64(swiglu_fwd(g, up)?, dout.f32_data)
+    }) else panic("gc swiglu g"), "swiglu.dgate")
+  assert_gc(gradcheck_tensor(up, sg.dup, eps, tol, tol, fn(u: Tensor) fails String -> F64 {
+        weighted_loss_f64(swiglu_fwd(gate, u)?, dout.f32_data)
+    }) else panic("gc swiglu u"), "swiglu.dup")
+
+  // SiLU, GELU, ReLU, Softmax
+  assert_gc(gradcheck_tensor(gate, silu_bwd(dout, gate) else panic("silu bwd"), eps, tol, tol, fn(x: Tensor) fails String -> F64 {
+        weighted_loss_f64(silu_fwd(x)?, dout.f32_data)
+    }) else panic("gc silu"), "silu")
+  assert_gc(gradcheck_tensor(gate, gelu_bwd(dout, gate) else panic("gelu bwd"), eps, tol, tol, fn(x: Tensor) fails String -> F64 {
+        weighted_loss_f64(gelu_fwd(x)?, dout.f32_data)
+    }) else panic("gc gelu"), "gelu")
+  assert_gc(gradcheck_tensor(gate, relu_bwd(dout, gate) else panic("relu bwd"), eps, tol, tol, fn(x: Tensor) fails String -> F64 {
+        weighted_loss_f64(relu_fwd(x)?, dout.f32_data)
+    }) else panic("gc relu"), "relu")
+  let sm_p = softmax_fwd(gate) else panic("sm")
+  assert_gc(gradcheck_tensor(gate, softmax_bwd(dout, sm_p) else panic("sm bwd"), eps, tol, tol, fn(x: Tensor) fails String -> F64 {
+        weighted_loss_f64(softmax_fwd(x)?, dout.f32_data)
+    }) else panic("gc softmax"), "softmax")
+
+  // Dropout (fixed deterministic seed -> fixed mask)
+  let drop_seed = 888u64
+  var rng_d = Rng.seed(drop_seed)
+  let dfwd = dropout_fwd(gate, 0.35f32, true, inout rng_d) else panic("dfwd")
+  let ddx = dropout_bwd(dout, dfwd.mask, dfwd.scale) else panic("ddx")
+  assert_gc(gradcheck_tensor(gate, ddx, eps, tol, tol, fn(x: Tensor) fails String -> F64 {
+        var r = Rng.seed(drop_seed)
+        weighted_loss_f64(dropout_fwd(x, 0.35f32, true, inout r)?.out, dout.f32_data)
+    }) else panic("gc dropout"), "dropout")
+
+  // Cross-entropy with assistant-only IGNORE_INDEX = -100 masking AND z_loss_weight > 0!
+  let logits = rng.init_normal(List.from([4usize, 5usize]), 0.2f32, 1.1f32) else panic("logits")
+  let targets: List[I64] = List.from([IGNORE_INDEX, 2i64, IGNORE_INDEX, 4i64])
+  let ce = cross_entropy_fwd_bwd(logits, targets, 0.05f32) else panic("ce")
+  assert ce.valid_tokens == 2usize && ce.z_loss > 0.0f32
+  // Ignored rows 0 and 2 must have exact zero gradients
+  var c = 0usize
+  while c < 5usize {
+    assert ce.dlogits.f32_data[c] == 0.0f32
+    assert ce.dlogits.f32_data[10usize + c] == 0.0f32
+    c += 1usize
+  }
+  assert_gc(gradcheck_tensor(logits, ce.dlogits, eps, tol, tol, fn(z: Tensor) fails String -> F64 {
+        to_f64(cross_entropy_fwd_bwd(z, targets, 0.05f32)?.loss)
+    }) else panic("gc ce"), "cross_entropy_with_mask_and_z_loss")
+}
+
+test "autograd gradcheck: FlashAttention-2 (causal + GQA + packed doc_ids) exact dQ, dK, dV" {
+  var rng = Rng.seed(1004u64)
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  // B=2, H_q=4, H_kv=2 (GQA 2:1), S=5, D=4, tiny tile sizes (2x3) + packed doc_ids!
+  let q = rng.init_normal(List.from([2usize, 4usize, 5usize, 4usize]), 0.0f32, 0.6f32) else panic("q")
+  let k = rng.init_normal(List.from([2usize, 2usize, 5usize, 4usize]), 0.0f32, 0.6f32) else panic("k")
+  let v = rng.init_normal(List.from([2usize, 2usize, 5usize, 4usize]), 0.0f32, 0.6f32) else panic("v")
+  let dout = rng.init_normal(q.shape, 0.0f32, 0.6f32) else panic("dout")
+  let doc_ids: List[USize] = List.from([
+      0usize, 0usize, 0usize, 1usize, 1usize,
+      7usize, 7usize, 8usize, 8usize, 8usize
+  ])
+  let cfg = FlashAttnConfig.new(true, 0.0f32, 2usize, 3usize)
+  let fwd = flash_attention_fwd(q, k, v, doc_ids, cfg) else panic("fa fwd")
+  let g = flash_attention_bwd(dout, q, k, v, fwd.out, fwd.lse, doc_ids, cfg) else panic("fa bwd")
+
+  assert_gc(gradcheck_tensor(q, g.dq, eps, tol, tol, fn(qx: Tensor) fails String -> F64 {
+        weighted_loss_f64(flash_attention_fwd(qx, k, v, doc_ids, cfg)?.out, dout.f32_data)
+    }) else panic("gc fa q"), "flash_attention.dq")
+  assert_gc(gradcheck_tensor(k, g.dk, eps, tol, tol, fn(kx: Tensor) fails String -> F64 {
+        weighted_loss_f64(flash_attention_fwd(q, kx, v, doc_ids, cfg)?.out, dout.f32_data)
+    }) else panic("gc fa k"), "flash_attention.dk")
+  assert_gc(gradcheck_tensor(v, g.dv, eps, tol, tol, fn(vx: Tensor) fails String -> F64 {
+        weighted_loss_f64(flash_attention_fwd(q, k, vx, doc_ids, cfg)?.out, dout.f32_data)
+    }) else panic("gc fa v"), "flash_attention.dv")
+}
+
+test "autograd gradcheck: MoE top-k router + SwiGLU experts + Switch/Mixtral load-balancing aux loss" {
+  var rng = Rng.seed(1005u64)
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  let cfg = MoeConfig.new(3usize, 2usize, 0.25f32)
+  // Construct well-separated router logits (via distinct rows in x and router_w) so eps perturbation never flips top-k order
+  let x = Tensor.from_f32(List.from([3usize, 4usize]), List.from([
+        1.1f32, -0.5f32, 0.3f32, 0.2f32,
+        -0.4f32, 1.2f32, -0.3f32, 0.5f32,
+        0.2f32, -0.6f32, 1.3f32, -0.4f32
+  ])) else panic("x")
+  let rw = Tensor.from_f32(List.from([3usize, 4usize]), List.from([
+        1.4f32, 0.1f32, -0.2f32, 0.3f32,
+        -0.2f32, 1.5f32, 0.1f32, -0.1f32,
+        0.1f32, -0.3f32, 1.6f32, 0.2f32
+  ])) else panic("rw")
+  var wg: List[Tensor] = List.empty()
+  var wu: List[Tensor] = List.empty()
+  var wd: List[Tensor] = List.empty()
+  var e = 0usize
+  while e < 3usize {
+    wg.push(rng.init_normal(List.from([5usize, 4usize]), 0.0f32, 0.5f32) else panic("wg"))
+    wu.push(rng.init_normal(List.from([5usize, 4usize]), 0.0f32, 0.5f32) else panic("wu"))
+    wd.push(rng.init_normal(List.from([4usize, 5usize]), 0.0f32, 0.5f32) else panic("wd"))
+    e += 1usize
+  }
+  let dout = rng.init_normal(x.shape, 0.0f32, 0.5f32) else panic("dout")
+
+  // Test through Tape so BOTH routed output AND aux_loss flow backward together!
+  var tape = Tape.new()
+  let x_id = tape.leaf(x, true) else panic("x_id")
+  let rw_id = tape.leaf(rw, true) else panic("rw_id")
+  var wg_ids: List[NodeId] = List.empty()
+  var wu_ids: List[NodeId] = List.empty()
+  var wd_ids: List[NodeId] = List.empty()
+  e = 0usize
+  while e < 3usize {
+    wg_ids.push(tape.leaf(wg[e], true) else panic("wg_id"))
+    wu_ids.push(tape.leaf(wu[e], true) else panic("wu_id"))
+    wd_ids.push(tape.leaf(wd[e], true) else panic("wd_id"))
+    e += 1usize
+  }
+  let dout_id = tape.leaf(dout, false) else panic("dout_id")
+  let mout = tape.moe_route_and_ffn(x_id, rw_id, wg_ids, wu_ids, wd_ids, cfg) else panic("moe tape")
+  let main_term = tape.sum_all(tape.mul(mout.out_id, dout_id) else panic("mul")) else panic("sum")
+  let total_loss_id = tape.add(main_term, mout.aux_loss_id) else panic("add aux")
+  tape.backward(total_loss_id) else panic("bwd moe")
+
+  let gx = tape.grad(x_id) else panic("gx")
+  let grw = tape.grad(rw_id) else panic("grw")
+  let gwg0 = tape.grad(wg_ids[0usize]) else panic("gwg0")
+  let gwu1 = tape.grad(wu_ids[1usize]) else panic("gwu1")
+  let gwd2 = tape.grad(wd_ids[2usize]) else panic("gwd2")
+
+  assert_gc(gradcheck_tensor(x, gx, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        let f = moe_route_and_ffn_fwd(xx, rw, wg, wu, wd, cfg)?
+        weighted_loss_f64(f.out, dout.f32_data) + to_f64(f.aux_loss)
+    }) else panic("gc moe x"), "moe.dx")
+  assert_gc(gradcheck_tensor(rw, grw, eps, tol, tol, fn(rwx: Tensor) fails String -> F64 {
+        let f = moe_route_and_ffn_fwd(x, rwx, wg, wu, wd, cfg)?
+        weighted_loss_f64(f.out, dout.f32_data) + to_f64(f.aux_loss)
+    }) else panic("gc moe rw"), "moe.drouter_w")
+  assert_gc(gradcheck_tensor(wg[0usize], gwg0, eps, tol, tol, fn(w0: Tensor) fails String -> F64 {
+        var wgs = wg
+        wgs[0usize] = w0
+        let f = moe_route_and_ffn_fwd(x, rw, wgs, wu, wd, cfg)?
+        weighted_loss_f64(f.out, dout.f32_data) + to_f64(f.aux_loss)
+    }) else panic("gc moe wg0"), "moe.dw_gate[0]")
+  assert_gc(gradcheck_tensor(wu[1usize], gwu1, eps, tol, tol, fn(w1: Tensor) fails String -> F64 {
+        var wus = wu
+        wus[1usize] = w1
+        let f = moe_route_and_ffn_fwd(x, rw, wg, wus, wd, cfg)?
+        weighted_loss_f64(f.out, dout.f32_data) + to_f64(f.aux_loss)
+    }) else panic("gc moe wu1"), "moe.dw_up[1]")
+  assert_gc(gradcheck_tensor(wd[2usize], gwd2, eps, tol, tol, fn(w2: Tensor) fails String -> F64 {
+        var wds = wd
+        wds[2usize] = w2
+        let f = moe_route_and_ffn_fwd(x, rw, wg, wu, wds, cfg)?
+        weighted_loss_f64(f.out, dout.f32_data) + to_f64(f.aux_loss)
+    }) else panic("gc moe wd2"), "moe.dw_down[2]")
+  tape.clear()
+}
+
+fn transformer_block_subgraph(
+  inout tape: Tape,
+  ref ins: List[NodeId],
+  batch: USize,
+  seq: USize,
+  n_heads: USize,
+  n_kv_heads: USize,
+  head_dim: USize,
+  ref pos_ids: List[USize],
+  ref doc_ids: List[USize],
+  ref attn_cfg: FlashAttnConfig
+) fails String -> NodeId {
+  // ins = [x, rms1_w, wq, wk, wv, wo, rms2_w, wgate, wup, wdown]
+  let x = ins[0usize]
+  let dim = n_heads * head_dim
+  let h1 = tape.rms_norm(x, ins[1usize], 1.0e-5f32)?
+  let q_lin = tape.linear(h1, ins[2usize], Option.none)?
+  let k_lin = tape.linear(h1, ins[3usize], Option.none)?
+  let v_lin = tape.linear(h1, ins[4usize], Option.none)?
+  let p_ord = List.from([0usize, 2usize, 1usize, 3usize])
+  let q4 = tape.permute(tape.reshape(q_lin, List.from([batch, seq, n_heads, head_dim]))?, p_ord)?
+  let k4 = tape.permute(tape.reshape(k_lin, List.from([batch, seq, n_kv_heads, head_dim]))?, p_ord)?
+  let v4 = tape.permute(tape.reshape(v_lin, List.from([batch, seq, n_kv_heads, head_dim]))?, p_ord)?
+  let qr = tape.rope(q4, pos_ids, 10000.0, RopeScaling.none)?
+  let kr = tape.rope(k4, pos_ids, 10000.0, RopeScaling.none)?
+  let ao = tape.flash_attention(qr, kr, v4, doc_ids, attn_cfg)?
+  let ao_flat = tape.reshape(tape.permute(ao, p_ord)?, List.from([batch, seq, dim]))?
+  let attn_out = tape.linear(ao_flat, ins[5usize], Option.none)?
+  let res1 = tape.add(x, attn_out)?
+  let h2 = tape.rms_norm(res1, ins[6usize], 1.0e-5f32)?
+  let g_proj = tape.linear(h2, ins[7usize], Option.none)?
+  let u_proj = tape.linear(h2, ins[8usize], Option.none)?
+  let act = tape.swiglu(g_proj, u_proj)?
+  let ffn_out = tape.linear(act, ins[9usize], Option.none)?
+  tape.add(res1, ffn_out)?
+}
+
+test "autograd: multi-op Transformer Tape, ParamStore backward_accumulate, activation checkpointing exact parity, and gradcheck" {
+  var rng = Rng.seed(1006u64)
+  let b = 1usize
+  let s = 4usize
+  let vocab = 8usize
+  let dim = 8usize
+  let hidden = 12usize
+  let n_heads = 2usize
+  let n_kv_heads = 1usize
+  let head_dim = 4usize
+
+  var store_full = ParamStore.new()
+  let emb_id = store_full.add("tok_emb", rng.init_normal(List.from([vocab, dim]), 0.0f32, 0.4f32) else panic("emb"), true) else panic("add")
+  let rn1_id = store_full.add("l0.rn1", rng.init_normal(List.from([dim]), 1.0f32, 0.1f32) else panic("rn1"), true) else panic("add")
+  let wq_id = store_full.add("l0.wq", rng.init_normal(List.from([dim, dim]), 0.0f32, 0.35f32) else panic("wq"), true) else panic("add")
+  let wk_id = store_full.add("l0.wk", rng.init_normal(List.from([n_kv_heads * head_dim, dim]), 0.0f32, 0.35f32) else panic("wk"), true) else panic("add")
+  let wv_id = store_full.add("l0.wv", rng.init_normal(List.from([n_kv_heads * head_dim, dim]), 0.0f32, 0.35f32) else panic("wv"), true) else panic("add")
+  let wo_id = store_full.add("l0.wo", rng.init_normal(List.from([dim, dim]), 0.0f32, 0.35f32) else panic("wo"), true) else panic("add")
+  let rn2_id = store_full.add("l0.rn2", rng.init_normal(List.from([dim]), 1.0f32, 0.1f32) else panic("rn2"), true) else panic("add")
+  let wg_id = store_full.add("l0.wg", rng.init_normal(List.from([hidden, dim]), 0.0f32, 0.35f32) else panic("wg"), true) else panic("add")
+  let wu_id = store_full.add("l0.wu", rng.init_normal(List.from([hidden, dim]), 0.0f32, 0.35f32) else panic("wu"), true) else panic("add")
+  let wd_id = store_full.add("l0.wd", rng.init_normal(List.from([dim, hidden]), 0.0f32, 0.35f32) else panic("wd"), true) else panic("add")
+  let rn_f_id = store_full.add("rn_final", rng.init_normal(List.from([dim]), 1.0f32, 0.1f32) else panic("rnf"), true) else panic("add")
+  let head_id = store_full.add("lm_head", rng.init_normal(List.from([vocab, dim]), 0.0f32, 0.35f32) else panic("lmh"), true) else panic("add")
+
+  // Clone identical store for checkpointed run
+  var store_ckpt = ParamStore.new()
+  var pi = 0usize
+  while pi < store_full.len() {
+    let p = store_full.get(pi) else panic("get")
+    let _ = store_ckpt.add(p.name, p.data, p.requires_grad) else panic("add ckpt")
+    pi += 1usize
+  }
+
+  let input_ids: List[USize] = List.from([1usize, 3usize, 2usize, 5usize])
+  let labels: List[I64] = List.from([IGNORE_INDEX, 2i64, 5i64, 7i64])
+  let pos_ids: List[USize] = List.from([0usize, 1usize, 0usize, 1usize])
+  let doc_ids: List[USize] = List.from([0usize, 0usize, 1usize, 1usize])
+  let attn_cfg = FlashAttnConfig.new(true, 0.0f32, 2usize, 2usize)
+
+  // 1. Uncheckpointed full Tape forward + backward_accumulate
+  var tape_full = Tape.new()
+  let te_f = tape_full.param_from_store(store_full, emb_id) else panic("p")
+  let x0_f = tape_full.reshape(tape_full.embedding(te_f, input_ids) else panic("emb"), List.from([b, s, dim])) else panic("rsh")
+  let block_ins_f: List[NodeId] = List.from([
+      x0_f,
+      tape_full.param_from_store(store_full, rn1_id) else panic("p"),
+      tape_full.param_from_store(store_full, wq_id) else panic("p"),
+      tape_full.param_from_store(store_full, wk_id) else panic("p"),
+      tape_full.param_from_store(store_full, wv_id) else panic("p"),
+      tape_full.param_from_store(store_full, wo_id) else panic("p"),
+      tape_full.param_from_store(store_full, rn2_id) else panic("p"),
+      tape_full.param_from_store(store_full, wg_id) else panic("p"),
+      tape_full.param_from_store(store_full, wu_id) else panic("p"),
+      tape_full.param_from_store(store_full, wd_id) else panic("p")
+  ])
+  let h_f = transformer_block_subgraph(
+    inout tape_full, block_ins_f, b, s, n_heads, n_kv_heads, head_dim, pos_ids, doc_ids, attn_cfg
+  ) else panic("blk full")
+  let hn_f = tape_full.rms_norm(h_f, tape_full.param_from_store(store_full, rn_f_id) else panic("p"), 1.0e-5f32) else panic("rnf")
+  let logits_f = tape_full.linear(hn_f, tape_full.param_from_store(store_full, head_id) else panic("p"), Option.none) else panic("head")
+  let ce_f = tape_full.cross_entropy(logits_f, labels, 0.01f32) else panic("ce")
+  tape_full.backward_accumulate(ce_f.loss_id, inout store_full) else panic("bwd full")
+
+  // 2. Activation-checkpointed Tape forward + backward_accumulate
+  var tape_ckpt = Tape.new()
+  let te_c = tape_ckpt.param_from_store(store_ckpt, emb_id) else panic("p")
+  let x0_c = tape_ckpt.reshape(tape_ckpt.embedding(te_c, input_ids) else panic("emb"), List.from([b, s, dim])) else panic("rsh")
+  let block_ins_c: List[NodeId] = List.from([
+      x0_c,
+      tape_ckpt.param_from_store(store_ckpt, rn1_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wq_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wk_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wv_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wo_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, rn2_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wg_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wu_id) else panic("p"),
+      tape_ckpt.param_from_store(store_ckpt, wd_id) else panic("p")
+  ])
+  let h_c = tape_ckpt.checkpoint(block_ins_c, fn(sub_in: Tape, sins: List[NodeId]) fails String -> (Tape, NodeId) {
+      var sub = sub_in
+      let out = transformer_block_subgraph(
+        inout sub, sins, b, s, n_heads, n_kv_heads, head_dim, pos_ids, doc_ids, attn_cfg
+      )?
+      (sub, out)
+  }) else panic("blk ckpt")
+  let hn_c = tape_ckpt.rms_norm(h_c, tape_ckpt.param_from_store(store_ckpt, rn_f_id) else panic("p"), 1.0e-5f32) else panic("rnf")
+  let logits_c = tape_ckpt.linear(hn_c, tape_ckpt.param_from_store(store_ckpt, head_id) else panic("p"), Option.none) else panic("head")
+  let ce_c = tape_ckpt.cross_entropy(logits_c, labels, 0.01f32) else panic("ce")
+  tape_ckpt.backward_accumulate(ce_c.loss_id, inout store_ckpt) else panic("bwd ckpt")
+
+  // Verify activation checkpointing saves arena nodes AND yields exact loss + exact gradients!
+  assert tape_ckpt.len() < tape_full.len()
+  assert tape_ckpt.checkpoint_count() == 1usize
+  assert approx_eq_f32(ce_c.loss, ce_f.loss, 1.0e-6f32, 1.0e-6f32)
+  pi = 0usize
+  while pi < store_full.len() {
+    let pf = store_full.get(pi) else panic("pf")
+    let pc = store_ckpt.get(pi) else panic("pc")
+    var j = 0usize
+    while j < pf.grad.len() {
+      assert approx_eq_f32(pc.grad[j], pf.grad[j], 1.0e-6f32, 1.0e-6f32)
+      j += 1usize
+    }
+    pi += 1usize
+  }
+
+  // 3. End-to-end central finite-difference gradcheck on full Transformer wq & tok_emb weights!
+  let wq_param = store_full.get(wq_id) else panic("wq_p")
+  let wq_grad_t = Tensor.from_f32(wq_param.data.shape, wq_param.grad) else panic("wq_g")
+  assert_gc(gradcheck_tensor(wq_param.data, wq_grad_t, 1.0e-3f32, 1.0e-3f32, 1.0e-3f32, fn(wq_try: Tensor) fails String -> F64 {
+        var t = Tape.new()
+        let te = t.leaf(store_full.get(emb_id)?.data, false)?
+        let x0 = t.reshape(t.embedding(te, input_ids)?, List.from([b, s, dim]))?
+        let ins_t: List[NodeId] = List.from([
+            x0,
+            t.leaf(store_full.get(rn1_id)?.data, false)?,
+            t.leaf(wq_try, false)?,
+            t.leaf(store_full.get(wk_id)?.data, false)?,
+            t.leaf(store_full.get(wv_id)?.data, false)?,
+            t.leaf(store_full.get(wo_id)?.data, false)?,
+            t.leaf(store_full.get(rn2_id)?.data, false)?,
+            t.leaf(store_full.get(wg_id)?.data, false)?,
+            t.leaf(store_full.get(wu_id)?.data, false)?,
+            t.leaf(store_full.get(wd_id)?.data, false)?
+        ])
+        let h = transformer_block_subgraph(
+          inout t, ins_t, b, s, n_heads, n_kv_heads, head_dim, pos_ids, doc_ids, attn_cfg
+        )?
+        let hn = t.rms_norm(h, t.leaf(store_full.get(rn_f_id)?.data, false)?, 1.0e-5f32)?
+        let lg = t.linear(hn, t.leaf(store_full.get(head_id)?.data, false)?, Option.none)?
+        let ce = t.cross_entropy(lg, labels, 0.01f32)?
+        to_f64(ce.loss)
+    }) else panic("gc transformer wq"), "transformer_block.wq")
+
+  // 4. Verify mark / reset_to_mark / clear arena lifecycle (0 leaks)
+  let mk = tape_ckpt.mark()
+  let extra = tape_ckpt.scale(ce_c.loss_id, 2.0f32) else panic("extra")
+  assert extra == mk.node_len && tape_ckpt.len() == mk.node_len + 1usize
+  tape_ckpt.reset_to_mark(mk)
+  assert tape_ckpt.len() == mk.node_len
+  tape_ckpt.clear()
+  tape_full.clear()
+  assert tape_ckpt.len() == 0usize && tape_full.len() == 0usize
+}
+
+test "autograd: full Tape OpKind coverage, non-causal cross-attn MQA gradcheck, top-1 MoE empty expert, tied weights & mixed precision step" {
+  var rng = Rng.seed(2028u64)
+  let eps = 1.0e-3f32
+  let tol = 1.0e-3f32
+
+  // 1. Non-causal cross-attention MQA (S_q=4 != S_k=6, H_q=3, H_kv=1) FlashAttention-2 gradcheck
+  let q = rng.init_normal(List.from([1usize, 3usize, 4usize, 4usize]), 0.0f32, 0.6f32) else panic("q")
+  let k = rng.init_normal(List.from([1usize, 1usize, 6usize, 4usize]), 0.0f32, 0.6f32) else panic("k")
+  let v = rng.init_normal(List.from([1usize, 1usize, 6usize, 4usize]), 0.0f32, 0.6f32) else panic("v")
+  let dout_a = rng.init_normal(q.shape, 0.0f32, 0.6f32) else panic("da")
+  let no_docs: List[USize] = List.empty()
+  let cfg_cross = FlashAttnConfig.new(false, 0.0f32, 2usize, 3usize)
+  let fa_c = flash_attention_fwd(q, k, v, no_docs, cfg_cross) else panic("fac")
+  let fg_c = flash_attention_bwd(dout_a, q, k, v, fa_c.out, fa_c.lse, no_docs, cfg_cross) else panic("fgc")
+  assert_gc(gradcheck_tensor(q, fg_c.dq, eps, tol, tol, fn(qx: Tensor) fails String -> F64 {
+        weighted_loss_f64(flash_attention_fwd(qx, k, v, no_docs, cfg_cross)?.out, dout_a.f32_data)
+    }) else panic("gc mqa q"), "flash_attn_mqa_cross.dq")
+  assert_gc(gradcheck_tensor(k, fg_c.dk, eps, tol, tol, fn(kx: Tensor) fails String -> F64 {
+        weighted_loss_f64(flash_attention_fwd(q, kx, v, no_docs, cfg_cross)?.out, dout_a.f32_data)
+    }) else panic("gc mqa k"), "flash_attn_mqa_cross.dk")
+  assert_gc(gradcheck_tensor(v, fg_c.dv, eps, tol, tol, fn(vx: Tensor) fails String -> F64 {
+        weighted_loss_f64(flash_attention_fwd(q, k, vx, no_docs, cfg_cross)?.out, dout_a.f32_data)
+    }) else panic("gc mqa v"), "flash_attn_mqa_cross.dv")
+
+  // 2. Switch-style top_k=1 MoE where expert 2 receives ZERO tokens (verifies empty-expert zero grads + aux grad!)
+  let cfg_s = MoeConfig.new(3usize, 1usize, 0.2f32)
+  let mx = Tensor.from_f32(List.from([2usize, 3usize]), List.from([
+        1.5f32, -0.3f32, 0.1f32,
+        -0.2f32, 1.4f32, -0.1f32
+  ])) else panic("mx")
+  let mrw = Tensor.from_f32(List.from([3usize, 3usize]), List.from([
+        2.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+        -2.0f32, -2.0f32, 0.0f32
+  ])) else panic("mrw")
+  var mwg: List[Tensor] = List.empty()
+  var mwu: List[Tensor] = List.empty()
+  var mwd: List[Tensor] = List.empty()
+  var e = 0usize
+  while e < 3usize {
+    mwg.push(rng.init_normal(List.from([4usize, 3usize]), 0.0f32, 0.5f32) else panic("mwg"))
+    mwu.push(rng.init_normal(List.from([4usize, 3usize]), 0.0f32, 0.5f32) else panic("mwu"))
+    mwd.push(rng.init_normal(List.from([3usize, 4usize]), 0.0f32, 0.5f32) else panic("mwd"))
+    e += 1usize
+  }
+  let mdout = rng.init_normal(mx.shape, 0.0f32, 0.5f32) else panic("mdout")
+  let mf = moe_route_and_ffn_fwd(mx, mrw, mwg, mwu, mwd, cfg_s) else panic("mf")
+  let mg = moe_route_and_ffn_bwd(mdout, 1.0f32, mx, mrw, mwg, mwu, mwd, cfg_s, mf.cache) else panic("mg")
+  // Expert 2 got 0 tokens -> dw_gate[2], dw_up[2], dw_down[2] must be exact zeros
+  for gv in mg.dw_gate[2usize].f32_data { assert gv == 0.0f32 }
+  for gv in mg.dw_down[2usize].f32_data { assert gv == 0.0f32 }
+  assert_gc(gradcheck_tensor(mrw, mg.drouter_w, eps, tol, tol, fn(rwx: Tensor) fails String -> F64 {
+        let f = moe_route_and_ffn_fwd(mx, rwx, mwg, mwu, mwd, cfg_s)?
+        weighted_loss_f64(f.out, mdout.f32_data) + to_f64(f.aux_loss)
+    }) else panic("gc top1 rw"), "moe_top1_empty_expert.drouter_w")
+
+  // 3. Extreme-logit cross-entropy stability (no Inf/NaN at logits ~1000.0)
+  let huge = Tensor.from_f32(List.from([2usize, 3usize]), List.from([
+        1000.0f32, 1001.0f32, 1002.0f32,
+        -1000.0f32, -999.0f32, -998.0f32
+  ])) else panic("huge")
+  let h_ce = cross_entropy_fwd_bwd(huge, List.from([2i64, 1i64]), 0.0f32) else panic("hce")
+  assert f32_is_finite(h_ce.loss)
+  for g in h_ce.dlogits.f32_data { assert f32_is_finite(g) }
+
+  // 4. Tape OpKind coverage: sub, scale, mean_all, layer_norm (w/ & w/o bias), gelu, silu, relu,
+  //    softmax, dropout, matmul_nn/nt/tn, batched_matmul, rope_bshd
+  let tx = Tensor.from_f32(List.from([2usize, 4usize]), List.from([
+        0.7f32, -0.5f32, 1.1f32, -0.3f32,
+        -0.8f32, 0.6f32, -0.4f32, 0.9f32
+  ])) else panic("tx")
+  let tw = rng.init_normal(List.from([4usize, 4usize]), 0.0f32, 0.5f32) else panic("tw")
+  let lnw = rng.init_normal(List.from([4usize]), 1.0f32, 0.2f32) else panic("lnw")
+  let lnb = rng.init_normal(List.from([4usize]), 0.0f32, 0.2f32) else panic("lnb")
+  let dseed = 4242u64
+
+  var t_ops = Tape.new()
+  let tx_id = t_ops.leaf(tx, true) else panic("tx_id")
+  let tw_id = t_ops.leaf(tw, true) else panic("tw_id")
+  let lnw_id = t_ops.leaf(lnw, true) else panic("lnw_id")
+  let lnb_id = t_ops.leaf(lnb, true) else panic("lnb_id")
+  let a1 = t_ops.matmul_nn(tx_id, tw_id) else panic("mm_nn")
+  let a2 = t_ops.matmul_nt(a1, tw_id) else panic("mm_nt")
+  let a3 = t_ops.layer_norm(a2, lnw_id, Option.some(lnb_id), 1.0e-5f32) else panic("ln")
+  let a4 = t_ops.layer_norm(a3, lnw_id, Option.none, 1.0e-5f32) else panic("ln_nobias")
+  let a5 = t_ops.sub(t_ops.gelu(a4) else panic("gelu"), t_ops.scale(t_ops.silu(a3) else panic("silu"), 0.5f32) else panic("sc")) else panic("sub")
+  let a6 = t_ops.softmax(a5) else panic("sm")
+  let a7 = t_ops.relu(t_ops.add(a6, tx_id) else panic("add")) else panic("relu")
+  var rng_td = Rng.seed(dseed)
+  let a8 = t_ops.dropout(a7, 0.25f32, true, inout rng_td) else panic("drop")
+  let a9 = t_ops.rope_bshd(t_ops.reshape(a8, List.from([1usize, 2usize, 1usize, 4usize])) else panic("rsh"), List.from([0usize, 1usize]), 10000.0, RopeScaling.ntk(factor: 2.0)) else panic("rb")
+  let a10 = t_ops.batched_matmul(t_ops.reshape(a9, List.from([1usize, 2usize, 4usize])) else panic("rsh1"), t_ops.reshape(tw_id, List.from([1usize, 4usize, 4usize])) else panic("rsh2")) else panic("bmm")
+  let a11 = t_ops.matmul_tn(tw_id, t_ops.reshape(a10, List.from([4usize, 2usize])) else panic("rsh3")) else panic("mm_tn")
+  let t_loss = t_ops.mean_all(a11) else panic("mean")
+  t_ops.backward(t_loss) else panic("bwd ops")
+  let t_gx = t_ops.grad(tx_id) else panic("tgx")
+  let t_gw = t_ops.grad(tw_id) else panic("tgw")
+
+  assert_gc(gradcheck_tensor(tx, t_gx, eps, tol, tol, fn(xx: Tensor) fails String -> F64 {
+        var tt = Tape.new()
+        let xid = tt.leaf(xx, false)?
+        let wid = tt.leaf(tw, false)?
+        let lwid = tt.leaf(lnw, false)?
+        let lbid = tt.leaf(lnb, false)?
+        let z1 = tt.matmul_nn(xid, wid)?
+        let z2 = tt.matmul_nt(z1, wid)?
+        let z3 = tt.layer_norm(z2, lwid, Option.some(lbid), 1.0e-5f32)?
+        let z4 = tt.layer_norm(z3, lwid, Option.none, 1.0e-5f32)?
+        let z5 = tt.sub(tt.gelu(z4)?, tt.scale(tt.silu(z3)?, 0.5f32)?)?
+        let z6 = tt.softmax(z5)?
+        let z7 = tt.relu(tt.add(z6, xid)?)?
+        var r = Rng.seed(dseed)
+        let z8 = tt.dropout(z7, 0.25f32, true, inout r)?
+        let z9 = tt.rope_bshd(tt.reshape(z8, List.from([1usize, 2usize, 1usize, 4usize]))?, List.from([0usize, 1usize]), 10000.0, RopeScaling.ntk(factor: 2.0))?
+        let z10 = tt.batched_matmul(tt.reshape(z9, List.from([1usize, 2usize, 4usize]))?, tt.reshape(wid, List.from([1usize, 4usize, 4usize]))?)?
+        let z11 = tt.matmul_tn(wid, tt.reshape(z10, List.from([4usize, 2usize]))?)?
+        let zl = tt.mean_all(z11)?
+        to_f64(tt.value(zl)?.f32_data[0usize])
+    }) else panic("gc tape all ops x"), "tape_all_ops.dx")
+  assert_gc(gradcheck_tensor(tw, t_gw, eps, tol, tol, fn(ww: Tensor) fails String -> F64 {
+        var tt = Tape.new()
+        let xid = tt.leaf(tx, false)?
+        let wid = tt.leaf(ww, false)?
+        let lwid = tt.leaf(lnw, false)?
+        let lbid = tt.leaf(lnb, false)?
+        let z1 = tt.matmul_nn(xid, wid)?
+        let z2 = tt.matmul_nt(z1, wid)?
+        let z3 = tt.layer_norm(z2, lwid, Option.some(lbid), 1.0e-5f32)?
+        let z4 = tt.layer_norm(z3, lwid, Option.none, 1.0e-5f32)?
+        let z5 = tt.sub(tt.gelu(z4)?, tt.scale(tt.silu(z3)?, 0.5f32)?)?
+        let z6 = tt.softmax(z5)?
+        let z7 = tt.relu(tt.add(z6, xid)?)?
+        var r = Rng.seed(dseed)
+        let z8 = tt.dropout(z7, 0.25f32, true, inout r)?
+        let z9 = tt.rope_bshd(tt.reshape(z8, List.from([1usize, 2usize, 1usize, 4usize]))?, List.from([0usize, 1usize]), 10000.0, RopeScaling.ntk(factor: 2.0))?
+        let z10 = tt.batched_matmul(tt.reshape(z9, List.from([1usize, 2usize, 4usize]))?, tt.reshape(wid, List.from([1usize, 4usize, 4usize]))?)?
+        let z11 = tt.matmul_tn(wid, tt.reshape(z10, List.from([4usize, 2usize]))?)?
+        let zl = tt.mean_all(z11)?
+        to_f64(tt.value(zl)?.f32_data[0usize])
+    }) else panic("gc tape all ops w"), "tape_all_ops.dw")
+  t_ops.clear()
+
+  // 5. Tied embeddings + frozen param + MasterWeightStore (BF16) + GradScaler scaled backward integration
+  var ps = ParamStore.new()
+  let tied_id = ps.add("tok_emb_tied", rng.init_normal(List.from([6usize, 4usize]), 0.0f32, 0.5f32) else panic("emb"), true) else panic("add")
+  let frozen_id = ps.add("frozen_proj", rng.init_normal(List.from([4usize, 4usize]), 0.0f32, 0.5f32) else panic("frz"), false) else panic("add")
+  let mws = MasterWeightStore.from_param_store(ps, PrecisionMode.bf16) else panic("mws")
+  var scaler = GradScaler.new(true, 64.0f32, 2.0f32, 0.5f32, 2usize) else panic("sc")
+
+  let ids_t: List[USize] = List.from([1usize, 4usize, 1usize])
+  let lbls_t: List[I64] = List.from([4i64, 2i64, IGNORE_INDEX])
+
+  var tp = Tape.new()
+  let emb_n = tp.param_from_master(ps, mws, tied_id) else panic("pm1")
+  let frz_n = tp.param_from_master(ps, mws, frozen_id) else panic("pm2")
+  let head_n = tp.param_from_master(ps, mws, tied_id) else panic("pm3")
+  let h_t = tp.linear(tp.embedding(emb_n, ids_t) else panic("emb"), frz_n, Option.none) else panic("lin")
+  let lg_t = tp.linear(h_t, head_n, Option.none) else panic("head")
+  let ce_t = tp.cross_entropy(lg_t, lbls_t, 0.0f32) else panic("ce")
+  tp.backward_accumulate_scaled(ce_t.loss_id, scaler.current_scale(), inout ps) else panic("bwd sc")
+  // Unscale with GradScaler and verify exact gradcheck against the BF16 shadow weights!
+  assert scaler.step_check_and_update(inout ps)
+  assert (ps.get(frozen_id) else panic("get frz")).grad.len() == 0usize
+  let tied_bf16 = mws.compute_view_as_f32(tied_id) else panic("bf16 view")
+  let frz_bf16 = mws.compute_view_as_f32(frozen_id) else panic("bf16 frz")
+  let tied_grad = Tensor.from_f32(tied_bf16.shape, (ps.get(tied_id) else panic("get tied")).grad) else panic("tg")
+  assert_gc(gradcheck_tensor(tied_bf16, tied_grad, eps, tol, tol, fn(tw_try: Tensor) fails String -> F64 {
+        let e_out = embedding_fwd(tw_try, ids_t)?
+        let h_out = linear_fwd(e_out, frz_bf16, Option.none)?
+        let l_out = linear_fwd(h_out, tw_try, Option.none)?
+        to_f64(cross_entropy_fwd_bwd(l_out, lbls_t, 0.0f32)?.loss)
+    }) else panic("gc tied"), "tied_emb_bf16_scaled")
+  tp.clear()
+}
+
+test "autograd: frozen backward_with_grad no-op and gradcheck_f32 NaN diagnostic pinpointing" {
+  // 1. Frozen node backward_with_grad must NOT set has_grad(loss_id) or run frozen MoE backward
+  var tape = Tape.new()
+  let x_f = tape.leaf(Tensor.filled(List.from([2usize, 3usize]), 0.5f32) else panic("xf"), false) else panic("l1")
+  let rw_f = tape.leaf(Tensor.filled(List.from([2usize, 3usize]), 0.5f32) else panic("rwf"), false) else panic("l2")
+  let wg_f = tape.leaf(Tensor.filled(List.from([4usize, 3usize]), 0.5f32) else panic("wgf"), false) else panic("l3")
+  let wu_f = tape.leaf(Tensor.filled(List.from([4usize, 3usize]), 0.5f32) else panic("wuf"), false) else panic("l4")
+  let wd_f = tape.leaf(Tensor.filled(List.from([3usize, 4usize]), 0.5f32) else panic("wdf"), false) else panic("l5")
+  let mcfg = MoeConfig.new(2usize, 1usize, 0.1f32)
+  let mout = tape.moe_route_and_ffn(
+    x_f, rw_f,
+    List.from([wg_f, wg_f]),
+    List.from([wu_f, wu_f]),
+    List.from([wd_f, wd_f]),
+    mcfg
+  ) else panic("moe f")
+  assert !(tape.requires_grad(mout.aux_loss_id) else panic("req"))
+  tape.backward(mout.aux_loss_id) else panic("bwd frozen")
+  assert !tape.has_grad(mout.aux_loss_id)
+  assert !tape.has_grad(x_f)
+  assert !tape.has_grad(rw_f)
+  tape.clear()
+
+  // 2. gradcheck_f32 pinpoints NaN in analytic_grad at exact index
+  let x: List[F32] = List.from([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+  let nan_v = f32_from_bits(0x7fc00000u32)
+  let bad_g: List[F32] = List.from([2.0f32, 4.0f32, nan_v, 8.0f32])
+  let res = gradcheck_f32(x, bad_g, 1.0e-3f32, 1.0e-3f32, 1.0e-3f32, fn(xs: List[F32]) fails String -> F64 {
+      var acc = 0.0
+      var i = 0usize
+      while i < xs.len() {
+        let v = to_f64(xs[i])
+        acc += v * v
+        i += 1usize
+      }
+      acc
+  }) else panic("gc nan")
+  assert !res.passed
+  assert res.worst_index == 2usize
+  assert !f32_is_finite(res.analytic_at_worst)
+}
