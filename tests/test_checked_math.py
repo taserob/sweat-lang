@@ -362,7 +362,7 @@ fn main() io {
         if target == "wasm32":  # ArgView is a native argument view.
             continue
         traces = {}
-        modes = [(["--no-opt", "--strip"], False), ([], False), (["--strip"], True)]
+        modes = [(["--no-opt", "--strip"], False), (["-g"], False), ([], True), (["--strip"], True)]
         for mode, enabled in modes:
             b = subprocess.run([compiler, "build", src, "--no-cache", *flags, *mode, "--verify-codegen",
                                 "--opt-notes", "--json", "-o", exe], text=True, capture_output=True, timeout=60)

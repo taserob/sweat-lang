@@ -401,15 +401,17 @@ def check_asm(binary, arm):
             assert opcode in alu[1], alu[1]
         loop = re.search(r"(?ms)^\w+ <_SW\w+8loop_sum_\w+>:\n(.*?)(?=^\w+ <|\Z)", asm)
         assert loop, "missing loop_sum"
-        # Short Jcc and JMP with signed negative one-byte displacements.
-        for opcode in (r"7[0-9a-f]", r"eb"):
-            assert re.search(rf"(?m)^\s*\w+:\s+{opcode}\s+[89a-f][0-9a-f]\s+j", loop[1]), loop[1]
+        # Short Jcc/JMP backedges with signed negative one-byte displacements (no near loop backedges).
+        backedges = re.findall(r"(?m)^\s*\w+:\s+(?:7[0-9a-f]|eb)\s+[89a-f][0-9a-f]\s+j", loop[1])
+        assert len(backedges) >= 2 and not re.search(r"(?m)^\s*\w+:\s+(?:0f 8[0-9a-f]|e9)\b", loop[1]), loop[1]
         for name in ("checked_update", "choose", "step", "carry", "endpoints", "last_unsigned"):
             body = re.search(rf"(?ms)^\w+ <_SW\w+\d{name}_\w+>:\n(.*?)(?=^\w+ <|\Z)", asm)
             assert body, name
             if name in ("endpoints", "last_unsigned"):
-                # The bound is captured before the loop, even if its source changes.
-                assert re.search(r"\bcmpq?\s+[^,\n]*\(%rbp\),", body[1]), body[1]
+                # Inclusive ranges emit a short backward JMP and compare against the
+                # bound captured before the loop (either hoisted in a register or on the stack).
+                assert re.search(r"(?m)^\s*\w+:\s+eb\s+[89a-f][0-9a-f]\s+jmp", body[1]), body[1]
+                assert re.search(r"\bcmpq?\s+(?:[^,\n]*\(%rbp\)|%\w+),", body[1]), body[1]
             else:
                 assert re.search(select, body[1]), body[1]
     print(f"PASS {binary.name} branchless integer selects and comparison bits")

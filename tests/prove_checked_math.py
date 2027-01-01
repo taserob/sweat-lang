@@ -14,6 +14,7 @@ import itertools
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -115,33 +116,98 @@ def prove_product_offsets():
         z.And(signed(x*k), signed(x+k), signed(x-k))))
 
 
+HOISTED_MUL_REGS = (
+    # (movabs_opcode, signed_imul_opcode, unsigned_mul_opcode)
+    (bytes.fromhex("48bb"), bytes.fromhex("48f7eb"), bytes.fromhex("48f7e3")),  # RBX
+    (bytes.fromhex("49bc"), bytes.fromhex("49f7ec"), bytes.fromhex("49f7e4")),  # R12
+    (bytes.fromhex("49bd"), bytes.fromhex("49f7ed"), bytes.fromhex("49f7e5")),  # R13
+    (bytes.fromhex("49be"), bytes.fromhex("49f7ee"), bytes.fromhex("49f7e6")),  # R14
+)
+
+
+def elf_function_bytes(payload, marker):
+    """Return the exact machine-code slice for the unique ELF64 FUNC symbol containing marker."""
+    if payload[:4] != b"\x7fELF" or payload[4] != 2 or payload[5] != 1:
+        raise AssertionError("expected little-endian ELF64 binary")
+    e_shoff = struct.unpack_from("<Q", payload, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", payload, 58)
+    shdrs = [
+        struct.unpack_from("<IIQQQQIIQQ", payload, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    symtabs = [sh for sh in shdrs if sh[1] == 2]  # SHT_SYMTAB
+    if not symtabs:
+        raise AssertionError("ELF64 binary missing .symtab")
+    symtab = symtabs[0]
+    strtab = shdrs[symtab[6]]  # sh_link
+    str_off, str_size = strtab[4], strtab[5]
+    str_data = payload[str_off:str_off + str_size]
+    sym_off, sym_size, sym_ent = symtab[4], symtab[5], symtab[9]
+    found = []
+    for off in range(sym_off, sym_off + sym_size, sym_ent):
+        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", payload, off)
+        if (st_info & 0xf) != 2 or st_size == 0 or st_shndx >= len(shdrs):
+            continue
+        end = str_data.index(0, st_name)
+        name = str_data[st_name:end].decode("ascii", errors="replace")
+        if marker in name:
+            sec = shdrs[st_shndx]
+            file_off = sec[4] + (st_value - sec[3])
+            found.append((name, payload[file_off:file_off + st_size]))
+    if len(found) != 1:
+        raise AssertionError(f"expected 1 ELF function matching {marker!r}, found {[n for n, _ in found]}")
+    return found[0][1]
+
+
 def division_sequence(unsigned):
     # Each test function loads its argument from RDI (on first use) or R8
     # (copied from RDI at entry). Include that load so an unexpected adjustment
     # before the multiplier cannot go unnoticed. A shift by one uses the D1
     # opcode with no immediate byte; the shift capture is then None and decodes
     # as one. decode_division rejects the unemitted C1 form with imm 1.
+    # The reciprocal multiplier is either loaded inline into RDX (`48 ba <imm64>`)
+    # or hoisted into a callee-saved register (RBX/R12/R13/R14) in the loop
+    # preheader (`movabs <imm64>, <mreg>` + `imul/mul <mreg>`).
     load = b"(?:" + re.escape(bytes.fromhex("4889f8")) + b"|" + re.escape(bytes.fromhex("4c89c0")) + b")"
     save = (b"(?:" + re.escape(bytes.fromhex("4889c1")) + b"|" +
             re.escape(bytes.fromhex("4889f9")) + b"|" +
             re.escape(bytes.fromhex("4c89c1")) + b")")
-    multiplier = re.escape(bytes.fromhex("48ba")) + b"(.{8})"
     if unsigned:
         halve = re.escape(bytes.fromhex("48d1e8"))
-        mul = re.escape(bytes.fromhex("48f7e2"))
+        hoisted_muls = b"|".join(re.escape(u_mul) for _, _, u_mul in HOISTED_MUL_REGS)
+        mul_step = (b"(?:" + re.escape(bytes.fromhex("48ba")) + b"(.{8})" +
+                    re.escape(bytes.fromhex("48f7e2")) + b"|(" + hoisted_muls + b"))")
         average = re.escape(bytes.fromhex("4889c8 4829d0 48d1e8 4801c2"))
         shift = (b"(?:" + re.escape(bytes.fromhex("48c1ea")) + b"(.)|" +
                  re.escape(bytes.fromhex("48d1ea")) + b")" +
                  b"(?:" + re.escape(bytes.fromhex("4889d0")) + b")?")
-        body = (load + b"(" + save + b")?(" + halve + b")?" + multiplier + mul +
+        body = (load + b"(" + save + b")?(" + halve + b")?" + mul_step +
                 b"(" + average + b")?" + shift)
     else:
-        product = (re.escape(bytes.fromhex("48f7ea 4801ca 4889c8")) +
+        hoisted_muls = b"|".join(re.escape(s_mul) for _, s_mul, _ in HOISTED_MUL_REGS)
+        mul_step = (b"(?:" + re.escape(bytes.fromhex("48ba")) + b"(.{8})" +
+                    re.escape(bytes.fromhex("48f7ea")) + b"|(" + hoisted_muls + b"))")
+        product = (re.escape(bytes.fromhex("4801ca 4889c8")) +
                    b"(?:" + re.escape(bytes.fromhex("48c1fa")) + b"(.)|" +
                    re.escape(bytes.fromhex("48d1fa")) + b")")
         adjust = re.escape(bytes.fromhex("48c1e83f 4801d0"))
-        body = load + save + multiplier + product + adjust
+        body = load + save + mul_step + product + adjust
     return re.compile(body, re.DOTALL)
+
+
+def _decode_hoisted_multiplier(fn_bytes, before_pos, mul_opcode, unsigned, divisor):
+    movabs_op = None
+    for mov_op, s_mul, u_mul in HOISTED_MUL_REGS:
+        if (u_mul if unsigned else s_mul) == mul_opcode:
+            movabs_op = mov_op
+            break
+    if movabs_op is None:
+        raise AssertionError(f"unknown hoisted mul opcode {mul_opcode.hex()} for {divisor}")
+    prefix = fn_bytes[:before_pos]
+    hits = [m.start() for m in re.finditer(re.escape(movabs_op), prefix)]
+    if len(hits) != 1 or hits[0] + 10 > before_pos:
+        raise AssertionError(f"unexpected hoisted movabs for {divisor}, unsigned={unsigned}")
+    return prefix[hits[0] + 2:hits[0] + 10]
 
 
 def decode_division(payload, sequence, divisor, unsigned):
@@ -160,13 +226,17 @@ def decode_division(payload, sequence, divisor, unsigned):
         raise AssertionError(f"unexpected remainder code for {divisor}")
     halve = average = False
     if unsigned:
-        save, halve, multiplier, average, shift = first.groups()
+        save, halve, inline_mult, hoisted_op, average, shift = first.groups()
         if not second[1] or bool(save) != bool(average) or first.groups()[1:] != second.groups()[1:]:
             raise AssertionError(f"unexpected unsigned adjustment for {divisor}")
     else:
-        multiplier, shift = first.groups()
+        inline_mult, hoisted_op, shift = first.groups()
         if first.groups() != second.groups():
             raise AssertionError(f"mismatched reciprocal for {divisor}")
+    if inline_mult is not None:
+        multiplier = inline_mult
+    else:
+        multiplier = _decode_hoisted_multiplier(payload, first.start(), hoisted_op, unsigned, divisor)
     # A missing C1 immediate is the D1 encoding of a shift by one. The
     # C1 encoding with immediate 1 is never emitted, so reject it and
     # keep the pattern pinned to the current encoder.
@@ -176,6 +246,19 @@ def decode_division(payload, sequence, divisor, unsigned):
     if shift_value >= BITS:
         raise AssertionError(f"invalid reciprocal shift {shift_value}")
     return int.from_bytes(multiplier, "little", signed=not unsigned), shift_value, halve, average
+
+
+def decode_straight_line_idiv(fn_bytes, divisor, unsigned):
+    """Verify straight-line constant division uses exact hardware DIV/IDIV with 2 <= d <= 2^31-1."""
+    if not (2 <= divisor <= 0x7fffffff):
+        raise AssertionError(f"invalid straight-line idiv divisor {divisor}")
+    imm = divisor.to_bytes(4, "little")
+    op = bytes.fromhex("b9") + imm + bytes.fromhex("31d2 48f7f1" if unsigned else "4899 48f7f9")
+    load1 = bytes.fromhex("4889f8")
+    load2 = bytes.fromhex("4c89c0")
+    mov_rdx = bytes.fromhex("4889d0")
+    if fn_bytes.count(load1 + op) != 1 or fn_bytes.count(load2 + op + mov_rdx) != 1:
+        raise AssertionError(f"unexpected straight-line idiv/div code for {divisor}, unsigned={unsigned}")
 
 
 def power_mask(shift):
@@ -245,7 +328,9 @@ def prove_division(compiler):
         path = Path(tmp) / "divide.swt"
         program = Path(tmp) / "divide"
         for divisor in sorted(set(constant_divisors()) | {1 << k for k in range(1, BITS - 1)}):
-            path.write_text(f"""use std.env (args)
+            is_pow2 = divisor & (divisor - 1) == 0
+            if is_pow2:
+                path.write_text(f"""use std.env (args)
 use std.rt (to_int, to_u64)
 @inline(never)
 fn s(x: Int) -> Bool {{ x / {divisor} == x % {divisor} }}
@@ -256,20 +341,49 @@ fn main() io {{
   assert s(to_int(n)) == u(to_u64(n))
 }}
 """)
+            else:
+                path.write_text(f"""use std.env (args)
+use std.rt (to_int, to_u64)
+@inline(never)
+fn s(x: Int) -> Bool {{ x / {divisor} == x % {divisor} }}
+@inline(never)
+fn u(x: U64) -> Bool {{ x / {divisor}u64 == x % {divisor}u64 }}
+@inline(never)
+fn sl(x: Int, n: Int) -> Bool {{
+  var ok = false
+  for _ in 0..n {{ ok = x / {divisor} == x % {divisor} }}
+  ok
+}}
+@inline(never)
+fn ul(x: U64, n: Int) -> Bool {{
+  var ok = false
+  for _ in 0..n {{ ok = x / {divisor}u64 == x % {divisor}u64 }}
+  ok
+}}
+fn main() io {{
+  let n = args().len()
+  assert s(to_int(n)) == u(to_u64(n)) && sl(to_int(n), 1) == ul(to_u64(n), 1)
+}}
+""")
             subprocess.run([compiler, "build", path, "--target", "x86_64-linux",
                             "--no-cache", "--release", "-o", program], check=True)
             payload = program.read_bytes()
-            if divisor & (divisor - 1) == 0:
+            if is_pow2:
                 prove_power_division(payload, x, divisor)
                 continue
-            multiplier, shift, _, _ = decode_division(payload, signed_seq, divisor, False)
+            decode_straight_line_idiv(elf_function_bytes(payload, "4main1s_"), divisor, False)
+            decode_straight_line_idiv(elf_function_bytes(payload, "4main1u_"), divisor, True)
+
+            multiplier, shift, _, _ = decode_division(
+                elf_function_bytes(payload, "4main2sl_"), signed_seq, divisor, False)
             adjusted = (x * multiplier) / word + x
             q = adjusted / (1 << shift) + z.If(x < 0, 1, 0)
             exact = z.If(x < 0, -((-x) / divisor), x / divisor)
             prove(f"signed / and % by {divisor}", z.Implies(signed(x), z.And(
                 signed(adjusted), q == exact, signed(q * -divisor), signed(x - q * divisor))))
 
-            multiplier, shift, halve, average = decode_division(payload, unsigned_seq, divisor, True)
+            multiplier, shift, halve, average = decode_division(
+                elf_function_bytes(payload, "4main2ul_"), unsigned_seq, divisor, True)
             high = ((x / 2 if halve else x) * multiplier) / word
             adjusted = high + (x - high) / 2 if average else high
             q = adjusted / (1 << shift)
@@ -373,7 +487,7 @@ def guard_backends():
             "if l.flags == BIN_GT || l.flags == BIN_LE { low += 1u64 }",
             "if r.flags == BIN_LT || r.flags == BIN_GE { if high == 0u64 { return 16u32 } high -= 1u64 }",
             "if low > high { return 16u32 }",
-            "x64_cmp_ri(inout a, inout cg.x, reg, to_i32(high - low)) if inside { CC_BE } else { CC_A }",
+            "x64_cmp_ri(inout a, inout cg.x, reg, to_i32(high - low)) if inside && low != 0u64 && reg == RAX { cg.rax_sub_sym = sid cg.rax_sub_imm = low cg.rax_sub_code = cg.x.code.len cg.rax_sub_epoch = cg.x.label_epoch } if inside { CC_BE } else { CC_A }",
             # Integer-set membership (value and branch forms): narrow extension,
             # rebase subtract, full-offset unsigned range check and hardware BT.
             "if ty.size < 8u32 { move_integer_word(inout a, inout cg.x, RAX, RAX, ty.kind) }",

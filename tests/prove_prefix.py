@@ -122,7 +122,7 @@ def guard_source():
     emit = _slice(codegen, "fn emit_byte_prefix_match", "fn prefix_candidates")
     _ordered(emit, [
         # gate: DWARF/inline arrive via x64_plain_body (checked below)
-        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || cg.defers.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return false }",
+        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || cg.defers.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1f1fu32) != 0u32) { return false }",
         "x64_test_rr(inout a, inout cg.x, idx, idx) x64_jcc(inout a, inout cg.x, CC_S, scalar)",
         "prefix_mat_expr(inout a, it, ast, p, inout cg, plan.base1, ty, plan.receiver, off, signed, RSI, RDX, scalar)",
         "x64_cmp_ri(inout a, inout cg.x, RSI, 0i32) x64_jcc(inout a, inout cg.x, CC_L, scalar)",
@@ -169,7 +169,7 @@ def guard_source():
         "let slen0 = ast_list_len(ast, sequence) if slen0 == 1usize",
         "assignment.kind != NK_ST_ASSIGN || assignment.flags != ASN_MAX",
         "rhs.kind != NK_EX_BLOCK || rhs.b != 0u32",
-        "if slen == 3usize { return opt_prefix_scan_skip_3stmt(it, ast, p, nid, ref rg, j_sym, sequence, update) }",
+        "if slen == 3usize { let s1_p = ast_list_item(ast, sequence, 1usize) if ast_kind(ast, s1_p) == NK_ST_EXPR && ast_kind(ast, ast_get(ast, s1_p).a) == NK_EX_WHILE { return opt_prefix_scan_skip_3stmt(it, ast, p, nid, ref rg, j_sym, sequence, update) } }",
     ], "opt.swt opt_prefix_scan_skip")
     nested_3 = _slice(opt_src, "fn opt_prefix_scan_skip_3stmt", "pub fn opt_prefix_scan_skip")
     _ordered(nested_3, [
@@ -566,7 +566,19 @@ def check_emitted(compiler):
             got = pcmpeqb_count(fn, "--release", "--strip")
             if got != want:
                 raise AssertionError(f"emitted {fn}: pcmpeqb x{got}, want {want} (pass applied={want})")
-        if pcmpeqb_count("f_straight") != 0:
+        prog_dwarf = Path(tmp) / "probe-dwarf"
+        dwarf_build = _run([str(compiler), "build", str(src), "--target", "x86_64-linux",
+                            "--no-cache", "--release", "-g", "-o", str(prog_dwarf)])
+        if dwarf_build.returncode != 0:
+            raise AssertionError(f"DWARF probe build failed:\n{dwarf_build.stdout}{dwarf_build.stderr}")
+        sections = _run(["readelf", "-SW", str(prog_dwarf)])
+        if sections.returncode != 0 or ".debug_line" not in sections.stdout:
+            raise AssertionError("DWARF probe build did not emit .debug_line")
+        dis = _run(["objdump", "-d", str(prog_dwarf)])
+        if dis.returncode != 0:
+            raise AssertionError(f"objdump failed:\n{dis.stderr}")
+        m = re.search(r"(?ms)^[0-9a-f]+ <[^>\n]*f_straight[^>\n]*>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", dis.stdout)
+        if not m or re.search(r"\bpcmpeqb\b", m.group(1)):
             raise AssertionError("emitted f_straight: DWARF build must decline the pass")
         print("checked  emitted asm: straight/crossed/usize/trap apply, declined mispair + DWARF decline")
 
