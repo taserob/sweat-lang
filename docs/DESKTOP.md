@@ -22,14 +22,14 @@ ad hoc signatures. Apple has not notarized this preview.
 
 ## Windows x64
 
-Choose `sweat-1.3.1-windows-x64-authenticode.zip` and follow the
+Choose `sweat-1.3.2-windows-x64-authenticode.zip` and follow the
 [verification guide](https://sweat.sh/downloads/#verify) before extracting.
 All 71 executables have timestamped Authenticode signatures. The Sweat
 certificate is self-signed. Windows can report an untrusted root or unknown
 publisher. Verify the OpenSSH release signature and leave your system trust
 settings unchanged.
 
-The original `sweat-1.3.1-windows-x64.zip` contains the reproducible binaries
+The original `sweat-1.3.2-windows-x64.zip` contains the reproducible binaries
 before Authenticode signing. It has a detached OpenSSH signature. Both ZIPs
 use the same folder name. Extract them separately and start PowerShell in
 the folder you want to use.

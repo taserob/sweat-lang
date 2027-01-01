@@ -458,7 +458,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.3.1
+RELEASE_BASE = sweat-1.3.2
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -490,12 +490,48 @@ else
 $(error PREVIEW_ARCH must be x86_64 or aarch64)
 endif
 
-.PHONY: install preview check-preview
+.PHONY: install preview check-preview sweat-native release-native
 build/sweat: $(STAGE3) | bootstrap
 	./$(STAGE2) build compiler --release --strip --no-cache --human -o $@
 
 build/sweat-aarch64: $(STAGE3) | bootstrap
 	./$(STAGE2) build compiler --target aarch64 --release --strip --no-cache --human -o $@
+
+build/pack-native-stdlib: compiler/native/pack_core.swt $(STAGE2)
+	./$(STAGE2) build $< --release --strip --no-cache --forbid-unsafe --human -o $@
+
+build/sweat-native-pkg/src/core_pack.bin: build/pack-native-stdlib compiler/src/stdlib_pack.swt compiler/src/stdlib_data.swt
+	@set -eu; mkdir -p build/sweat-native-pkg/src; \
+	printf '{\n  "name": "sweat_native",\n  "version": "$(patsubst sweat-%,%,$(RELEASE_BASE))",\n  "src": "src",\n  "dependencies": {\n    "sweatc": { "path": "../../compiler" }\n  }\n}\n' > build/sweat-native-pkg/sweat.json; \
+	printf 'module sweat_native.main\n\nuse sweatc.main_native (native_main)\n\nconst CORE_PACK: Bytes = @embed_bytes("core_pack.bin")\n\nfn main() io -> Unit {\n  native_main(CORE_PACK)\n}\n' > build/sweat-native-pkg/src/main.swt; \
+	./build/pack-native-stdlib --root . --out $@
+
+build/sweat-native: $(STAGE3) build/sweat-native-pkg/src/core_pack.bin | bootstrap
+	./$(STAGE2) build build/sweat-native-pkg --release --strip --strip-syms --no-cache --human -o $@
+
+build/sweat-native-aarch64: $(STAGE3) build/sweat-native-pkg/src/core_pack.bin | bootstrap
+	./$(STAGE2) build build/sweat-native-pkg --target aarch64 --release --strip --strip-syms --no-cache --human -o $@
+
+sweat-native: build/sweat-native build/sweat-native-aarch64
+
+release-native: build/sweat-native build/sweat-native-aarch64
+	@set -eu; LC_ALL=C; export LC_ALL; \
+	for spec in "x86_64:build/sweat-native" "aarch64:build/sweat-native-aarch64"; do \
+	  arch="$${spec%%:*}"; bin="$${spec#*:}"; \
+	  name="$(RELEASE_BASE)-linux-$${arch}-native"; \
+	  tmp=$$(mktemp -d build/.native.XXXXXXXX); \
+	  root="$$tmp/$$name"; mkdir -p "$$root/bin"; \
+	  install -m 0755 "$$bin" "$$root/bin/sweat"; \
+	  sha256sum Makefile compiler/sweat.json compiler/src/*.swt compiler/native/pack_core.swt > "$$root/SOURCE.sha256"; \
+	  install -m 0644 LICENSE LICENSE-UNICODE.txt TRADEMARK.md SECURITY.md CHANGELOG.md "$$root"; \
+	  (cd "$$tmp" && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+	      --mode='u+rwX,go+rX,go-w' -cf "$$name.tar" "$$name" && gzip -n -9 "$$name.tar" && \
+	      sha256sum "$$name.tar.gz" > "$$name.tar.gz.sha256"); \
+	  mv -fT "$$tmp/$$name.tar.gz" "build/$$name.tar.gz"; \
+	  mv -fT "$$tmp/$$name.tar.gz.sha256" "build/$$name.tar.gz.sha256"; \
+	  rm -rf "$$tmp"; \
+	  cat "build/$$name.tar.gz.sha256"; \
+	done
 
 build/sweat-install-aarch64: tools/sweat-install.swt $(STAGE2)
 	./$(STAGE2) build $< --target aarch64 --release --strip --no-cache --forbid-unsafe --human -o $@

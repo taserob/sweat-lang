@@ -5,7 +5,7 @@ Verifies:
   1. `build/pack-stdlib --check` passes on clean repo and catches 1-byte drift in
      `stdlib_*.swt` sources, `stdlib_darwin_rt.swt`, or `stdlib_pack.swt`, as well
      as missing `stdlib_pack.swt` and clean regeneration.
-  2. Exact 100% byte-for-byte parity across ALL 81 embedded stdlib payloads
+  2. Exact 100% byte-for-byte parity across ALL embedded stdlib payloads (83 modules)
      between the raw `compiler/src/stdlib_*.swt` builders and
      `sweatc.stdlib_unpack.stdlib_unpack_cold`, plus same-arena cache hit,
      ABA-safe rewind invalidation, NUL termination, and out-of-range safety.
@@ -137,6 +137,8 @@ MODS = [
     ("STDMOD_TELEMETRY", "stdlib_telemetry", "stdlib_telemetry_src", "stdlib_telemetry_src(inout a)"),
     ("STDMOD_RUNTIME", "stdlib_runtime", "stdlib_runtime_src", "stdlib_runtime_src(inout a)"),
     ("STDMOD_PAR", "stdlib_runtime", "stdlib_par_src", "stdlib_par_src(inout a)"),
+    ("STDMOD_BIGINT", "stdlib_bigint", "stdlib_bigint_src", "stdlib_bigint_src(inout a)"),
+    ("STDMOD_CSV", "stdlib_csv", "stdlib_csv_src", "stdlib_csv_src(inout a)"),
 ]
 
 
@@ -231,7 +233,7 @@ def test_pack_tool_and_drift(compiler: Path, work: Path) -> None:
 
 
 def test_exact_81_module_parity(compiler: Path, work: Path) -> None:
-    print("\n=== 2. Exact Byte-for-Byte Parity Across All 81 Stdlib Modules ===")
+    print(f"\n=== 2. Exact Byte-for-Byte Parity Across All {len(MODS)} Stdlib Modules ===")
     pkg = work / "parity_pkg"
     src_dir = pkg / "src"
     src_dir.mkdir(parents=True)
@@ -325,11 +327,11 @@ fn main() io -> Unit {
     (src_dir / "main.swt").write_text("\n".join(lines) + "\n")
     exe = work / "parity_bin"
     rb = run([compiler, "build", pkg, "--release", "--no-cache", "-o", exe, "--human"])
-    check(rb.returncode == 0, "81-module parity harness compiles (--release)", rb.stderr)
+    check(rb.returncode == 0, f"{len(MODS)}-module parity harness compiles (--release)", rb.stderr)
     if rb.returncode == 0:
         rr = run([exe])
         check(rr.returncode == 0 and rr.stdout.strip() == "PARITY_81_OK",
-              "81/81 stdlib modules byte-for-byte identical (raw == unpacked + cache hit + rewind + OOB)",
+              f"{len(MODS)}/{len(MODS)} stdlib modules byte-for-byte identical (raw == unpacked + cache hit + rewind + OOB)",
               rr.stdout + rr.stderr)
 
 

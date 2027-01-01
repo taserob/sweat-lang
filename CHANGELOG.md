@@ -1,5 +1,24 @@
 # Changelog
 
+## Alpha 1.3 · 1.3.2
+
+### Highlights
+
+- **Expanded standard library & zero-allocation APIs**: **80** `std.*` modules (`8,399` symbols, `+std.bigint`, `+std.csv`), **43** offline packages, **71** cross-platform SDK commands, **69** standalone `sweat-mcp` tools + 5 resources, and **121** diagnostics — keeping compiler hot `LOAD0 = 0x1dc8dc`, `dev L2_cold = 0 KiB`, `0 .data`, `0 RWX`, `0 FMA`, `0 SHA-NI`, and exact **840 B (x86-64)** / **792 B (AArch64)** `examples/hello --release --strip`.
+- **New stdlib modules & APIs**:
+  - `std.bigint`: arbitrary-precision `@forbid(unsafe)` `BigInt` (base-10⁹ limbs, deferred `U64` carry accumulation, Karatsuba multiplication, Knuth Algorithm D `div_rem`, `pow_u32`, `gcd`, `bit_len`, `O(N)` decimal parsing/formatting, full arithmetic/ordering/hash traits).
+  - `std.csv`: RFC 4180 streaming `CsvReader` (`begin_row`, `skip_row`, `next_field_view`, `next_field_into`, `next_row`, `for_each_row`) and writer (`format_field`, `write_field`, `write_row`, `encode_csv`, CRLF variants).
+  - Zero-allocation `std.pqc.sha256_into` / `sha256_32_in_place` (runtime `HWCAP_SHA2` dispatch on AArch64, `0` SHA-NI on x86-64), zero-allocation `std.json.JsonCursor` + `@derive(Json)` `from_json`, and single-probe `Map.update`.
+
+### AArch64 & x86-64 Peak Codegen & Dev-Loop
+
+- **Compute & crypto codegen**: `dot4` NEON `2D` / SSE2 (`0` FMA), `BinaryHeap` string folding & scaled loads, `sieve` NEON `BIT` strided fill, `.rodata` jump tables, pipelined AArch64 SHA-256, baseline NEON 4-way BLAKE3, and cold incremental dev-loop speedups.
+
+### Opt-In `--strip-syms` & Official Self-Hosting Host-Native Tarballs
+
+- **Opt-in `--strip-syms`**: strips `.symtab` / `.strtab` from Linux ELF64 executables on demand while keeping default `--strip` and exact `840 B` (x86-64) / `792 B` (AArch64) `examples/hello` unchanged.
+- **Additive host-native tarballs (`make release-native`)**: deterministic self-hosting `sweat-1.3.2-linux-{x86_64,aarch64}-native.tar.gz` (`6.35 MiB` AArch64, `10.07 MiB` x86-64) with SWNP mmap disk cache, ambient-IO live-ELF test cache, and strict pure-stdlib allowlists — while keeping full `bin/sweat` and the 71-tool SDK completely intact.
+
 ## Alpha 1.3 · 1.3.1
 
 ### Highlights & Benchmarks

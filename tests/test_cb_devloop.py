@@ -863,6 +863,58 @@ def main() -> int:
         p_qm_fail, _ = run_cmd(qmod_tcmd, cwd=qmod_pkg)
         check(p_qm_fail.returncode != 0, "qualified local-module call without `use` detects edit to helper.swt (no missed reverse-BFS edge)", p_qm_fail.stdout + p_qm_fail.stderr)
 
+        # 7l. Pure-stdlib allowlist: std.bigint, std.csv, and std.pqc sha256_*_into / sha256_32_in_place hit Tier-1 cache
+        pure_pkg = tmp / "purestdpkg"
+        (pure_pkg / "src").mkdir(parents=True, exist_ok=True)
+        (pure_pkg / "sweat.json").write_text('{"name":"purestdpkg","version":"0.1.0","entry":"src/main.swt"}\n')
+        (pure_pkg / "src" / "pure_ops.swt").write_text(
+            "module purestdpkg.pure_ops\n"
+            "use std.bigint (BigInt)\n"
+            "use std.csv (parse_csv)\n"
+            "use std.pqc (sha256_into, sha256_slice_into, sha256_32_into, sha256_32_in_place)\n\n"
+            "pub fn check_all() -> Int {\n"
+            "  let f = BigInt.factorial(10u32)\n"
+            "  let rows = parse_csv(\"a,b\\n1,2\\n\")\n"
+            "  var d1 = [0u8; 32]\n"
+            "  var d2 = [0u8; 32]\n"
+            "  let msg = \"sweat-pure\".as_bytes()\n"
+            "  sha256_into(msg, inout d1)\n"
+            "  sha256_slice_into(msg, 0usize, msg.len(), inout d2)\n"
+            "  var d3 = [0u8; 32]\n"
+            "  sha256_32_into(d1, inout d3)\n"
+            "  sha256_32_in_place(inout d2)\n"
+            "  if f.to_string() == \"3628800\" && rows.len() == 2usize && d2[0usize] == d3[0usize] { 1 } else { 0 }\n"
+            "}\n"
+            'test "pure_std_ops" { assert(check_all() == 1) }\n'
+        )
+        (pure_pkg / "src" / "main.swt").write_text(
+            "module purestdpkg.main\n"
+            "use purestdpkg.pure_ops (check_all)\n"
+            "fn main() { let _ = check_all() }\n"
+        )
+        pure_tcmd = [compiler, "test", ".", "--no-opt", "--incremental", "--cache-dir", str(pure_pkg / "build" / "cache")]
+        p_ps1, _ = run_cmd(pure_tcmd, cwd=pure_pkg)
+        check(p_ps1.returncode == 0, "pure std.bigint/std.csv/std.pqc sha256_*_into cold test passes", p_ps1.stdout + p_ps1.stderr)
+        p_ps2 = subprocess.run(
+            [str(c) for c in pure_tcmd],
+            cwd=str(pure_pkg),
+            env=dict(os.environ, SWEAT_CACHE_TRACE="1"),
+            capture_output=True,
+            text=True,
+        )
+        check(
+            p_ps2.returncode == 0 and "cache hit test" in p_ps2.stderr,
+            "std.bigint/std.csv/std.pqc sha256_*_into/in_place are pure and hit Tier-1 test cache",
+            f"rc={p_ps2.returncode} stderr={p_ps2.stderr!r}",
+        )
+        # Mutating pure_ops.swt must still invalidate and fail test
+        po_path = pure_pkg / "src" / "pure_ops.swt"
+        po_orig = po_path.read_text()
+        po_path.write_text(po_orig.replace("{ 1 } else { 0 }", "{ 2 } else { 0 }"))
+        p_ps3, _ = run_cmd(pure_tcmd, cwd=pure_pkg)
+        check(p_ps3.returncode != 0, "mutated pure_ops.swt invalidates Tier-1 cache and fails test")
+        po_path.write_text(po_orig)
+
     print(f"\nSummary: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 
