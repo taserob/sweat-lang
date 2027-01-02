@@ -8645,9 +8645,10 @@ def test_arm64_snapshot_build(sweat_bin, td):
         workers.append(worker)
         peaks.append(json.loads(result.stdout)["arena_peak_bytes"])
 
-    # Avoid wall-clock limits on shared runners. The extra codec source,
-    # tokens and global tables currently cost over 5 MiB in this same build.
-    check(peaks[1] - peaks[0] > 2 * 1024 * 1024,
+    # Avoid wall-clock limits on shared runners. With deferred stdlib bodies
+    # and in-place AST growth, the extra codec source, tokens and global tables
+    # still cost over 1 MiB (~1.15 MiB) in this same build.
+    check(peaks[1] - peaks[0] > 512 * 1024,
           "8: SQLite-only ARM64 builds skip codec tables and bodies", peaks)
     qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
     if not qemu:

@@ -43,6 +43,7 @@ COMPILER_MODULES = (
     "realtime",
     "rt_layout",
     "sema",
+    "syntax_key",
     "sys_eff",
     "trace_emit",
     "type_ext",

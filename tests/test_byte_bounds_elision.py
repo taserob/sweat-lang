@@ -589,11 +589,15 @@ def main():
                 assert result.stdout == opt_stdout, (result.stdout, opt_stdout)
         print("   OK: --no-opt retains checks with identical output")
 
-        # --- AArch64 keeps the checks (x86-64-only fact) ----------------------
+        # --- AArch64 elides fixed-bound byte indices and retains guarded/view/negative checks ---
         a64 = tmpdir / "full_a64"
         noted64 = build(compiler, src, a64, target="aarch64-linux", notes=True)
         counts64 = bounds_counts(noted64.stderr, src)
-        for fn in ELIDED_FNS:
+        a64_elided = ("p_read256", "p_usize256", "p_store256", "p_direct256", "p_field256", "p_place256")
+        a64_retained = ("p_guarded208", "p_view256", "n_place16", "n_narrow16", "n_var_never")
+        for fn in a64_elided:
+            assert counts64[fn] == 0, (fn, dict(counts64))
+        for fn in a64_retained:
             assert counts64[fn] >= 1, (fn, dict(counts64))
         result = run_bin(a64, "aarch64-linux")
         if result is not None:

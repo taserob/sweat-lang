@@ -32,7 +32,7 @@ use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc,
 use sweatc.a64 (a64_new, a64_new_label, a64_add_fixup, a64_branches_fit, a64_tbz, a64_cbz,
   a64_ldr64, a64_str64, X0, X1, X16, X29, A64_FIX_B19, A64_FIX_B26)
 use sweatc.lexer (Tok, TokList, toklist_push, toklist_kind, toklist_sym, toklist_span, toklist_get,
-  toklist_set_span, toklist_payload, lex_file, lex_std_declarations, lex_std_body, TK_PENDING_BODY,
+  toklist_set_span, toklist_payload, lex_file, lex_std_declarations, lex_std_body, TK_PENDING_BODY, TLF_STD_TRUSTED,
   TK_FN, TK_IDENT, TK_ENSURES, TK_OLD, TK_DOT, TK_RESULT, TK_SEMI, TK_BANG, TK_DOLLAR, TK_PERCENT, TK_FAILS,
   TK_AMP, TK_LPAR, TK_RPAR, TK_STAR, TK_PLUS, TK_COMMA, TK_MINUS, TK_SLASH, TK_COLON, TK_TYPESEMI,
   TK_LT, TK_EQ, TK_GT, TK_QMARK, TK_AT, TK_LSQB, TK_RSQB, TK_CARET, TK_LBRACE, TK_RBRACE, TK_PIPE,
@@ -486,6 +486,7 @@ fn run(ref self) -> Int { let a = 124; let b = a * 2; let c = b + a; let d = c +
 impl Sample {
 fn risky(ref self) fails /* set */ { VeryLongErrorNameAlpha, VeryLongErrorNameBeta, VeryLongErrorNameGamma } -> Int { self.value }
 pub fn show(ref self) -> String { let v = self.value; let text = "a method with {v} in it"; text }
+pub fn plain(ref self) -> Int { let a = self.value; let b = a * 2; let c = b + a; let d = c + b; d + c }
 fn contract(ref self) -> Int {
 requires self.value >= 0
 let a = self.value; let b = a * 2; let c = b + a; let d = c + b; d + c
@@ -496,7 +497,7 @@ macro nested_fn(x) { fn inner() -> Int { let a = 1; let b = a + $x; let c = b + 
 "###)
   let lazy = lex_std_declarations(inout arena, inout it, inout de, file, src)
   let full = lex_file(inout arena, inout it, inout de, file, src.ptr, src.len)
-  assert de.error_count == 0u32 && lazy.flags == full.flags
+  assert de.error_count == 0u32 && (lazy.flags & (0xffffffffu32 ^ TLF_STD_TRUSTED)) == full.flags && (lazy.flags & TLF_STD_TRUSTED) != 0u32 && (full.flags & TLF_STD_TRUSTED) == 0u32
   var j = 0usize
   var count = 0usize
   for i in 0usize..lazy.len {
@@ -523,7 +524,7 @@ macro nested_fn(x) { fn inner() -> Int { let a = 1; let b = a + $x; let c = b + 
       j += 1usize
     }
   }
-  // nested, single, literal, multiline and Sample.show.
+  // nested, single, escaped, multiline and Sample.plain.
   assert count == 5usize && j == full.len
 }
 
