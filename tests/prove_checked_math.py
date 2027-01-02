@@ -644,10 +644,10 @@ def prove_magnitude(compiler):
           z.And(rebuilt == ordinary, rebuilt[frame - 8] == pc,
                 rebuilt[frame] == bp, rebuilt[frame + 8] == words[sp]))
 
-    # mov x19,x0; subs x9,xzr,x0; csel x0,x9,x0,gt.
+    # mov x12,x0; subs x9,xzr,x0; csel x0,x9,x0,gt.
     # B.VS must skip the fall-through epilogue and land on BL.
     arm = build_payload(compiler, source, target="aarch64-linux")
-    head = bytes.fromhex("f30300aa e90300eb 20c1809a")
+    head = bytes.fromhex("ec0300aa e90300eb 20c1809a")
     matches = list(re.finditer(re.escape(head), arm))
     assert len(matches) == len(forms), len(matches)
     for m in matches:
@@ -1205,10 +1205,10 @@ def prove_rebase():
 
 A64_MASK64 = (1 << BITS) - 1
 
-# Parameter-entry extension words into X19 (sxtb/uxtb/sxth/uxth/sxtw, and
-# mov w19,w0 zero-extension shared by U32 and Char).
-A64_EXTEND_WORDS = {0x93401C13: "i8", 0x53001C13: "u8", 0x93403C13: "i16",
-                    0x53003C13: "u16", 0x93407C13: "i32", 0x2A0003F3: "u32"}
+# Parameter-entry extension words into X12 (sxtb/uxtb/sxth/uxth/sxtw, and
+# mov w12,w0 zero-extension shared by U32 and Char).
+A64_EXTEND_WORDS = {0x93401C0C: "i8", 0x53001C0C: "u8", 0x93403C0C: "i16",
+                    0x53003C0C: "u16", 0x93407C0C: "i32", 0x2A0003EC: "u32"}
 
 
 def _a64_word(payload, off):
@@ -1312,7 +1312,7 @@ def _a64_lsr_imm(w):
 
 
 def _a64_parse_intset_at(payload, off):
-    """Parse a64_try_branch_int_set sequence (val in X19, idx in X10 or X19,
+    """Parse a64_try_branch_int_set sequence (val in X12, idx in X10 or X12,
     bound flag in X11, mask in X9, terminated by TST X9, X11; B.EQ)."""
     p = off
     extend = A64_EXTEND_WORDS.get(_a64_word(payload, p))
@@ -1322,19 +1322,19 @@ def _a64_parse_intset_at(payload, off):
     low, idx_reg = 0, 10
     sub, add = _a64_imm12(w, 0xD1000000), _a64_imm12(w, 0x91000000)
     cmp0 = _a64_imm12(w, 0xF1000000)
-    if sub is not None and sub[1:] == (19, 10) and sub[0] != 0:
+    if sub is not None and sub[1:] == (12, 10) and sub[0] != 0:
         low, p = sub[0], p + 4
-    elif add is not None and add[1:] == (19, 10) and add[0] != 0:
+    elif add is not None and add[1:] == (12, 10) and add[0] != 0:
         low, p = -add[0], p + 4
-    elif cmp0 is not None and cmp0[1:] == (19, 31):
-        idx_reg = 19  # low == 0: cmp directly on X19
+    elif cmp0 is not None and cmp0[1:] == (12, 31):
+        idx_reg = 12  # low == 0: cmp directly on X12
     else:
         imm = _a64_parse_imm64(payload, p, 10)
         if imm is None:
             return None
         val, p = imm
         low = val - (1 << BITS) if val >= (1 << (BITS - 1)) else val
-        if _a64_shifted_rr(_a64_word(payload, p), 0xCB000000) != (10, 19, 10):
+        if _a64_shifted_rr(_a64_word(payload, p), 0xCB000000) != (10, 12, 10):
             return None
         if -4096 < low < 4096:
             return None  # emitter uses the imm12 form in this range; pin it
