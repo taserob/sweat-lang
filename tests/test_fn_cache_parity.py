@@ -185,6 +185,39 @@ fn main() io -> Unit {{
 """
 
 
+def make_replay_source(value: int) -> str:
+    # The same edit changes an implicit Zeroize helper on ELF and a Drop
+    # target on Mach-O and PE. An unresolved first call used to leave the
+    # shared name index pointing into reclaimed arena storage.
+    raw_type = "Int" if value == 10 else "I64"
+    return f"""@derive(Zeroize)
+enum Packet {{ raw({raw_type})
+  pair(Int)
+}}
+struct Sink {{ x: Int }}
+impl Drop for Sink {{
+  fn drop(inout self) {{ self.x = self.x + {value} }}
+}}
+@inline(never)
+fn wipe() -> Int {{
+  var s = Sink(x: 1)
+  var p = Packet.raw(7)
+  p.zeroize()
+  valid_a(1) + valid_b(2) + valid_c(3) + s.x
+}}
+@inline(never) fn helper_a(x: Int) -> Int {{ x * 2 + 1 }}
+@inline(never) fn helper_b(x: Int) -> Int {{ x * 3 + 1 }}
+@inline(never) fn helper_c(x: Int) -> Int {{ x * 5 + 1 }}
+@inline(never) fn valid_a(x: Int) -> Int {{ helper_a(x) + 4 }}
+@inline(never) fn valid_b(x: Int) -> Int {{ helper_b(x) + 5 }}
+@inline(never) fn valid_c(x: Int) -> Int {{ helper_c(x) + 6 }}
+fn main() io {{
+  var s = Sink(x: 3)
+  if wipe() + s.x > 0 {{ print("ok\\n") }}
+}}
+"""
+
+
 def make_writer_source(value: int, heap_first: bool) -> str:
     calls = [f"local.write_int_line({value})?", "heap.write_int_line(42)?"]
     if heap_first:
@@ -256,7 +289,7 @@ def check_target(
     c_hits, c_misses, c_skipped = cold_stats
     assert c_misses >= min_hits, (label, "expected cold misses >=", min_hits, cold_stats, cold.stderr)
 
-    # 2. 1-line edit to beta must hit per-function cache for unchanged functions.
+    # 2. An edit must preserve cache hits for unchanged functions.
     src.write_text(make_src(99))
     warm = build(cached, ["--incremental", "--cache-dir", str(cache)])
     warm_stats = parse_fn_cache(warm.stderr)
@@ -288,6 +321,16 @@ def check_target(
         out_f = subprocess.check_output([qemu_a64, str(fresh)], text=True, timeout=15).strip()
         assert out_c == out_f and out_c != "", (label, out_c, out_f)
 
+    if label.endswith("-first"):
+        # The writer methods haven't changed, but their fast path depends
+        # on all the calls in this image using a valid file descriptor.
+        src.write_text(make_src(99).replace("StackBufWriter.new(1)", "StackBufWriter.new(-1)"))
+        build(cached, ["--incremental", "--cache-dir", str(cache)])
+        build(fresh, ["--no-cache"])
+        assert cached.read_bytes() == fresh.read_bytes(), (label, "stale writer descriptor proof")
+        result = subprocess.run([cached], capture_output=True, timeout=10)
+        assert result.returncode != 0 and not result.stdout, (label, result)
+
     print(
         f"  [PASS] {label:24s} cold=({c_hits}/{c_misses}/{c_skipped}) "
         f"warm=({w_hits}/{w_misses}/{w_skipped}) hit_rate={rate * 100:.1f}% "
@@ -317,6 +360,9 @@ def main():
         for first in ("heap", "stack"):
             check_target(compiler, root, f"x86_64-elf-{first}-first", [],
                          lambda v: make_writer_source(v, first == "heap"), 1, 0.05, qemu_a64)
+        for name, flags in TARGETS:
+            if name == "aarch64-elf" or name.endswith("-min"):
+                check_target(compiler, root, f"{name}-replay", flags, make_replay_source, 7, 0.50, qemu_a64)
     print("Per-function cache parity passed across all targets")
 
 

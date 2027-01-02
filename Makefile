@@ -219,17 +219,25 @@ sweat-mcp: build/sweat-mcp build/gen-agent-dict
 bench-development: bootstrap sweat-mcp
 	python3 tests/bench_development.py
 
-build/pack-stdlib: tools/pack_stdlib.swt $(STAGE2)
-	./$(STAGE2) build $< --release --strip --no-cache --forbid-unsafe -o $@ --human
+STDPACK_SOURCES = compiler/native/stdpack/sweat.json $(wildcard compiler/native/stdpack/src/*.swt)
+NATIVE_PACK_SOURCES = compiler/native/sweat.json $(wildcard compiler/native/src/*.swt) $(STDPACK_SOURCES)
 
-pack-stdlib: build/pack-stdlib
+build/pack-stdlib: tools/pack-stdlib/sweat.json tools/pack-stdlib/src/main.swt $(STDPACK_SOURCES) $(STAGE2)
+	./$(STAGE2) build tools/pack-stdlib --release --strip --no-cache --forbid-unsafe -o $@ --human
+
+build/gen-stdlib-index: tools/gen-tables/sweat.json $(wildcard tools/gen-tables/src/*.swt) $(STDPACK_SOURCES) $(STAGE2)
+	./$(STAGE2) build tools/gen-tables --release --strip --no-cache --forbid-unsafe -o $@ --human
+
+pack-stdlib: build/pack-stdlib build/gen-stdlib-index
 	build/pack-stdlib
+	build/gen-stdlib-index
 
 agent-dict: build/gen-agent-dict
 	build/gen-agent-dict
 
-check-dev-tools: dev-tools build/pack-stdlib
+check-dev-tools: dev-tools build/pack-stdlib build/gen-stdlib-index
 	build/pack-stdlib --check
+	build/gen-stdlib-index --check
 	build/gen-agent-dict --check
 	build/gen-studio --check
 	python3 tests/test_dev_tools.py
@@ -458,7 +466,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.3.2
+RELEASE_BASE = sweat-1.3.3
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -497,8 +505,8 @@ build/sweat: $(STAGE3) | bootstrap
 build/sweat-aarch64: $(STAGE3) | bootstrap
 	./$(STAGE2) build compiler --target aarch64 --release --strip --no-cache --human -o $@
 
-build/pack-native-stdlib: compiler/native/pack_core.swt $(STAGE2)
-	./$(STAGE2) build $< --release --strip --no-cache --forbid-unsafe --human -o $@
+build/pack-native-stdlib: $(NATIVE_PACK_SOURCES) $(STAGE2)
+	./$(STAGE2) build compiler/native --release --strip --no-cache --forbid-unsafe --human -o $@
 
 build/sweat-native-pkg/src/core_pack.bin: build/pack-native-stdlib compiler/src/stdlib_pack.swt compiler/src/stdlib_data.swt
 	@set -eu; mkdir -p build/sweat-native-pkg/src; \
@@ -510,7 +518,7 @@ build/sweat-native: $(STAGE3) build/sweat-native-pkg/src/core_pack.bin | bootstr
 	./$(STAGE2) build build/sweat-native-pkg --release --strip --strip-syms --no-cache --human -o $@
 
 build/sweat-native-aarch64: $(STAGE3) build/sweat-native-pkg/src/core_pack.bin | bootstrap
-	./$(STAGE2) build build/sweat-native-pkg --target aarch64 --release --strip --strip-syms --no-cache --human -o $@
+	./$(STAGE2) build build/sweat-native-pkg --target aarch64 --release --opt-size --strip --strip-syms --no-cache --human -o $@
 
 sweat-native: build/sweat-native build/sweat-native-aarch64
 
@@ -522,7 +530,7 @@ release-native: build/sweat-native build/sweat-native-aarch64
 	  tmp=$$(mktemp -d build/.native.XXXXXXXX); \
 	  root="$$tmp/$$name"; mkdir -p "$$root/bin"; \
 	  install -m 0755 "$$bin" "$$root/bin/sweat"; \
-	  sha256sum Makefile compiler/sweat.json compiler/src/*.swt compiler/native/pack_core.swt > "$$root/SOURCE.sha256"; \
+	  sha256sum Makefile compiler/sweat.json compiler/src/*.swt $(NATIVE_PACK_SOURCES) > "$$root/SOURCE.sha256"; \
 	  install -m 0644 LICENSE LICENSE-UNICODE.txt TRADEMARK.md SECURITY.md CHANGELOG.md "$$root"; \
 	  (cd "$$tmp" && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
 	      --mode='u+rwX,go+rX,go-w' -cf "$$name.tar" "$$name" && gzip -n -9 "$$name.tar" && \

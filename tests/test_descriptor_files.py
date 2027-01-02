@@ -245,9 +245,27 @@ fn run(work: String) io fails IoError -> Unit {
     .ok(_) { panic("pread_at overflow accepted") }
     .err(e) { check(e.code == 75, "pread_at overflow EOVERFLOW") }
   }
+  var exact = zero_buf(4usize)
+  let original = exact
+  pf2.read_exact_at(6u64, inout exact)?
+  check(exact.as_string() == "ghij" && original[0usize] == 0u8, "read_exact_at detaches and reads through EOF")
+  match pf2.read_exact_at(8u64, inout exact) {
+    .ok(_) { panic("read_exact_at accepted short file") }
+    .err(e) { check(e.code == 5 && exact.as_string() == "ijij", "read_exact_at preserves short prefix") }
+  }
+  var empty_dst = Bytes.empty()
+  pf2.read_exact_at(10u64, inout empty_dst)?
+  match pf2.read_exact_at(18446744073709551615u64, inout empty_dst) {
+    .ok(_) { panic("read_exact_at accepted invalid empty range") }
+    .err(e) { check(e.code == 75, "read_exact_at checks offset even for an empty buffer") }
+  }
   var seqb = zero_buf(2usize)
   check(pf2.read(inout seqb)? == 2usize && seqb[0usize] == 97u8, "pread_at keeps sequential position")
   pf2.close()
+  match pf2.read_exact_at(0u64, inout empty_dst) {
+    .ok(_) { panic("read_exact_at accepted a closed descriptor") }
+    .err(e) { check(e.code == 9, "read_exact_at EBADF") }
+  }
 
   // GAP B1: File.flock advisory locking across open file descriptions.
   var lf = open_append_nofollow(root + "/pinned/log.txt", 384u32)?

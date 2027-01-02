@@ -9510,7 +9510,7 @@ const JSON_UNBOUNDED: USize = 0x7fffffffffffffffusize
 // ownership straight to String via str_from_parts (single allocation, zero copy).
 // Every error path frees `ptr` cleanly. Preserves exact serialize_bounded limits
 // and cycle/depth protections.
-struct JsonWriter {
+struct JsonDocWriter {
   ptr: RawPtr
   pos: USize
   cap: USize
@@ -9518,7 +9518,7 @@ struct JsonWriter {
   path: [Int; 128]
   path_len: USize
 }
-impl JsonWriter {
+impl JsonDocWriter {
   @inline(never)
   fn grow(inout self, need: USize) {
     let want = wrapping_add(self.pos, need)
@@ -10223,7 +10223,7 @@ fn json_encode(ref doc: JsonDoc, id: Int, limit: USize) fails String -> String {
     if hint > 64usize { init_cap = hint }
   }
   let init_ptr = if init_cap > 0usize { unsafe { heap_alloc(wrapping_add(init_cap, 1usize)) } } else { unsafe { ptr_from_int(0usize) } }
-  var writer = JsonWriter(ptr: init_ptr, pos: 0usize, cap: init_cap, limit: limit, path: [0; 128], path_len: 0usize)
+  var writer = JsonDocWriter(ptr: init_ptr, pos: 0usize, cap: init_cap, limit: limit, path: [0; 128], path_len: 0usize)
   if !writer.write_child(doc, doc_len, id, false) {
     if writer.cap != 0usize { unsafe { heap_free(writer.ptr) } }
     fail "JSON output limit exceeded"
@@ -12037,15 +12037,40 @@ pub struct JsonCursor {
   data: RawPtr
   size: USize
   pos: USize
-  depth: Int
-  state_lo: U64
-  state_hi: U64
-  kind_lo: U64
-  kind_hi: U64
-  key_start: USize
-  key_end: USize
+  depth: USize
+  top: U8
+  stack0: U64
+  stack1: U64
+  stack2: U64
+  stack3: U64
+  key_addr: USize
+  key_len: USize
   key_escaped: Bool
   key_buf: String
+  err: String
+}
+
+// Convert eight zero-padded decimal digit bytes (most significant first) to a
+// value. Each SWAR step combines adjacent digit lanes with base 10/100
+// multiply-add; every lane stays below 256/65536, so no carry crosses lanes.
+@inline(always)
+fn jc_digits8_value(v_in: U64) -> U64 {
+  var v = v_in
+  v = wrapping_add(v >> 8u64, wrapping_mul(v, 10u64)) & 0x00ff00ff00ff00ffu64
+  v = wrapping_add(v >> 16u64, wrapping_mul(v, 100u64)) & 0x0000ffff0000ffffu64
+  wrapping_mul(v, 0x0000271000000001u64) >> 32u64
+}
+
+@cold
+@inline(never)
+fn jc_bytes_eq_long(a: RawPtr, b: RawPtr, n: USize) -> Bool {
+  unsafe {
+    if n <= 16usize {
+      let t = wrapping_sub(n, 8usize)
+      return load_u64(a, 0usize) == load_u64(b, 0usize) && load_u64(a, t) == load_u64(b, t)
+    }
+    mem_first_diff(a, b, n) == n
+  }
 }
 
 fn jc_hex4(data: RawPtr, size: USize, inout pos: USize) fails String -> U32 {
@@ -12208,8 +12233,30 @@ fn jc_decode_escaped(data: RawPtr, size: USize, start: USize, first: USize, asci
   fail "unterminated JSON string"
 }
 
-// Validate and skip a JSON string starting at opening `"` without heap allocation.
-// Returns the decoded UTF-8 byte length.
+// Fast path for an unescaped string whose closing quote lies in the first
+// eight bytes after the opening quote. Returns the position after the closing
+// quote, or 0 when the full scanner must handle the string.
+@inline(always)
+fn jc_fast_string_end(data: RawPtr, size: USize, quote_pos: USize) -> USize {
+  let start = wrapping_add(quote_pos, 1usize)
+  if start < size && wrapping_sub(size, start) >= 8usize {
+    let p = unsafe { ptr_off(data, start) }
+    let w = unsafe { load_u64(p, 0usize) }
+    let s = quote_mask(w)
+    if s != 0u64 {
+      let hit = to_usize(ctz(s) >> 3u64)
+      let b = unsafe { load_u8(p, hit) }
+      if b == 34u8 {
+        return wrapping_add(wrapping_add(start, hit), 1usize)
+      }
+    }
+  }
+  0usize
+}
+
+// Slow path for strings that are long, escaped, or contain non-ASCII bytes.
+@cold
+@inline(never)
 fn jc_skip_string_len(data: RawPtr, size: USize, inout cur_pos: USize) fails String -> USize {
   let start = cur_pos + 1usize
   if start >= size { fail "unterminated JSON string" }
@@ -12306,20 +12353,23 @@ impl JsonCursor {
   /// Creates a zero-allocation streaming cursor over `src` (shared, zero copy).
   pub fn new(ref src: String) -> JsonCursor {
     let raw = unsafe { str_ptr(src) }
+    let raw_addr = unsafe { int_from_ptr(raw) }
     JsonCursor(
       src: src,
       data: raw,
       size: src.len(),
       pos: 0usize,
-      depth: 0,
-      state_lo: 0u64,
-      state_hi: 0u64,
-      kind_lo: 0u64,
-      kind_hi: 0u64,
-      key_start: 0usize,
-      key_end: 0usize,
+      depth: 0usize,
+      top: 0u8,
+      stack0: 0u64,
+      stack1: 0u64,
+      stack2: 0u64,
+      stack3: 0u64,
+      key_addr: raw_addr,
+      key_len: 0usize,
       key_escaped: false,
-      key_buf: ""
+      key_buf: "",
+      err: ""
     )
   }
 
@@ -12331,14 +12381,13 @@ impl JsonCursor {
   @inline(always)
   pub fn len(ref self) -> USize { self.size }
 
-  @inline(always)
-  fn skip_ws(inout self) -> U8 {
+  @cold
+  @inline(never)
+  fn skip_ws_slow(inout self, start: USize) -> U8 {
     let data = self.data
     let size = self.size
-    var pos = self.pos
-    if pos >= size { return 0u8 }
+    var pos = start
     var c = unsafe { load_u8(data, pos) }
-    if c > 32u8 { return c }
     while c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
       pos = wrapping_add(pos, 1usize)
       if pos >= size { self.pos = size; return 0u8 }
@@ -12360,6 +12409,16 @@ impl JsonCursor {
     c
   }
 
+  @inline(always)
+  fn skip_ws(inout self) -> U8 {
+    if self.pos < self.size {
+      let c = unsafe { load_u8(self.data, self.pos) }
+      if c > 32u8 { return c }
+      return self.skip_ws_slow(self.pos)
+    }
+    0u8
+  }
+
   /// Skips whitespace and returns the next byte, or `0u8` at EOF.
   @inline(always)
   pub fn peek(inout self) -> U8 {
@@ -12374,71 +12433,152 @@ impl JsonCursor {
   }
 
   /// Verifies only trailing JSON whitespace remains until EOF.
+  /// Fails if any sticky parse error was recorded by `scan_*` / `step_*` methods.
+  pub fn check_err(ref self) fails String -> Unit {
+    if str_len(self.err) != 0usize {
+      fail self.err
+    }
+  }
+
+  /// Verifies that no non-whitespace bytes remain and no sticky error occurred.
   pub fn expect_eof(inout self) fails String -> Unit {
+    if str_len(self.err) != 0usize {
+      fail self.err
+    }
     let c = self.skip_ws()
     if c != 0u8 || self.pos != self.size {
       fail "trailing data after JSON value"
     }
   }
 
+  @cold
+  @inline(never)
+  fn record_err(inout self, msg: String) {
+    if str_len(self.err) == 0usize {
+      self.err = msg
+    }
+    self.pos = self.size
+    self.top = 0u8
+  }
+
+  @cold
+  @inline(never)
+  fn push_deep(inout self, prev: U8) -> Unit {
+    self.stack3 = (self.stack3 << 2u64) | (self.stack2 >> 62u64)
+    self.stack2 = (self.stack2 << 2u64) | (self.stack1 >> 62u64)
+    self.stack1 = (self.stack1 << 2u64) | (self.stack0 >> 62u64)
+    self.stack0 = (self.stack0 << 2u64) | to_u64(wrapping_sub(prev, 1u8))
+  }
+
+  @cold
+  @inline(never)
+  fn pop_deep(inout self) -> Unit {
+    let s0 = self.stack0
+    self.top = to_u8(wrapping_add(s0 & 3u64, 1u64))
+    self.stack0 = (s0 >> 2u64) | (self.stack1 << 62u64)
+    self.stack1 = (self.stack1 >> 2u64) | (self.stack2 << 62u64)
+    self.stack2 = (self.stack2 >> 2u64) | (self.stack3 << 62u64)
+    self.stack3 = self.stack3 >> 2u64
+  }
+
   @inline(always)
-  fn bit_set(inout self, d: Int, is_obj: Bool) -> Unit {
-    if d < 64 {
-      let mask = 1u64 << to_u64(d)
-      self.state_lo = self.state_lo & (mask ^ 0xffffffffffffffffu64)
-      if is_obj { self.kind_lo = self.kind_lo | mask }
-      else { self.kind_lo = self.kind_lo & (mask ^ 0xffffffffffffffffu64) }
+  fn push_container(inout self, new_top: U8) -> Unit {
+    let d = self.depth
+    if d > 0usize {
+      if d <= 32usize {
+        self.stack0 = (self.stack0 << 2u64) | to_u64(wrapping_sub(self.top, 1u8))
+      } else {
+        self.push_deep(self.top)
+      }
+    }
+    self.depth = wrapping_add(d, 1usize)
+    self.top = new_top
+  }
+
+  @inline(always)
+  fn pop_container(inout self) -> Unit {
+    let nd = wrapping_sub(self.depth, 1usize)
+    self.depth = nd
+    if nd == 0usize {
+      self.top = 0u8
+    } else if nd <= 32usize {
+      let s0 = self.stack0
+      self.top = to_u8(wrapping_add(s0 & 3u64, 1u64))
+      self.stack0 = s0 >> 2u64
     } else {
-      let mask = 1u64 << to_u64(d - 64)
-      self.state_hi = self.state_hi & (mask ^ 0xffffffffffffffffu64)
-      if is_obj { self.kind_hi = self.kind_hi | mask }
-      else { self.kind_hi = self.kind_hi & (mask ^ 0xffffffffffffffffu64) }
+      self.pop_deep()
     }
   }
 
-  @inline(always)
-  fn state_seen(ref self, d: Int) -> Bool {
-    if d < 64 { (self.state_lo & (1u64 << to_u64(d))) != 0u64 }
-    else { (self.state_hi & (1u64 << to_u64(d - 64))) != 0u64 }
-  }
-
-  @inline(always)
-  fn mark_seen(inout self, d: Int) -> Unit {
-    if d < 64 { self.state_lo = self.state_lo | (1u64 << to_u64(d)) }
-    else { self.state_hi = self.state_hi | (1u64 << to_u64(d - 64)) }
-  }
-
-  @inline(always)
-  fn kind_is_obj(ref self, d: Int) -> Bool {
-    if d < 64 { (self.kind_lo & (1u64 << to_u64(d))) != 0u64 }
-    else { (self.kind_hi & (1u64 << to_u64(d - 64))) != 0u64 }
+  @cold
+  @inline(never)
+  fn enter_object_slow(inout self) fails String -> Unit {
+    let c = self.skip_ws()
+    if c != 123u8 { fail "expected '{'" }
+    if self.depth >= to_usize(JSON_MAX_DEPTH) { fail "JSON nesting depth exceeded" }
+    self.push_container(1u8)
+    self.pos = wrapping_add(self.pos, 1usize)
   }
 
   /// Enters a JSON object (`{`). Pair with `next_field()` / `next_key()` / `next_key_view()`.
   pub fn enter_object(inout self) fails String -> Unit {
+    let data = self.data
+    let size = self.size
+    let pos = self.pos
+    let d = self.depth
+    if pos < size && d <= 32usize {
+      let c = unsafe { load_u8(data, pos) }
+      if c == 123u8 {
+        if d > 0usize {
+          self.stack0 = (self.stack0 << 2u64) | to_u64(wrapping_sub(self.top, 1u8))
+        }
+        self.depth = wrapping_add(d, 1usize)
+        self.top = 1u8
+        self.pos = wrapping_add(pos, 1usize)
+        return
+      }
+    }
+    self.enter_object_slow()?
+  }
+
+  @cold
+  @inline(never)
+  fn enter_array_slow(inout self) fails String -> Unit {
     let c = self.skip_ws()
-    if c != 123u8 { fail "expected '{'" }
-    if self.depth >= JSON_MAX_DEPTH { fail "JSON nesting depth exceeded" }
-    self.bit_set(self.depth, true)
-    self.depth += 1
+    if c != 91u8 { fail "expected '['" }
+    if self.depth >= to_usize(JSON_MAX_DEPTH) { fail "JSON nesting depth exceeded" }
+    self.push_container(3u8)
     self.pos = wrapping_add(self.pos, 1usize)
   }
 
   /// Enters a JSON array (`[`). Pair with `next_element()`.
   pub fn enter_array(inout self) fails String -> Unit {
-    let c = self.skip_ws()
-    if c != 91u8 { fail "expected '['" }
-    if self.depth >= JSON_MAX_DEPTH { fail "JSON nesting depth exceeded" }
-    self.bit_set(self.depth, false)
-    self.depth += 1
-    self.pos = wrapping_add(self.pos, 1usize)
+    let data = self.data
+    let size = self.size
+    let pos = self.pos
+    let d = self.depth
+    if pos < size && d <= 32usize {
+      let c = unsafe { load_u8(data, pos) }
+      if c == 91u8 {
+        if d > 0usize {
+          self.stack0 = (self.stack0 << 2u64) | to_u64(wrapping_sub(self.top, 1u8))
+        }
+        self.depth = wrapping_add(d, 1usize)
+        self.top = 3u8
+        self.pos = wrapping_add(pos, 1usize)
+        return
+      }
+    }
+    self.enter_array_slow()?
   }
 
   // Internal helper: parse a JSON string starting at opening `"` at `self.pos`.
   // Stores clean span in `(out_start, out_end)` with `out_escaped = false`, OR
   // decodes escaped string into `out_esc` with `out_escaped = true`.
+  @cold
+  @inline(never)
   fn scan_str_raw(inout self, inout out_start: USize, inout out_end: USize, inout out_escaped: Bool, inout out_esc: String) fails String -> Unit {
-    let start = wrapping_add(self.pos, 1usize)
+    let start = self.pos + 1usize
     let size = self.size
     let data = self.data
     if start >= size { fail "unterminated JSON string" }
@@ -12530,19 +12670,37 @@ impl JsonCursor {
     out_escaped = true
   }
 
-  /// Advances to the next key/value pair of the current object with ZERO allocation.
-  /// Consumes the key string and `:` so the cursor sits at the field's value.
-  /// Match the key via `field_eq`, `field_view`, or `field_name`.
-  /// Returns `false` after consuming the closing `}`.
-  pub fn next_field(inout self) fails String -> Bool {
-    if self.depth <= 0 { fail "not inside JSON object" }
-    let d = self.depth - 1
-    if !self.kind_is_obj(d) { fail "not inside JSON object" }
+  @cold
+  @inline(never)
+  fn scan_key_slow(inout self) fails String -> Unit {
+    var ks = 0usize
+    var ke = 0usize
+    var kesc = false
+    var kbuf = ""
+    self.scan_str_raw(inout ks, inout ke, inout kesc, inout kbuf)?
+    self.key_escaped = kesc
+    if kesc {
+      self.key_buf = kbuf
+      let ka = unsafe { int_from_ptr(str_ptr(self.key_buf)) }
+      self.key_addr = ka
+      self.key_len = str_len(self.key_buf)
+    } else {
+      let ka = unsafe { wrapping_add(int_from_ptr(self.data), ks) }
+      self.key_addr = ka
+      self.key_len = wrapping_sub(ke, ks)
+    }
+  }
+
+  @cold
+  @inline(never)
+  fn next_field_slow(inout self) fails String -> Bool {
+    let top = self.top
+    if top != 1u8 && top != 2u8 { fail "not inside JSON object" }
     var c = self.skip_ws()
-    if self.state_seen(d) {
+    if top == 2u8 {
       if c == 125u8 {
         self.pos = wrapping_add(self.pos, 1usize)
-        self.depth -= 1
+        self.pop_container()
         return false
       }
       if c != 44u8 { fail "expected ',' or '}' in JSON object" }
@@ -12552,53 +12710,427 @@ impl JsonCursor {
     } else {
       if c == 125u8 {
         self.pos = wrapping_add(self.pos, 1usize)
-        self.depth -= 1
+        self.pop_container()
         return false
       }
       if c != 34u8 { fail "expected JSON object key string" }
-      self.mark_seen(d)
+      self.top = 2u8
     }
-    var ks = 0usize
-    var ke = 0usize
-    var kesc = false
-    var kbuf = ""
-    self.scan_str_raw(inout ks, inout ke, inout kesc, inout kbuf)?
-    self.key_start = ks
-    self.key_end = ke
-    self.key_escaped = kesc
-    if kesc { self.key_buf = kbuf }
+    let np = jc_fast_string_end(self.data, self.size, self.pos)
+    if np != 0usize {
+      let ks = wrapping_add(self.pos, 1usize)
+      let ka = unsafe { wrapping_add(int_from_ptr(self.data), ks) }
+      self.key_addr = ka
+      self.key_len = wrapping_sub(wrapping_sub(np, 1usize), ks)
+      self.key_escaped = false
+      self.pos = np
+    } else {
+      self.scan_key_slow()?
+    }
     let colon = self.skip_ws()
     if colon != 58u8 { fail "expected ':' after JSON object key" }
     self.pos = wrapping_add(self.pos, 1usize)
     true
   }
 
-  /// Zero-allocation comparison of the most recent object key from `next_field()`.
-  @inline(always)
-  pub fn field_eq(ref self, ref target: String) -> Bool {
-    if self.key_escaped {
-      return self.key_buf == target
+  /// Advances to the next key/value pair of the current object with ZERO allocation.
+  /// Consumes the key string and `:` so the cursor sits at the field's value.
+  /// Match the key via `field_eq`, `field_view`, or `field_name`.
+  /// Returns `false` after consuming the closing `}`.
+  pub fn next_field(inout self) fails String -> Bool {
+    let top = self.top
+    let data = self.data
+    let pos = self.pos
+    let rem = wrapping_sub(self.size, pos)
+    var kpos: USize = 0usize
+    if top == 2u8 {
+      if rem >= 10usize {
+        let b2 = unsafe { load_u16(data, pos) }
+        if b2 == 0x222cu16 {
+          kpos = wrapping_add(pos, 2usize)
+        } else if (b2 & 0xffu16) == 125u16 {
+          self.pos = wrapping_add(pos, 1usize)
+          self.pop_container()
+          return false
+        }
+      }
+    } else if top == 1u8 {
+      if rem >= 9usize {
+        let c0 = unsafe { load_u8(data, pos) }
+        if c0 == 34u8 {
+          kpos = wrapping_add(pos, 1usize)
+        } else if c0 == 125u8 {
+          self.pos = wrapping_add(pos, 1usize)
+          self.pop_container()
+          return false
+        }
+      }
     }
-    let n = wrapping_sub(self.key_end, self.key_start)
+    if kpos != 0usize {
+      let w = unsafe { load_u64(data, kpos) }
+      let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+      if bad != 0u64 {
+        let bits = to_u64(ctz(bad)) & 56u64
+        let hit = to_usize(bits >> 3u64)
+        if hit < 7usize && ((w >> bits) & 0xffffu64) == 0x3a22u64 {
+          let ka = unsafe { wrapping_add(int_from_ptr(data), kpos) }
+          self.top = 2u8
+          self.key_addr = ka
+          self.key_len = hit
+          self.key_escaped = false
+          self.pos = wrapping_add(kpos, wrapping_add(hit, 2usize))
+          return true
+        }
+      }
+    }
+    self.next_field_slow()?
+  }
+
+  @cold
+  @inline(never)
+  fn expect_field_slow(inout self, ref name: String) fails String -> Unit {
+    if !self.next_field()? {
+      fail "missing expected JSON object field"
+    }
+    if !self.field_eq(name) {
+      fail "unexpected JSON object field"
+    }
+  }
+
+  /// Expects and consumes the next object field with exact name `name` and `:`,
+  /// positioning the cursor at the field's value.
+  pub fn expect_field(inout self, ref name: String) fails String -> Unit {
+    let n = str_len(name)
+    if n <= 8usize {
+      let top = self.top
+      let pos = self.pos
+      let rem = wrapping_sub(self.size, pos)
+      let data = self.data
+      var kpos: USize = 0usize
+      if top == 2u8 {
+        if rem >= wrapping_add(n, 4usize) {
+          let b2 = unsafe { load_u16(data, pos) }
+          if b2 == 0x222cu16 {
+            kpos = wrapping_add(pos, 2usize)
+          }
+        }
+      } else if top == 1u8 {
+        if rem >= wrapping_add(n, 3usize) {
+          let c0 = unsafe { load_u8(data, pos) }
+          if c0 == 34u8 {
+            kpos = wrapping_add(pos, 1usize)
+          }
+        }
+      }
+      if kpos != 0usize {
+        let end_off = wrapping_add(kpos, n)
+        let end2 = unsafe { load_u16(data, end_off) }
+        if end2 == 0x3a22u16 {
+          let tp = unsafe { str_ptr(name) }
+          if n == 4usize {
+            let w = unsafe { load_u32(data, kpos) }
+            let tw = unsafe { load_u32(tp, 0usize) }
+            if w == tw && ((w & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+              self.top = 2u8
+              self.pos = wrapping_add(end_off, 2usize)
+              return
+            }
+          } else if n == 2usize {
+            let w = unsafe { load_u16(data, kpos) }
+            let tw = unsafe { load_u16(tp, 0usize) }
+            if w == tw && ((w & 0xe0e0u16) ^ 0x6060u16) == 0u16 {
+              self.top = 2u8
+              self.pos = wrapping_add(end_off, 2usize)
+              return
+            }
+          } else if n > 4usize {
+            let t = wrapping_sub(n, 4usize)
+            let k2 = wrapping_add(kpos, t)
+            let w0 = unsafe { load_u32(data, kpos) }
+            let w1 = unsafe { load_u32(data, k2) }
+            let t0 = unsafe { load_u32(tp, 0usize) }
+            let t1 = unsafe { load_u32(tp, t) }
+            if w0 == t0 && w1 == t1 && (((w0 & 0xe0e0e0e0u32) ^ 0x60606060u32) | ((w1 & 0xe0e0e0e0u32) ^ 0x60606060u32)) == 0u32 {
+              self.top = 2u8
+              self.pos = wrapping_add(end_off, 2usize)
+              return
+            }
+          }
+        }
+      }
+    }
+    self.expect_field_slow(name)?
+  }
+
+  @cold
+  @inline(never)
+  fn exit_object_slow(inout self) fails String -> Unit {
+    let top = self.top
+    if top != 1u8 && top != 2u8 { fail "not inside JSON object" }
+    let c = self.skip_ws()
+    if c != 125u8 { fail "expected '}' to close JSON object" }
+    self.pos = wrapping_add(self.pos, 1usize)
+    self.pop_container()
+  }
+
+  /// Consumes the closing `}` of the current JSON object.
+  pub fn exit_object(inout self) fails String -> Unit {
+    let top = self.top
+    let pos = self.pos
+    if (top == 2u8 || top == 1u8) && pos < self.size {
+      let c = unsafe { load_u8(self.data, pos) }
+      if c == 125u8 {
+        self.pos = wrapping_add(pos, 1usize)
+        self.pop_container()
+        return
+      }
+    }
+    self.exit_object_slow()?
+  }
+
+  @cold
+  @inline(never)
+  fn field_int_slow(inout self, ref name: String) fails String -> Int {
+    self.expect_field(name)?
+    self.read_int()?
+  }
+
+  /// Expects object field `name` and reads its signed 64-bit integer value.
+  pub fn field_int(inout self, ref name: String) fails String -> Int {
+    let n = str_len(name)
+    let pos = self.pos
+    if n <= 8usize && wrapping_sub(self.size, pos) >= wrapping_add(n, 12usize) {
+      let data = self.data
+      let top = self.top
+      let tp = unsafe { str_ptr(name) }
+      var vpos: USize = 0usize
+      if top == 2u8 {
+        if n == 5usize {
+          let t0 = unsafe { load_u32(tp, 0usize) }
+          let t4 = unsafe { load_u8(tp, 4usize) }
+          let dw = unsafe { load_u64(data, pos) }
+          let col = unsafe { load_u8(data, wrapping_add(pos, 8usize)) }
+          let exp = 0x220000000000222cu64 | (to_u64(t0) << 16u64) | (to_u64(t4) << 48u64)
+          if dw == exp && col == 58u8 && (((t0 & 0xe0e0e0e0u32) ^ 0x60606060u32) | to_u32((t4 & 0xe0u8) ^ 0x60u8)) == 0u32 {
+            vpos = wrapping_add(pos, 9usize)
+          }
+        } else if n == 4usize {
+          let tw = unsafe { load_u32(tp, 0usize) }
+          let dw = unsafe { load_u64(data, pos) }
+          if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+            vpos = wrapping_add(pos, 8usize)
+          }
+        } else if n == 2usize {
+          let tw = unsafe { load_u16(tp, 0usize) }
+          let dw = unsafe { load_u32(data, pos) }
+          let e2 = unsafe { load_u16(data, wrapping_add(pos, 4usize)) }
+          if dw == (0x0000222cu32 | (to_u32(tw) << 16u32)) && e2 == 0x3a22u16 && ((tw & 0xe0e0u16) ^ 0x6060u16) == 0u16 {
+            vpos = wrapping_add(pos, 6usize)
+          }
+        }
+      } else if top == 1u8 && n == 2usize {
+        let tw = unsafe { load_u16(tp, 0usize) }
+        let dw = unsafe { load_u32(data, pos) }
+        let col = unsafe { load_u8(data, wrapping_add(pos, 4usize)) }
+        if dw == (0x22000022u32 | (to_u32(tw) << 8u32)) && col == 58u8 && ((tw & 0xe0e0u16) ^ 0x6060u16) == 0u16 {
+          vpos = wrapping_add(pos, 5usize)
+        }
+      }
+      if vpos != 0usize {
+        let w = unsafe { load_u64(data, vpos) }
+        let c0 = w & 0xffu64
+        if c0 >= 49u64 && c0 <= 57u64 {
+          var x = w ^ 0x3030303030303030u64
+          var nd = (wrapping_add(x, 0x7676767676767676u64) | x) & 0x8080808080808080u64
+          if nd != 0u64 {
+            nd = to_u64(ctz(nd)) & 56u64
+            let stop = (w >> nd) & 0xffu64
+            if stop != 46u64 && (stop | 32u64) != 101u64 {
+              self.top = 2u8
+              self.pos = wrapping_add(vpos, to_usize(nd >> 3u64))
+              x = x << wrapping_sub(64u64, nd)
+              x = wrapping_add(x >> 8u64, wrapping_mul(x, 10u64)) & 0x00ff00ff00ff00ffu64
+              x = wrapping_add(x >> 16u64, wrapping_mul(x, 100u64)) & 0x0000ffff0000ffffu64
+              return to_int(wrapping_mul(x, 0x0000271000000001u64) >> 32u64)
+            }
+          }
+        } else if c0 == 48u64 {
+          let c1 = (w >> 8u64) & 0xffu64
+          if (c1 ^ 48u64) > 9u64 && c1 != 46u64 && (c1 | 32u64) != 101u64 {
+            self.top = 2u8
+            self.pos = wrapping_add(vpos, 1usize)
+            return 0
+          }
+        }
+      }
+    }
+    self.field_int_slow(name)?
+  }
+
+  @cold
+  @inline(never)
+  fn field_bool_slow(inout self, ref name: String) fails String -> Bool {
+    self.expect_field(name)?
+    self.read_bool()?
+  }
+
+  /// Expects object field `name` and reads its boolean value.
+  pub fn field_bool(inout self, ref name: String) fails String -> Bool {
+    let n = str_len(name)
+    let pos = self.pos
+    if n == 4usize && self.top == 2u8 && wrapping_sub(self.size, pos) >= 13usize {
+      let data = self.data
+      let tp = unsafe { str_ptr(name) }
+      let tw = unsafe { load_u32(tp, 0usize) }
+      let dw = unsafe { load_u64(data, pos) }
+      if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+        let vpos = wrapping_add(pos, 8usize)
+        let w = unsafe { load_u32(data, vpos) }
+        let e = unsafe { load_u8(data, wrapping_add(vpos, 4usize)) }
+        let is_t = w == 0x65757274u32
+        let is_f = w == 0x736c6166u32 && e == 101u8
+        if is_t || is_f {
+          self.pos = wrapping_add(vpos, if is_t { 4usize } else { 5usize })
+          return is_t
+        }
+      }
+    }
+    self.field_bool_slow(name)?
+  }
+
+  @cold
+  @inline(never)
+  fn field_string_len_slow(inout self, ref name: String) fails String -> USize {
+    self.expect_field(name)?
+    self.read_string_len()?
+  }
+
+  /// Expects object field `name` and reads its decoded string byte length with zero allocation.
+  pub fn field_string_len(inout self, ref name: String) fails String -> USize {
+    let n = str_len(name)
+    let pos = self.pos
+    let rem = wrapping_sub(self.size, pos)
+    if n == 4usize && self.top == 2u8 && rem >= 17usize {
+      let data = self.data
+      let tp = unsafe { str_ptr(name) }
+      let tw = unsafe { load_u32(tp, 0usize) }
+      let dw = unsafe { load_u64(data, pos) }
+      if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+        let vpos = wrapping_add(pos, 8usize)
+        let cq = unsafe { load_u8(data, vpos) }
+        if cq == 34u8 {
+          let w = unsafe { load_u64(data, wrapping_add(vpos, 1usize)) }
+          let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+          if bad != 0u64 {
+            let bits = to_u64(ctz(bad)) & 56u64
+            if ((w >> bits) & 0xffu64) == 34u64 {
+              let hit = to_usize(bits >> 3u64)
+              self.pos = wrapping_add(vpos, wrapping_add(hit, 2usize))
+              return hit
+            }
+          }
+        }
+      }
+    }
+    self.field_string_len_slow(name)?
+  }
+
+  @cold
+  @inline(never)
+  fn field_array_len_slow(inout self, ref name: String) fails String -> USize {
+    self.expect_field(name)?
+    self.count_array()?
+  }
+
+  /// Expects object field `name`, validates and skips its array elements with zero allocation,
+  /// and returns the element count.
+  pub fn field_array_len(inout self, ref name: String) fails String -> USize {
+    let n = str_len(name)
+    var pos = self.pos
+    let size = self.size
+    if n == 4usize && self.top == 2u8 && wrapping_sub(size, pos) >= 10usize && self.depth < to_usize(JSON_MAX_DEPTH) {
+      let data = self.data
+      let tp = unsafe { str_ptr(name) }
+      let tw = unsafe { load_u32(tp, 0usize) }
+      let dw = unsafe { load_u64(data, pos) }
+      if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+        pos = wrapping_add(pos, 8usize)
+        let c0 = unsafe { load_u8(data, pos) }
+        if c0 == 91u8 {
+          pos = wrapping_add(pos, 1usize)
+          let c1 = unsafe { load_u8(data, pos) }
+          if c1 == 93u8 {
+            self.pos = wrapping_add(pos, 1usize)
+            return 0usize
+          }
+          var cnt: USize = 0usize
+          loop {
+            if wrapping_sub(size, pos) >= 10usize {
+              let cq = unsafe { load_u8(data, pos) }
+              if cq == 34u8 {
+                let w = unsafe { load_u64(data, wrapping_add(pos, 1usize)) }
+                let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+                if bad != 0u64 {
+                  let bits = to_u64(ctz(bad)) & 56u64
+                  let hit = to_usize(bits >> 3u64)
+                  if hit < 7usize {
+                    let end2 = (w >> bits) & 0xffffu64
+                    if end2 == 0x2c22u64 {
+                      pos = wrapping_add(pos, wrapping_add(hit, 3usize))
+                      cnt = wrapping_add(cnt, 1usize)
+                      continue
+                    }
+                    if end2 == 0x5d22u64 {
+                      self.pos = wrapping_add(pos, wrapping_add(hit, 3usize))
+                      return wrapping_add(cnt, 1usize)
+                    }
+                  }
+                }
+              }
+            }
+            self.pos = pos
+            return self.count_array_slow_entered(cnt)?
+          }
+        }
+      }
+    }
+    self.field_array_len_slow(name)?
+  }
+
+  /// Expects object field `name` and reads its string value.
+  pub fn field_string(inout self, ref name: String) fails String -> String {
+    self.expect_field(name)?
+    self.read_string()?
+  }
+
+  /// Expects object field `name` and reads its `F64` value.
+  pub fn field_f64(inout self, ref name: String) fails String -> F64 {
+    self.expect_field(name)?
+    self.read_f64()?
+  }
+
+  /// Zero-allocation comparison of the most recent object key from `next_field()`.
+  @inline(never)
+  pub fn field_eq(ref self, ref target: String) -> Bool {
+    let n = self.key_len
     if n != str_len(target) { return false }
     if n == 0usize { return true }
     unsafe {
-      let sp = ptr_off(self.data, self.key_start)
+      let sp = ptr_from_int(self.key_addr)
       let tp = str_ptr(target)
+      if n == 4usize { return load_u32(sp, 0usize) == load_u32(tp, 0usize) }
+      if n == 2usize { return load_u16(sp, 0usize) == load_u16(tp, 0usize) }
       if n <= 8usize {
-        if n == 8usize { return load_u64(sp, 0usize) == load_u64(tp, 0usize) }
-        if n >= 4usize {
-          return load_u32(sp, 0usize) == load_u32(tp, 0usize) && load_u32(sp, wrapping_sub(n, 4usize)) == load_u32(tp, wrapping_sub(n, 4usize))
+        if n > 4usize {
+          let t = wrapping_sub(n, 4usize)
+          return load_u32(sp, 0usize) == load_u32(tp, 0usize) && load_u32(sp, t) == load_u32(tp, t)
         }
-        if n >= 2usize {
-          return load_u16(sp, 0usize) == load_u16(tp, 0usize) && load_u16(sp, wrapping_sub(n, 2usize)) == load_u16(tp, wrapping_sub(n, 2usize))
+        if n == 3usize {
+          return load_u16(sp, 0usize) == load_u16(tp, 0usize) && load_u8(sp, 2usize) == load_u8(tp, 2usize)
         }
         return load_u8(sp, 0usize) == load_u8(tp, 0usize)
       }
-      if n <= 16usize {
-        return load_u64(sp, 0usize) == load_u64(tp, 0usize) && load_u64(sp, wrapping_sub(n, 8usize)) == load_u64(tp, wrapping_sub(n, 8usize))
-      }
-      mem_first_diff(sp, tp, n) == n
+      jc_bytes_eq_long(sp, tp, n)
     }
   }
 
@@ -12607,7 +13139,8 @@ impl JsonCursor {
     if self.key_escaped {
       return self.key_buf.view(0usize, self.key_buf.len())
     }
-    self.src.view(self.key_start, self.key_end)
+    let ks = unsafe { wrapping_sub(self.key_addr, int_from_ptr(self.data)) }
+    self.src.view(ks, wrapping_add(ks, self.key_len))
   }
 
   /// Owned `String` copy of the current object key from `next_field()`.
@@ -12615,9 +13148,9 @@ impl JsonCursor {
     if self.key_escaped {
       return self.key_buf
     }
-    let n = wrapping_sub(self.key_end, self.key_start)
+    let n = self.key_len
     if n == 0usize { return "" }
-    unsafe { core_copy_string(ptr_off(self.data, self.key_start), n) }
+    unsafe { core_copy_string(ptr_from_int(self.key_addr), n) }
   }
 
   /// Advances to the next object key as an owned `String`, or `Option.none` at `}`.
@@ -12636,17 +13169,16 @@ impl JsonCursor {
     Option.some(self.field_view())
   }
 
-  /// Advances to the next element of the current array.
-  /// Returns `true` positioned at the element value, or consumes `]` and returns `false`.
-  pub fn next_element(inout self) fails String -> Bool {
-    if self.depth <= 0 { fail "not inside JSON array" }
-    let d = self.depth - 1
-    if self.kind_is_obj(d) { fail "not inside JSON array" }
+  @cold
+  @inline(never)
+  fn next_element_slow(inout self) fails String -> Bool {
+    let top = self.top
+    if top != 3u8 && top != 4u8 { fail "not inside JSON array" }
     var c = self.skip_ws()
-    if self.state_seen(d) {
+    if top == 4u8 {
       if c == 93u8 {
         self.pos = wrapping_add(self.pos, 1usize)
-        self.depth -= 1
+        self.pop_container()
         return false
       }
       if c != 44u8 { fail "expected ',' or ']' in JSON array" }
@@ -12657,12 +13189,398 @@ impl JsonCursor {
     }
     if c == 93u8 {
       self.pos = wrapping_add(self.pos, 1usize)
-      self.depth -= 1
+      self.pop_container()
       return false
     }
     if c == 0u8 { fail "unterminated JSON array" }
-    self.mark_seen(d)
+    self.top = 4u8
     true
+  }
+
+  /// Advances to the next element of the current array.
+  /// Returns `true` positioned at the element value, or consumes `]` and returns `false`.
+  pub fn next_element(inout self) fails String -> Bool {
+    let top = self.top
+    let data = self.data
+    let size = self.size
+    let pos = self.pos
+    if top == 4u8 && pos < size {
+      let c = unsafe { load_u8(data, pos) }
+      if c == 44u8 {
+        let np = wrapping_add(pos, 1usize)
+        if np < size {
+          let c2 = unsafe { load_u8(data, np) }
+          if c2 > 32u8 && c2 != 93u8 {
+            self.pos = np
+            return true
+          }
+        }
+      } else if c == 93u8 {
+        self.pos = wrapping_add(pos, 1usize)
+        self.pop_container()
+        return false
+      }
+    } else if top == 3u8 && pos < size {
+      let c = unsafe { load_u8(data, pos) }
+      if c > 32u8 && c != 93u8 {
+        self.top = 4u8
+        return true
+      }
+      if c == 93u8 {
+        self.pos = wrapping_add(pos, 1usize)
+        self.pop_container()
+        return false
+      }
+    }
+    self.next_element_slow()?
+  }
+
+  @cold
+  @inline(never)
+  fn step_array_slow(inout self) -> Bool {
+    match self.next_element() {
+      .ok(v) { v }
+      .err(e) {
+        self.record_err(e)
+        false
+      }
+    }
+  }
+
+  /// Sticky-error streaming array stepper (`check_err()` / `expect_eof()` reports any error).
+  @inline(always)
+  pub fn step_array(inout self) -> Bool {
+    let top = self.top
+    let pos = self.pos
+    let size = self.size
+    if top == 4u8 && pos < size {
+      let data = self.data
+      let c = unsafe { load_u8(data, pos) }
+      if c == 44u8 {
+        let np = wrapping_add(pos, 1usize)
+        if np < size {
+          let c2 = unsafe { load_u8(data, np) }
+          if c2 > 32u8 && c2 != 93u8 {
+            self.pos = np
+            return true
+          }
+        }
+      } else if c == 93u8 {
+        self.pos = wrapping_add(pos, 1usize)
+        self.pop_container()
+        return false
+      }
+    } else if top == 3u8 && pos < size {
+      let c = unsafe { load_u8(self.data, pos) }
+      if c > 32u8 && c != 93u8 {
+        self.top = 4u8
+        return true
+      }
+      if c == 93u8 {
+        self.pos = wrapping_add(pos, 1usize)
+        self.pop_container()
+        return false
+      }
+    }
+    self.step_array_slow()
+  }
+
+  @cold
+  @inline(never)
+  fn begin_object_slow(inout self) {
+    match self.enter_object() {
+      .ok(_) {}
+      .err(e) { self.record_err(e) }
+    }
+  }
+
+  /// Sticky-error streaming `{` consumer.
+  @inline(always)
+  pub fn begin_object(inout self) {
+    let pos = self.pos
+    let d = self.depth
+    if pos < self.size && d <= 32usize {
+      let c = unsafe { load_u8(self.data, pos) }
+      if c == 123u8 {
+        if d > 0usize {
+          self.stack0 = (self.stack0 << 2u64) | to_u64(wrapping_sub(self.top, 1u8))
+        }
+        self.depth = wrapping_add(d, 1usize)
+        self.top = 1u8
+        self.pos = wrapping_add(pos, 1usize)
+        return
+      }
+    }
+    self.begin_object_slow()
+  }
+
+  @cold
+  @inline(never)
+  fn end_object_slow(inout self) {
+    match self.exit_object() {
+      .ok(_) {}
+      .err(e) { self.record_err(e) }
+    }
+  }
+
+  /// Sticky-error streaming `}` consumer.
+  @inline(always)
+  pub fn end_object(inout self) {
+    let top = self.top
+    let pos = self.pos
+    if (top == 2u8 || top == 1u8) && pos < self.size {
+      let c = unsafe { load_u8(self.data, pos) }
+      if c == 125u8 {
+        self.pos = wrapping_add(pos, 1usize)
+        self.pop_container()
+        return
+      }
+    }
+    self.end_object_slow()
+  }
+
+  @cold
+  @inline(never)
+  fn scan_int_slow(inout self, ref name: String) -> Int {
+    match self.field_int_slow(name) {
+      .ok(v) { v }
+      .err(e) {
+        self.record_err(e)
+        0
+      }
+    }
+  }
+
+  /// Sticky-error streaming `field_int`.
+  @inline(always)
+  pub fn scan_int(inout self, ref name: String) -> Int {
+    let n = str_len(name)
+    let pos = self.pos
+    if n <= 8usize && wrapping_sub(self.size, pos) >= wrapping_add(n, 12usize) {
+      let data = self.data
+      let top = self.top
+      var vpos: USize = 0usize
+      unsafe {
+        let tp = str_ptr(name)
+        if top == 2u8 {
+          if n == 5usize {
+            let t0 = load_u32(tp, 0usize)
+            let t4 = load_u8(tp, 4usize)
+            if load_u64(data, pos) == (0x220000000000222cu64 | (to_u64(t0) << 16u64) | (to_u64(t4) << 48u64)) &&
+               load_u8(data, wrapping_add(pos, 8usize)) == 58u8 &&
+               (((t0 & 0xe0e0e0e0u32) ^ 0x60606060u32) | to_u32((t4 & 0xe0u8) ^ 0x60u8)) == 0u32 {
+              vpos = wrapping_add(pos, 9usize)
+            }
+          } else if n == 4usize {
+            let tw = load_u32(tp, 0usize)
+            if load_u64(data, pos) == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) &&
+               ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+              vpos = wrapping_add(pos, 8usize)
+            }
+          } else if n == 2usize {
+            let tw = load_u16(tp, 0usize)
+            if load_u32(data, pos) == (0x0000222cu32 | (to_u32(tw) << 16u32)) &&
+               load_u16(data, wrapping_add(pos, 4usize)) == 0x3a22u16 &&
+               ((tw & 0xe0e0u16) ^ 0x6060u16) == 0u16 {
+              vpos = wrapping_add(pos, 6usize)
+            }
+          }
+        } else if top == 1u8 && n == 2usize {
+          let tw = load_u16(tp, 0usize)
+          if load_u32(data, pos) == (0x22000022u32 | (to_u32(tw) << 8u32)) &&
+             load_u8(data, wrapping_add(pos, 4usize)) == 58u8 &&
+             ((tw & 0xe0e0u16) ^ 0x6060u16) == 0u16 {
+            vpos = wrapping_add(pos, 5usize)
+          }
+        }
+      }
+      if vpos != 0usize {
+        let w = unsafe { load_u64(data, vpos) }
+        let c0 = w & 0xffu64
+        if c0 >= 49u64 && c0 <= 57u64 {
+          var x = w ^ 0x3030303030303030u64
+          var nd = (wrapping_add(x, 0x7676767676767676u64) | x) & 0x8080808080808080u64
+          if nd != 0u64 {
+            nd = to_u64(ctz(nd)) & 56u64
+            let stop = (w >> nd) & 0xffu64
+            if stop != 46u64 && (stop | 32u64) != 101u64 {
+              self.top = 2u8
+              self.pos = wrapping_add(vpos, to_usize(nd >> 3u64))
+              x = x << wrapping_sub(64u64, nd)
+              x = wrapping_add(x >> 8u64, wrapping_mul(x, 10u64)) & 0x00ff00ff00ff00ffu64
+              x = wrapping_add(x >> 16u64, wrapping_mul(x, 100u64)) & 0x0000ffff0000ffffu64
+              return to_int(wrapping_mul(x, 0x0000271000000001u64) >> 32u64)
+            }
+          }
+        } else if c0 == 48u64 {
+          let c1 = (w >> 8u64) & 0xffu64
+          if (c1 ^ 48u64) > 9u64 && c1 != 46u64 && (c1 | 32u64) != 101u64 {
+            self.top = 2u8
+            self.pos = wrapping_add(vpos, 1usize)
+            return 0
+          }
+        }
+      }
+    }
+    self.scan_int_slow(name)
+  }
+
+  @cold
+  @inline(never)
+  fn scan_bool_slow(inout self, ref name: String) -> Bool {
+    match self.field_bool_slow(name) {
+      .ok(v) { v }
+      .err(e) {
+        self.record_err(e)
+        false
+      }
+    }
+  }
+
+  /// Sticky-error streaming `field_bool` (branchless true/false fast path).
+  @inline(always)
+  pub fn scan_bool(inout self, ref name: String) -> Bool {
+    let n = str_len(name)
+    let pos = self.pos
+    if n == 4usize && self.top == 2u8 && wrapping_sub(self.size, pos) >= 13usize {
+      let data = self.data
+      let tp = unsafe { str_ptr(name) }
+      let tw = unsafe { load_u32(tp, 0usize) }
+      let dw = unsafe { load_u64(data, pos) }
+      if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+        let vpos = wrapping_add(pos, 8usize)
+        let w = unsafe { load_u32(data, vpos) }
+        let e = unsafe { load_u8(data, wrapping_add(vpos, 4usize)) }
+        let is_t = w == 0x65757274u32
+        let is_f = w == 0x736c6166u32 && e == 101u8
+        if is_t || is_f {
+          self.pos = wrapping_add(vpos, if is_t { 4usize } else { 5usize })
+          return is_t
+        }
+      }
+    }
+    self.scan_bool_slow(name)
+  }
+
+  @cold
+  @inline(never)
+  fn scan_str_len_slow(inout self, ref name: String) -> USize {
+    match self.field_string_len_slow(name) {
+      .ok(v) { v }
+      .err(e) {
+        self.record_err(e)
+        0usize
+      }
+    }
+  }
+
+  /// Sticky-error streaming `field_string_len`.
+  @inline(always)
+  pub fn scan_str_len(inout self, ref name: String) -> USize {
+    let n = str_len(name)
+    let pos = self.pos
+    if n == 4usize && self.top == 2u8 && wrapping_sub(self.size, pos) >= 17usize {
+      let data = self.data
+      let tp = unsafe { str_ptr(name) }
+      let tw = unsafe { load_u32(tp, 0usize) }
+      let dw = unsafe { load_u64(data, pos) }
+      if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+        let vpos = wrapping_add(pos, 8usize)
+        let cq = unsafe { load_u8(data, vpos) }
+        if cq == 34u8 {
+          let w = unsafe { load_u64(data, wrapping_add(vpos, 1usize)) }
+          let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+          if bad != 0u64 {
+            let bits = to_u64(ctz(bad)) & 56u64
+            if ((w >> bits) & 0xffu64) == 34u64 {
+              let hit = to_usize(bits >> 3u64)
+              self.pos = wrapping_add(vpos, wrapping_add(hit, 2usize))
+              return hit
+            }
+          }
+        }
+      }
+    }
+    self.scan_str_len_slow(name)
+  }
+
+  @cold
+  @inline(never)
+  fn scan_arr_len_slow(inout self, ref name: String) -> USize {
+    match self.field_array_len_slow(name) {
+      .ok(v) { v }
+      .err(e) {
+        self.record_err(e)
+        0usize
+      }
+    }
+  }
+
+  @cold
+  @inline(never)
+  fn scan_arr_len_entered_slow(inout self, cnt: USize) -> USize {
+    match self.count_array_slow_entered(cnt) {
+      .ok(v) { v }
+      .err(e) {
+        self.record_err(e)
+        0usize
+      }
+    }
+  }
+
+  /// Sticky-error streaming `field_array_len`.
+  @inline(always)
+  pub fn scan_arr_len(inout self, ref name: String) -> USize {
+    let n = str_len(name)
+    var pos = self.pos
+    let size = self.size
+    if n == 4usize && self.top == 2u8 && wrapping_sub(size, pos) >= 10usize && self.depth < to_usize(JSON_MAX_DEPTH) {
+      let data = self.data
+      let tp = unsafe { str_ptr(name) }
+      let tw = unsafe { load_u32(tp, 0usize) }
+      let dw = unsafe { load_u64(data, pos) }
+      if dw == (0x3a2200000000222cu64 | (to_u64(tw) << 16u64)) && ((tw & 0xe0e0e0e0u32) ^ 0x60606060u32) == 0u32 {
+        pos = wrapping_add(pos, 8usize)
+        let c0 = unsafe { load_u8(data, pos) }
+        if c0 == 91u8 {
+          pos = wrapping_add(pos, 1usize)
+          let c1 = unsafe { load_u8(data, pos) }
+          if c1 == 93u8 {
+            self.pos = wrapping_add(pos, 1usize)
+            return 0usize
+          }
+          var cnt: USize = 0usize
+          loop {
+            if wrapping_sub(size, pos) >= 10usize {
+              let cq = unsafe { load_u8(data, pos) }
+              if cq == 34u8 {
+                let w = unsafe { load_u64(data, wrapping_add(pos, 1usize)) }
+                let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+                if bad != 0u64 {
+                  let bits = to_u64(ctz(bad)) & 56u64
+                  let hit = to_usize(bits >> 3u64)
+                  if hit < 7usize {
+                    let end2 = (w >> bits) & 0xffffu64
+                    if end2 == 0x2c22u64 {
+                      pos = wrapping_add(pos, wrapping_add(hit, 3usize))
+                      cnt = wrapping_add(cnt, 1usize)
+                      continue
+                    }
+                    if end2 == 0x5d22u64 {
+                      self.pos = wrapping_add(pos, wrapping_add(hit, 3usize))
+                      return wrapping_add(cnt, 1usize)
+                    }
+                  }
+                }
+              }
+            }
+            self.pos = pos
+            return self.scan_arr_len_entered_slow(cnt)
+          }
+        }
+      }
+    }
+    self.scan_arr_len_slow(name)
   }
 
   /// Consumes `null` if the next token is `null` and returns `true`; otherwise leaves cursor unchanged.
@@ -12686,8 +13604,9 @@ impl JsonCursor {
     }
   }
 
-  /// Reads a JSON boolean (`true` or `false`).
-  pub fn read_bool(inout self) fails String -> Bool {
+  @cold
+  @inline(never)
+  fn read_bool_slow(inout self) fails String -> Bool {
     let c = self.skip_ws()
     let rem = wrapping_sub(self.size, self.pos)
     if c == 116u8 && rem >= 4usize {
@@ -12707,11 +13626,33 @@ impl JsonCursor {
     fail "expected JSON boolean"
   }
 
-  /// Reads a signed 64-bit JSON integer (rejects floats, overflow, non-numbers).
-  pub fn read_int(inout self) fails String -> Int {
+  /// Reads a JSON boolean (`true` or `false`).
+  pub fn read_bool(inout self) fails String -> Bool {
+    let data = self.data
+    let size = self.size
+    let pos = self.pos
+    if wrapping_sub(size, pos) >= 5usize {
+      let w = unsafe { load_u32(data, pos) }
+      if w == 0x65757274u32 {
+        self.pos = wrapping_add(pos, 4usize)
+        return true
+      }
+      if w == 0x736c6166u32 {
+        let e = unsafe { load_u8(data, wrapping_add(pos, 4usize)) }
+        if e == 101u8 {
+          self.pos = wrapping_add(pos, 5usize)
+          return false
+        }
+      }
+    }
+    self.read_bool_slow()?
+  }
+
+  @cold
+  @inline(never)
+  fn read_int_slow(inout self) fails String -> Int {
     let c = self.skip_ws()
     let start = self.pos
-    // Fast inline path for positive non-zero integers up to 18 digits.
     if c >= 49u8 && c <= 57u8 {
       var acc: U64 = to_u64(c - 48u8)
       var ni = wrapping_add(start, 1usize)
@@ -12722,7 +13663,7 @@ impl JsonCursor {
         let nc = unsafe { load_u8(self.data, ni) }
         let nd = to_u64(nc ^ 48u8)
         if nd > 9u64 { stop_c = nc; break }
-        acc = wrapping_add(wrapping_mul(acc, 10u64), nd)
+        acc = wrapping_add(nd, wrapping_mul(acc, 10u64))
         ni = wrapping_add(ni, 1usize)
       }
       if ni < self.size && stop_c == 0u8 {
@@ -12744,6 +13685,37 @@ impl JsonCursor {
       return val
     }
     fail "expected JSON integer"
+  }
+
+  /// Reads a signed 64-bit JSON integer (rejects floats, overflow, non-numbers).
+  pub fn read_int(inout self) fails String -> Int {
+    let pos = self.pos
+    if wrapping_sub(self.size, pos) >= 8usize {
+      let w = unsafe { load_u64(self.data, pos) }
+      let c0 = w & 0xffu64
+      if c0 >= 49u64 && c0 <= 57u64 {
+        var x = w ^ 0x3030303030303030u64
+        var nd = (wrapping_add(x, 0x7676767676767676u64) | x) & 0x8080808080808080u64
+        if nd != 0u64 {
+          nd = to_u64(ctz(nd)) & 56u64
+          let stop = (w >> nd) & 0xffu64
+          if stop != 46u64 && (stop | 32u64) != 101u64 {
+            self.pos = wrapping_add(pos, to_usize(nd >> 3u64))
+            x = x << wrapping_sub(64u64, nd)
+            x = wrapping_add(x >> 8u64, wrapping_mul(x, 10u64)) & 0x00ff00ff00ff00ffu64
+            x = wrapping_add(x >> 16u64, wrapping_mul(x, 100u64)) & 0x0000ffff0000ffffu64
+            return to_int(wrapping_mul(x, 0x0000271000000001u64) >> 32u64)
+          }
+        }
+      } else if c0 == 48u64 {
+        let c1 = (w >> 8u64) & 0xffu64
+        if (c1 ^ 48u64) > 9u64 && c1 != 46u64 && (c1 | 32u64) != 101u64 {
+          self.pos = wrapping_add(pos, 1usize)
+          return 0
+        }
+      }
+    }
+    self.read_int_slow()?
   }
 
   /// Reads an unsigned 64-bit JSON integer (`0..=U64.max`).
@@ -12893,14 +13865,44 @@ impl JsonCursor {
     self.src.view(ss, se)
   }
 
-  /// Reads and validates a JSON string with zero heap allocation, returning its decoded byte length.
-  pub fn read_string_len(inout self) fails String -> USize {
+  @cold
+  @inline(never)
+  fn read_string_len_slow(inout self) fails String -> USize {
     let c = self.skip_ws()
     if c != 34u8 { fail "expected JSON string" }
+    let np = jc_fast_string_end(self.data, self.size, self.pos)
+    if np != 0usize {
+      let n = wrapping_sub(wrapping_sub(np, self.pos), 2usize)
+      self.pos = np
+      return n
+    }
     var npos = self.pos
     let n = jc_skip_string_len(self.data, self.size, inout npos)?
     self.pos = npos
     n
+  }
+
+  /// Reads and validates a JSON string with zero heap allocation, returning its decoded byte length.
+  pub fn read_string_len(inout self) fails String -> USize {
+    let data = self.data
+    let size = self.size
+    let pos = self.pos
+    if wrapping_sub(size, pos) >= 9usize {
+      let c0 = unsafe { load_u8(data, pos) }
+      if c0 == 34u8 {
+        let w = unsafe { load_u64(data, wrapping_add(pos, 1usize)) }
+        let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+        if bad != 0u64 {
+          let bits = to_u64(ctz(bad)) & 56u64
+          if ((w >> bits) & 0xffu64) == 34u64 {
+            let hit = to_usize(bits >> 3u64)
+            self.pos = wrapping_add(pos, wrapping_add(hit, 2usize))
+            return hit
+          }
+        }
+      }
+    }
+    self.read_string_len_slow()?
   }
 
   /// Reads binary bytes encoded either as a hex string (matching `@derive(Json)` `to_json`)
@@ -12939,6 +13941,11 @@ impl JsonCursor {
     let c = self.skip_ws()
     if c == 0u8 { fail "unexpected end of JSON input" }
     if c == 34u8 {
+      let np = jc_fast_string_end(self.data, self.size, self.pos)
+      if np != 0usize {
+        self.pos = np
+        return
+      }
       var npos = self.pos
       let _ = jc_skip_string_len(self.data, self.size, inout npos)?
       self.pos = npos
@@ -12982,9 +13989,25 @@ impl JsonCursor {
     fail "unexpected JSON token"
   }
 
-  /// Enters a JSON array, validates and skips every element with zero heap allocation,
-  /// and returns the element count.
-  pub fn count_array(inout self) fails String -> USize {
+  @cold
+  @inline(never)
+  fn count_array_slow_entered(inout self, start_cnt: USize) fails String -> USize {
+    self.push_container(if start_cnt == 0usize { 3u8 } else { 4u8 })
+    var cnt = start_cnt
+    if cnt > 0usize {
+      self.skip_value()?
+      cnt = wrapping_add(cnt, 1usize)
+    }
+    while self.next_element()? {
+      self.skip_value()?
+      cnt = wrapping_add(cnt, 1usize)
+    }
+    cnt
+  }
+
+  @cold
+  @inline(never)
+  fn count_array_slow(inout self) fails String -> USize {
     self.enter_array()?
     var cnt: USize = 0usize
     while self.next_element()? {
@@ -12992,6 +14015,434 @@ impl JsonCursor {
       cnt = wrapping_add(cnt, 1usize)
     }
     cnt
+  }
+
+  /// Enters a JSON array, validates and skips every element with zero heap allocation,
+  /// and returns the element count.
+  pub fn count_array(inout self) fails String -> USize {
+    let data = self.data
+    let size = self.size
+    var pos = self.pos
+    if pos < size && self.depth < to_usize(JSON_MAX_DEPTH) {
+      let c0 = unsafe { load_u8(data, pos) }
+      if c0 == 91u8 {
+        pos = wrapping_add(pos, 1usize)
+        if pos < size {
+          let c1 = unsafe { load_u8(data, pos) }
+          if c1 == 93u8 {
+            self.pos = wrapping_add(pos, 1usize)
+            return 0usize
+          }
+        }
+        var cnt: USize = 0usize
+        loop {
+          if wrapping_sub(size, pos) >= 10usize {
+            let cq = unsafe { load_u8(data, pos) }
+            if cq == 34u8 {
+              let w = unsafe { load_u64(data, wrapping_add(pos, 1usize)) }
+              let bad = (w & 0xe0e0e0e0e0e0e0e0u64) ^ 0x6060606060606060u64
+              if bad != 0u64 {
+                let bits = to_u64(ctz(bad)) & 56u64
+                let hit = to_usize(bits >> 3u64)
+                if hit < 7usize {
+                  let end2 = (w >> bits) & 0xffffu64
+                  if end2 == 0x2c22u64 {
+                    pos = wrapping_add(pos, wrapping_add(hit, 3usize))
+                    cnt = wrapping_add(cnt, 1usize)
+                    continue
+                  }
+                  if end2 == 0x5d22u64 {
+                    self.pos = wrapping_add(pos, wrapping_add(hit, 3usize))
+                    return wrapping_add(cnt, 1usize)
+                  }
+                }
+              }
+            }
+          }
+          self.pos = pos
+          return self.count_array_slow_entered(cnt)?
+        }
+      }
+    }
+    self.count_array_slow()?
+  }
+}
+
+/* =========================================================================
+   Streaming RFC 8259 JSON Writer (`JsonWriter`)
+   ========================================================================= */
+
+/// Streaming RFC 8259 JSON writer backed by one exclusively-owned growable
+/// buffer. Automatically freed on drop if not finalized.
+pub struct JsonWriter {
+  backing: String
+  ptr: RawPtr
+  pos: USize
+  cap: USize
+}
+
+impl JsonWriter {
+  /// Creates a new `JsonWriter` preallocated for at least `cap` bytes.
+  pub fn with_capacity(cap: USize) -> JsonWriter {
+    let c = if cap < 64usize { 64usize } else { cap }
+    let p = unsafe { heap_alloc(wrapping_add(c, 1usize)) }
+    let b = unsafe { str_from_parts(p, c) }
+    JsonWriter(backing: b, ptr: p, pos: 0usize, cap: c)
+  }
+
+  /// Creates a new `JsonWriter` with default initial capacity.
+  pub fn new() -> JsonWriter {
+    JsonWriter.with_capacity(256usize)
+  }
+
+  /// Number of bytes written so far.
+  @inline(always)
+  pub fn len(ref self) -> USize { self.pos }
+
+  /// Resets the write cursor to zero while retaining capacity.
+  @inline(always)
+  pub fn clear(inout self) { self.pos = 0usize }
+
+  @cold
+  @inline(never)
+  fn grow(inout self, need: USize) {
+    let pos = self.pos
+    let want = wrapping_add(pos, need)
+    var ncap = if self.cap == 0usize { 256usize } else { self.cap << 1usize }
+    while ncap < want {
+      if ncap > (USize.max >> 1usize) { ncap = want; break }
+      ncap = ncap << 1usize
+    }
+    unsafe {
+      let np = heap_alloc(wrapping_add(ncap, 1usize))
+      if pos > 0usize { copy_bytes(np, self.ptr, pos) }
+      self.backing = str_from_parts(np, ncap)
+      self.ptr = np
+      self.cap = ncap
+    }
+  }
+
+  /// Ensures space for at least `extra` additional bytes without reallocating.
+  @inline(always)
+  pub fn reserve(inout self, extra: USize) {
+    if extra > wrapping_sub(self.cap, self.pos) { self.grow(extra) }
+  }
+
+  /// Appends one raw byte.
+  @inline(always)
+  pub fn push_byte(inout self, c: U8) {
+    let pos = self.pos
+    if pos >= self.cap { self.grow(1usize) }
+    let p = self.ptr
+    unsafe { store_u8(p, pos, c) }
+    self.pos = wrapping_add(pos, 1usize)
+  }
+
+  /// Appends `[`.
+  @inline(always)
+  pub fn begin_array(inout self) { self.push_byte(91u8) }
+
+  /// Appends `]`.
+  @inline(always)
+  pub fn end_array(inout self) { self.push_byte(93u8) }
+
+  /// Appends `{`.
+  @inline(always)
+  pub fn begin_object(inout self) { self.push_byte(123u8) }
+
+  /// Appends `}`.
+  @inline(always)
+  pub fn end_object(inout self) { self.push_byte(125u8) }
+
+  /// Appends `,`.
+  @inline(always)
+  pub fn comma(inout self) { self.push_byte(44u8) }
+
+  /// Appends `"key":` (or `,"key":` when `sep` is true).
+  @inline(always)
+  pub fn push_key(inout self, ref key: String, sep: Bool) {
+    if sep { self.push_byte(44u8) }
+    self.push_str(key)
+    self.push_byte(58u8)
+  }
+
+  /// Appends `"key":value` (or `,"key":value` when `sep` is true) for an `Int`.
+  @inline(always)
+  pub fn kv_int(inout self, ref key: String, v: Int, sep: Bool) {
+    self.push_key(key, sep)
+    self.push_int(v)
+  }
+
+  /// Appends `"key":value` (or `,"key":value` when `sep` is true) for a `Bool`.
+  @inline(always)
+  pub fn kv_bool(inout self, ref key: String, v: Bool, sep: Bool) {
+    self.push_key(key, sep)
+    self.push_bool(v)
+  }
+
+  /// Appends `"key":"value"` (or `,"key":"value"` when `sep` is true) for a `String`.
+  @inline(always)
+  pub fn kv_str(inout self, ref key: String, ref v: String, sep: Bool) {
+    self.push_key(key, sep)
+    self.push_str(v)
+  }
+
+  /// Appends the lowest `len` (`<= 8`) little-endian bytes of `word` verbatim.
+  @inline(always)
+  pub fn push_le_bytes(inout self, word: U64, len: USize) {
+    if len == 0usize { return }
+    let n = if len > 8usize { 8usize } else { len }
+    let pos = self.pos
+    if wrapping_sub(self.cap, pos) < 8usize { self.grow(8usize) }
+    unsafe { store_u64(self.ptr, pos, word) }
+    self.pos = wrapping_add(pos, n)
+  }
+
+  /// Appends `"` + lowest `len` (`<= 6`) clean ASCII little-endian bytes of `word` + `"`.
+  @inline(always)
+  pub fn push_quoted_le(inout self, word: U64, len: USize) {
+    let n = if len > 6usize { 6usize } else { len }
+    let pos = self.pos
+    if wrapping_sub(self.cap, pos) < 8usize { self.grow(8usize) }
+    let sh = to_u64(wrapping_add(n, 1usize) << 3usize) & 63u64
+    let mask = wrapping_sub(1u64 << sh, 1u64)
+    let packed = 34u64 | ((word << 8u64) & mask) | (34u64 << sh)
+    unsafe { store_u64(self.ptr, pos, packed) }
+    self.pos = wrapping_add(pos, wrapping_add(n, 2usize))
+  }
+
+  @cold
+  @inline(never)
+  fn push_raw_long(inout self, ref s: String, n: USize) {
+    let pos = self.pos
+    if n > wrapping_sub(self.cap, pos) { self.grow(n) }
+    unsafe {
+      let sp = str_ptr(s)
+      let dst = ptr_from_int(wrapping_add(int_from_ptr(self.ptr), pos))
+      if n <= 32usize {
+        store_u64(dst, 0usize, load_u64(sp, 0usize))
+        store_u64(dst, 8usize, load_u64(sp, 8usize))
+        let t16 = wrapping_sub(n, 16usize)
+        store_u64(dst, t16, load_u64(sp, t16))
+        let t8 = wrapping_sub(n, 8usize)
+        store_u64(dst, t8, load_u64(sp, t8))
+      } else {
+        copy_bytes(dst, sp, n)
+      }
+    }
+    self.pos = wrapping_add(pos, n)
+  }
+
+  @cold
+  @inline(never)
+  fn push_raw_slow(inout self, ref s: String) {
+    let n = str_len(s)
+    if n == 0usize { return }
+    let pos = self.pos
+    if n > wrapping_sub(self.cap, pos) { self.grow(n) }
+    unsafe {
+      let sp = str_ptr(s)
+      let dst = ptr_from_int(wrapping_add(int_from_ptr(self.ptr), pos))
+      if n <= 32usize {
+        if n >= 16usize {
+          store_u64(dst, 0usize, load_u64(sp, 0usize))
+          store_u64(dst, 8usize, load_u64(sp, 8usize))
+          let t16 = wrapping_sub(n, 16usize)
+          store_u64(dst, t16, load_u64(sp, t16))
+          let t8 = wrapping_sub(n, 8usize)
+          store_u64(dst, t8, load_u64(sp, t8))
+        } else {
+          copy_bytes(dst, sp, n)
+        }
+      } else {
+        copy_bytes(dst, sp, n)
+      }
+    }
+    self.pos = wrapping_add(pos, n)
+  }
+
+  /// Appends raw pre-formatted JSON bytes verbatim.
+  @inline(always)
+  pub fn push_raw(inout self, ref s: String) {
+    let n = str_len(s)
+    let pos = self.pos
+    if n <= 24usize && n <= wrapping_sub(self.cap, pos) {
+      unsafe {
+        let sp = str_ptr(s)
+        let dst = ptr_from_int(wrapping_add(int_from_ptr(self.ptr), pos))
+        if n <= 16usize {
+          if n >= 8usize {
+            let t = wrapping_sub(n, 8usize)
+            store_u64(dst, 0usize, load_u64(sp, 0usize))
+            store_u64(dst, t, load_u64(sp, t))
+          } else if n >= 4usize {
+            let t = wrapping_sub(n, 4usize)
+            store_u32(dst, 0usize, load_u32(sp, 0usize))
+            store_u32(dst, t, load_u32(sp, t))
+          } else if n >= 2usize {
+            let t = wrapping_sub(n, 2usize)
+            store_u16(dst, 0usize, load_u16(sp, 0usize))
+            store_u16(dst, t, load_u16(sp, t))
+          } else if n == 1usize {
+            store_u8(dst, 0usize, load_u8(sp, 0usize))
+          }
+        } else {
+          let t = wrapping_sub(n, 8usize)
+          store_u64(dst, 0usize, load_u64(sp, 0usize))
+          store_u64(dst, 8usize, load_u64(sp, 8usize))
+          store_u64(dst, t, load_u64(sp, t))
+        }
+      }
+      self.pos = wrapping_add(pos, n)
+      return
+    }
+    self.push_raw_slow(s)
+  }
+
+  @cold
+  @inline(never)
+  fn push_int_slow(inout self, v: Int) {
+    let pos = self.pos
+    if wrapping_sub(self.cap, pos) < 22usize { self.grow(22usize) }
+    unsafe {
+      let dst = ptr_from_int(wrapping_add(int_from_ptr(self.ptr), pos))
+      let w = write_decimal_raw(dst, unsigned_abs(v), v < 0)
+      self.pos = wrapping_add(pos, w)
+    }
+  }
+
+  /// Appends a base-10 JSON integer.
+  @inline(always)
+  pub fn push_int(inout self, v: Int) {
+    let uv = to_u64(v)
+    if uv < 100000000u64 {
+      let pos = self.pos
+      if wrapping_sub(self.cap, pos) < 8usize { self.grow(8usize) }
+      var n = uv
+      var t = wrapping_mul(n, 109951163u64) >> 40u64
+      n = t | (wrapping_sub(n, wrapping_mul(t, 10000u64)) << 32u64)
+      t = (wrapping_mul(n, 5243u64) >> 19u64) & 0x0000007f0000007fu64
+      n = t | (wrapping_sub(n, wrapping_mul(t, 100u64)) << 16u64)
+      t = (wrapping_mul(n, 205u64) >> 11u64) & 0x000f000f000f000fu64
+      n = (wrapping_sub(n, wrapping_mul(t, 10u64)) << 8u64) | t
+      t = to_u64(ctz(n | 0x0100000000000000u64)) & 56u64
+      unsafe { store_u64(self.ptr, pos, (n | 0x3030303030303030u64) >> t) }
+      self.pos = wrapping_add(pos, wrapping_sub(8usize, to_usize(t >> 3u64)))
+      return
+    }
+    self.push_int_slow(v)
+  }
+
+  /// Appends a JSON boolean (`true` or `false`).
+  @inline(always)
+  pub fn push_bool(inout self, v: Bool) {
+    let pos = self.pos
+    if wrapping_sub(self.cap, pos) < 8usize { self.grow(8usize) }
+    unsafe { store_u64(self.ptr, pos, if v { 0x65757274u64 } else { 0x65736c6166u64 }) }
+    self.pos = wrapping_add(pos, if v { 4usize } else { 5usize })
+  }
+
+  /// Appends JSON `null`.
+  pub fn push_null(inout self) {
+    let pos = self.pos
+    if wrapping_sub(self.cap, pos) < 4usize { self.grow(4usize) }
+    unsafe { store_u32(self.ptr, pos, 0x6c6c756eu32) }
+    self.pos = wrapping_add(pos, 4usize)
+  }
+
+  @cold
+  @inline(never)
+  fn push_str_slow(inout self, p: RawPtr, n: USize, clean: USize) {
+    let tail_len = wrapping_sub(n, clean)
+    let tail_out = unsafe { quote_body(ptr_off(p, clean), tail_len, ptr_from_int(0usize), false) }
+    let body_len = wrapping_add(clean, tail_out)
+    let total = wrapping_add(body_len, 2usize)
+    let pos = self.pos
+    if total > wrapping_sub(self.cap, pos) { self.grow(total) }
+    unsafe {
+      let dst = ptr_from_int(wrapping_add(int_from_ptr(self.ptr), pos))
+      store_u8(dst, 0usize, 34u8)
+      let body = ptr_from_int(wrapping_add(int_from_ptr(dst), 1usize))
+      if clean > 0usize { copy_bytes(body, p, clean) }
+      let _ = quote_body(ptr_off(p, clean), tail_len, ptr_off(body, clean), true)
+      store_u8(body, body_len, 34u8)
+    }
+    self.pos = wrapping_add(pos, total)
+  }
+
+  /// Appends a quoted and RFC 8259-escaped JSON string.
+  pub fn push_str(inout self, ref s: String) {
+    let n = str_len(s)
+    let total = wrapping_add(n, 2usize)
+    let pos = self.pos
+    if total > wrapping_sub(self.cap, pos) { self.grow(total) }
+    unsafe {
+      let p = str_ptr(s)
+      let dst = ptr_from_int(wrapping_add(int_from_ptr(self.ptr), pos))
+      store_u8(dst, 0usize, 34u8)
+      let body = ptr_from_int(wrapping_add(int_from_ptr(dst), 1usize))
+      var i = 0usize
+      while wrapping_sub(n, i) >= 8usize {
+        let w = load_u64(p, i)
+        if quote_mask(w) != 0u64 {
+          self.push_str_slow(p, n, i)
+          return
+        }
+        store_u64(body, i, w)
+        i = wrapping_add(i, 8usize)
+      }
+      while i < n {
+        let c = load_u8(p, i)
+        if c < 32u8 || c >= 128u8 || c == 34u8 || c == 92u8 {
+          self.push_str_slow(p, n, i)
+          return
+        }
+        store_u8(body, i, c)
+        i = wrapping_add(i, 1usize)
+      }
+      store_u8(body, n, 34u8)
+    }
+    self.pos = wrapping_add(pos, total)
+  }
+
+  /// Copies the written JSON bytes into an owned `String`.
+  pub fn to_string(ref self) -> String {
+    let n = self.pos
+    if n == 0usize { return "" }
+    unsafe { core_copy_string(self.ptr, n) }
+  }
+
+  /// Transfers the written buffer into a `JsonCursor` with zero copy,
+  /// resetting this writer to empty.
+  pub fn into_cursor(inout self) -> JsonCursor {
+    let n = self.pos
+    if n == 0usize { return JsonCursor.new("") }
+    let p = self.ptr
+    let s = self.backing
+    unsafe { store_u8(p, n, 0u8) }
+    self.backing = ""
+    let zero_p = unsafe { ptr_from_int(0usize) }
+    self.ptr = zero_p
+    self.pos = 0usize
+    self.cap = 0usize
+    let pa = unsafe { int_from_ptr(p) }
+    JsonCursor(
+      src: s,
+      data: p,
+      size: n,
+      pos: 0usize,
+      depth: 0usize,
+      top: 0u8,
+      stack0: 0u64,
+      stack1: 0u64,
+      stack2: 0u64,
+      stack3: 0u64,
+      key_addr: pa,
+      key_len: 0usize,
+      key_escaped: false,
+      key_buf: "",
+      err: ""
+    )
   }
 }
 "###)
@@ -15540,6 +16991,8 @@ const PF_BYTE2: U8 = 2u8
 const PF_PREFIX: U8 = 3u8
 const PF_RANGE: U8 = 4u8
 const PF_BITMAP: U8 = 5u8
+const PF_KIND_MASK: U8 = 127u8
+const PF_ANCHORED_BOLM: U8 = 128u8
 pub const RX_MAX_PAT_LEN: USize = 4096usize
 pub const RX_MAX_STATES: USize = 4096usize
 pub const RX_MAX_DEPTH: Int = 64
@@ -15819,6 +17272,7 @@ pub struct Regex {
 
 struct RxPrefilter {
   anchored_bol: Bool
+  anchored_bolm: Bool = false
   kind: U8
   b0: U8
   b1: U8
@@ -16825,7 +18279,7 @@ fn rx_thread_jmps(inout ops: List[U8], inout out1: List[Int], inout out2: List[I
 }
 
 // Analyze the compiled NFA once to detect:
-// 1. `anchored_bol`: every path from start_pc passes through OP_BOL (^).
+// 1. Whether every path requires the start of the input, or of a line.
 // 2. A required literal byte prefix (len >= 2) for SIMD mem_find_pair, plus
 //    `exact_literal` when the entire pattern is that unanchored literal.
 // 3. Otherwise, the exact set of possible first consumed bytes across all
@@ -16833,19 +18287,21 @@ fn rx_thread_jmps(inout ops: List[U8], inout out1: List[Int], inout out2: List[I
 //    a narrow contiguous ASCII range (mem_find_range), or an ASCII bitmap.
 // Patterns that can match empty (OP_MATCH reachable via epsilon) or can
 // start with a UTF-8 continuation byte (0x80..0xBF) stay on PF_NONE.
-fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
+fn rx_analyze_prefilter(inout re: Regex) -> RxPrefilter {
   let empty = Bytes.empty()
   let nstates = re.ops.len()
   if re.start_pc < 0 || nstates == 0usize {
     return RxPrefilter(anchored_bol: false, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
   }
 
-  // 1. Check whether every path from start_pc must satisfy OP_BOL.
+  // 1. Stop at the first anchor, consuming op or match on each path.
+  // A mix of ^ and (?m)^ still requires a line boundary.
   var bol_seen: List[Bool] = List.filled(nstates, false)
   var stk: List[Int] = List.empty()
   (inout stk).push(re.start_pc)
   var all_bol = true
   var saw_bol = false
+  var multiline = false
   while stk.len() > 0usize {
     var pc = -1
     match (inout stk).pop() {
@@ -16857,9 +18313,10 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
     if upc >= nstates || bol_seen[upc] { continue }
     bol_seen[upc] = true
     let op = re.ops[upc]
-    if op == OP_BOL {
+    if op == OP_BOL || op == OP_BOLM {
       saw_bol = true
-    } else if op == OP_JMP || op == OP_SAVE {
+      if op == OP_BOLM { multiline = true }
+    } else if op == OP_JMP || op == OP_SAVE || op == OP_WB || op == OP_NWB || op == OP_EOL || op == OP_EOLM {
       (inout stk).push(re.out1[upc])
     } else if op == OP_SPLIT {
       (inout stk).push(re.out1[upc])
@@ -16869,8 +18326,9 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
       break
     }
   }
-  if all_bol && saw_bol {
-    return RxPrefilter(anchored_bol: true, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+  let bolm = all_bol && multiline
+  if all_bol && saw_bol && !multiline {
+    return RxPrefilter(anchored_bol: true, anchored_bolm: bolm, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
   }
 
   // 2. Linear walk for a guaranteed literal byte prefix (up to 64 bytes).
@@ -16903,10 +18361,10 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
     var gap = prefix.len() - 1usize
     while gap > 1usize && prefix[gap] == b0 { gap -= 1usize }
     let b1 = prefix[gap]
-    return RxPrefilter(anchored_bol: false, kind: PF_PREFIX, b0: b0, b1: b1, gap: gap, prefix: prefix, exact_literal: is_exact, bits0: 0u64, bits1: 0u64)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_PREFIX, b0: b0, b1: b1, gap: gap, prefix: prefix, exact_literal: is_exact, bits0: 0u64, bits1: 0u64)
   }
   if prefix.len() == 1usize && (prefix[0usize] & 192u8) != 128u8 {
-    return RxPrefilter(anchored_bol: false, kind: PF_BYTE1, b0: prefix[0usize], b1: 0u8, gap: 0usize, prefix: empty, exact_literal: is_exact, bits0: 0u64, bits1: 0u64)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_BYTE1, b0: prefix[0usize], b1: 0u8, gap: 0usize, prefix: empty, exact_literal: is_exact, bits0: 0u64, bits1: 0u64)
   }
 
   // 3. DFS across all epsilon transitions to compute the first-byte set.
@@ -16953,13 +18411,13 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
     }
   }
   if !ok {
-    return RxPrefilter(anchored_bol: false, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
   }
   // Never jump onto UTF-8 continuation bytes (0x80..0xBF, bit indices 128..191).
   var ci = 16usize
   while ci < 24usize {
     if bits[ci] != 0u8 {
-      return RxPrefilter(anchored_bol: false, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+      return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
     }
     ci += 1usize
   }
@@ -16980,13 +18438,13 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
     ch += 1
   }
   if count == 1 {
-    return RxPrefilter(anchored_bol: false, kind: PF_BYTE1, b0: first_b, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_BYTE1, b0: first_b, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
   }
   if count == 2 {
-    return RxPrefilter(anchored_bol: false, kind: PF_BYTE2, b0: first_b, b1: second_b, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_BYTE2, b0: first_b, b1: second_b, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
   }
   if count > 2 && hi_b < 128 && (hi_b - lo_b + 1 == count) && count <= 32 {
-    return RxPrefilter(anchored_bol: false, kind: PF_RANGE, b0: to_u8(lo_b), b1: to_u8(hi_b), gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_RANGE, b0: to_u8(lo_b), b1: to_u8(hi_b), gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
   }
   if count > 2 && hi_b < 128 && count < 128 {
     var m0 = 0u64
@@ -16997,9 +18455,9 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
       m1 = m1 | (to_u64(bits[bi + 8usize]) << to_u64(bi << 3usize))
       bi += 1usize
     }
-    return RxPrefilter(anchored_bol: false, kind: PF_BITMAP, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: m0, bits1: m1)
+    return RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_BITMAP, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: m0, bits1: m1)
   }
-  RxPrefilter(anchored_bol: false, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
+  RxPrefilter(anchored_bol: false, anchored_bolm: bolm, kind: PF_NONE, b0: 0u8, b1: 0u8, gap: 0usize, prefix: empty, exact_literal: false, bits0: 0u64, bits1: 0u64)
 }
 
 // Find the earliest candidate start offset in [start, scan_limit), or return
@@ -17009,7 +18467,7 @@ fn rx_analyze_prefilter(ref re: Regex) -> RxPrefilter {
 // on dense matches (e.g. find_at loops with hits separated by 1..2 bytes).
 fn rx_prefilter_find(ref re: Regex, data: RawPtr, start: USize, scan_limit: USize, tlen: USize) unsafe -> USize {
   if start >= scan_limit { return scan_limit }
-  let kind = re.pf_kind
+  let kind = re.pf_kind & PF_KIND_MASK
   if kind == PF_BYTE1 {
     let b0 = re.pf_b0
     if load_u8(data, start) == b0 { return start }
@@ -17156,7 +18614,7 @@ fn rx_dfa_rev_eps_closure(seed: U64, ref rev_eps: [U64; 64]) -> U64 {
 //   255:      dead / stop (return previously recorded match end)
 fn rx_build_fwd_dfa(
   ref re: Regex, init_pc: Int, anchored: Bool, max_states: USize,
-  ref mask0: [U64; 64], ref mask1: [U64; 64]
+  ref mask0: [U64; 64], ref mask1: [U64; 64], stride256: Bool
 ) -> (Bool, Bool, List[U8]) {
   let empty: List[U8] = List.empty()
   var st_matched: [U8; 128] = [0u8; 128]
@@ -17316,19 +18774,26 @@ fn rx_build_fwd_dfa(
       (inout trans).push(row[rb])
       rb += 1usize
     }
+    if stride256 {
+      rb = 0usize
+      while rb < 128usize {
+        (inout trans).push(255u8)
+        rb += 1usize
+      }
+    }
     d += 1usize
   }
   (true, start_accepts, trans)
 }
 
 // Build an anchored longest-match ASCII reverse DFA (bitset subset construction).
-// Transition encoding (128 bytes/state):
+// Transition encoding (128 or 256 bytes/state):
 //   0..126:   next state (non-accepting)
 //   128..254: next state (ns - 128) AND accepting (reaches accept_pc)
 //   255:      dead
 fn rx_build_rev_dfa(
   ref re: Regex, init_set: U64, accept_pc: Int, skip_pc: Int, max_states: USize,
-  ref mask0: [U64; 64], ref mask1: [U64; 64]
+  ref mask0: [U64; 64], ref mask1: [U64; 64], stride256: Bool
 ) -> (Bool, Bool, List[U8]) {
   let empty: List[U8] = List.empty()
   let nstates = re.ops.len()
@@ -17465,6 +18930,13 @@ fn rx_build_rev_dfa(
       (inout rtrans).push(row[rb])
       rb += 1usize
     }
+    if stride256 {
+      rb = 0usize
+      while rb < 128usize {
+        (inout rtrans).push(255u8)
+        rb += 1usize
+      }
+    }
     d += 1usize
   }
   (true, start_accepts, rtrans)
@@ -17571,78 +19043,80 @@ fn rx_build_dfa(inout re: Regex) -> Unit {
   }
   if match_mask == 0u64 { return }
 
-  let (fok, start_acc, ftrans) = rx_build_fwd_dfa(re, re.start_pc, false, 126usize, mask0, mask1)
+  // Try inner cut-vertex SIMD accelerator first for pure-ASCII patterns
+  // without a high-selectivity literal/1-2 byte prefix prefilter.
+  // Any valid cut-vertex disconnects start_pc from OP_MATCH, so the pattern is
+  // guaranteed non-nullable; skipping full forward/reverse DFA construction
+  // avoids wasted compile work and heap allocations.
+  let rpk = re.pf_kind & PF_KIND_MASK
+  if !needs_utf8 && rpk != PF_PREFIX && rpk != PF_BYTE1 && rpk != PF_BYTE2 {
+    let reach_all = rx_nfa_reachable(re, re.start_pc, -1)
+    var best_pc: Int = -1
+    var best_b: U8 = 0u8
+    var best_score: Int = -1
+    var pc: USize = 0usize
+    while pc < nstates {
+      if re.ops[pc] == OP_CHAR && (reach_all & (1u64 << to_u64(pc))) != 0u64 {
+        let arg_c = re.arg[pc]
+        if arg_c >= 0 && arg_c < 128 {
+          let b = to_u8(arg_c)
+          let score = rx_byte_rarity(b)
+          if score > best_score {
+            let bbit = if b < 64u8 { 1u64 << to_u64(b) } else { 1u64 << to_u64(b - 64u8) }
+            var unique = true
+            var j: USize = 0usize
+            while j < nstates {
+              if j != pc {
+                let mj = if b < 64u8 { mask0[j] } else { mask1[j] }
+                if (mj & bbit) != 0u64 { unique = false; break }
+              }
+              j += 1usize
+            }
+            if unique {
+              let without_pc = rx_nfa_reachable(re, re.start_pc, to_int(pc))
+              if (without_pc & match_mask) == 0u64 {
+                let from_after = rx_nfa_reachable(re, re.out1[pc], -1)
+                if (from_after & (1u64 << to_u64(pc))) == 0u64 && (from_after & match_mask) != 0u64 {
+                  best_pc = to_int(pc)
+                  best_b = b
+                  best_score = score
+                }
+              }
+            }
+          }
+        }
+      }
+      pc += 1usize
+    }
+    if best_pc >= 0 {
+      let (pok, pref_acc0, pref_trans) = rx_build_rev_dfa(re, 1u64 << to_u64(best_pc), re.start_pc, best_pc, 64usize, mask0, mask1, true)
+      if pok {
+        let (sok, suff_acc0, suff_trans) = rx_build_fwd_dfa(re, re.out1[to_usize(best_pc)], true, 64usize, mask0, mask1, true)
+        if sok {
+          re.dfa_cut_ok = true
+          re.dfa_cut_byte = best_b
+          re.dfa_cut_pref_acc0 = pref_acc0
+          re.dfa_cut_suff_acc0 = suff_acc0
+          re.dfa_cut_pref = pref_trans
+          re.dfa_cut_suff = suff_trans
+          return
+        }
+      }
+    }
+  }
+
+  let (fok, start_acc, ftrans) = rx_build_fwd_dfa(re, re.start_pc, false, 126usize, mask0, mask1, false)
   if !fok { return }
-  let (rok, _, rtrans) = rx_build_rev_dfa(re, match_mask, re.start_pc, -1, 127usize, mask0, mask1)
+  let (rok, _, rtrans) = rx_build_rev_dfa(re, match_mask, re.start_pc, -1, 127usize, mask0, mask1, false)
   if !rok { return }
   re.dfa_ok = true
   re.dfa_needs_utf8 = needs_utf8
   re.dfa_start_accepts = start_acc
   re.dfa_trans = ftrans
   re.dfa_rtrans = rtrans
-
-  // Optional inner cut-vertex SIMD accelerator for pure-ASCII non-nullable
-  // patterns without a high-selectivity literal/1-2 byte prefix prefilter.
-  if needs_utf8 || start_acc || re.pf_kind == PF_PREFIX || re.pf_kind == PF_BYTE1 || re.pf_kind == PF_BYTE2 {
-    return
-  }
-  let reach_all = rx_nfa_reachable(re, re.start_pc, -1)
-  var best_pc: Int = -1
-  var best_b: U8 = 0u8
-  var best_score: Int = -1
-  var pc: USize = 0usize
-  while pc < nstates {
-    if re.ops[pc] == OP_CHAR && (reach_all & (1u64 << to_u64(pc))) != 0u64 {
-      let arg_c = re.arg[pc]
-      if arg_c >= 0 && arg_c < 128 {
-        let b = to_u8(arg_c)
-        let score = rx_byte_rarity(b)
-        if score > best_score {
-          // 1. Uniqueness: no other NFA state can consume byte b.
-          let bbit = if b < 64u8 { 1u64 << to_u64(b) } else { 1u64 << to_u64(b - 64u8) }
-          var unique = true
-          var j: USize = 0usize
-          while j < nstates {
-            if j != pc {
-              let mj = if b < 64u8 { mask0[j] } else { mask1[j] }
-              if (mj & bbit) != 0u64 { unique = false; break }
-            }
-            j += 1usize
-          }
-          if unique {
-            // 2. Cut-vertex: removing pc disconnects start_pc from OP_MATCH.
-            let without_pc = rx_nfa_reachable(re, re.start_pc, to_int(pc))
-            if (without_pc & match_mask) == 0u64 {
-              // 3. Acyclic: pc is not reachable from out1[pc].
-              let from_after = rx_nfa_reachable(re, re.out1[pc], -1)
-              if (from_after & (1u64 << to_u64(pc))) == 0u64 && (from_after & match_mask) != 0u64 {
-                best_pc = to_int(pc)
-                best_b = b
-                best_score = score
-              }
-            }
-          }
-        }
-      }
-    }
-    pc += 1usize
-  }
-  if best_pc < 0 { return }
-  let (pok, pref_acc0, pref_trans) = rx_build_rev_dfa(re, 1u64 << to_u64(best_pc), re.start_pc, best_pc, 64usize, mask0, mask1)
-  if !pok { return }
-  let (sok, suff_acc0, suff_trans) = rx_build_fwd_dfa(re, re.out1[to_usize(best_pc)], true, 64usize, mask0, mask1)
-  if !sok { return }
-  re.dfa_cut_ok = true
-  re.dfa_cut_byte = best_b
-  re.dfa_cut_pref_acc0 = pref_acc0
-  re.dfa_cut_suff_acc0 = suff_acc0
-  re.dfa_cut_pref = pref_trans
-  re.dfa_cut_suff = suff_trans
 }
 
-// Guaranteed O(N) cut-vertex SIMD inner-literal search for pure-ASCII patterns
-// containing a unique acyclic required literal byte (e.g. '@', '=', ':').
-// Every byte is visited at most 3 times total (disjoint intervals between cut bytes).
+// Lean zero-alloc single-match cut-vertex finder returning (found, start, end).
 fn rx_cut_find_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize) unsafe -> (Bool, USize, USize) {
   let cut_b = re.dfa_cut_byte
   let pref_p = ptr_from_int(to_usize(load_u64(addr_of(re.dfa_cut_pref), 0usize)))
@@ -17661,14 +19135,12 @@ fn rx_cut_find_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize) unsafe
     var rp = p
     while rp > floor {
       rp = wrapping_sub(rp, 1usize)
-      let ch = load_u8(data, rp)
-      if ch >= 128u8 { break }
-      let ns = load_u8(pref_p, (pstate << 7usize) | to_usize(ch))
+      let ns = load_u8(pref_p, (pstate << 8usize) | to_usize(load_u8(data, rp)))
       if ns == 255u8 { break }
       if ns >= 128u8 {
         has_pref = true
         best_start = rp
-        pstate = to_usize(ns - 128u8)
+        pstate = to_usize(ns & 127u8)
       } else {
         pstate = to_usize(ns)
       }
@@ -17679,9 +19151,129 @@ fn rx_cut_find_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize) unsafe
       var sstate: USize = 0usize
       var sp = best_end
       while sp < tlen {
-        let ch = load_u8(data, sp)
-        if ch >= 128u8 { break }
-        let ns = load_u8(suff_p, (sstate << 7usize) | to_usize(ch))
+        let ns = load_u8(suff_p, (sstate << 8usize) | to_usize(load_u8(data, sp)))
+        if ns < 128u8 {
+          sstate = to_usize(ns)
+          sp = wrapping_add(sp, 1usize)
+        } else if ns == 254u8 {
+          return (true, best_start, wrapping_add(sp, 1usize))
+        } else if ns == 255u8 {
+          break
+        } else {
+          has_suff = true
+          best_end = wrapping_add(sp, 1usize)
+          sstate = to_usize(ns & 127u8)
+          sp = wrapping_add(sp, 1usize)
+        }
+      }
+      if has_suff { return (true, best_start, best_end) }
+    }
+    let nxt = wrapping_add(p, 1usize)
+    floor = nxt
+    scan = nxt
+  }
+  (false, 0usize, 0usize)
+}
+
+// Ultra-lean cut-vertex end-offset finder: stops backward prefix scan on the
+// first accepting state (exact leftmost-match end is independent of prefix start)
+// and returns match end or USize.max when no match exists.
+fn rx_cut_find_end(ref re: Regex, data: RawPtr, tlen: USize, from: USize) unsafe -> USize {
+  let cut_b = re.dfa_cut_byte
+  let pref_acc0 = re.dfa_cut_pref_acc0
+  let suff_acc0 = re.dfa_cut_suff_acc0
+  let pref_p = ptr_from_int(to_usize(load_u64(addr_of(re.dfa_cut_pref), 0usize)))
+  let suff_p = ptr_from_int(to_usize(load_u64(addr_of(re.dfa_cut_suff), 0usize)))
+  var scan = from
+  var floor = from
+  while scan < tlen {
+    let off = mem_find_byte(ptr_off(data, scan), wrapping_sub(tlen, scan), cut_b)
+    let p = wrapping_add(scan, off)
+    if p >= tlen { return USize.max }
+    var has_pref = pref_acc0
+    if !has_pref {
+      var pstate: USize = 0usize
+      var rp = p
+      while rp > floor {
+        rp = wrapping_sub(rp, 1usize)
+        let ns = load_u8(pref_p, (pstate << 8usize) | to_usize(load_u8(data, rp)))
+        if ns < 128u8 {
+          pstate = to_usize(ns)
+        } else {
+          if ns != 255u8 { has_pref = true }
+          break
+        }
+      }
+    }
+    if has_pref {
+      var has_suff = suff_acc0
+      var best_end = wrapping_add(p, 1usize)
+      var sstate: USize = 0usize
+      var sp = best_end
+      while sp < tlen {
+        let ns = load_u8(suff_p, (sstate << 8usize) | to_usize(load_u8(data, sp)))
+        if ns < 128u8 {
+          sstate = to_usize(ns)
+          sp = wrapping_add(sp, 1usize)
+        } else if ns == 254u8 {
+          return wrapping_add(sp, 1usize)
+        } else if ns == 255u8 {
+          break
+        } else {
+          has_suff = true
+          best_end = wrapping_add(sp, 1usize)
+          sstate = to_usize(ns & 127u8)
+          sp = wrapping_add(sp, 1usize)
+        }
+      }
+      if has_suff { return best_end }
+    }
+    let nxt = wrapping_add(p, 1usize)
+    floor = nxt
+    scan = nxt
+  }
+  USize.max
+}
+
+// Guaranteed O(N) cut-vertex SIMD inner-literal search for pure-ASCII patterns
+// containing a unique acyclic required literal byte (e.g. '@', '=', ':').
+// Every byte is visited at most 3 times total (disjoint intervals between cut bytes).
+fn rx_cut_scan_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize,
+                   collect: Bool, inout spans: List[(USize, USize)]) unsafe -> (Bool, USize, USize) {
+  let cut_b = re.dfa_cut_byte
+  let pref_p = ptr_from_int(to_usize(load_u64(addr_of(re.dfa_cut_pref), 0usize)))
+  let suff_p = ptr_from_int(to_usize(load_u64(addr_of(re.dfa_cut_suff), 0usize)))
+  let pref_acc0 = re.dfa_cut_pref_acc0
+  let suff_acc0 = re.dfa_cut_suff_acc0
+  var scan = from
+  var floor = from
+  while scan < tlen {
+    let off = mem_find_byte(ptr_off(data, scan), wrapping_sub(tlen, scan), cut_b)
+    let p = wrapping_add(scan, off)
+    if p >= tlen { return (false, 0usize, 0usize) }
+    var has_pref = pref_acc0
+    var best_start = p
+    var pstate: USize = 0usize
+    var rp = p
+    while rp > floor {
+      rp = wrapping_sub(rp, 1usize)
+      let ns = load_u8(pref_p, (pstate << 8usize) | to_usize(load_u8(data, rp)))
+      if ns == 255u8 { break }
+      if ns >= 128u8 {
+        has_pref = true
+        best_start = rp
+        pstate = to_usize(ns & 127u8)
+      } else {
+        pstate = to_usize(ns)
+      }
+    }
+    if has_pref {
+      var has_suff = suff_acc0
+      var best_end = wrapping_add(p, 1usize)
+      var sstate: USize = 0usize
+      var sp = best_end
+      while sp < tlen {
+        let ns = load_u8(suff_p, (sstate << 8usize) | to_usize(load_u8(data, sp)))
         if ns < 128u8 {
           sstate = to_usize(ns)
           sp = wrapping_add(sp, 1usize)
@@ -17694,12 +19286,16 @@ fn rx_cut_find_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize) unsafe
         } else {
           has_suff = true
           best_end = wrapping_add(sp, 1usize)
-          sstate = to_usize(ns - 128u8)
+          sstate = to_usize(ns & 127u8)
           sp = wrapping_add(sp, 1usize)
         }
       }
       if has_suff {
-        return (true, best_start, best_end)
+        if !collect { return (true, best_start, best_end) }
+        spans.push((best_start, best_end))
+        scan = best_end
+        floor = best_end
+        continue
       }
     }
     let nxt = wrapping_add(p, 1usize)
@@ -17743,7 +19339,8 @@ fn rx_dfa_find_raw(ref re: Regex, data: RawPtr, tlen: USize, start_pos: USize, f
   }
 
   let trans_p = ptr_from_int(to_usize(load_u64(addr_of(re.dfa_trans), 0usize)))
-  let fast_pf = re.pf_kind == PF_PREFIX || re.pf_kind == PF_BYTE1 || re.pf_kind == PF_BYTE2
+  let rpk = re.pf_kind & PF_KIND_MASK
+  let fast_pf = rpk == PF_PREFIX || rpk == PF_BYTE1 || rpk == PF_BYTE2 || rpk == PF_RANGE
   var state: USize = 0usize
   var pos = start_pos
   var has_match = start_accepts
@@ -17934,7 +19531,7 @@ fn rx_pike_find_stack64_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USiz
   while pos <= tlen {
     if cur_len == 0usize && !full_only && !has_match {
       if re.anchored_bol && pos > 0usize { break }
-      if re.pf_kind != PF_NONE && pos < tlen {
+      if (re.pf_kind & PF_KIND_MASK) != PF_NONE && pos < tlen {
         if wrapping_sub(pos, from) >= positions { return (false, false, 0usize, 0usize, pos) }
         let scan_limit = if positions <= wrapping_sub(tlen, from) { wrapping_add(from, positions) } else { tlen }
         let cand = rx_prefilter_find(re, data, pos, scan_limit, tlen)
@@ -18182,7 +19779,7 @@ fn rx_pike_find_at_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize, fu
     if re.anchored_bol && pos > 0usize {
       return (false, 0usize, 0usize, from)
     }
-    if re.pf_kind != PF_NONE && pos < tlen {
+    if (re.pf_kind & PF_KIND_MASK) != PF_NONE && pos < tlen {
       if positions == 0usize { return (false, 0usize, 0usize, from) }
       let scan_limit = if positions <= tlen - from { from + positions } else { tlen }
       let cand = rx_prefilter_find(re, data, pos, scan_limit, tlen)
@@ -18193,7 +19790,7 @@ fn rx_pike_find_at_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize, fu
         return (false, 0usize, 0usize, tlen)
       }
       if re.pf_exact_literal {
-        let plen = if re.pf_kind == PF_BYTE1 { 1usize } else { re.pf_prefix.len() }
+        let plen = if (re.pf_kind & PF_KIND_MASK) == PF_BYTE1 { 1usize } else { re.pf_prefix.len() }
         let end = cand + plen
         if end - from >= positions {
           return (false, 0usize, 0usize, from + positions)
@@ -18236,7 +19833,7 @@ fn rx_pike_find_at_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize, fu
   while pos <= tlen {
     if cur_pc.len() == 0usize && !full_only && !has_match {
       if re.anchored_bol && pos > 0usize { break }
-      if re.pf_kind != PF_NONE && pos < tlen {
+      if (re.pf_kind & PF_KIND_MASK) != PF_NONE && pos < tlen {
         if pos - from >= positions { return (false, 0usize, 0usize, pos) }
         let scan_limit = if positions <= tlen - from { from + positions } else { tlen }
         let cand = rx_prefilter_find(re, data, pos, scan_limit, tlen)
@@ -18518,7 +20115,7 @@ fn rx_pike_find_cap_at_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize
     if re.anchored_bol && pos > 0usize {
       return (false, 0usize, 0usize, empty_groups, from)
     }
-    if re.pf_kind != PF_NONE && pos < tlen {
+    if (re.pf_kind & PF_KIND_MASK) != PF_NONE && pos < tlen {
       if positions == 0usize { return (false, 0usize, 0usize, empty_groups, from) }
       let scan_limit = if positions <= tlen - from { from + positions } else { tlen }
       let cand = rx_prefilter_find(re, data, pos, scan_limit, tlen)
@@ -18555,7 +20152,7 @@ fn rx_pike_find_cap_at_raw(ref re: Regex, data: RawPtr, tlen: USize, from: USize
   while pos <= tlen {
     if cur_pc.len() == 0usize && !full_only && !has_match {
       if re.anchored_bol && pos > 0usize { break }
-      if re.pf_kind != PF_NONE && pos < tlen {
+      if (re.pf_kind & PF_KIND_MASK) != PF_NONE && pos < tlen {
         if pos - from >= positions { return (false, 0usize, 0usize, empty_groups, pos) }
         let scan_limit = if positions <= tlen - from { from + positions } else { tlen }
         let cand = rx_prefilter_find(re, data, pos, scan_limit, tlen)
@@ -19415,9 +21012,9 @@ impl Regex {
     re.simple_run_lo = simple.lo
     re.simple_run_hi = simple.hi
     re.simple_run_valid = simple.valid
-    let pf = rx_analyze_prefilter(re)
+    let pf = rx_analyze_prefilter(inout re)
     re.anchored_bol = pf.anchored_bol
-    re.pf_kind = pf.kind
+    re.pf_kind = pf.kind | (if pf.anchored_bolm { PF_ANCHORED_BOLM } else { 0u8 })
     re.pf_b0 = pf.b0
     re.pf_b1 = pf.b1
     re.pf_gap = pf.gap
@@ -19463,6 +21060,11 @@ impl Regex {
   /// Zero-copy search from a UTF-8 byte boundary returning `(start, end)` byte
   /// offsets without allocating a matched substring or capture list.
   pub fn find_span_at(ref self, text: String, start: USize) -> Option[(USize, USize)] {
+    self.find_span_from(text, start)
+  }
+
+  /// Borrowed-text zero-copy search from a UTF-8 byte boundary returning `(start, end)`.
+  pub fn find_span_from(ref self, ref text: String, start: USize) -> Option[(USize, USize)] {
     let n = str_len(text)
     if start > n { return Option.none }
     let data = str_ptr(text)
@@ -19488,6 +21090,94 @@ impl Regex {
     Option.none
   }
 
+  /// Borrowed-text zero-copy search from `start` returning only the match end offset.
+  pub fn find_end_from(ref self, ref text: String, start: USize) -> Option[USize] {
+    let n = str_len(text)
+    if start > n { return Option.none }
+    let data = str_ptr(text)
+    if start > 0usize && start < n {
+      let byte = unsafe { load_u8(data, start) }
+      if (byte & 192u8) == 128u8 { return Option.none }
+    }
+    if self.dfa_cut_ok {
+      let e = unsafe { rx_cut_find_end(self, data, n, start) }
+      if e != USize.max { return Option.some(e) }
+      return Option.none
+    }
+    if self.simple_run_valid {
+      let remaining = wrapping_sub(n, start)
+      if remaining < self.simple_run_len || (start != 0usize && self.simple_run_anchored) { return Option.none }
+      let offset = unsafe { rx_find_class_run_raw(self, ptr_off(data, start), remaining) }
+      if offset == remaining { return Option.none }
+      return Option.some(wrapping_add(wrapping_add(start, offset), self.simple_run_len))
+    }
+    let (ok, _, e, _) = unsafe { rx_pike_find_at_raw(self, data, n, start, false, USize.max) }
+    if ok { return Option.some(e) }
+    Option.none
+  }
+
+  /// Zero-copy search over a `Bytes` buffer starting at byte offset `start`,
+  /// returning `(start, end)` without copying `Bytes` into a `String`.
+  pub fn find_span_bytes(ref self, ref data: Bytes, start: USize) -> Option[(USize, USize)] {
+    let n = data.len()
+    if start > n { return Option.none }
+    let p = if n == 0usize { str_ptr("") } else { unsafe { addr_of(data[0usize]) } }
+    if start > 0usize && start < n {
+      let byte = unsafe { load_u8(p, start) }
+      if (byte & 192u8) == 128u8 { return Option.none }
+    }
+    if self.dfa_cut_ok {
+      let (ok, s, e) = unsafe { rx_cut_find_raw(self, p, n, start) }
+      if ok { return Option.some((s, e)) }
+      return Option.none
+    }
+    if self.simple_run_valid {
+      let remaining = wrapping_sub(n, start)
+      if remaining < self.simple_run_len || (start != 0usize && self.simple_run_anchored) { return Option.none }
+      let offset = unsafe { rx_find_class_run_raw(self, ptr_off(p, start), remaining) }
+      if offset == remaining { return Option.none }
+      let ms = wrapping_add(start, offset)
+      return Option.some((ms, wrapping_add(ms, self.simple_run_len)))
+    }
+    let (ok, s, e, _) = unsafe { rx_pike_find_at_raw(self, p, n, start, false, USize.max) }
+    if ok { return Option.some((s, e)) }
+    Option.none
+  }
+
+  @cold
+  @inline(never)
+  fn find_end_raw_slow(ref self, p: RawPtr, n: USize, start: USize) -> Option[USize] {
+    if self.simple_run_valid {
+      let remaining = wrapping_sub(n, start)
+      if remaining < self.simple_run_len || (start != 0usize && self.simple_run_anchored) { return Option.none }
+      let offset = unsafe { rx_find_class_run_raw(self, ptr_off(p, start), remaining) }
+      if offset == remaining { return Option.none }
+      return Option.some(wrapping_add(wrapping_add(start, offset), self.simple_run_len))
+    }
+    let (ok, _, e, _) = unsafe { rx_pike_find_at_raw(self, p, n, start, false, USize.max) }
+    if ok { return Option.some(e) }
+    Option.none
+  }
+
+  /// Zero-copy search over a `Bytes` buffer starting at byte offset `start`,
+  /// returning only the match end offset without copying `Bytes` into a `String`.
+  @inline(always)
+  pub fn find_end_bytes(ref self, ref data: Bytes, start: USize) -> Option[USize] {
+    let n = data.len()
+    if start > n { return Option.none }
+    let p = if n == 0usize { str_ptr("") } else { unsafe { addr_of(data[0usize]) } }
+    if start > 0usize && start < n {
+      let byte = unsafe { load_u8(p, start) }
+      if (byte & 192u8) == 128u8 { return Option.none }
+    }
+    if self.dfa_cut_ok {
+      let e = unsafe { rx_cut_find_end(self, p, n, start) }
+      if e != USize.max { return Option.some(e) }
+      return Option.none
+    }
+    self.find_end_raw_slow(p, n, start)
+  }
+
   /// Collect all non-overlapping `(start, end)` match spans left-to-right
   /// without allocating matched substrings. After an empty match, advances by
   /// one UTF-8 scalar so empty matches terminate.
@@ -19497,16 +21187,31 @@ impl Regex {
     let n = str_len(text)
     let data = str_ptr(text)
     var pos: USize = 0usize
-    if self.dfa_cut_ok {
+    if self.pf_exact_literal {
+      // For a non-empty exact literal, every prefilter hit is a full match.
+      let width = if (self.pf_kind & PF_KIND_MASK) == PF_BYTE1 { 1usize } else { self.pf_prefix.len() }
       while pos < n {
-        let (ok, s, e) = unsafe { rx_cut_find_raw(self, data, n, pos) }
-        if !ok { break }
-        (inout out).push((s, e))
-        pos = e
+        let start = unsafe { rx_prefilter_find(self, data, pos, n, n) }
+        if start == n { break }
+        pos = start + width
+        out.push((start, pos))
       }
       return out
     }
+    if self.dfa_cut_ok {
+      let _ = unsafe { rx_cut_scan_raw(self, data, n, pos, true, inout out) }
+      return out
+    }
     while pos <= n {
+      if pos > 0usize && self.anchored_bol { break }
+      if pos > 0usize && (self.pf_kind & PF_ANCHORED_BOLM) != 0u8 {
+        let prev = unsafe { load_u8(data, pos - 1usize) }
+        if prev != 10u8 {
+          let skip = unsafe { mem_find_byte(ptr_off(data, pos), n - pos, 10u8) }
+          if skip == n - pos { break }
+          pos += skip + 1usize
+        }
+      }
       var ok = false
       var s = 0usize
       var e = 0usize

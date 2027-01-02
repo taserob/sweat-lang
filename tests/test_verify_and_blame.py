@@ -1129,7 +1129,10 @@ def main():
             "module sim\n"
             "fn add_one(x: Int) -> Int { x + 1 }\n"
             "fn bump(y: Int) -> Int { y + 99 }\n"
-            "fn mul_two(z: Int) -> Int { z * 2 }\n",
+            "fn mul_two(z: Int) -> Int { z * 2 }\n"
+            "fn width() -> Int { @size_of(Int) }\n"
+            "fn alignment() -> Int { @align_of(Int) }\n"
+            "fn fields() -> Int { @field_count(Int) }\n",
         )
         r = run([sw, "query", "similar", str(sim_src)])
         sj = json.loads(r.stdout)

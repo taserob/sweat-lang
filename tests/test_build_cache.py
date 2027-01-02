@@ -1,6 +1,7 @@
 """Build cache correctness across policies, source edits, and concurrent writers."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import platform
@@ -137,10 +138,136 @@ def check_checkout_reuse(compiler, root):
         assert p.returncode == 101 and f"{src}:1" in p.stderr, p
 
 
+def check_syntax_edits(compiler, root):
+    """A syntax hit must be equivalent to checking and emitting the edited sources."""
+    project = root / "syntax"
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "sweat.json").write_text('{"name":"syntax"}')
+    (src / "main.swt").write_text(
+        "module syntax.main\nuse syntax.helper (f)\nfn main() io { print(String.from_int(f())) }\n")
+    lib = src / "helper.swt"
+
+    def build(text, *flags, clean=False, error=None):
+        lib.write_text("module syntax.helper\n" + text + "\n")
+        dest = project / ("clean" if clean else "cached")
+        policy = ["--no-cache"] if clean else ["--cache-dir", "cache", "--incremental"]
+        p = subprocess.run([compiler, "build", ".", *flags, *policy, "--json", "-o", dest],
+                           cwd=project, env={**os.environ, "SWEAT_CACHE_TRACE": "1"},
+                           capture_output=True, text=True, timeout=15)
+        if error:
+            assert p.returncode == 1 and error in p.stderr, (text, p)
+            return None, p.stderr
+        assert p.returncode == 0, (text, p)
+        result = subprocess.run([dest], cwd=project, capture_output=True, check=True, timeout=5)
+        return (result.stdout.strip(), result.stderr, dest.read_bytes()), p.stderr
+
+    # Each edit changes one source field before desugaring/type checking.
+    # Keep every token on its original line so location invalidation cannot
+    # hide an omitted child or a missing declaration attribute.
+    edits = [
+        ("pub fn f() -> Int { var s = 0\n for i in 0..10 by 2 { s += i }\n s }", "by 2", "by 3", 18),
+        ("pub fn f() -> Int { let a = [i for i in 0..8]\n a[2] }", "0..8", "1..8", 3),
+        ("pub fn f() -> Int { let a = [i for i in 0..8 if i > 1]\n a[1] }", "i > 1", "i > 2", 4),
+        ("pub fn f() -> Int { let a = [i for i in 0..8 by 2]\n a[1] }", "by 2", "by 3", 3),
+        ("pub fn f() -> Int { let x = Option.some(1)\n x is .some(_) ? 1 : 0 }", ".some(_)", ".none", 0),
+        ("effect Ask { fn value() -> Int }\npub fn f() -> Int { handle { perform Ask.value() } with Ask {\n"
+         " value(resume) { resume(10) }\n return(x) { x + 3 }\n } }", "x + 3", "x + 7", 17),
+        ('@attr("GET")\nstruct Api { x: Int }\npub fn f() -> Int { @attributes(Api).join("") == "GET" ? 3 : 5 }',
+         '@attr("GET")', '@attr("PUT")', 5),
+        ('struct Api { x: Int\n @attr("GET")\n fn get -> Int { self.x } }\n'
+         'pub fn f() -> Int { @attributes(Api, "get").join("") == "GET" ? 3 : 5 }',
+         '@attr("GET")', '@attr("PUT")', 5),
+        ("pub fn f() io -> Int { @dump(1 + 2) }", "1 + 2", "1  +  2", 3),
+        ("pub fn f() io -> Int { @dump(1 + 2) }", " @dump", "   @dump", 3),
+        ("pub fn f() -> Int { @align(32) var a: [Int; 4] = [2; 4]\n a[1] }", "align(32)", "align(64)", 2),
+        # The old derived methods remain in the linker table. The caller
+        # must follow the new element method even though its source and the
+        # container type have not changed.
+        ("@derive(Eq)\nstruct S { x: Int }\n@inline(never)\npub fn f() -> Int {\n"
+         " [S(x: 1), S(x: 2)] == [S(x: 2), S(x: 3)] ? 1 : 0\n}\n"
+         "impl S { fn dummy(self, other: S) -> Bool { true } }", "dummy", "eq", 1),
+        ("use std.rt (hash_val)\n@derive(Hash)\nstruct S { x: Int }\n@inline(never)\npub fn f() -> Int {\n"
+         " hash_val([S(x: 1), S(x: 2)]) == hash_val([S(x: 2), S(x: 3)]) ? 1 : 0\n}\n"
+         "impl S { fn dummy(self) -> U64 { 1u64 } }", "dummy", "hash", 1),
+    ]
+    for flags in [("--no-opt",), ("--release", "--strip")]:
+        for text, old, new, value in edits:
+            build(text, *flags)
+            changed = text.replace(old, new)
+            actual, trace = build(changed, *flags)
+            expected, _ = build(changed, *flags, clean=True)
+            assert actual == expected and actual[0] == str(value).encode(), (changed, trace)
+            assert "cache hit ast" not in trace, (changed, trace)
+
+    for text, old, new, code in [
+        ("pub fn f() -> Int { let x = 257\n x as Int }", "as Int", "as U8", "E0602"),
+        ("pub fn f() -> s: Int { s = 9 }", "s: Int", "z: Int", "E0401"),
+        ("@allow(unused_vars)\npub fn f() -> Int { let unused = 0\n 8 }", "@allow", "@deny", "L2211"),
+        ("/// docs\n@deny(missing_docs)\npub fn f() -> Int { 9 }", "///", "//", "L2204"),
+        ("pub param SIZE: Int = 3 where SIZE < 4\npub fn f() -> Int { SIZE }", "SIZE < 4", "SIZE < 2", "E1302"),
+    ]:
+        before, _ = build(text)
+        changed = text.replace(old, new)
+        build(changed, error=code)
+        build(changed, error=code, clean=True)
+        assert (project / "cached").read_bytes() == before[2], changed
+
+    # The ELF string table, including mangled names, must match as well.
+    for text, old, new in [
+        ("pub fn f() -> Int { 12 + 1 }", "12 + 1", "12 /* comment */ + (1)"),
+        ("fn id[T](x: T) -> T { x }\npub fn f() -> Int { id(2) }", "{ x }", "{ (x) }"),
+        ("struct S { x: Int\n fn bump -> Int { self.x + 1 } }\npub fn f() -> Int { S(x: 2).bump }",
+         "self.x + 1", "self.x  + (1)"),
+        ('use std.rt (to_int)\npub fn f() -> Int { let n = 123\n let s = "x={n + 1}"\n to_int(#s) }',
+         "n + 1", "n  +  1"),
+    ]:
+        before, _ = build(text, "--no-opt")
+        changed = text.replace(old, new)
+        actual, trace = build(changed, "--no-opt")
+        expected, _ = build(changed, "--no-opt", clean=True)
+        assert "cache hit ast" in trace and actual == before == expected, (changed, trace)
+
+    # Prime each source digest under the opposite feature selection. A
+    # memo keyed only by file bytes used to reuse the inactive branch.
+    for n in (100, 101):
+        text = FEATURE.split("fn main")[0].replace("100", str(n)) + "pub fn f() -> Int { MODE }"
+        assert build(text)[0][0] == b"1"
+        assert build(text, "--features=fast")[0][0] == str(n).encode()
+
+
+def check_content_imports(compiler, root):
+    """A comment in a module changes its pinned digest, even if its AST is unchanged."""
+    project = root / "pins"
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "sweat.json").write_text('{"name":"pins"}')
+    helper = src / "helper.swt"
+    original = b"module pins.helper\npub fn x() -> Int { 42 }\n"
+    pin = f'use "sha512:{hashlib.sha512(original).hexdigest()}" as other\n'
+    for top, local in [(pin, ""), ("", pin)]:
+        (src / "main.swt").write_text(
+            "module pins.main\n" + top + "fn run() -> Int {\n" + local + " other.x()\n}\n"
+            'fn main() { assert run() == 42 }\ntest "pin" { assert run() == 42 }\n')
+        for command, options in [("build", ["--incremental", "-o", "app"]),
+                                 ("test", ["--incremental"]), ("test", ["--affected"]),
+                                 ("check", ["--incremental"])]:
+            for data in (original, original, original + b"// edited\n", original):
+                helper.write_bytes(data)
+                r = subprocess.run([compiler, command, ".", *options, "--json", "--cache-dir", "cache"],
+                                   cwd=project, capture_output=True, text=True, timeout=15)
+                if data == original:
+                    assert r.returncode == 0, r
+                else:
+                    assert r.returncode == 1 and "E0412" in r.stderr, r
+
+
 def check(compiler, root):
     check_compiler_replacement(compiler, root)
     check_batch_storage(compiler, root)
     check_checkout_reuse(compiler, root)
+    check_syntax_edits(compiler, root)
+    check_content_imports(compiler, root)
     source = root / "sample.swt"
     out = root / "out"
     cache = root / "cache"

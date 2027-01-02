@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -687,6 +688,115 @@ def test_filter_and_bench(td):
     )
 
 
+def test_source_hashes(td):
+    root = Path(td).resolve()
+    path = root / "probe.swt"
+    source = '''module probe
+macro plus(name, v) { fn $name(x: Int) -> Int { x + $v } }
+macro show(v) { { let x = $v
+  "{x + 1}" } }
+plus!(inc, 4)
+fn pretty(x__m1: Int) -> String { show!(x__m1) }
+@align(32)
+struct Cell { x: Int
+  fn value() -> Int { self.x + 1 }
+}
+struct Other { x: Int }
+impl Other { fn value(ref self) -> Int { self.x + 1 } }
+@inline(never)
+fn add(x: Int) -> Int {
+  requires x >= 0
+  ensures result > 0
+  example add(1) == 2
+  x + 1
+}
+dispatch pick(k, n) {
+  stream i = n
+  0 (y:=n+4)+y
+  _ n
+}
+fn main() {
+  assert add(0) == 1 && pick(0, 3) == 14
+  assert inc(1) == 5 && pretty(3) == "4"
+  assert Cell(x: 0).value() == Other(x: 0).value()
+}
+'''
+
+    def query(tool, *args):
+        return json.loads(subprocess.check_output([SWEAT, "query", tool, path, *args]))
+
+    def pair(item):
+        return item["interface_hash"], item["body_hash"]
+
+    def outline(text):
+        path.write_text(text)
+        result = query("outline")
+        items = result["modules"][0]["items"]
+        return result, {(i["kind"], i["name"]): pair(i) for i in items}
+
+    original, base = outline(source)
+    hashes = query("hash")
+    assert {name for kind, name in base if kind == "impl"} == {"Cell", "Other"}
+    assert base["impl", "Cell"] != base["impl", "Other"]
+    assert "$case" not in json.dumps([original, hashes, query("similar")])
+    for entry in hashes["hashes"]:
+        item, = [v for (k, name), v in base.items() if k != "impl" and name == entry["symbol"]]
+        assert pair(entry) == item and all(re.fullmatch("[0-9a-f]{128}", h) for h in item)
+    calls = [json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                         "params": {"name": "sweat/" + tool, "arguments": {"path": path.name}}})
+             for i, tool in enumerate(("hash", "outline"))]
+    reply = run_cmd([SWEAT, "mcp"], cwd=root, stdin_bytes=("\n".join(calls) + "\n").encode())
+    results = [json.loads(line)["result"] for line in reply.stdout.splitlines()]
+    assert all(not r["isError"] for r in results), reply
+    assert [json.loads(r["content"][0]["text"]) for r in results] == [hashes, original]
+    for target in ("x86_64", "aarch64"):
+        exe = root / ("symbols-" + target)
+        subprocess.run([SWEAT, "build", path, "--no-cache", "--no-opt", "--target", target, "-o", exe], check=True)
+        image = exe.read_bytes()
+        for (kind, name), (_, body) in base.items():
+            if kind == "fn":
+                assert f"_SW5probe{len(name)}{name}_{body[:8]}".encode() in image, (target, name)
+
+    trivia = source.replace("@inline", "/// Addition.\n@inline").replace("x + $v", "x /* value */ +   $v")
+    trivia = trivia.replace("  x + 1\n", "  x /* value */ +   1\n")
+    assert outline(trivia)[1] == base
+    earlier = "plus!(other, 10)\nfn spare() -> String { show!(5) }\n"
+    expanded = outline(source.replace("plus!(inc", earlier + "plus!(inc"))[1]
+    assert base.items() <= expanded.items()
+    for kind, name, old, new, interface_changes in (
+        ("fn", "add", "requires x >= 0", "requires x > 0", True),
+        ("fn", "add", "ensures result > 0", "ensures result >= 0", True),
+        ("fn", "add", "example add(1) == 2", "example add(0) == 1", False),
+        ("fn", "add", "\n  x + 1\n", "\n  x + 2\n", False),
+        ("struct", "Cell", "@align(32)", "@align(64)", True),
+        ("impl", "Cell", "self.x + 1", "self.x + 2", False),
+        ("macro", "plus", "x + $v", "x - $v", False),
+        ("fn", "inc", "x + $v", "x - $v", False),
+        ("fn", "pretty", "x__m1", "x__m2", True),
+        ("fn", "pick", "(y:=n+4)", "(y:=n+5)", False),
+    ):
+        before = base[kind, name]
+        after = outline(source.replace(old, new))[1][kind, name]
+        assert (after[0] != before[0]) == interface_changes and after[1] != before[1], (name, old)
+
+    # A later file can introduce the printable spelling of an earlier
+    # generated binding, including after the interner grows.
+    pkg = root / "collision"
+    src = pkg / "src"
+    src.mkdir(parents=True)
+    (pkg / "sweat.json").write_text('{"name":"collision","src":"src","version":"0.0.0"}')
+    (src / "z.swt").write_text("module collision.z\npub fn f(x__m1: Int) -> Int { x__m1 + 1 }\n")
+    first = "module collision.a\nmacro make(name) { fn $name(x: Int) -> Int { x } }\n"
+    (src / "a.swt").write_text(first)
+    args = [SWEAT, "query", "hash", pkg, "collision.z.f"]
+    result = subprocess.check_output(args)
+    assert len(json.loads(result)["hashes"]) == 1
+    growth = "".join(f"const n{i}: Int = {i}\n" for i in range(1100))
+    (src / "a.swt").write_text(first + "make!(other)\n" + growth)
+    assert subprocess.check_output(args) == result
+    check(True, "source hashes agree across queries, MCP and linkage and isolate contracts, macros and dispatch arms")
+
+
 def test_lsp_polish(td):
     print("\n=== 4. LSP Polish: codeAction, Cross-File/Pkg definition, references, rename ===")
 
@@ -1168,6 +1278,7 @@ def main():
         test_doc_generator(td)
         test_doc_anchors(td)
         test_filter_and_bench(td)
+        test_source_hashes(td)
         test_lsp_polish(td)
     test_vscode_extension()
 

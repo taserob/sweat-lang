@@ -65,6 +65,28 @@ fn metric_sum(ref values: List[Int], ref spare: Bytes, n: USize) -> USize {
   total
 }
 
+fn indexed_total(ref xs: List[Int]) -> sum: Int = 0 {
+  for value in xs { sum += value }
+}
+
+fn test_indexed_borrows() {
+  var xs: List[Int] = List.with_capacity(8usize)
+  xs.push(3)
+  xs.push(4)
+  let sum = indexed_total(xs)
+  xs.push(sum)
+  assert indexed_total(xs) == 14
+
+  // An indexed loop borrows its input, but the body can still retain a copy.
+  var saved: List[Int] = List.empty()
+  for value in xs {
+    if value == 4 { saved = xs }
+  }
+  xs[0usize] = 5
+  xs.push(12)
+  assert indexed_total(saved) == 14 && indexed_total(xs) == 28
+}
+
 fn test_capacity_and_aliases() {
   var xs: List[Int] = List.with_capacity(19usize)
   for _ in 0..11 { xs.push(2) }
@@ -250,6 +272,33 @@ fn test_reserve_and_extend_cow() -> Int {
   if snapshot.as_string() != "-9223372036854775808,18446744073709551615-7" { return 42 }
   if digits.as_string() != snapshot.as_string() + "0" { return 43 }
   0
+}
+
+fn push_then_return(inout xs: List[U16], value: U16) -> U16 {
+  xs.push(value)
+  value + 1
+}
+
+fn test_scalar_push() {
+  // Evaluate an argument that grows the receiver before reading its header.
+  var xs: List[U16] = List.empty()
+  xs.push(push_then_return(inout xs, 511u16))
+  assert #xs == 2 && xs[0] == 511 && xs[1] == 512
+  xs.reserve(600)
+  let old = xs
+  for i in 300 { xs.push(to_u16(i + 1024)) }
+  assert #old == 2 && old[0] == 511 && old[1] == 512
+  assert #xs == 302 && xs[2] == 1024 && xs[301] == 1323
+  xs.extend(xs)
+  assert #xs == 604 && xs[302] == 511 && xs[603] == 1323
+  var small: List[F32] = List.with_capacity(3)
+  var large: List[F64] = List.with_capacity(3)
+  for i in 5 {
+    small.push(to_f32(i + 1) * -1.5)
+    large.push(to_f64(i + 1) * 1.25)
+  }
+  assert small[1] == -3.0 && small[4] == -7.5
+  assert large[1] == 2.5 && large[4] == 6.25
 }
 
 struct SliceState { values: List[Int], labels: List[String] }
@@ -442,8 +491,10 @@ fn main() io -> Unit {
   let r3 = test_from()
   let r4 = test_reserve_and_extend_cow()
   let r6 = test_reserve_additional()
+  test_scalar_push()
   test_truncate()
   test_capacity_and_aliases()
+  test_indexed_borrows()
   let r5 = test_2d_loops_and_xmm()
   if r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0 || r6 != 0 {
     print("FAIL r1={r1} r2={r2} r3={r3} r4={r4} r5={r5} r6={r6}")

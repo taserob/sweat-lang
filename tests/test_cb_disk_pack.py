@@ -168,16 +168,16 @@ def test_pack_tool_and_drift(compiler: Path, work: Path) -> None:
     print("\n=== 1. pack-stdlib Tool, Unit Tests & --check Drift Detection ===")
     tool_bin = work / "pack-stdlib"
     rb = run([
-        compiler, "build", ROOT / "tools/pack_stdlib.swt",
+        compiler, "build", ROOT / "tools/pack-stdlib",
         "--release", "--strip", "--no-cache", "--forbid-unsafe",
         "-o", tool_bin, "--human",
     ])
-    check(rb.returncode == 0, "tools/pack_stdlib.swt builds cleanly under --forbid-unsafe", rb.stderr)
+    check(rb.returncode == 0, "tools/pack-stdlib builds cleanly under --forbid-unsafe", rb.stderr)
     if rb.returncode != 0:
         return
 
-    rt = run([compiler, "test", ROOT / "tools/pack_stdlib.swt", "--human"])
-    check(rt.returncode == 0, "tools/pack_stdlib.swt built-in Base122 codec unit tests pass", rt.stdout + rt.stderr)
+    rt = run([compiler, "test", ROOT / "tools/pack-stdlib", "--human"])
+    check(rt.returncode == 0, "tools/pack-stdlib built-in Base122 codec unit tests pass", rt.stdout + rt.stderr)
 
     rc = run([tool_bin, "--root", ROOT, "--check"])
     check(rc.returncode == 0 and "up to date" in rc.stdout, "pack-stdlib --check passes on repo tree", rc.stdout + rc.stderr)

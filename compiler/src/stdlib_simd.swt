@@ -25,11 +25,11 @@ fn append_simd_0(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
 use std.rt (
   addr_of, load_u8, load_u16, load_u32, load_u64,
   store_u8, store_u16, store_u32, store_u64,
-  popcnt, to_i16, to_i32, to_int, to_u8, to_u16, to_u32, to_u64, to_usize,
+  popcnt, ctz, to_i16, to_i32, to_int, to_u8, to_u16, to_u32, to_u64, to_usize,
   to_f32, to_f64, f64_to_int, f32_bits, f32_from_bits,
   wrapping_add, wrapping_sub, wrapping_mul,
   saturating_add, saturating_sub, saturating_mul,
-  swap_rb
+  swap_rb, zeroed_bytes
 )
 
 fn simd_min_f32(a: F32, b: F32) -> F32 {
@@ -1496,6 +1496,325 @@ pub fn u8_avg(inout out: Bytes, ref a: Bytes, ref b: Bytes) -> Unit {
   }
 }
 
+// One bit per pixel. Row words hold 64 pixels; `sides` is left ^ right and
+// `both` is left & right. Adjacent counts (2m, 2m+1) share one rule pair.
+const STENCIL_PAIR_WORDS: USize = 7usize
+const STENCIL_RULE_WORDS: USize = 35usize
+
+fn stencil_mask(value: U32) -> U64 {
+  if value == 0u32 { 0u64 } else { U64.max }
+}
+
+fn stencil_pack(ref pixels: Bytes, inout packed: List[U64], width: USize, height: USize, stride: USize) -> Bool {
+  var dst_idx: USize = 0usize; var row_base: USize = 0usize
+  for row in height {
+    var col_base: USize = 0usize
+    for col in stride {
+      let remaining = width - col_base
+      let n = if remaining < 64usize { remaining } else { 64usize }
+      let base = row_base + col_base
+      var bits = 0u64; var bad = 0u8
+      if n == 64usize {
+        let b1 = base + 1usize; let b2 = base + 2usize; let b3 = base + 3usize
+        var i: USize = 0usize
+        while i < 64usize {
+          let p0 = pixels[base + i]; let p1 = pixels[b1 + i]
+          let p2 = pixels[b2 + i]; let p3 = pixels[b3 + i]
+          bad = bad | p0 | p1 | p2 | p3
+          let q = to_u64(p0) | (to_u64(p1) << 1u64) | (to_u64(p2) << 2u64) | (to_u64(p3) << 3u64)
+          bits = (bits >> 4u64) | (q << 60u64)
+          i += 4usize
+        }
+      } else {
+        for i in n {
+          let pixel = pixels[base + i]
+          bad = bad | pixel
+          bits = (bits >> 1u64) | (to_u64(pixel) << 63u64)
+        }
+        bits = bits >> to_u64(64usize - n)
+      }
+      if bad > 1u8 { return false }
+      packed[dst_idx] = bits; dst_idx += 1usize; col_base += 64usize
+    }
+    row_base += width
+  }
+  true
+}
+
+fn stencil_unpack(ref packed: List[U64], width: USize, height: USize, stride: USize) -> Bytes {
+  var pixels: Bytes = List.filled(width * height, 0u8)
+  var src_idx: USize = 0usize; var row_base: USize = 0usize
+  for row in height {
+    var col_base: USize = 0usize
+    for col in stride {
+      let remaining = width - col_base
+      let n = if remaining < 64usize { remaining } else { 64usize }
+      var rem = packed[src_idx]
+      let base = row_base + col_base
+      while rem != 0u64 {
+        let bit = to_usize(ctz(rem))
+        if bit < n { pixels[base + bit] = 1u8 }
+        rem = rem & wrapping_sub(rem, 1u64)
+      }
+      src_idx += 1usize; col_base += 64usize
+    }
+    row_base += width
+  }
+  pixels
+}
+
+fn stencil_col_b3s23_aligned(ref src: List[U64], inout dst: List[U64], words: USize, stride: USize,
+  col: USize, center_off: USize, left_off: USize, right_off: USize,
+  ta0: U64, tu0: U64, mc0: U64, ms0: U64, mb0: U64) -> Unit {
+  var top_a = ta0
+  var top_u = tu0
+  var mid_c = mc0
+  var mid_s = ms0
+  var mid_b = mb0
+  var base: USize = 0usize
+  while base < words {
+    let bc = src[base + center_off]
+    let bleft = (src[base + left_off] >> 63u64) | (bc << 1u64)
+    let bright = (src[base + right_off] << 63u64) | (bc >> 1u64)
+    let bs = bleft ^ bright
+    let bb = bleft & bright
+    let ba = bs ^ bc
+    let bu = bb | (bs & bc)
+    let ab = top_a ^ ba
+    let ones = ab ^ mid_s
+    let carry = (top_a & ba) | (ab & mid_s)
+    let not2 = ((top_u & bu) | (mid_b & carry)) ^ U64.max
+    let eq1 = ((top_u ^ bu) ^ (mid_b ^ carry)) & not2
+    dst[base + col] = eq1 & (ones | mid_c)
+    top_a = mid_s ^ mid_c
+    top_u = mid_b | (mid_s & mid_c)
+    mid_c = bc
+    mid_s = bs
+    mid_b = bb
+    base += stride
+  }
+}
+
+// Register-lean direct bit-parallel step for Conway's B3/S23 rule
+// (birth = 8, survival = 12) when width is a multiple of 64 (tail == 63).
+// Pure safe Sweat (zero `unsafe`).
+fn stencil_step_b3s23_aligned(ref src: List[U64], inout dst: List[U64], words: USize, stride: USize, last: USize) -> Unit {
+  let top_base = words - stride
+  for col in stride {
+    let left_col = if col == 0usize { last } else { col - 1usize }
+    let right_col = if col == last { 0usize } else { col + 1usize }
+    let tc = src[top_base + col]
+    let tleft = (src[top_base + left_col] >> 63u64) | (tc << 1u64)
+    let tright = (src[top_base + right_col] << 63u64) | (tc >> 1u64)
+    let ts = tleft ^ tright
+    let top_a = ts ^ tc
+    let top_u = (tleft & tright) | (ts & tc)
+    let mid_c = src[col]
+    let mleft0 = (src[left_col] >> 63u64) | (mid_c << 1u64)
+    let mright0 = (src[right_col] << 63u64) | (mid_c >> 1u64)
+    stencil_col_b3s23_aligned(src, inout dst, words, stride, col,
+      stride + col, stride + left_col, stride + right_col,
+      top_a, top_u, mid_c, mleft0 ^ mright0, mleft0 & mright0)
+  }
+  for j in stride { dst[words + j] = dst[j] }
+}
+
+// Register-lean direct bit-parallel step for B3/S23 with arbitrary image width.
+// Pure safe Sweat (zero `unsafe`).
+fn stencil_step_b3s23_masked(ref src: List[U64], inout dst: List[U64], words: USize, stride: USize,
+  last: USize, tail: U64, valid_mask: U64) -> Unit {
+  let top_base = words - stride
+  for col in stride {
+    let left_col = if col == 0usize { last } else { col - 1usize }
+    let right_col = if col == last { 0usize } else { col + 1usize }
+    let left_shift = (if col == 0usize { tail } else { 63u64 }) & 63u64
+    let right_shift = (if col == last { tail } else { 63u64 }) & 63u64
+    let center_off = stride + col
+    let left_off = stride + left_col
+    let right_off = stride + right_col
+    let col_mask = if col == last { valid_mask } else { U64.max }
+    let tc = src[top_base + col]
+    let tleft = (tc << 1u64) | ((src[top_base + left_col] >> left_shift) & 1u64)
+    let tright = (tc >> 1u64) | ((src[top_base + right_col] & 1u64) << right_shift)
+    let ts = tleft ^ tright
+    var top_a = ts ^ tc
+    var top_u = (tleft & tright) | (ts & tc)
+    var mid_c = src[col]
+    let mleft0 = (mid_c << 1u64) | ((src[left_col] >> left_shift) & 1u64)
+    let mright0 = (mid_c >> 1u64) | ((src[right_col] & 1u64) << right_shift)
+    var mid_s = mleft0 ^ mright0
+    var mid_b = mleft0 & mright0
+    var base: USize = 0usize
+    while base < words {
+      let bc = src[base + center_off]
+      let bleft = (bc << 1u64) | ((src[base + left_off] >> left_shift) & 1u64)
+      let bright = (bc >> 1u64) | ((src[base + right_off] & 1u64) << right_shift)
+      let bs = bleft ^ bright
+      let bb = bleft & bright
+      let ba = bs ^ bc
+      let bu = bb | (bs & bc)
+      let ab = top_a ^ ba
+      let ones = ab ^ mid_s
+      let carry = (top_a & ba) | (ab & mid_s)
+      let eq1 = ((top_u ^ bu) ^ (mid_b ^ carry)) & (((top_u & bu) | (mid_b & carry)) ^ U64.max)
+      dst[base + col] = eq1 & (ones | mid_c) & col_mask
+      top_a = mid_s ^ mid_c
+      top_u = mid_b | (mid_s & mid_c)
+      mid_c = bc
+      mid_s = bs
+      mid_b = bb
+      base += stride
+    }
+  }
+  for j in stride { dst[words + j] = dst[j] }
+}
+
+// One column at a time, keep top/middle state in locals while streaming the
+// bottom row. `dst` is cleared first, so each rule pair ORs into it.
+fn stencil_step_pair(ref src: List[U64], inout dst: List[U64], words: USize, stride: USize,
+  last: USize, tail: U64, valid_mask: U64, ref rule_masks: [U64; STENCIL_RULE_WORDS], pair_base: USize) -> Unit {
+  let m_twos = rule_masks[pair_base]; let m_fours = rule_masks[pair_base + 1usize]
+  let m_eights = rule_masks[pair_base + 2usize]; let m_birth0 = rule_masks[pair_base + 3usize]
+  let m_change0 = rule_masks[pair_base + 4usize]; let m_birth1 = rule_masks[pair_base + 5usize]
+  let m_change1 = rule_masks[pair_base + 6usize]
+  let top_base = words - stride
+  for col in stride {
+    let left_col = if col == 0usize { last } else { col - 1usize }
+    let right_col = if col == last { 0usize } else { col + 1usize }
+    // Edge columns wrap at bit `tail`; interior columns use bit 63/0.
+    // left_bit/right_bit pick that bit; negating bit 0 places it at right_bit.
+    let left_shift = (if col == 0usize { tail } else { 63u64 }) & 63u64
+    let right_shift = (if col == last { tail } else { 63u64 }) & 63u64
+    let left_bit = 1u64 << left_shift; let right_bit = 1u64 << right_shift
+    let center_off = stride + col; let left_off = stride + left_col; let right_off = stride + right_col
+    let col_mask = if col == last { valid_mask } else { U64.max }
+    let tc = src[top_base + col]; let tl = src[top_base + left_col]; let tr = src[top_base + right_col]
+    let tprev = to_u64((tl & left_bit) != 0u64); let tnext = wrapping_sub(0u64, tr & 1u64) & right_bit
+    let tleft = (tc << 1u64) | tprev; let tright = (tc >> 1u64) | tnext
+    let ts = tleft ^ tright; let tb = tleft & tright
+    var top_a = ts ^ tc; var top_u = tb | (ts & tc)
+    let mc0 = src[col]; let ml0 = src[left_col]; let mr0 = src[right_col]
+    let mprev0 = to_u64((ml0 & left_bit) != 0u64); let mnext0 = wrapping_sub(0u64, mr0 & 1u64) & right_bit
+    let mleft0 = (mc0 << 1u64) | mprev0; let mright0 = (mc0 >> 1u64) | mnext0
+    var mid_c = mc0; var mid_s = mleft0 ^ mright0; var mid_b = mleft0 & mright0
+    var base: USize = 0usize
+    while base < words {
+      let bc = src[base + center_off]; let bl = src[base + left_off]; let br = src[base + right_off]
+      let bprev = to_u64((bl & left_bit) != 0u64); let bnext = wrapping_sub(0u64, br & 1u64) & right_bit
+      let bleft = (bc << 1u64) | bprev; let bright = (bc >> 1u64) | bnext
+      let bs = bleft ^ bright; let bb = bleft & bright
+      let ba = bs ^ bc; let bu = bb | (bs & bc)
+      // Add top/middle/bottom two-bit neighbor counts into four bit planes.
+      let ab = top_a ^ ba; let ones = ab ^ mid_s
+      let carry = (top_a & ba) | (ab & mid_s)
+      let first = top_u & bu; let pair = top_u ^ bu
+      let rest = mid_b ^ carry; let twos = pair ^ rest
+      let second = mid_b & carry; let fours = first ^ second ^ (pair & rest)
+      let eights = first & second
+      // Match high three count bits, then select even/odd and birth/change.
+      let diff = (twos ^ m_twos) | (fours ^ m_fours) | (eights ^ m_eights)
+      let sel0 = m_birth0 ^ (mid_c & m_change0); let sel1 = m_birth1 ^ (mid_c & m_change1)
+      let sel = sel0 ^ (ones & (sel0 ^ sel1))
+      let out = ((diff ^ U64.max) & sel) & col_mask
+      dst[base + col] = dst[base + col] | out
+      top_a = mid_s ^ mid_c; top_u = mid_b | (mid_s & mid_c)
+      mid_c = bc; mid_s = bs; mid_b = bb
+      base += stride
+    }
+  }
+}
+
+fn stencil_step(ref src: List[U64], inout dst: List[U64], words: USize, stride: USize,
+  last: USize, tail: U64, valid_mask: U64, npairs: USize, ref rule_masks: [U64; STENCIL_RULE_WORDS]) -> Unit {
+  for i in words { dst[i] = 0u64 }
+  var pair_base: USize = 0usize; var k: USize = 0usize
+  while k < npairs {
+    stencil_step_pair(src, inout dst, words, stride, last, tail, valid_mask, rule_masks, pair_base)
+    pair_base += STENCIL_PAIR_WORDS; k += 1usize
+  }
+  for j in stride { dst[words + j] = dst[j] }
+}
+
+/// Apply a binary 3x3 stencil to a row-major image with periodic edges.
+/// Bit k of `birth` or `survival` sets the output for a zero or one pixel
+/// with k of its eight neighbors set. Return false without modifying the
+/// image for invalid dimensions, values other than 0 and 1, or masks > 8 bits.
+pub fn binary_stencil(inout pixels: Bytes, width: USize, steps: USize, birth: U32, survival: U32) -> Bool {
+  if width == 0usize || #pixels % width != 0usize || (birth | survival) > 511u32 { return false }
+  if #pixels == 0usize { return true }
+  let height = #pixels / width
+  let last = (width - 1usize) / 64usize
+  let stride = last + 1usize
+  let tail = to_u64((width - 1usize) % 64usize)
+  let words = stride * height
+  let buf_len = words + stride + stride
+  var buf_a = List.filled(buf_len, 0u64)
+  if !stencil_pack(pixels, inout buf_a, width, height, stride) { return false }
+  if steps == 0usize { return true }
+  var buf_b = List.filled(buf_len, 0u64)
+  for j in stride { buf_a[words + j] = buf_a[j] }
+  var rule_masks: [U64; STENCIL_RULE_WORDS] = [0u64; STENCIL_RULE_WORDS]
+  var npairs: USize = 0usize; var rule_index: USize = 0usize
+  let active = birth | survival; let change = birth ^ survival
+  for pair in 5u32 {
+    let even = pair * 2u32; let odd = even + 1u32
+    let even_on = ((active >> even) & 1u32) != 0u32
+    let odd_on = odd <= 8u32 && ((active >> odd) & 1u32) != 0u32
+    if !even_on && !odd_on { continue }
+    let even_bit = 1u32 << even; let odd_bit = 1u32 << odd
+    rule_masks[rule_index] = stencil_mask(pair & 1u32)
+    rule_masks[rule_index + 1usize] = stencil_mask(pair & 2u32)
+    rule_masks[rule_index + 2usize] = stencil_mask(pair & 4u32)
+    rule_masks[rule_index + 3usize] = stencil_mask(if even_on { birth & even_bit } else { 0u32 })
+    rule_masks[rule_index + 4usize] = stencil_mask(if even_on { change & even_bit } else { 0u32 })
+    rule_masks[rule_index + 5usize] = stencil_mask(if odd_on { birth & odd_bit } else { 0u32 })
+    rule_masks[rule_index + 6usize] = stencil_mask(if odd_on { change & odd_bit } else { 0u32 })
+    rule_index += STENCIL_PAIR_WORDS; npairs += 1usize
+  }
+  let valid_mask = U64.max >> (63u64 - tail)
+  var remaining = steps
+  if birth == 8u32 && survival == 12u32 {
+    if tail == 63u64 {
+      while remaining >= 2usize {
+        stencil_step_b3s23_aligned(buf_a, inout buf_b, words, stride, last)
+        stencil_step_b3s23_aligned(buf_b, inout buf_a, words, stride, last)
+        remaining -= 2usize
+      }
+      if remaining == 1usize {
+        stencil_step_b3s23_aligned(buf_a, inout buf_b, words, stride, last)
+        pixels = stencil_unpack(buf_b, width, height, stride)
+      } else {
+        pixels = stencil_unpack(buf_a, width, height, stride)
+      }
+    } else {
+      while remaining >= 2usize {
+        stencil_step_b3s23_masked(buf_a, inout buf_b, words, stride, last, tail, valid_mask)
+        stencil_step_b3s23_masked(buf_b, inout buf_a, words, stride, last, tail, valid_mask)
+        remaining -= 2usize
+      }
+      if remaining == 1usize {
+        stencil_step_b3s23_masked(buf_a, inout buf_b, words, stride, last, tail, valid_mask)
+        pixels = stencil_unpack(buf_b, width, height, stride)
+      } else {
+        pixels = stencil_unpack(buf_a, width, height, stride)
+      }
+    }
+    return true
+  }
+  while remaining >= 2usize {
+    stencil_step(buf_a, inout buf_b, words, stride, last, tail, valid_mask, npairs, rule_masks)
+    stencil_step(buf_b, inout buf_a, words, stride, last, tail, valid_mask, npairs, rule_masks)
+    remaining -= 2usize
+  }
+  if remaining == 1usize {
+    stencil_step(buf_a, inout buf_b, words, stride, last, tail, valid_mask, npairs, rule_masks)
+    pixels = stencil_unpack(buf_b, width, height, stride)
+  } else {
+    pixels = stencil_unpack(buf_a, width, height, stride)
+  }
+  true
+}
+
 /// Sum of Absolute Differences `sum(|a[i] - b[i]|)` using branchless 64-bit SWAR lanes.
 pub fn u8_sad(ref a: Bytes, ref b: Bytes) -> U64 {
   let n = simd_min_usize(a.len(), b.len())
@@ -2419,6 +2738,28 @@ pub fn rgba_to_rgb24_into(
     }
   }
   w * h
+}
+
+/// Multiply dense row-major `F64` matrices `a` (`rows x inner`) and `b`
+/// (`inner x cols`), returning the `rows x cols` product matrix.
+/// Preserves strict IEEE-754 non-FMA rounding order along the inner dimension.
+pub fn matmul_f64(ref a: List[F64], ref b: List[F64], rows: USize, inner: USize, cols: USize) -> List[F64] {
+  if rows == 0usize || cols == 0usize { return List.empty() }
+  if a.len() < rows * inner || b.len() < inner * cols {
+    panic("matmul_f64: matrix buffer smaller than dimensions")
+  }
+  var out: List[F64] = List.filled(rows * cols, 0.0)
+  if inner == 0usize { return out }
+  for r in 0usize..rows {
+    for c in 0usize..cols {
+      var cell = 0.0
+      for k in 0usize..inner {
+        cell += a[r * inner + k] * b[k * cols + c]
+      }
+      out[r * cols + c] = cell
+    }
+  }
+  out
 }
 "###)
 }

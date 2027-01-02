@@ -3,6 +3,7 @@
 inline GPR forwarding, bounded overflow elision, and SSE2 sliding byte-window SIMD.
 """
 
+import argparse
 import os
 import re
 import shutil
@@ -43,6 +44,7 @@ def objdump_fn(binary: Path, needle: str) -> str:
             if not line.strip():
                 break
             lines.append(line)
+    assert lines, f"missing assembly for {needle}"
     return "\n".join(lines)
 
 
@@ -62,6 +64,7 @@ fn fill_buf(inout b: Bytes, n: USize) {
   }
 }
 
+@inline(never)
 fn test_u8_hist(ref b: Bytes) -> Int {
   var counts = [0; 256]
   var total = 0
@@ -74,6 +77,7 @@ fn test_u8_hist(ref b: Bytes) -> Int {
   total
 }
 
+@inline(never)
 fn test_smooth_loop(ref b: Bytes) -> Int {
   var prior = 0
   var add = 0
@@ -1128,4 +1132,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", default=COMPILER)
+    COMPILER = parser.parse_args().compiler
     main()

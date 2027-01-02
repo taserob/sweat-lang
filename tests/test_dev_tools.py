@@ -177,10 +177,10 @@ class DeveloperTools(unittest.TestCase):
             self.assertIn(b"pub fn to_int[T](x: T) -> Int", interface)
             self.assertNotIn(b"envp_base", interface)
             for old, new in (
-                ("INTR_LOAD_U8, false, true)", "INTR_LOAD_U8, false, false)"),
-                ("INTR_LOAD_U8, false, true)", "INTR_LOAD_U8, false, dynamic)"),
-                ("INTR_LOAD_U8, false, true)", "INTR_LOAD_U64, false, true)"),
-                ("INTR_LOAD_U8, false, true)", "INTR_FUTURE, false, true)"),
+                ("130load_u8;", "030load_u8;"),
+                ("130load_u8;", "Z30load_u8;"),
+                ("130load_u8;", "150load_u8;"),
+                ("130load_u8;", "1VVload_u8;"),
                 ("if intr_id == INTR_ENVP_BASE", "if intr_id == INTR_ENVP"),
                 ("s_buf.vis = VIS_PUB", "s_buf.vis = VIS_PKG"),
                 ("field_set(p, bfs + 1u32,", "field_set(p, bfs + 0u32,"),

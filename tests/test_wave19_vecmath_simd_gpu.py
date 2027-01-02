@@ -144,6 +144,7 @@ use std.vecmath (
   smootherstep_f32, smoothstep_f32, srgb8_to_linear, srgb_to_linear
 )
 use std.simd (
+  binary_stencil,
   f32_clamp, f32_deinterleave_stereo, f32_dot, f32_energy, f32_fma,
   f32_interleave_stereo, f32_lerp, f32_sqrt, f32_sub, f32_sum,
   f32_to_s16_le, f64_dot, s16_le_to_f32,
@@ -462,6 +463,62 @@ fn test_vecmath_geometry_and_transforms() io -> Unit {
   assert approx_eq_f32(t_deg, 3.0f32, 1.0e-5f32)
 }
 
+// Compare all neighbor counts and both center states with a scalar stencil.
+// Include degenerate grids, partial words, and wrap across multiple words.
+fn check_stencil(w: USize, h: USize, birth: U32, survival: U32, steps: USize) {
+  var image = zeroed_bytes(w * h)
+  var rng = 911u32
+  for i in 0usize..#image {
+    rng = wrapping_add(wrapping_mul(rng, 1664525u32), 1013904223u32)
+    image[i] = to_u8(rng >> 31)
+  }
+  let original = image
+  var expected = image
+  for _ in 0usize..steps {
+    var dst = zeroed_bytes(w * h)
+    for y in 0usize..h {
+      for x in 0usize..w {
+        var count = 0u32
+        for dy in 0usize..3usize {
+          for dx in 0usize..3usize {
+            if dy == 1 && dx == 1 { continue }
+            let row = (y + h + dy - 1) % h
+            let col = (x + w + dx - 1) % w
+            count += to_u32(expected[row * w + col])
+          }
+        }
+        let mask = if expected[y * w + x] == 0 { birth } else { survival }
+        dst[y * w + x] = to_u8((mask >> count) & 1)
+      }
+    }
+    expected = dst
+  }
+  assert binary_stencil(inout image, w, steps, birth, survival)
+  for i in 0usize..#image { assert image[i] == expected[i] }
+  if steps == 0 { for i in 0usize..#image { assert image[i] == original[i] } }
+}
+
+fn test_binary_stencil() {
+  var invalid = zeroed_bytes(6)
+  invalid[5usize] = 2
+  assert !binary_stencil(inout invalid, 3, 1, 511, 511)
+  assert invalid[0usize] == 0 && invalid[5usize] == 2
+  invalid[5usize] = 0
+  assert !binary_stencil(inout invalid, 0, 1, 0, 0)
+  assert !binary_stencil(inout invalid, 4, 1, 0, 0)
+  assert !binary_stencil(inout invalid, 3, 1, 512, 0)
+  assert !binary_stencil(inout invalid, 3, 1, 0, 512)
+  for w in [1usize, 2usize, 3usize, 63usize, 64usize, 65usize, 127usize, 128usize, 129usize] {
+    check_stencil(w, 0, 8, 12, 3)
+    check_stencil(w, 1, 511, 0, 1)
+    check_stencil(w, 2, 8, 12, 4)
+    check_stencil(w, 5, 0, 0, 0)
+    check_stencil(w, 5, 0, 0, 2)
+    check_stencil(w, 5, 511, 511, 2)
+    for k in 0u32..9u32 { check_stencil(w, 9, 1u32 << k, 1u32 << (8u32 - k), 3) }
+  }
+}
+
 fn test_simd_audio_and_graphics() io -> Unit {
   let lens: [USize; 16] = [0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 8usize, 9usize, 15usize, 16usize, 17usize, 31usize, 32usize, 65usize, 131usize]
 
@@ -728,6 +785,7 @@ fn main() io -> Unit {
   let base_live = heap_live_count()
   test_vecmath_color_spaces()
   test_vecmath_geometry_and_transforms()
+  test_binary_stencil()
   test_simd_audio_and_graphics()
   let end_live = heap_live_count()
   assert end_live == base_live

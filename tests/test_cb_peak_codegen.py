@@ -227,7 +227,83 @@ fn main() io {
         assert re.search(r"\bfdiv\s+v\d+\.2d", asm), "AArch64 nbody_kernel missing NEON fdiv v*.2d!"
 
     assert_parity(compiler, work, "t2_fixed_f64", src, check_no_simd=True, extra_a64_asm_check=check_a64)
+    check_fixed_f64_bindings(compiler, work)
     print("[PASS] 2. Fixed-F64 1024-op + AVX2/SSE2 + AArch64 NEON 2D (0 FMA, bit-exact, --no-simd)")
+
+
+def check_fixed_f64_bindings(compiler: str, work: Path) -> None:
+    # The caller's live values, the copied initializer and the inner binding
+    # must survive the unrolled writes. Check both operand orders for NaNs.
+    src = """
+use std.io (println)
+use std.rt (f64_bits, f64_from_bits, f64_sqrt)
+
+var calls: Int = 0
+@inline(never)
+fn stride() -> USize {
+  calls += 1
+  2usize
+}
+
+@inline(never)
+fn accumulate(n: Int, scale: F64, x: F64, y: F64) io {
+  var a = [0.75, 1.25, 2.0, 3.0, x, y]
+  let keep = scale + 0.75
+  for _ in -1..n {
+    var acc = scale
+    for i in 0usize..4usize {
+      let before = a[i]
+      acc += 0.5 / f64_sqrt(before + keep)
+      a[i] = acc
+      a[i] *= before
+      for j in 0usize..2usize {
+        let acc = a[j] + keep
+        a[i] += acc * 0.125
+      }
+    }
+    a[4usize] = x + y
+    a[5usize] = y + x
+    a[0usize] += acc
+  }
+  for i in 0usize..6usize { println("{f64_bits(a[i])}") }
+  println("{f64_bits(scale)} {f64_bits(keep)}")
+}
+
+fn main() io {
+  let x = f64_from_bits(0x7ff8000000001234u64)
+  let y = f64_from_bits(0x7ff8000000005678u64)
+  for i in -2..6 { accumulate(i, 0.375, x, y) }
+  var b = [1.0, 2.0, 4.0, 8.0]
+  for _ in 0..3 {
+    for i in 0usize..4usize by stride() { b[i] *= 2.0 }
+  }
+  println("{calls} {f64_bits(b[0] + b[1] + b[2] + b[3])}")
+}
+"""
+    def check_arm(asm: str) -> None:
+        assert re.search(r"\bfmov\s+d8,\s*x9\b", asm), "loop literal was not preloaded"
+        assert re.search(r"\bfdiv\s+d\d+,\s*d8,", asm), "mutable reduction was not expanded"
+
+    out = assert_parity(compiler, work, "t2_bindings", src, check_no_simd=True, extra_a64_asm_check=check_arm)
+    assert out.splitlines()[-1] == "3 4632233691727265792"  # 50.0
+
+    # Each new binding keeps a distinct value live through the last load.
+    # Even with the division prefix scheduled, this exceeds both register files.
+    names = [f"x{i}" for i in range(36)]
+    declarations = "".join(f"    let {name} = a[0usize] + {i}.5\n" for i, name in enumerate(names))
+    pressure = """
+use std.io (println)
+use std.rt (f64_bits)
+fn main() io {
+  var a = [1.0, 1.5, 2.0]
+  for _ in 0..3 {
+    for i in 0usize..2usize { a[i] = 2.0 / a[i] }
+""" + declarations + "    a[2usize] += " + " + ".join(names) + """
+  }
+  println("{f64_bits(a[0])} {f64_bits(a[1])} {f64_bits(a[2])}")
+}
+"""
+    assert_parity(compiler, work, "t2_pressure", pressure, check_no_simd=True)
 
 
 def test_3_strided_while_sieve(compiler: str, work: Path) -> None:

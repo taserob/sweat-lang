@@ -1,0 +1,825 @@
+module sweatc.dev_meta
+
+// Both drivers use the same isolation rules, interface bytes, function
+// ordinals and snapshot layout. Only the available stdlib modules differ.
+use std.rt (addr_of, int_from_ptr, load_u8, load_u32, store_u8, store_u32, to_u32, to_u64, to_usize, wrapping_add)
+use sweatc.sys (is_null, null_ptr, ptr_add)
+use sweatc.mem (
+  Arena, Str, Interner, ByteBuf, U32Vec, arena_alloc, arena_calloc, memcpy_raw,
+  record_name, interner_get, str_empty, str_eq, str_eq_lit, str_starts_with,
+  bbuf_new, bbuf_reserve, bbuf_str, bbuf_lit, bbuf_append, bbuf_u32_le, bbuf_u64_le,
+  u32vec_new, u32vec_get, u32vec_push, u32vec_has
+)
+use sweatc.ast (
+  Ast, Node, ast_get, ast_kind, ast_list_len, ast_list_item, ast_path_len, ast_path_seg, ast_needs_raw_sources,
+  NK_FN, NK_MEMBER, NK_EXPORT, NK_IMPORT, NK_STRUCT, NK_ENUM, NK_IMPL, NK_TEST,
+  NK_EXTERN, NK_GLOBAL, NK_EFFECT, NK_EFFECT_DECL, NK_MACRO_DECL, NK_BOUND, NK_TY_PATH,
+  NK_EX_INT, NK_EX_IDENT, NK_EX_FIELD, NK_EX_UNSAFE, NK_EX_ASM, NK_EX_COMPTIME,
+  NK_EX_REFLECT, NK_EX_CT_LIST, NK_EX_PERFORM, NK_EX_HANDLE, NK_EX_CALL, NK_EX_STR,
+  EFF_UNSAFE, EFF_ASYNC, EFF_IO, FN_COMPTIME, FN_DISPATCH_ARM, IMP_SELECT, IMP_HASH, CALL_SCOPED_ALL
+)
+use sweatc.parser (join_path_sym)
+use sweatc.types (
+  Program, sym_get, ty_get, mod_get, meth_get, generic_type_symbol,
+  FN_ATTR_ALLOW_AMBIENT_IO, FN_ATTR_INLINE_ALWAYS, FN_ATTR_REALTIME, FN_ATTR_RT_ASSUME,
+  SF_EXPORT, SF_HAS_FAILS, SF_EFF_ASYNC, SF_COMPTIME, SF_EFF_BODY, SF_EFF_OP, SF_IS_CLOSURE,
+  SF_NAKED, SF_INTERRUPT, SF_PANIC_HANDLER, SF_GLOBAL_ALLOC, SF_GLOBAL_DEALLOC, SF_INLINE_ALWAYS
+)
+use sweatc.query (SourceList, srclist_owner, srclist_dm, srclist_fp)
+use sweatc.cache_io (
+  cio_blake3_raw, cio_hash32_eq, cio_cas_path, DevSnapView, DevRelink, dev_snap_write,
+  SWDV_KIND_TEST, SWDV_KIND_BUILD, SWDV_VER, SWDV_HDR_LEN, SWDV_FILE_STRIDE,
+  DF_HAS_TESTS, DF_UNSAFE_ISOLATE, DF_HAS_BLOCK_USE, DF_IS_MAIN, DF_AMBIENT_IO,
+  FN_REC_INLINE_ALWAYS, FN_REC_NO_RELINK
+)
+use sweatc.regalloc (IncCacheCtx)
+
+pub(pkg) struct DevBatch {
+  pub nodes: RawPtr
+  pub paths: RawPtr
+  pub count: USize
+  pub node_end: U32
+  pub native: Bool
+  pub skip_start: U32 = 0u32
+  pub skip_end: U32 = 0u32
+  pub file_skip_start: U32 = 0u32
+  pub file_skip_cnt: U32 = 0u32
+}
+
+@inline(never)
+pub(pkg) fn dev_snap_path(inout a: Arena, cache_dir: Str, prefix: String, flags: Str) unsafe -> Str {
+  var key = bbuf_new(inout a, flags.len + 4usize)
+  bbuf_lit(inout a, inout key, prefix)
+  bbuf_str(inout a, inout key, flags)
+  cio_cas_path(inout a, cache_dir, "dev", Str(ptr: key.ptr, len: key.len), ".bin")
+}
+
+@inline(never)
+pub(pkg) fn dev_push_framed(inout a: Arena, inout b: ByteBuf, s: Str) unsafe {
+  bbuf_u32_le(inout a, inout b, to_u32(s.len))
+  bbuf_str(inout a, inout b, s)
+}
+
+// The snapshot reader has already checked the file count and table bounds.
+@cold @inline(never)
+pub(pkg) fn dev_dirty_files(inout a: Arena, ref snap: DevSnapView, data: RawPtr, hashes: RawPtr) unsafe -> (RawPtr, USize, USize, USize) {
+  let mask = arena_calloc(inout a, snap.n_files)
+  var count = 0usize
+  var bytes = 0usize
+  var longest = 0usize
+  for i in 0usize..snap.n_files {
+    let old = ptr_add(snap.raw.ptr, snap.files_off + i * SWDV_FILE_STRIDE)
+    if cio_hash32_eq(ptr_add(hashes, i * 32usize), old) { continue }
+    store_u8(mask, i, 1u8)
+    let src = record_name(ptr_add(data, i * 16usize))
+    count += 1usize
+    bytes += src.len
+    if src.len > longest { longest = src.len }
+  }
+  (mask, count, bytes, longest)
+}
+
+fn has_root(ref roots: ByteBuf, name: Str) unsafe -> Bool {
+  var off = 0usize
+  while off < roots.len {
+    if str_eq(record_name(ptr_add(roots.ptr, off)), name) { return true }
+    off += 16usize
+  }
+  false
+}
+
+fn add_root(inout a: Arena, inout roots: ByteBuf, name: Str) unsafe {
+  if name.len == 0usize || has_root(roots, name) { return }
+  bbuf_u64_le(inout a, inout roots, to_u64(int_from_ptr(name.ptr)))
+  bbuf_u64_le(inout a, inout roots, to_u64(name.len))
+}
+
+// Qualified accesses can bypass a module's import list. Include the first
+// component of the derived path even when the package owner is different.
+fn root_flags(ref it: Interner, ref roots: ByteBuf, sym: U32) unsafe -> U32 {
+  let name = interner_get(it, sym)
+  if str_eq_lit(name, "std") { return DF_AMBIENT_IO }
+  if has_root(roots, name) { return DF_UNSAFE_ISOLATE }
+  0u32
+}
+
+@cold @inline(never)
+fn scan_files(inout a: Arena, ref it: Interner, ref ast: Ast, ref sources: SourceList, ref batch: DevBatch) unsafe -> RawPtr {
+  if ast_needs_raw_sources(ast) { return null_ptr() }
+  var roots = bbuf_new(inout a, 64usize)
+  if sources.len > 1usize {
+    for i in 0usize..sources.len {
+      add_root(inout a, inout roots, srclist_owner(sources, i))
+      let dm = srclist_dm(sources, i)
+      var dot = 0usize
+      while dot < dm.len && load_u8(dm.ptr, dot) != 46u8 { dot += 1usize }
+      add_root(inout a, inout roots, Str(ptr: dm.ptr, len: dot))
+    }
+  }
+  let flags = arena_calloc(inout a, batch.count * 4usize)
+  let imports = arena_calloc(inout a, batch.count * 4usize)
+  for id in 1u32..batch.node_end {
+    if id >= batch.skip_start && id < batch.skip_end { continue }
+    let k = ast_kind(ast, id)
+    if (k == NK_MACRO_DECL || k == NK_EXTERN || k == NK_EXPORT || k == NK_GLOBAL ||
+        k == NK_EFFECT_DECL || k == NK_EX_ASM || k == NK_EX_COMPTIME || k == NK_EX_REFLECT ||
+        k == NK_EX_CT_LIST || k == NK_EX_PERFORM || k == NK_EX_HANDLE) { return null_ptr() }
+    if (k != NK_IMPORT && k != NK_EX_UNSAFE && k != NK_EFFECT && k != NK_EX_FIELD &&
+        k != NK_TY_PATH && k != NK_BOUND && k != NK_EX_CALL && k != NK_EX_STR &&
+        k != NK_TEST && k != NK_FN) { continue }
+    let n = ast_get(ast, id)
+    var file = to_usize(n.file_id & 0x7fffffffu32)
+    let fss = to_usize(batch.file_skip_start)
+    let fsc = to_usize(batch.file_skip_cnt)
+    if fsc != 0usize && file >= fss {
+      if file < fss + fsc { continue }
+      file -= fsc
+    }
+    if file >= batch.count { continue }
+    let off = file * 4usize
+    var f = 0u32
+    if k == NK_IMPORT {
+      store_u32(imports, off, load_u32(imports, off) + 1u32)
+    } else if k == NK_EX_UNSAFE || (k == NK_EFFECT && (n.flags == EFF_UNSAFE || n.flags == EFF_ASYNC || n.flags == EFF_IO)) {
+      f = DF_AMBIENT_IO
+    } else if k == NK_EX_FIELD && n.a != 0u32 && n.a < batch.node_end {
+      let base = ast_get(ast, n.a)
+      if base.kind == NK_EX_IDENT && base.sym != 0u32 { f = root_flags(it, roots, base.sym) }
+    } else if k == NK_TY_PATH || k == NK_BOUND {
+      if n.a != 0u32 && ast_path_len(ast, n.a) >= 2usize { f = root_flags(it, roots, ast_path_seg(ast, n.a, 0usize)) }
+    } else if (k == NK_EX_CALL && (n.flags & CALL_SCOPED_ALL) != 0u32) || (k == NK_EX_STR && (n.flags & 2u32) != 0u32) {
+      return null_ptr()
+    } else if k == NK_TEST {
+      f = DF_HAS_TESTS
+    } else if k == NK_FN {
+      if (n.flags & (FN_COMPTIME | FN_DISPATCH_ARM | FN_ATTR_REALTIME | FN_ATTR_RT_ASSUME)) != 0u32 { return null_ptr() }
+      if (n.flags & FN_ATTR_ALLOW_AMBIENT_IO) != 0u32 { f = DF_AMBIENT_IO }
+      if str_eq_lit(interner_get(it, n.sym), "main") { f = f | DF_IS_MAIN }
+    }
+    if f != 0u32 { store_u32(flags, off, load_u32(flags, off) | f) }
+  }
+  // A block-local import is absent from the graph; never cache such a package.
+  for i in 0usize..batch.count {
+    let id = load_u32(batch.nodes, i * 4usize)
+    if id == 0u32 || id >= batch.node_end || to_usize(load_u32(imports, i * 4usize)) != ast_list_len(ast, ast_get(ast, id).b) {
+      return null_ptr()
+    }
+  }
+  flags
+}
+
+@cold @inline(never)
+fn module_matches(mstr: Str, dm: Str, owner: Str) unsafe -> Bool {
+  if dm.len > 0usize && str_eq(mstr, dm) { return true }
+  if owner.len > 0usize {
+    if str_eq(mstr, owner) { return true }
+    if mstr.len > owner.len && load_u8(mstr.ptr, owner.len) == 46u8 {
+      if str_eq(Str(ptr: mstr.ptr, len: owner.len), owner) { return true }
+    }
+  }
+  false
+}
+
+/* Check whether an `impl` self_ty refers to a local struct/enum declared in the same module. */
+@cold @inline(never)
+fn local_type(ref ast: Ast, items_list: U32, user_node_end: U32, self_ty_nid: U32) unsafe -> Bool {
+  if self_ty_nid == 0u32 || self_ty_nid >= user_node_end { return false }
+  let sty = ast_get(ast, self_ty_nid)
+  if sty.kind != NK_TY_PATH || sty.b != 0u32 { return false }
+  if ast_path_len(ast, sty.a) != 1usize { return false }
+  let tname = ast_path_seg(ast, sty.a, 0usize)
+  let n_top = ast_list_len(ast, items_list)
+  var i: USize = 0usize
+  while i < n_top {
+    let id = ast_list_item(ast, items_list, i)
+    if id < user_node_end {
+      let it_n = ast_get(ast, id)
+      if (it_n.kind == NK_STRUCT || it_n.kind == NK_ENUM) && it_n.sym == tname {
+        return true
+      }
+    }
+    i += 1usize
+  }
+  false
+}
+
+/* Strict pure-compute allowlist for `std.*` imports.
+   ONLY statically verified zero-IO/zero-syscall stdlib modules (and explicitly
+   allowlisted deterministic items of `std.rt`, `std.pqc`, `std.datetime`) are
+   considered pure; EVERY other `std.*` import (including wrappers like `std.config`,
+   `std.scfg`, `std.log`, `std.cli`, `std.caps`, `std.runtime`, etc.) is marked
+   `DF_AMBIENT_IO` so dependent tests always run live. */
+@cold @inline(never)
+fn pure_std_mod(pstr: Str, native: Bool) unsafe -> Bool {
+  (str_eq_lit(pstr, "std.math") || str_eq_lit(pstr, "std.collections") ||
+   str_eq_lit(pstr, "std.mem") || str_eq_lit(pstr, "std.arena") ||
+   str_eq_lit(pstr, "std.ring") || str_eq_lit(pstr, "std.alloc") ||
+   str_eq_lit(pstr, "std.base64") || str_eq_lit(pstr, "std.base32") ||
+   str_eq_lit(pstr, "std.path") || str_eq_lit(pstr, "std.json") ||
+   str_eq_lit(pstr, "std.regex") || str_eq_lit(pstr, "std.unicode") ||
+   str_eq_lit(pstr, "std.xml") || str_eq_lit(pstr, "std.toml") ||
+   str_eq_lit(pstr, "std.compress") || str_eq_lit(pstr, "std.xz") ||
+   str_eq_lit(pstr, "std.url") || str_eq_lit(pstr, "std.simd") ||
+   str_eq_lit(pstr, "std.vecmath") || str_eq_lit(pstr, "std.bigint") || str_eq_lit(pstr, "std.csv") ||
+   (!native && (str_eq_lit(pstr, "std.dsp") || str_eq_lit(pstr, "std.flac") || str_eq_lit(pstr, "std.font") ||
+                str_eq_lit(pstr, "std.image") || str_eq_lit(pstr, "std.pdf") || str_eq_lit(pstr, "std.gen"))))
+}
+
+@cold @inline(never)
+fn pure_rt_item(snm: Str) unsafe -> Bool {
+  (str_eq_lit(snm, "to_int") || str_eq_lit(snm, "to_i8") || str_eq_lit(snm, "to_i16") ||
+   str_eq_lit(snm, "to_i32") || str_eq_lit(snm, "to_i64") || str_eq_lit(snm, "to_isize") ||
+   str_eq_lit(snm, "to_u8") || str_eq_lit(snm, "to_u16") || str_eq_lit(snm, "to_u32") ||
+   str_eq_lit(snm, "to_u64") || str_eq_lit(snm, "to_usize") ||
+   str_eq_lit(snm, "to_f32") || str_eq_lit(snm, "to_f64") ||
+   str_eq_lit(snm, "f64_to_int") || str_eq_lit(snm, "f32_to_int") ||
+   str_eq_lit(snm, "f64_abs") || str_eq_lit(snm, "f64_sqrt") ||
+   str_eq_lit(snm, "f32_abs") || str_eq_lit(snm, "f32_sqrt") ||
+   str_eq_lit(snm, "wrapping_add") || str_eq_lit(snm, "wrapping_sub") || str_eq_lit(snm, "wrapping_mul") ||
+   str_eq_lit(snm, "saturating_add") || str_eq_lit(snm, "saturating_sub") || str_eq_lit(snm, "saturating_mul") ||
+   str_eq_lit(snm, "clz") || str_eq_lit(snm, "ctz") || str_eq_lit(snm, "popcnt") ||
+   str_eq_lit(snm, "bswap") || str_eq_lit(snm, "rotl") || str_eq_lit(snm, "rotr") ||
+   str_eq_lit(snm, "zeroed_bytes") || str_eq_lit(snm, "copy_bytes") ||
+   str_eq_lit(snm, "mem_find_byte") || str_eq_lit(snm, "mem_find_pair"))
+}
+
+@cold @inline(never)
+fn pure_pqc_item(snm: Str) unsafe -> Bool {
+  (str_eq_lit(snm, "sha256_bytes") || str_eq_lit(snm, "sha256") ||
+   str_eq_lit(snm, "sha256_into") || str_eq_lit(snm, "sha256_slice_into") ||
+   str_eq_lit(snm, "sha256_32_into") || str_eq_lit(snm, "sha256_32_in_place") ||
+   str_eq_lit(snm, "sha512_bytes") || str_eq_lit(snm, "sha512") ||
+   str_eq_lit(snm, "sha3_256") || str_eq_lit(snm, "sha3_512") ||
+   str_eq_lit(snm, "shake128") || str_eq_lit(snm, "shake256") ||
+   str_eq_lit(snm, "blake3") || str_eq_lit(snm, "Blake3Hasher") ||
+   str_eq_lit(snm, "hmac_sha256") || str_eq_lit(snm, "hmac_sha512") ||
+   str_eq_lit(snm, "hkdf_sha256") || str_eq_lit(snm, "hkdf_sha512") ||
+   str_eq_lit(snm, "bytes_to_hex") || str_eq_lit(snm, "hex_to_bytes") ||
+   str_eq_lit(snm, "ct_eq") || str_eq_lit(snm, "zeroize"))
+}
+
+@cold @inline(never)
+fn pure_datetime_item(snm: Str) unsafe -> Bool {
+  (str_eq_lit(snm, "Date") || str_eq_lit(snm, "Time") || str_eq_lit(snm, "Duration") ||
+   str_eq_lit(snm, "Weekday") || str_eq_lit(snm, "DateTimeError") || str_eq_lit(snm, "civil_from_days"))
+}
+
+@cold @inline(never)
+fn pure_strings_item(snm: Str) unsafe -> Bool {
+  (str_eq_lit(snm, "Builder") || str_eq_lit(snm, "Split") || str_eq_lit(snm, "SplitAsciiWhitespace") ||
+   str_eq_lit(snm, "split") || str_eq_lit(snm, "lines") || str_eq_lit(snm, "split_once") ||
+   str_eq_lit(snm, "rsplit_once") || str_eq_lit(snm, "count_substr") || str_eq_lit(snm, "trim_ascii") ||
+   str_eq_lit(snm, "split_ascii_whitespace") || str_eq_lit(snm, "count_ascii_words") ||
+   str_eq_lit(snm, "render_markdown") || str_eq_lit(snm, "render_markdown_str") ||
+   str_eq_lit(snm, "fmt_hex_u32") || str_eq_lit(snm, "AsciiScanner") ||
+   str_eq_lit(snm, "fnv1a_32_bytes") || str_eq_lit(snm, "fnv1a_32_str"))
+}
+
+@cold @inline(never)
+fn pure_import(ref it: Interner, ref ast: Ast, user_node_end: U32, pstr: Str, imp_flags: U32, imp_b: U32, native: Bool) unsafe -> Bool {
+  if pure_std_mod(pstr, native) { return true }
+  let ikind = imp_flags >> 4u32
+  if ikind != IMP_SELECT || imp_b == 0u32 { return false }
+  let is_rt = str_eq_lit(pstr, "std.rt")
+  let is_pqc = str_eq_lit(pstr, "std.pqc")
+  let is_dt = str_eq_lit(pstr, "std.datetime")
+  let is_str = str_eq_lit(pstr, "std.strings")
+  if !is_rt && !is_pqc && !is_dt && !is_str { return false }
+  let scnt = ast_list_len(ast, imp_b)
+  if scnt == 0usize { return false }
+  var si_k: USize = 0usize
+  while si_k < scnt {
+    let snid = ast_list_item(ast, imp_b, si_k)
+    if snid >= user_node_end { return false }
+    let snm = interner_get(it, ast_get(ast, snid).sym)
+    let ok = if is_rt {
+      pure_rt_item(snm)
+    } else if is_pqc {
+      pure_pqc_item(snm)
+    } else if is_dt {
+      pure_datetime_item(snm)
+    } else {
+      pure_strings_item(snm)
+    }
+    if !ok { return false }
+    si_k += 1usize
+  }
+  true
+}
+
+// Compiler-hook and builtin-intrinsic method names must never be defined in a
+// non-local inherent impl in an isolated dev snapshot (they can be looked up
+// implicitly or shadow builtin receiver methods).
+@cold @inline(never)
+fn is_reserved_nonlocal_method(nm: Str) unsafe -> Bool {
+  (str_eq_lit(nm, "drop") || str_eq_lit(nm, "hash") || str_eq_lit(nm, "next") ||
+   str_eq_lit(nm, "debug") || str_eq_lit(nm, "neg") || str_eq_lit(nm, "enter") ||
+   str_eq_lit(nm, "to_json") || str_eq_lit(nm, "json_quote") || str_eq_lit(nm, "zeroize") ||
+   str_eq_lit(nm, "eq") || str_eq_lit(nm, "cmp") || str_eq_lit(nm, "clone") ||
+   str_eq_lit(nm, "from") || str_eq_lit(nm, "into") || str_eq_lit(nm, "iter") ||
+   str_eq_lit(nm, "escape") || str_eq_lit(nm, "len") || str_eq_lit(nm, "is_empty") ||
+   str_eq_lit(nm, "push") || str_eq_lit(nm, "pop") || str_eq_lit(nm, "extend") ||
+   str_eq_lit(nm, "push_int") || str_eq_lit(nm, "as_string") || str_eq_lit(nm, "as_bytes") ||
+   str_eq_lit(nm, "byte_at") || str_eq_lit(nm, "slice") || str_eq_lit(nm, "clear") ||
+   str_eq_lit(nm, "reserve") || str_eq_lit(nm, "truncate") || str_eq_lit(nm, "get") ||
+   str_eq_lit(nm, "set") || str_eq_lit(nm, "contains") || str_eq_lit(nm, "unwrap") ||
+   str_eq_lit(nm, "unwrap_or") || str_eq_lit(nm, "is_some") || str_eq_lit(nm, "is_none") ||
+   str_eq_lit(nm, "is_ok") || str_eq_lit(nm, "is_err") || str_eq_lit(nm, "sort") ||
+   str_eq_lit(nm, "reverse") || str_eq_lit(nm, "append") || str_eq_lit(nm, "insert") ||
+   str_eq_lit(nm, "remove") || str_eq_lit(nm, "find") || str_eq_lit(nm, "starts_with") ||
+   str_eq_lit(nm, "ends_with") || str_eq_lit(nm, "trim") || str_eq_lit(nm, "split") ||
+   str_eq_lit(nm, "join") || str_eq_lit(nm, "replace") || str_eq_lit(nm, "to_string") ||
+   str_starts_with(nm, "from_"))
+}
+
+// Verify every user non-local inherent impl method in `prog` is strictly
+// module-private and cannot collide with or shadow any other method on its
+// target type (including generic/builtin methods).
+@cold @inline(never)
+fn check_nonlocal_impls_safe(ref it: Interner, ref prog: Program) unsafe -> Bool {
+  for i in 0u32..prog.meth_count {
+    let me = meth_get(prog, i)
+    if me.fn_sym_id == 0u32 || me.target_ty == 0u32 || me.trait_sym_id != 0u32 { continue }
+    let sym = sym_get(prog, me.fn_sym_id)
+    if mod_get(prog, sym.owner_mod).is_builtin != 0u32 { continue }
+    let ti = ty_get(prog, me.target_ty)
+    if ti.owner_mod == sym.owner_mod { continue }
+    if sym.vis != 0u32 { return false }
+    if is_reserved_nonlocal_method(interner_get(it, me.name_sym)) { return false }
+    let gen_sym = generic_type_symbol(ti)
+    for j in 0u32..prog.meth_count {
+      if j == i { continue }
+      let other = meth_get(prog, j)
+      if other.name_sym != me.name_sym { continue }
+      if other.target_ty == me.target_ty { return false }
+      if other.target_ty == 0u32 && (gen_sym == 0u32 || other.target_gen_sym == gen_sym) { return false }
+    }
+  }
+  true
+}
+
+// Use one enumeration in the original package, a dirty parse and a compiled
+// subset. A function ordinal must name exactly the same declaration in all three.
+@cold @inline(never)
+fn declarations(
+  inout a: Arena, ref it: Interner, ref ast: Ast, module_id: U32, node_end: U32, include_tests: Bool, inout ids: U32Vec
+) unsafe -> Bool {
+  ids.len = 0usize
+  if module_id == 0u32 || module_id >= node_end { return false }
+  let items = ast_get(ast, module_id).c
+  for i in 0usize..ast_list_len(ast, items) {
+    let id = ast_list_item(ast, items, i)
+    if id >= node_end { continue }
+    let item = ast_get(ast, id)
+    if item.kind == NK_TEST {
+      if item.a == 0u32 || item.a >= node_end { return false }
+      if include_tests { u32vec_push(inout a, inout ids, id) }
+      continue
+    }
+    let methods = item.kind == NK_IMPL
+    var non_local = false
+    var count = 1usize
+    if methods {
+      if item.a != 0u32 || item.b != 0u32 { return false }
+      non_local = !local_type(ast, items, node_end, item.c)
+      if item.d == 0u32 || item.d >= node_end { continue }
+      count = ast_list_len(ast, item.d)
+    } else if item.kind != NK_FN {
+      continue
+    }
+    for j in 0usize..count {
+      let fid = if methods { ast_list_item(ast, item.d, j) } else { id }
+      if fid >= node_end { continue }
+      let n = ast_get(ast, fid)
+      if methods && n.kind != NK_MEMBER {
+        if non_local { return false }
+        continue
+      }
+      if non_local {
+        // Non-local inherent impls may only contain concrete, strictly
+        // module-private methods whose names cannot hook/shadow builtins.
+        if (n.flags & 31u32) != 0u32 { return false }
+        if n.a == 0u32 || n.a >= node_end || n.b == 0u32 || n.b >= node_end { return false }
+        if ast_list_len(ast, ast_get(ast, n.a).a) != 0usize || ast_list_len(ast, ast_get(ast, n.b).a) != 0usize { return false }
+        if is_reserved_nonlocal_method(interner_get(it, n.sym)) { return false }
+      }
+      if n.a == 0u32 || n.a >= node_end || n.b == 0u32 || n.b >= node_end { continue }
+      // scan_files rejects dispatch arms on NK_FN. On NK_MEMBER the
+      // same bit indicates a method with a body.
+      if methods && (n.flags & (FN_COMPTIME | FN_ATTR_REALTIME | FN_ATTR_RT_ASSUME)) != 0u32 { return false }
+      if ast_list_len(ast, ast_get(ast, n.a).a) == 0usize && ast_list_len(ast, ast_get(ast, n.b).a) == 0usize {
+        u32vec_push(inout a, inout ids, fid)
+      }
+    }
+  }
+  true
+}
+
+// Separate x86 immediate widths, AArch64 halfwords and low-bit masks.
+// U64.max is itself a low-bit mask, so the successor must wrap.
+fn dev_int_width_bucket(v: U64) -> U32 {
+  var width = 9u32
+  if v == 0u64 { width = 0u32 }
+  else if v == 1u64 { width = 1u32 }
+  else if v < 128u64 { width = 2u32 }
+  else if v == 128u64 { width = 3u32 }
+  else if v < 4096u64 { width = 4u32 }
+  else if v < 65536u64 { width = 5u32 }
+  else if v <= 0x7fffffffu64 { width = 6u32 }
+  else if v == 0x80000000u64 { width = 7u32 }
+  else if v <= 0xffffffffu64 { width = 8u32 }
+  var hw = 0u32
+  if (v & 0xffffu64) != 0u64 { hw = hw | 1u32 }
+  if ((v >> 16u64) & 0xffffu64) != 0u64 { hw = hw | 2u32 }
+  if ((v >> 32u64) & 0xffffu64) != 0u64 { hw = hw | 4u32 }
+  if (v >> 48u64) != 0u64 { hw = hw | 8u32 }
+  var shape = 0u32
+  if v > 0u64 && (v & (v - 1u64)) == 0u64 { shape = shape | 1u32 }
+  if (v & wrapping_add(v, 1u64)) == 0u64 { shape = shape | 2u32 }
+  width | (hw << 4u32) | (shape << 8u32)
+}
+
+// Hash the actual source between integer tokens. This preserves operators,
+// type names, line breaks and interpolated strings, even when desugaring
+// appended nodes outside the declaration. Only exact source tokens emitted
+// between the signature and the declaration are eligible for substitution.
+fn record_function(
+  inout a: Arena, ref it: Interner, ref ast: Ast, id: U32, ref item: Node,
+  src: Str, start: USize, end: USize, inout records: ByteBuf
+) unsafe {
+  var flags = 0u32
+  if (item.flags & FN_ATTR_INLINE_ALWAYS) != 0u32 { flags = FN_REC_INLINE_ALWAYS }
+  bbuf_reserve(inout a, inout records, 72usize)
+  let rec = ptr_add(records.ptr, records.len)
+  store_u32(rec, 0usize, id)
+  store_u32(rec, 4usize, flags)
+  cio_blake3_raw(ptr_add(src.ptr, start), end - start, ptr_add(rec, 8usize))
+  let mark = a.pos
+  var layout = bbuf_new(inout a, end - start + 64usize)
+  bbuf_u32_le(inout a, inout layout, item.s_line)
+  var cursor = start
+  for nid in item.a..id {
+    if ast_kind(ast, nid) != NK_EX_INT { continue }
+    let n = ast_get(ast, nid)
+    let lo = to_usize(n.s_byte)
+    let hi = to_usize(n.e_byte)
+    if n.file_id != item.file_id || n.sym == 0u32 || lo < cursor || hi <= lo || hi > end { continue }
+    if !str_eq(interner_get(it, n.sym), Str(ptr: ptr_add(src.ptr, lo), len: hi - lo)) { continue }
+    dev_push_framed(inout a, inout layout, Str(ptr: ptr_add(src.ptr, cursor), len: lo - cursor))
+    bbuf_u32_le(inout a, inout layout, n.flags)
+    bbuf_u32_le(inout a, inout layout, dev_int_width_bucket(n.val))
+    cursor = hi
+  }
+  dev_push_framed(inout a, inout layout, Str(ptr: ptr_add(src.ptr, cursor), len: end - cursor))
+  cio_blake3_raw(layout.ptr, layout.len, ptr_add(rec, 40usize))
+  a.pos = mark
+  records.len += 72usize
+}
+
+struct FileMeta {
+  flags: U32 = 0u32
+  ids: U32Vec
+  edges: U32Vec
+  functions: ByteBuf
+}
+
+impl FileMeta {
+  @inline(never)
+  fn new(inout a: Arena) unsafe -> FileMeta {
+    FileMeta(ids: u32vec_new(inout a, 16usize), edges: u32vec_new(inout a, 16usize), functions: bbuf_new(inout a, 0usize))
+  }
+
+  // The same file table is used when building a snapshot and when validating
+  // an edit against it. Module hashes occupy bytes 64..96 of each record.
+  @inline(never)
+  fn imports(
+    inout self, inout a: Arena, inout it: Interner, ref ast: Ast, ref batch: DevBatch,
+    module_id: U32, file: USize, table: RawPtr, count: USize
+  ) unsafe -> Bool {
+    let list = ast_get(ast, module_id).b
+    let base = self.edges.len
+    var hash: [U8; 32] = [0u8; 32]
+    for i in 0usize..ast_list_len(ast, list) {
+      let id = ast_list_item(ast, list, i)
+      if id >= batch.node_end { return false }
+      let imp = ast_get(ast, id)
+      let imp_vis = imp.flags & 15u32
+      if imp_vis > 2u32 || (imp.flags >> 4u32) == IMP_HASH || imp.a == 0u32 { return false }
+      let sym = join_path_sym(inout a, inout it, ast, imp.a)
+      let path = interner_get(it, sym)
+      if str_starts_with(path, "std.") || str_eq_lit(path, "std") {
+        let is_pure = pure_import(it, ast, batch.node_end, path, imp.flags, imp.b, batch.native)
+        if imp_vis != 0u32 && !is_pure { return false }
+        if !is_pure {
+          self.flags = self.flags | DF_AMBIENT_IO
+        }
+        continue
+      }
+      if imp_vis != 0u32 { return false }
+      cio_blake3_raw(path.ptr, path.len, addr_of(hash[0usize]))
+      var dep = 0usize
+      while dep < count && !cio_hash32_eq(addr_of(hash[0usize]), ptr_add(table, dep * SWDV_FILE_STRIDE + 64usize)) {
+        dep += 1usize
+      }
+      if dep == count { return false }
+      if dep == file && !batch.native { continue }
+      var j = base
+      while j < self.edges.len && u32vec_get(self.edges, j) != to_u32(dep) { j += 1usize }
+      if j == self.edges.len { u32vec_push(inout a, inout self.edges, to_u32(dep)) }
+    }
+    true
+  }
+
+  fn extract(
+    inout self, inout a: Arena, inout it: Interner, ref ast: Ast, ref batch: DevBatch,
+    ref sources: SourceList, ref lints: U32Vec, data: RawPtr, slot: USize, file: USize,
+    table: RawPtr, build: Bool, iface_hash: RawPtr
+  ) unsafe -> Bool {
+    if (self.flags & (DF_UNSAFE_ISOLATE | DF_HAS_BLOCK_USE)) != 0u32 { return false }
+    let id = load_u32(batch.nodes, slot * 4usize)
+    if !(inout self).imports(inout a, inout it, ast, batch, id, file, table, sources.len) { return false }
+    if !declarations(inout a, it, ast, id, batch.node_end, true, inout self.ids) { return false }
+    self.functions.len = 0usize
+    let src = record_name(ptr_add(data, file * 16usize))
+    let path = interner_get(it, load_u32(batch.paths, slot * 4usize))
+    var iface = bbuf_new(inout a, src.len + 128usize)
+    dev_push_framed(inout a, inout iface, srclist_fp(sources, file))
+    dev_push_framed(inout a, inout iface, path)
+    let lint = if file < lints.len { u32vec_get(lints, file) } else { 0u32 }
+    bbuf_u32_le(inout a, inout iface, lint)
+    var cursor = 0usize
+    for i in 0usize..self.ids.len {
+      let fid = u32vec_get(self.ids, i)
+      let item = ast_get(ast, fid)
+      let body = if item.kind == NK_TEST { item.a } else { item.b }
+      let start = to_usize(ast_get(ast, body).s_byte)
+      let end = to_usize(item.e_byte)
+      if start < cursor || end <= start || end > src.len { return false }
+      bbuf_append(inout a, inout iface, ptr_add(src.ptr, cursor), start - cursor)
+      if item.kind == NK_TEST {
+        bbuf_lit(inout a, inout iface, "|T:")
+      } else {
+        if item.kind == NK_FN { bbuf_lit(inout a, inout iface, "|F:") }
+        else { bbuf_lit(inout a, inout iface, "|M:") }
+        if build { record_function(inout a, it, ast, fid, item, src, start, end, inout self.functions) }
+      }
+      bbuf_u32_le(inout a, inout iface, item.flags)
+      dev_push_framed(inout a, inout iface, interner_get(it, item.sym))
+      cursor = end
+    }
+    bbuf_append(inout a, inout iface, ptr_add(src.ptr, cursor), src.len - cursor)
+    cio_blake3_raw(iface.ptr, iface.len, iface_hash)
+    true
+  }
+}
+
+fn function_index(inout a: Arena, ref prog: Program, end: U32) unsafe -> RawPtr {
+  let index = arena_calloc(inout a, to_usize(end) * 4usize)
+  for i in 0usize..prog.all_fns.len {
+    let sid = u32vec_get(prog.all_fns, i)
+    let id = sym_get(prog, sid).node_id
+    if id > 0u32 && id < end { store_u32(index, to_usize(id) * 4usize, sid) }
+  }
+  index
+}
+
+fn relink_name(ref it: Interner, ref prog: Program, sid: U32) unsafe -> Str {
+  if sid == 0u32 || sid == prog.entry_main { return str_empty() }
+  let sym = sym_get(prog, sid)
+  if (sym.flags & (SF_EXPORT | SF_HAS_FAILS | SF_IS_CLOSURE | SF_EFF_BODY | SF_EFF_OP |
+                   SF_NAKED | SF_INTERRUPT | SF_PANIC_HANDLER | SF_GLOBAL_ALLOC | SF_GLOBAL_DEALLOC |
+                   SF_COMPTIME | SF_EFF_ASYNC | SF_INLINE_ALWAYS)) != 0u32 { return str_empty() }
+  interner_get(it, sym.b)
+}
+
+@inline(never)
+pub(pkg) fn dev_own_tests(inout a: Arena, ref prog: Program, ref modules: U32Vec) unsafe -> U32Vec {
+  var tests = u32vec_new(inout a, prog.all_tests.len)
+  for i in 0usize..(prog.all_tests.len / 2usize) {
+    let sid = u32vec_get(prog.all_tests, i * 2usize + 1usize)
+    if !u32vec_has(modules, sym_get(prog, sid).owner_mod) { continue }
+    u32vec_push(inout a, inout tests, u32vec_get(prog.all_tests, i * 2usize))
+    u32vec_push(inout a, inout tests, sid)
+  }
+  tests
+}
+
+// The file mask belongs to the original package, even when the program
+// contains only a dirty subset. Preserve each selected test's runner index.
+@inline(never)
+pub(pkg) fn dev_file_tests(
+  inout a: Arena, ref ast: Ast, ref prog: Program, mask: RawPtr, file_count: USize,
+  file_map: RawPtr, map_len: USize
+) unsafe -> (U32Vec, U32Vec) {
+  let count = prog.all_tests.len / 2usize
+  var tests = u32vec_new(inout a, prog.all_tests.len)
+  var indices = u32vec_new(inout a, count)
+  for i in 0usize..count {
+    let sid = u32vec_get(prog.all_tests, i * 2usize + 1usize)
+    let id = sym_get(prog, sid).node_id
+    if id == 0u32 { continue }
+    var file = to_usize(ast_get(ast, id).file_id & 0x7fffffffu32)
+    if !is_null(file_map) {
+      if file >= map_len { continue }
+      file = to_usize(load_u32(file_map, file * 4usize))
+    }
+    if file >= file_count || load_u8(mask, file) == 0u8 { continue }
+    u32vec_push(inout a, inout tests, u32vec_get(prog.all_tests, i * 2usize))
+    u32vec_push(inout a, inout tests, sid)
+    u32vec_push(inout a, inout indices, to_u32(i))
+  }
+  (tests, indices)
+}
+
+// SWDV stores individual function records only for builds. A test snapshot
+// instead records each test's owning file, ignore flag and name in run order.
+fn append_tests(inout a: Arena, ref it: Interner, ref ast: Ast, ref prog: Program, files: USize, fss: U32, fsc: U32, inout tail: ByteBuf) unsafe -> Bool {
+  let count = prog.all_tests.len / 2usize
+  for i in 0usize..count {
+    let name = interner_get(it, u32vec_get(prog.all_tests, i * 2usize))
+    let id = sym_get(prog, u32vec_get(prog.all_tests, i * 2usize + 1usize)).node_id
+    if id == 0u32 || id >= ast.node_count { return false }
+    let n = ast_get(ast, id)
+    var file = n.file_id & 0x7fffffffu32
+    if fsc != 0u32 && file >= fss {
+      if file < fss + fsc { return false }
+      file -= fsc
+    }
+    if to_usize(file) >= files { return false }
+    bbuf_u32_le(inout a, inout tail, file)
+    bbuf_u32_le(inout a, inout tail, (n.flags >> 1u32) & 1u32)
+    dev_push_framed(inout a, inout tail, name)
+  }
+  true
+}
+
+fn append_functions(
+  inout a: Arena, ref it: Interner, ref prog: Program, index: RawPtr,
+  file: USize, ref functions: ByteBuf, inout tail: ByteBuf
+) unsafe {
+  let count = functions.len / 72usize
+  for i in 0usize..count {
+    let rec = ptr_add(functions.ptr, i * 72usize)
+    let id = load_u32(rec, 0usize)
+    let name = relink_name(it, prog, load_u32(index, to_usize(id) * 4usize))
+    var flags = load_u32(rec, 4usize)
+    if name.len == 0usize { flags = flags | FN_REC_NO_RELINK }
+    bbuf_u32_le(inout a, inout tail, to_u32(file))
+    bbuf_u32_le(inout a, inout tail, to_u32(i))
+    bbuf_u32_le(inout a, inout tail, flags)
+    bbuf_append(inout a, inout tail, ptr_add(rec, 8usize), 64usize)
+    dev_push_framed(inout a, inout tail, name)
+  }
+}
+
+@cold @inline(never)
+pub(pkg) fn dev_snapshot(
+  inout a: Arena, inout it: Interner, ref ast: Ast, ref prog: Program,
+  ref sources: SourceList, ref lints: U32Vec, data: RawPtr, ref batch: DevBatch,
+  hashes: RawPtr, suite: RawPtr, object_key: Str
+) unsafe -> Str {
+  let build = is_null(suite)
+  if batch.count != sources.len || is_null(hashes) || (build && object_key.len != 64usize) { return str_empty() }
+  let flags = scan_files(inout a, it, ast, sources, batch)
+  if is_null(flags) { return str_empty() }
+  if !check_nonlocal_impls_safe(it, prog) { return str_empty() }
+  let table = arena_alloc(inout a, batch.count * SWDV_FILE_STRIDE)
+  for i in 0usize..batch.count {
+    let path = interner_get(it, load_u32(batch.paths, i * 4usize))
+    if batch.count > 1usize && !module_matches(path, srclist_dm(sources, i), srclist_owner(sources, i)) { return str_empty() }
+    cio_blake3_raw(path.ptr, path.len, ptr_add(table, i * SWDV_FILE_STRIDE + 64usize))
+  }
+  var index = null_ptr()
+  var kind = SWDV_KIND_TEST
+  var header_flags = 1u32
+  var ntests = prog.all_tests.len / 2usize
+  var nfunctions = 0usize
+  var tail = bbuf_new(inout a, 256usize)
+  if build {
+    kind = SWDV_KIND_BUILD
+    if ast.has_inline_asm { header_flags = header_flags | 2u32 }
+    ntests = 0usize
+    index = function_index(inout a, prog, batch.node_end)
+  } else if !append_tests(inout a, it, ast, prog, batch.count, batch.file_skip_start, batch.file_skip_cnt, inout tail) {
+    return str_empty()
+  }
+  var meta = FileMeta.new(inout a)
+  for i in 0usize..batch.count {
+    let rec = ptr_add(table, i * SWDV_FILE_STRIDE)
+    memcpy_raw(rec, ptr_add(hashes, i * 32usize), 32usize)
+    let start = meta.edges.len
+    meta.flags = load_u32(flags, i * 4usize)
+    if !(inout meta).extract(inout a, inout it, ast, batch, sources, lints, data, i, i, table, build, ptr_add(rec, 32usize)) {
+      return str_empty()
+    }
+    let count = meta.functions.len / 72usize
+    store_u32(rec, 96usize, meta.flags)
+    store_u32(rec, 100usize, to_u32(start))
+    store_u32(rec, 104usize, to_u32(meta.edges.len - start))
+    store_u32(rec, 108usize, to_u32(count))
+    if build {
+      append_functions(inout a, it, prog, index, i, meta.functions, inout tail)
+      nfunctions += count
+    }
+  }
+  let size = SWDV_HDR_LEN + batch.count * SWDV_FILE_STRIDE + meta.edges.len * 4usize + tail.len
+  var pay = ByteBuf(ptr: arena_calloc(inout a, size), len: 0usize, cap: size)
+  bbuf_lit(inout a, inout pay, "SWDV")
+  bbuf_u32_le(inout a, inout pay, SWDV_VER)
+  bbuf_u32_le(inout a, inout pay, kind)
+  bbuf_u32_le(inout a, inout pay, header_flags)
+  bbuf_u32_le(inout a, inout pay, to_u32(batch.count))
+  bbuf_u32_le(inout a, inout pay, to_u32(meta.edges.len))
+  bbuf_u32_le(inout a, inout pay, to_u32(ntests))
+  bbuf_u32_le(inout a, inout pay, to_u32(nfunctions))
+  if build { memcpy_raw(ptr_add(pay.ptr, 64usize), object_key.ptr, 64usize) }
+  else { memcpy_raw(ptr_add(pay.ptr, 32usize), suite, 32usize) }
+  pay.len = SWDV_HDR_LEN
+  bbuf_append(inout a, inout pay, table, batch.count * SWDV_FILE_STRIDE)
+  for i in 0usize..meta.edges.len {
+    bbuf_u32_le(inout a, inout pay, u32vec_get(meta.edges, i))
+  }
+  bbuf_append(inout a, inout pay, tail.ptr, tail.len)
+  Str(ptr: pay.ptr, len: pay.len)
+}
+
+pub(pkg) fn dev_save_build(
+  inout a: Arena, ref ic: IncCacheCtx, inout it: Interner, ref ast: Ast, ref prog: Program,
+  ref sources: SourceList, ref lints: U32Vec, data: RawPtr, ref batch: DevBatch, st_buf: RawPtr, scratch: RawPtr
+) unsafe io {
+  if !ic.enabled || ic.flags_fp.len != 64usize { return }
+  let pay = dev_snapshot(inout a, inout it, ast, prog, sources, lints, data, batch, ic.source_hashes, null_ptr(), ic.ast_key)
+  if pay.len == 0usize { return }
+  let path = dev_snap_path(inout a, ic.cache_dir, "b-", ic.flags_fp)
+  let _ = dev_snap_write(inout a, path, ic.flags_fp, pay, ic.cache_dir, st_buf, scratch)
+}
+
+// Dirty AST file IDs are local to the smaller parse; orig maps them back
+// to snapshot file IDs. Compare the complete interface and ordered edges
+// before trusting any cached results or collecting any relink payloads.
+@cold @inline(never)
+pub(pkg) fn dev_validate_changes(
+  inout a: Arena, inout it: Interner, ref ast: Ast, ref sources: SourceList, ref lints: U32Vec,
+  data: RawPtr, ref batch: DevBatch, orig: RawPtr, ref snap: DevSnapView, hashes: RawPtr, inout edits: DevRelink
+) unsafe -> Bool {
+  if ast.has_inline_asm || ast.has_scoped_all || ast.macro_count != 0u32 { return false }
+  let flags = scan_files(inout a, it, ast, sources, batch)
+  if is_null(flags) { return false }
+  let table = ptr_add(snap.raw.ptr, snap.files_off)
+  let build = snap.kind == SWDV_KIND_BUILD
+  var meta = FileMeta.new(inout a)
+  var digest: [U8; 32] = [0u8; 32]
+  for i in 0usize..batch.count {
+    let file = to_usize(load_u32(orig, i * 4usize))
+    if file >= snap.n_files { return false }
+    let old = ptr_add(table, file * SWDV_FILE_STRIDE)
+    let path = interner_get(it, load_u32(batch.paths, i * 4usize))
+    cio_blake3_raw(path.ptr, path.len, addr_of(digest[0usize]))
+    if !cio_hash32_eq(addr_of(digest[0usize]), ptr_add(old, 64usize)) { return false }
+    meta.edges.len = 0usize
+    meta.flags = load_u32(flags, i * 4usize)
+    if !(inout meta).extract(inout a, inout it, ast, batch, sources, lints, data, i, file, table, build, addr_of(digest[0usize])) {
+      return false
+    }
+    let old_flags = load_u32(old, 96usize)
+    if build && ((meta.flags | old_flags) & DF_IS_MAIN) != 0u32 { return false }
+    if !build && ((meta.flags ^ old_flags) & DF_AMBIENT_IO) != 0u32 { return false }
+    if !cio_hash32_eq(addr_of(digest[0usize]), ptr_add(old, 32usize)) { return false }
+    let start = to_usize(load_u32(old, 100usize))
+    if meta.edges.len != to_usize(load_u32(old, 104usize)) { return false }
+    for j in 0usize..meta.edges.len {
+      if u32vec_get(meta.edges, j) != load_u32(snap.raw.ptr, snap.edges_off + (start + j) * 4usize) { return false }
+    }
+    if build && !(inout edits).collect(inout a, snap, file, hashes, meta.functions) { return false }
+  }
+  true
+}
+
+// Changes are collected in file order. Enumerate each edited file just
+// once, without rebuilding its interface or resolving the same imports.
+@cold @inline(never)
+pub(pkg) fn dev_relink_symbols(
+  inout a: Arena, ref it: Interner, ref ast: Ast, ref prog: Program, ref edits: DevRelink,
+  orig_to_sub: RawPtr, nodes: RawPtr, node_end: U32
+) unsafe -> RawPtr {
+  let index = function_index(inout a, prog, node_end)
+  let result = arena_alloc(inout a, edits.records.len * 4usize)
+  var ids = u32vec_new(inout a, 16usize)
+  var last = 0xffffffffu32
+  for i in 0usize..edits.records.len {
+    let (file, ordinal) = edits.location(i)
+    let slot = load_u32(orig_to_sub, file * 4usize)
+    if slot == 0xffffffffu32 { return null_ptr() }
+    if slot != last {
+      let module_id = load_u32(nodes, to_usize(slot) * 4usize)
+      if !declarations(inout a, it, ast, module_id, node_end, false, inout ids) { return null_ptr() }
+      last = slot
+    }
+    if ordinal >= ids.len { return null_ptr() }
+    let sid = load_u32(index, to_usize(u32vec_get(ids, ordinal)) * 4usize)
+    let name = relink_name(it, prog, sid)
+    if name.len == 0usize || !edits.set_symbol(i, name) { return null_ptr() }
+    store_u32(result, i * 4usize, sid)
+  }
+  result
+}

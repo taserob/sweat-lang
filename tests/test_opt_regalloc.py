@@ -844,6 +844,16 @@ fn update(ref xs: List[Int]) -> Int {
   visits += 1
   v + visits
 }
+fn step() -> USize {
+  visits += 1
+  1usize
+}
+@inline(never)
+fn stepped(ref xs: List[Int]) -> Int {
+  var v = 0
+  for i in 0usize..xs.len() by step() { v += xs[i] }
+  v
+}
 @inline(never)
 fn allocate(ref xs: List[Int]) -> Int {
   var copy = List[Int]()
@@ -897,6 +907,10 @@ fn exercise(ref xs: List[Int], ref pts: List[Pair], start: Int, end: Int) {
   let before = heap_alloc_count()
   for _ in 0..3 { w += allocate(xs) }
   assert w == 51 && heap_alloc_count() == before + 3u64
+  for _ in 0..3 { w += stepped(xs) }
+  assert visits == 6 && w == 69
+  for _ in 0..3 { w += stepped(empty) }
+  assert visits == 9 && w == 69
 }
 
 fn main() {
@@ -2228,6 +2242,123 @@ fn main() {
         check(err is None, f"shared Bytes and nested List indexed stores retain dynamic offsets ({tag})", err or "")
 
 
+def test_loop_detach_order(compiler, td):
+    """The first store, including its RHS, determines when a shared list splits."""
+    check_target_modes(compiler, td, "loop_detach", """module loop_detach
+use std.rt (heap_live_count, to_int)
+
+@inline(never)
+fn rhs() -> Int {
+  let b = Box.new(7)
+  let base = List.from([b])
+  var a = base
+  for i in 0usize..1usize {
+    a[i] = Box.new(to_int(a[0].strong_count()))
+  }
+  a[0].get() + to_int(b.strong_count())
+}
+
+@inline(never)
+fn observed(n: USize) {
+  let base = List.from([1, 2, 3])
+  var a = base
+  let before = heap_live_count()
+  var seen = 0u64
+  for i in 0usize..n {
+    seen = heap_live_count() - before
+    a[i] = 9
+  }
+  assert seen == 0u64 && base[0] == 1
+  if n > 0usize { assert a[0] == 9 }
+
+  a = base
+  var i = 0usize
+  while i < n {
+    seen = heap_live_count() - before
+    a[i] = 8
+    i += 1usize
+  }
+  assert seen == 0u64 && base[0] == 1
+  if n > 0usize { assert a[0] == 8 }
+}
+
+struct Guard { id: Int }
+impl Drop for Guard { fn drop(inout self) {} }
+@inline(never)
+fn skip(early: Bool) -> U64 {
+  let b = Box.new(7)
+  let base = List.from([b])
+  var a = base
+  for i in 0usize..2usize {
+    with Guard(id: 1) as g {
+      if early { return b.strong_count() }
+      if g.id == 1 { continue }
+    }
+    a[i] = b
+  }
+  b.strong_count()
+}
+
+fn main() {
+  assert rhs() == 4
+  observed(0usize)
+  observed(1usize)
+  assert skip(true) == 2u64 && skip(false) == 2u64
+  assert heap_live_count() == 0u64
+}
+""")
+
+
+def test_adjacent_list_stores(compiler, td):
+    """A second store must recheck ownership if its index or RHS can share the list."""
+    check_target_modes(compiler, td, "list_stores", """module list_stores
+use std.rt (heap_live_count)
+
+@inline(never)
+fn save(ref src: List[Int], inout dst: List[Int]) -> Int {
+  dst = src
+  2
+}
+
+@inline(never)
+fn adjacent(i: USize) {
+  let original = List.from([1, 2, 3, 4])
+  var a = original
+  var saved = original
+  a[i] = a[i] + 10
+  a[i + 1] = -(-a[i]) + 1
+  a[i + 2] = a[i + 1] + 1
+  assert original[0] == 1 && original[1] == 2 && original[2] == 3
+  a[i] = 21
+  a[i + 1] = save(a, inout saved)
+  assert saved[0] == 21 && saved[1] == 12 && saved[2] == 13
+  assert a[1] == 2
+  a[i] = 31
+  a[save(a, inout saved)] = 33
+  assert a[2] == 33 && saved[0] == 31 && saved[2] == 13
+}
+
+// The writer falls outside the first four (list, offset) pairs. The
+// following iteration must see the new value through earlier offsets.
+@inline(never)
+fn offsets(n: USize, b: USize, c: USize, d: USize, e: USize) {
+  let original = List.from([1, 2, 3, 4, 5, 6, 7, 8])
+  var a = original
+  for i in 0usize..n {
+    a[e + i] = a[i] + a[b + i] + a[c + i] + a[d + i]
+  }
+  assert original[4] == 5 && original[7] == 8
+  assert a[4] == 10 && a[5] == 19 && a[6] == 36 && a[7] == 69
+}
+
+fn main() {
+  adjacent(0usize)
+  offsets(4usize, 1usize, 2usize, 3usize, 4usize)
+  assert heap_live_count() == 0u64
+}
+""")
+
+
 def test_drop_after_scalar_definition(compiler, td):
     """An implicit release directly after a scalar definition can free the old list."""
     src = """module drop_after_scalar
@@ -2357,6 +2488,80 @@ fn main() {
   assert narrow(-7i32) == -16i32 && narrow(1i32) == 11i32 && narrow(2i32) == 13i32
 }
 """, inspect=inspect, release_flags=("--strip",))
+
+
+def test_inline_cycles(compiler, td):
+    """An inner expansion must not reassign the outer function's live locals."""
+    source = """module inline_cycles
+use std.io (println)
+@inline(always)
+fn a(n: Int) -> Int {
+  let p = 1
+  let q = 2 + p
+  if n <= 0 { return p + q }
+  let x = b(n - 1)
+  let y = x + p
+  y + p + q
+}
+@inline(always)
+fn b(n: Int) -> Int {
+  let p = 2
+  let q = 3 + p
+  if n <= 0 { return p + q }
+  let x = a(n - 1)
+  let y = x + p
+  y + p + q
+}
+fn main() io {
+  println("{a(0)} {a(1)} {a(2)} {a(3)} {a(4)} {b(0)} {b(3)} {b(4)}")
+}
+"""
+    expected = "4 12 18 26 32 7 27 35\n"
+    check_target_modes(compiler, td, "inline_cycles", source, expected)
+    longer = source.replace("  y + p + q", "  let z = y + p\n  z + q")
+    check_target_modes(compiler, td, "inline_cycles_long", longer, expected)
+
+
+def test_inline_cleanup(compiler, td):
+    """Run defers once in reverse order on both fallthrough and early return."""
+    check_target_modes(compiler, td, "inline_cleanup", """module inline_cleanup
+use std.io (println)
+use std.rt (to_int)
+@inline(always)
+fn work(a: Int, inout log: Int) -> Int {
+  let x = a + 1
+  defer log = log * 10 + 1
+  defer log = log * 10 + 2
+  log += 3
+  if a > 100 { return x }
+  log += 4
+  x * 2
+}
+@inline(always)
+fn inner(a: Int, inout log: Int) -> String {
+  let s = "v{a}"
+  defer log += to_int(s.len())
+  log += 1
+  s
+}
+@inline(always)
+fn outer(a: Int, inout log: Int) -> Int {
+  let s = inner(a, inout log)
+  let n = to_int(s.len())
+  defer log += n * 10
+  log += 2
+  n + log
+}
+fn main() io {
+  var log = 0
+  let first = work(4, inout log)
+  let second = work(200, inout log)
+  println("{first} {second} {log}")
+  log = 0
+  let result = outer(4, inout log)
+  println("{result} {log}")
+}
+""", "10 201 72421\n7 25\n")
 
 
 def test_deferred_intervals(compiler, td):
@@ -5375,8 +5580,12 @@ def main():
         test_hot_loop_zero_spill_and_traps(compiler, td)
         test_codegen_jtbl_rot_div_bce_and_clmul(compiler, td)
         test_shared_buffer_indices(compiler, td)
+        test_loop_detach_order(compiler, td)
+        test_adjacent_list_stores(compiler, td)
         test_drop_after_scalar_definition(compiler, td)
         test_integer_match(compiler, td)
+        test_inline_cycles(compiler, td)
+        test_inline_cleanup(compiler, td)
         test_deferred_intervals(compiler, td)
         test_deep_float_expr_scratch_regs(compiler, td)
         test_scaled_offsets(compiler, td)

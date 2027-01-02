@@ -8,7 +8,7 @@ Checks:
      `examples/hello` and intact `.symtab` for `nm`).
   2. `sweat-native` (x86-64 & AArch64) binary size budgets (`aarch64 <= 6.5 MiB`),
      ELF security invariants (`0 PT_INTERP`, `0 RWX`, NX `PT_GNU_STACK`,
-     `0 .symtab`, `0 .strtab`, `0 .data`), and backend/tool DCE on AArch64.
+      `0 .symtab`, `0 .strtab`, `0 .data`), and backend/tool DCE on both targets.
   3. Full developer workflows on BOTH `sweat-native` (x86-64) AND
      `sweat-native-aarch64` (under `qemu-aarch64-static`): `version`, `help`,
      `init`, `clean`, `fmt --check`, `check`, `lint`, `build --no-opt --incremental`
@@ -25,13 +25,17 @@ import argparse
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU_A64 = shutil.which("qemu-aarch64-static") or "/usr/bin/qemu-aarch64-static"
@@ -218,31 +222,35 @@ class TasDiskSlimTests(unittest.TestCase):
             self.assertNotIn(".strtab", info["sections"], f"{name} must have 0 .strtab")
             self.assertEqual(info["sections"].get(".data", 0), 0, f"{name} must have 0 .data bytes")
 
-        # Verify AArch64 native binary DCE'd x86-64 backend & non-compiler SDK tools
+        # Both native builds omit the other backend and the SDK-only tools.
         with tempfile.TemporaryDirectory(prefix="sweat-dce-") as tmp:
-            a64_syms = os.path.join(tmp, "sweat-native-a64-syms")
-            run_cmd([
-                STAGE2, "build", NATIVE_PKG, "--target", "aarch64",
-                "--release", "--strip", "--no-cache", "-o", a64_syms,
-            ])
-            nm_out = run_cmd(["nm", a64_syms]).stdout
-            for forbidden in [
-                "7codegen",       # sweatc.codegen (x86-64 backend)
-                "3x64",           # sweatc.x64
-                "10simd_loops",   # sweatc.simd_loops
+            sdk_only = [
                 "12codegen_wasm", # sweatc.codegen_wasm
                 "6studio",        # sweatc.studio
                 "11agent_tools",  # sweatc.agent_tools
                 "7pkg_doc",       # sweatc.pkg_doc
                 "11stdlib_pack",  # sweatc.stdlib_pack (replaced by SWNP core_pack.bin)
-                "11stdlib_data",  # sweatc.stdlib_data uncompressed blobs
+                "11stdlib_data18std_data_cold_blob",  # cold source is compressed in SWNP
                 "7cas_vcs11vcs_", # sweatc.cas_vcs VCS commands
+            ]
+            for arch, backend, other in [
+                ("aarch64", "11codegen_a64", ["7codegen", "3x64", "10simd_loops"]),
+                ("x86_64", "7codegen", ["11codegen_a64", "3a64", "13rt_crypto_a64"]),
             ]:
-                self.assertNotIn(
-                    f"_SW6sweatc{forbidden}",
-                    nm_out,
-                    f"sweat-native-aarch64 unexpectedly linked sweatc.{forbidden}",
-                )
+                with self.subTest(target=arch):
+                    path = os.path.join(tmp, f"sweat-native-{arch}-syms")
+                    run_cmd([
+                        STAGE2, "build", NATIVE_PKG, "--target", arch,
+                        "--release", "--strip", "--no-cache", "-o", path,
+                    ])
+                    symbols = run_cmd(["nm", path]).stdout
+                    self.assertIn(f"_SW6sweatc{backend}", symbols)
+                    for forbidden in other + sdk_only:
+                        self.assertNotIn(
+                            f"_SW6sweatc{forbidden}",
+                            symbols,
+                            f"sweat-native-{arch} unexpectedly linked sweatc.{forbidden}",
+                        )
 
     def _run_full_compiler_workflow(self, compiler_cmd, arch):
         with tempfile.TemporaryDirectory(prefix=f"sweat-nat-{arch}-") as tmp:
@@ -789,7 +797,7 @@ class TasDiskSlimTests(unittest.TestCase):
 
     def _run_swnp_cache_and_pure_tests(self, compiler_cmd, arch):
         with tempfile.TemporaryDirectory(prefix=f"sweat-swnp-{arch}-") as tmp:
-            # 1. Package exercising slicer (io/core), hot_solid (bigint/csv/pqc), and cold_solid (base32)
+            # Package exercising the shared io/core slicer and independent module streams.
             pdir = os.path.join(tmp, "swnp_pkg")
             os.makedirs(os.path.join(pdir, "src"))
             with open(os.path.join(pdir, "sweat.json"), "w", encoding="utf-8") as f:
@@ -829,66 +837,40 @@ class TasDiskSlimTests(unittest.TestCase):
 
             cdir = os.path.join(tmp, "swnp_cache")
             out_bin = os.path.join(tmp, "swnp_bin")
-            # Cold build populates swnp_slicer_*.bin, swnp_hot_*.bin, swnp_cold_*.bin
+            # SWNP v5 uses embedded Zstandard streams and must not create scratch
+            # swnp_* cache files (the old swnp_hot_*.bin was ~1.4 MiB).
             run_cmd(compiler_cmd + ["build", pdir, "--no-opt", "--incremental", "--cache-dir", cdir, "-o", out_bin])
             self.assertEqual(run_target_bin(out_bin, arch).stdout.strip(), "77")
 
-            hot_files = [f for f in os.listdir(cdir) if f.startswith("swnp_hot_") and f.endswith(".bin")]
-            cold_files = [f for f in os.listdir(cdir) if f.startswith("swnp_cold_") and f.endswith(".bin")]
-            slicer_files = [f for f in os.listdir(cdir) if f.startswith("swnp_slicer_") and f.endswith(".bin")]
-            self.assertEqual(len(hot_files), 1, f"expected 1 swnp_hot_*.bin in {cdir}, got {hot_files}")
-            self.assertEqual(len(cold_files), 1, f"expected 1 swnp_cold_*.bin in {cdir}, got {cold_files}")
-            self.assertEqual(len(slicer_files), 1, f"expected 1 swnp_slicer_*.bin in {cdir}, got {slicer_files}")
+            swnp_files = [f for f in os.listdir(cdir) if f.startswith("swnp_")]
+            self.assertEqual(swnp_files, [], f"unexpected SWNP scratch cache files in {cdir}: {swnp_files}")
 
-            hot_path = os.path.join(cdir, hot_files[0])
-            cold_path = os.path.join(cdir, cold_files[0])
-            slicer_path = os.path.join(cdir, slicer_files[0])
-            with open(hot_path, "rb") as hf:
-                hot_orig = hf.read()
-            self.assertEqual(hot_orig[:4], b"SWNC")
-
-            # Warm test uses SWNP cache hit AND hits Tier-1 test cache on repeat (proving pure bigint/csv/sha256_*_into/in_place)
+            # Warm test decodes SWNP directly AND hits Tier-1 test cache on repeat
+            # (proving pure bigint/csv/sha256_*_into/in_place).
             rt1 = run_cmd(compiler_cmd + ["test", pdir, "--no-opt", "--incremental", "--cache-dir", cdir])
             self.assertIn("1 passed; 0 failed", rt1.stdout)
             env_trace = dict(os.environ, SWEAT_CACHE_TRACE="1")
             rt2 = run_cmd(compiler_cmd + ["test", pdir, "--no-opt", "--incremental", "--cache-dir", cdir], env=env_trace)
             self.assertIn("cache hit test", rt2.stderr, "bigint/csv/sha256_32_in_place must hit Tier-1 test cache")
 
-            # Corrupt ALL THREE SWNP cache files:
-            # - flip a payload byte in the middle of swnp_hot_*.bin
-            # - truncate swnp_cold_*.bin
-            # - overwrite magic in swnp_slicer_*.bin
-            corrupt_hot = bytearray(hot_orig)
-            corrupt_hot[len(corrupt_hot) // 2] ^= 0xFF
-            with open(hot_path, "wb") as hf:
-                hf.write(corrupt_hot)
-            with open(cold_path, "wb") as cf:
-                cf.write(b"SWNCshort")
-            with open(slicer_path, "rb") as sf:
-                slicer_orig = bytearray(sf.read())
-            slicer_orig[0] = ord("X")
-            with open(slicer_path, "wb") as sf:
-                sf.write(slicer_orig)
+            # Repeated cold checks still work with zero SWNP cache files, including
+            # a cache directory containing only stale legacy swnp_* artifacts.
+            legacy = os.path.join(tmp, "legacy_swnp_cache")
+            os.makedirs(legacy)
+            for tag in ("hot", "cold", "slicer"):
+                with open(os.path.join(legacy, f"swnp_{tag}_0000000000000000.bin"), "wb") as lf:
+                    lf.write(b"SWNCstale")
+            legacy_before = sorted(os.listdir(legacy))
+            run_cmd(compiler_cmd + ["check", pdir, "--cache-dir", legacy])
+            self.assertEqual(sorted(os.listdir(legacy)), legacy_before, "stale legacy swnp_* cache must not be rewritten")
+            swnp_files2 = [f for f in os.listdir(cdir) if f.startswith("swnp_")]
+            self.assertEqual(swnp_files2, [], f"unexpected SWNP scratch cache files in {cdir}: {swnp_files2}")
 
-            # Force compilation (`check --cache-dir` bypasses Tier-1 exe cache and unpacks stdlib!)
-            run_cmd(compiler_cmd + ["check", pdir, "--cache-dir", cdir])
-            # Verify all 3 cache files self-healed to exact valid bytes
-            with open(hot_path, "rb") as hf:
-                self.assertEqual(hf.read(), hot_orig, "corrupt swnp_hot_*.bin must fall back to XZ and self-heal")
-            with open(cold_path, "rb") as cf:
-                self.assertEqual(cf.read()[:4], b"SWNC")
-            with open(slicer_path, "rb") as sf:
-                self.assertEqual(sf.read()[:4], b"SWNC")
-
-            # Deleting swnp_hot_*.bin cleanly falls back to live XZ and regenerates it
-            os.remove(hot_path)
-            run_cmd(compiler_cmd + ["check", pdir, "--cache-dir", cdir])
-            self.assertTrue(os.path.isfile(hot_path))
-
-            # SWEAT_CACHE_DIR env var populates SWNP cache even without --cache-dir
+            # SWEAT_CACHE_DIR env var must not create SWNP scratch files either
             env_cdir = os.path.join(tmp, "env_swnp_cache")
             run_cmd(compiler_cmd + ["check", pdir], env=dict(os.environ, SWEAT_CACHE_DIR=env_cdir))
-            self.assertTrue(any(f.startswith("swnp_hot_") for f in os.listdir(env_cdir)))
+            env_swnp = [f for f in os.listdir(env_cdir) if f.startswith("swnp_")] if os.path.isdir(env_cdir) else []
+            self.assertEqual(env_swnp, [], f"unexpected SWNP scratch cache files in {env_cdir}: {env_swnp}")
 
             # --no-cache must NOT write SWNP cache files even when SWEAT_CACHE_DIR is set
             nocache_dir = os.path.join(tmp, "nocache_swnp")
@@ -1011,18 +993,303 @@ class TasDiskSlimTests(unittest.TestCase):
             self.assertNotEqual(run_cmd(compiler_cmd + ["test", ".", "--jobs=99"], cwd=sdir, check=False).returncode, 0)
 
     def test_08_swnp_disk_cache_and_pure_imports(self):
-        """SWNP disk cache hits, self-heals on corruption/deletion, respects --no-cache/SWEAT_CACHE_DIR, and marks pure imports on x64 & AArch64."""
+        """Embedded module streams support pure imports and leave legacy scratch files untouched."""
+        # Validate SWNP v8 header, solid buckets, module table, indices, and standalone streams.
+        with open(os.path.join(NATIVE_PKG, "src", "core_pack.bin"), "rb") as f:
+            pack = f.read()
+        self.assertGreaterEqual(len(pack), 48)
+        (
+            tag, version, count, n_bkts,
+            strtab_off, strtab_len,
+            cold_off, cold_zlen, cold_raw,
+            idx_off, idx_zlen, idx_raw,
+        ) = struct.unpack_from("<4s11I", pack)
+        self.assertEqual(tag, b"SWNP")
+        self.assertEqual(version, 8)
+        self.assertEqual(strtab_off, 48 + n_bkts * 12 + count * 28)
+        self.assertEqual(cold_off, strtab_off + strtab_len)
+        self.assertEqual(idx_off, cold_off + cold_zlen)
+        self.assertTrue(0 < cold_raw <= 4 * 1024 * 1024)
+        self.assertTrue(0 < idx_raw <= 8 * 1024 * 1024)
+        zstd = b"\x28\xb5\x2f\xfd"
+        self.assertEqual(pack[cold_off:cold_off + 4], zstd)
+        if idx_zlen > 0:
+            self.assertEqual(pack[idx_off:idx_off + 4], zstd)
+        bkt_pos = idx_off + idx_zlen
+        buckets = []
+        for bi in range(n_bkts):
+            bz_off, bz_len, br_len = struct.unpack_from("<3I", pack, 48 + bi * 12)
+            self.assertEqual(bz_off, bkt_pos)
+            self.assertEqual(pack[bz_off:bz_off + 4], zstd)
+            self.assertTrue(0 < br_len <= 16 * 1024 * 1024)
+            buckets.append(br_len)
+            bkt_pos += bz_len
+        standalone_pos = bkt_pos
+        mod_base = 48 + n_bkts * 12
+        modules = set()
+        for i in range(count):
+            packed_nm, bkt_id, data_off, data_len, rlen, m_idx_off, m_idx_raw = struct.unpack_from(
+                "<7I", pack, mod_base + 28 * i
+            )
+            nm_off = packed_nm & 0xFFFF
+            nm_len = packed_nm >> 16
+            self.assertTrue(0 < nm_len <= strtab_len - nm_off)
+            modules.add(pack[strtab_off + nm_off:strtab_off + nm_off + nm_len])
+            self.assertTrue(0 < rlen <= 8 * 1024 * 1024)
+            if bkt_id == 0xFFFFFFFF:
+                self.assertEqual(data_off, standalone_pos)
+                self.assertEqual(pack[data_off:data_off + 4], zstd)
+                standalone_pos += data_len
+            else:
+                self.assertLess(bkt_id, n_bkts)
+                self.assertEqual(data_len, 0)
+                self.assertLessEqual(data_off + rlen, buckets[bkt_id])
+            if m_idx_raw > 0:
+                self.assertLessEqual(m_idx_off + m_idx_raw, idx_raw)
+        self.assertEqual(standalone_pos, len(pack))
+        self.assertEqual(len(modules), count)
         self._run_swnp_cache_and_pure_tests([NATIVE_X64], "x86_64")
         if HAS_QEMU:
             self._run_swnp_cache_and_pure_tests([QEMU_A64, NATIVE_A64], "aarch64")
 
+    def test_09_test_worker_isolation_and_launch_status(self):
+        """Every test gets a fresh process. A failed launch cannot count as a panic."""
+        with tempfile.TemporaryDirectory(prefix="sweat-workers-") as tmp:
+            path = Path(tmp, "workers.swt")
+            path.write_text("""module workers
+use std.rt (exit)
+var state: Int = 0
+test "first" { assert state == 0; state = 9 }
+test "second" { assert state == 0; state = 9 }
+@should_panic
+test "expected" { assert false }
+@should_panic
+test "reserved" { exit(127i32) }
+@ignore
+test "ignored" { assert false }
+""")
+            compilers = [[NATIVE_X64], [STAGE2]]
+            if HAS_QEMU:
+                compilers.append([QEMU_A64, NATIVE_A64])
+            for cc in compilers:
+                cmd = [*cc, "test", path, "--no-opt", "--no-cache", "--format", "json"]
+                for options in (["-j", "1"], ["-j", "4"], ["--fail-fast"], ["--filter", "reserved"]):
+                    with self.subTest(compiler=cc, options=options):
+                        run = run_cmd(cmd + options, check=False)
+                        self.assertEqual(run.returncode, 1, run.stderr)
+                        result = json.loads(run.stdout)
+                        self.assertEqual(result["passed"], 0 if "--filter" in options else 3)
+                        self.assertEqual(result["failed"], 1)
+                        self.assertEqual([t["name"] for t in result["tests"] if t["status"] == "fail"],
+                                         ["reserved"])
+                        if "-j" in options:
+                            self.assertEqual(result["ignored"], 1)
+
+            # Ignoring SIGCHLD makes wait4 return ECHILD even when the test
+            # process did panic. There is no trustworthy exit status.
+            for cc in (NATIVE_X64, STAGE2):
+                for options in (["-j", "2"], ["--filter", "expected"], ["--fail-fast"]):
+                    run = subprocess.run([cc, "test", path, "--no-cache", *options],
+                                         preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN),
+                                         capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("wait failed", run.stderr)
+                    self.assertNotIn("[PASS]", run.stdout)
+
+            src = Path(tmp, "src")
+            src.mkdir()
+            Path(tmp, "sweat.json").write_text('{"name":"workers","version":"0.1.0","src":"src"}')
+            (src / "main.swt").write_text('module workers.main\nfn main() {}\ntest "pure" { assert true }\n')
+            (src / "ambient.swt").write_text("""module workers.ambient
+use std.fs (read_to_string)
+use std.rt (exit)
+@should_panic
+test "live" {
+  let data = read_to_string("mode") else ""
+  if data == "exit" { exit(127i32) }
+  assert false
+}
+""")
+            cmd = [NATIVE_X64, "test", ".", "--no-opt", "--incremental", "--cache-dir", "build/cache"]
+            self.assertIn("2 passed", run_cmd(cmd, cwd=tmp).stdout)
+            self.assertTrue(list(Path(tmp, "build/cache/dev").glob("a-*.elf")))
+            Path(tmp, "mode").write_text("exit")
+            failed = run_cmd(cmd, cwd=tmp, check=False)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("[FAIL] live", failed.stdout)
+            Path(tmp, "mode").write_text("panic")
+            self.assertIn("2 passed", run_cmd(cmd, cwd=tmp).stdout)
+
+    def test_11_cached_ambient_runner_integrity(self):
+        """A live test can unlink the cache entry while its verified inode is in use."""
+        compilers = [[NATIVE_X64]]
+        if HAS_QEMU:
+            compilers.append([QEMU_A64, NATIVE_A64])
+        for cc in compilers:
+            with self.subTest(compiler=cc), tempfile.TemporaryDirectory(prefix="sweat-ambient-") as tmp:
+                root = Path(tmp)
+                src = root / "src"
+                src.mkdir()
+                (root / "sweat.json").write_text('{"name":"live","version":"0.1.0","src":"src"}')
+                (src / "main.swt").write_text("module live.main\nfn main() {}\n")
+                pure = src / "math.swt"
+                pure.write_text('module live.math\ntest "pure" { assert 1 + 2 == 3 }\n')
+                (src / "files.swt").write_text("""module live.files
+use std.fs (read_to_string, remove_file)
+test "first" {
+  let path = read_to_string("remove") else ""
+  if path != "" { let _ = remove_file(path) }
+}
+test "second" {
+  assert (read_to_string("mode") else "") == "ok"
+}
+""")
+                cmd = [*cc, "test", ".", "--no-opt", "--incremental", "--cache-dir", "build/cache"]
+                (root / "mode").write_text("ok")
+                self.assertIn("3 passed", run_cmd(cmd, cwd=tmp).stdout)
+                elf, = (root / "build/cache/dev").glob("a-*.elf")
+                meta = elf.with_suffix(".meta")
+                # Flipping the ignored flag of a test must invalidate the
+                # manifest even though the executable itself is intact.
+                contents = bytearray(meta.read_bytes())
+                contents[52] ^= 2
+                meta.write_bytes(contents)
+                self.assertIn("3 passed", run_cmd(cmd, cwd=tmp).stdout)
+                self.assertNotEqual(meta.read_bytes(), contents)
+                for edit in (False, True):
+                    if edit:
+                        pure.write_text(pure.read_text().replace("1 + 2", "2 + 1"))
+                    (root / "remove").write_text(str(elf))
+                    self.assertIn("3 passed", run_cmd(cmd, cwd=tmp).stdout)
+                    self.assertFalse(elf.exists())
+                    (root / "remove").unlink()
+                    self.assertIn("3 passed", run_cmd(cmd, cwd=tmp).stdout)
+                    self.assertTrue(elf.exists())
+                (root / "mode").write_text("fail")
+                failed = run_cmd(cmd, cwd=tmp, check=False)
+                self.assertEqual(failed.returncode, 1)
+                self.assertIn("[FAIL] second", failed.stdout)
+
+    def test_12_mixed_test_reports(self):
+        """Live and replayed results must cover the suite once, even on failure."""
+        compilers = [[STAGE2], [NATIVE_X64]]
+        if HAS_QEMU:
+            compilers.append([QEMU_A64, NATIVE_A64])
+        for cc in compilers:
+            with self.subTest(compiler=cc), tempfile.TemporaryDirectory(prefix="sweat-mixed-") as tmp:
+                root = Path(tmp)
+                src = root / "src"
+                src.mkdir()
+                (root / "sweat.json").write_text('{"name":"mixed","version":"0.1.0","src":"src"}')
+                pure = src / "arithmetic.swt"
+                pure.write_text("""module mixed.arithmetic
+test "sum" { assert 3 + 4 == 7 }
+test "difference" { assert 7 - 2 == 5 }
+test "product" { assert 7 * 2 == 14 }
+@ignore
+test "skip pure" { assert false }
+""")
+                (src / "main.swt").write_text('module mixed.main\nfn main() {}\ntest "main" { assert true }\n')
+                (src / "reader.swt").write_text(r'''module mixed.reader
+use std.fs (read_to_string)
+use std.io (println)
+use std.rt (addr_of, int_from_ptr)
+@align(64) struct Value { number: Int, text: String }
+@ignore
+test "skip live" { assert false }
+test "read <&> \"mode\"" {
+  let text = read_to_string("mode") else ""
+  let (v, (x, y)) = (Value(number: 42, text: text), (5, 8))
+  unsafe { assert int_from_ptr(addr_of(v)) % 64usize == 0 }
+  assert v.number == x * y + 2
+  if v.text == "print" { println("live output") }
+  assert v.text != "fail"
+}
+@should_panic
+test "panic" { assert false }
+test "last live" { assert (read_to_string("mode") else "") != "last" }
+''')
+                cmd = [*cc, "test", ".", "--no-opt", "--incremental", "--cache-dir", "build/cache", "--format"]
+                name = 'read <&> "mode"'
+                names = ["sum", "difference", "product", "skip pure", "main", "skip live", name, "panic", "last live"]
+
+                def check_json(mode, failed=None):
+                    (root / "mode").write_text(mode)
+                    run = run_cmd([*cmd, "json"], cwd=tmp, check=False)
+                    self.assertEqual(run.returncode, int(failed is not None), run.stderr)
+                    obj = json.loads(run.stdout)
+                    self.assertCountEqual([t["name"] for t in obj["tests"]], names)
+                    self.assertEqual([t["name"] for t in obj["tests"] if t["status"] == "fail"],
+                                     [failed] if failed else [])
+                    self.assertEqual((obj["passed"], obj["failed"], obj["ignored"]),
+                                     (6, 1, 2) if failed else (7, 0, 2))
+
+                check_json("ok")
+                if cc != [STAGE2]:
+                    meta, = (root / "build/cache/dev").glob("a-*.meta")
+                    data = meta.read_bytes()
+                    self.assertEqual(struct.unpack_from("<4sII", data), (b"SWAT", 2, 4))
+                    pos = 48
+                    for i, expected in enumerate(names[-4:]):
+                        index, flags, size = struct.unpack_from("<III", data, pos)
+                        self.assertEqual(index, i)
+                        self.assertEqual(flags & 6, (2, 0, 4, 0)[i])
+                        pos += 12
+                        self.assertEqual(data[pos:pos + size].decode(), expected)
+                        pos += size
+                    self.assertEqual(pos + 32, len(data))
+                check_json("fail", name)
+                check_json("print")
+                pure.write_text(pure.read_text().replace("3 + 4", "4 + 3"))
+                check_json("last", "last live")
+                check_json("ok")
+                # Missing runner plus a pure edit exercises the subset-to-original
+                # file map and a second emission from the same lowered program.
+                if cc != [STAGE2]:
+                    meta.with_suffix(".elf").unlink()
+                pure.write_text(pure.read_text().replace("4 + 3", "2 + 5"))
+                check_json("ok")
+                check_json("fail", name)
+                (root / "mode").write_text("print")
+                xml = ET.fromstring(run_cmd([*cmd, "junit"], cwd=tmp).stdout)
+                self.assertCountEqual([t.get("name") for t in xml.iter("testcase")], names)
+                self.assertEqual(len(list(xml.iter("skipped"))), 2)
+                tap = run_cmd([*cmd, "tap"], cwd=tmp).stdout.splitlines()
+                self.assertEqual(tap[:2], ["TAP version 13", "1..9"])
+                self.assertEqual([s.split()[1] for s in tap[2:]], list("123456789"))
+
+    def test_10_unused_user_bodies_remain_eager(self):
+        """Only embedded library code can use deferred tokenization."""
+        with tempfile.TemporaryDirectory(prefix="sweat-eager-") as tmp:
+            path = Path(tmp, "user.swt")
+            path.write_text("""module user
+use std.collections (BitSet)
+fn unused(x: Int) -> Int {
+var total = x
+for i in 0..20 { total += i }
+if total > 100 { total -= 1 }
+  let bad = ~
+total
+}
+fn main() { let b = BitSet.new(12) }
+""" + "// user source\n" * 1200)
+            for compiler in (STAGE2, NATIVE_X64):
+                run = run_cmd([compiler, "check", path, "--no-cache", "--human"], check=False)
+                self.assertEqual(run.returncode, 1)
+                self.assertIn("E0009", run.stderr)
+                self.assertIn("user.swt:7:13", run.stderr)
+
 
 def main():
-    global STAGE2
+    global STAGE2, NATIVE_X64, NATIVE_A64
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=STAGE2, help="Path to full Sweat stage2 compiler")
+    parser.add_argument("--native-x64", default=NATIVE_X64)
+    parser.add_argument("--native-a64", default=NATIVE_A64)
     args, remaining = parser.parse_known_args()
     STAGE2 = os.path.abspath(args.compiler)
+    NATIVE_X64 = os.path.abspath(args.native_x64)
+    NATIVE_A64 = os.path.abspath(args.native_a64)
     unittest.main(argv=[sys.argv[0]] + remaining, verbosity=2)
 
 

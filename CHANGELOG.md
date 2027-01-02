@@ -1,5 +1,22 @@
 # Changelog
 
+## Alpha 1.3 · 1.3.3
+
+### Highlights
+
+- **CompilerBench #1 on Neoverse-N2**: host-native AArch64 (`--opt-size`, **`4.68 MiB`**) with SWNP v8 demand-sliced Zstd stdlib archive, parallel `--no-opt` AArch64 codegen, page-0 startup layout, and fixup-aware FP DAG scheduling (`0 FMA`, `0 SHA-NI`, `0 .data`, `0 RWX`), while keeping exact **840 B (x86-64)** / **792 B (AArch64)** `examples/hello --release --strip` and full pinned `v1.0.0` seed self-hosting (`stage2 == stage3`).
+
+### Host-Native Compiler & Incremental Dev-Loop
+
+- **SWNP v8 compact stdlib archive**: Zstandard-compressed stdlib pack (`~725 KiB` packed `core_pack.bin`) with demand-sliced loading, lazy stdlib body lexing (eager on unindexed modules so cross-module references like `std.tls -> std.pqc` always resolve), and `--opt-size` on `build/sweat-native-aarch64`.
+- **Faster incremental `build` / `test`**: deterministic 4-worker parallel `--no-opt` AArch64 codegen (`J1 == J4` byte-identical), frontend/sema/cache speedups, fast parser leaf dispatch (preserving `each` reductions), and compact base-32 intrinsic registration table (`types.swt` + `tools/agent-dict`).
+
+### AArch64 Peak Codegen, Startup & Standard Library
+
+- **AArch64 codegen & fixes**: fixup-aware FP DAG scheduling (`nbody`), matrix B-packing reuse, shared `--opt-size` prologue/epilogue & memcpy helpers, startup `.text` page-0 layout (`_start` / `main`), and `for v in List[F64]` FP regalloc fix (`34/34` `test_a64_fp_eval.py`).
+- **Standard library**: branchless `csel` `Map` / `ShortWordCounter` updates, 10-bit 3-symbol Huffman super-table + pair encoder, `md_inline_raw` SWAR, zero-`mmap` `stdin_lines()` (`cap: 1024usize`), `KARATSUBA_THRESHOLD = 48` in `std.bigint`, and `std.regex` `anchored_bolm` packed into `pf_kind` high bit (100% `Regex` struct compatibility vs `1.3.1`/`1.3.2`).
+- **Pinned `v1.0.0` seed compatibility**: cleared all 309+12 seed errors across 11 compiler files (`wrapping_*` helpers, parenthesized trailing `&&`/`||`, `E0220`/`E0206`/`E1040` fixes, `mem_getenv` in `cache_io.swt`).
+
 ## Alpha 1.3 · 1.3.2
 
 ### Highlights

@@ -535,7 +535,6 @@ fn main() io {
         for fn_nm, tgt in [
             ("neg_with_defer", "neg_leaf"),
             ("neg_with_resource_drop", "neg_leaf"),
-            ("neg_with_string_drop", "neg_leaf"),
             ("neg_local_inout_ref", "neg_bump_inout"),
             ("neg_local_addr_of", "neg_read_rawptr"),
             ("neg_sret_caller", "neg_sret_leaf"),
@@ -545,6 +544,24 @@ fn main() io {
             has_call = bool(re.search(rf"\bcall\b.*{tgt}", dis))
             has_jmp = bool(re.search(rf"\bjmp\b.*{tgt}", dis))
             check(has_call and not has_jmp, f"unsound TCO suppressed: {fn_nm} emits `call {tgt}` (not `jmp`)", dis)
+
+        # A local String drop may still tail-jump, but only after emitting the
+        # rc_dec cleanup and restoring the frame. It must never skip the drop.
+        dis_s = objdump_fn(exe_rel, "neg_with_string_drop")
+        jmp_s = re.search(r"\bjmp\b[^\n]*neg_leaf", dis_s)
+        call_s = re.search(r"\bcall\b[^\n]*neg_leaf", dis_s)
+        drop_s = re.search(r"\bcall\b[^\n]*_SW_rc_dec", dis_s)
+        if jmp_s and not call_s:
+            check(
+                drop_s is not None and drop_s.start() < jmp_s.start()
+                and "leave" in dis_s[:jmp_s.start()],
+                "sibling TCO with String drop runs drop + frame restore before `jmp neg_leaf`",
+                dis_s,
+            )
+        else:
+            check(call_s is not None and jmp_s is None,
+                  "sibling TCO suppressed: neg_with_string_drop emits `call neg_leaf` (not `jmp`)",
+                  dis_s)
 
     # Also verify --release == --no-opt on shallow version (depth 200 so --no-opt won't blow stack)
     src_diff = tmp / "c8_tco_diff.swt"

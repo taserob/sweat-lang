@@ -1,14 +1,15 @@
 @forbid(unsafe)
-module gen_stdlib_index
+module tables.gen_stdlib_index
 
-/* Generate compiler/src/stdlib_data.swt from compiler/src/stdlib_src.swt and
-   compiler/src/stdlib_extra.swt.
+/* Generate the demand index from the same source streams the SDK and
+   native packer consume. Run `make pack-stdlib` to regenerate both. */
 
-   Usage:
-     ./build/sweat-stage2 build tools/gen-tables/gen_stdlib_index.swt --release --strip --forbid-unsafe -o build/gen-stdlib-index
-     ./build/gen-stdlib-index [--out compiler/src/stdlib_data.swt] [--check]
-*/
-
+use std.compress (zstd_compress, zstd_decompress)
+use stdpack.base122 (base122_encode, base122_decode, bytes_eq)
+use stdpack.sources (
+  module_names, module_source, strip_sweat_comments, is_slicer_mod,
+  is_excluded_desktop_or_non_linux
+)
 use std.env (args)
 use std.fs (atomic_write, read_bounded)
 use std.io (eprintln, println)
@@ -17,13 +18,18 @@ use std.rt (to_u8, to_u32, to_u64, to_usize, wrapping_mul)
 
 const LIMIT: USize = 33554432usize
 const DEFAULT_OUT: String = "compiler/src/stdlib_data.swt"
-const PREFIX: String = "bbuf_lit(inout a, inout b, "
 
 const STDU_HEADER: U32 = 0u32
 const STDU_USE_SELECT: U32 = 1u32
 const STDU_ITEM: U32 = 2u32
 const STDU_TRAIT_IMPL: U32 = 3u32
 const STDU_METHOD: U32 = 4u32
+const STDU_IMPL_HEADER: U32 = 5u32
+
+struct UseEntry {
+  target: String
+  alias: String
+}
 
 struct UnitRec {
   mod_id: U32
@@ -33,7 +39,7 @@ struct UnitRec {
   impl_id: USize
   src: String
   use_prefix: String
-  use_names: List[String]
+  use_entries: List[UseEntry]
   name_sym: USize
   tgt_sym: USize
   use_start: USize
@@ -43,6 +49,10 @@ struct UnitRec {
   hot: Bool
   blob_off_raw: USize
   blob_len: USize
+  src_off: USize
+  src_len: USize
+  slim_off: USize
+  slim_len: USize
 }
 
 struct ImplRec {
@@ -53,6 +63,10 @@ struct ImplRec {
   hot: Bool
   blob_off_raw: USize
   blob_len: USize
+  src_off: USize
+  src_len: USize
+  slim_off: USize
+  slim_len: USize
 }
 
 fn read_file(path: String) io fails String -> String {
@@ -73,173 +87,6 @@ fn choose_hashes(ref s: String) -> USize {
     h += 1usize
   }
 }
-
-fn decode_quoted_lit(ref line: String, start: USize, inout output: Bytes) fails String -> Unit {
-  var i = start
-  if line.len() < i + 3usize || line.byte_at(i) != 34u8 || !line.ends_with("\")") {
-    fail "expected quoted bbuf_lit argument in: " + line
-  }
-  i += 1usize
-  let stop = line.len() - 2usize
-  while i < stop {
-    let c = line.byte_at(i)
-    i += 1usize
-    if c == 34u8 { fail "unexpected quote in bbuf_lit" }
-    if c != 92u8 {
-      output.push(c)
-      continue
-    }
-    if i == stop { fail "truncated escape in bbuf_lit" }
-    let esc = match line.byte_at(i) {
-      110u8 { 10u8 }
-      116u8 { 9u8 }
-      114u8 { 13u8 }
-      34u8 { 34u8 }
-      92u8 { 92u8 }
-      _ { fail "unknown escape in bbuf_lit" }
-    }
-    output.push(esc)
-    i += 1usize
-  }
-}
-
-// Parse one line or raw string literal from an embedded stdlib builder file.
-fn next_piece(ref text: String, inout pos: USize) -> Option[(StringView, Bool)] {
-  let end = text.find_byte(10u8, pos).unwrap_or(text.len())
-  var lead = pos
-  if end < text.len() { pos = end + 1usize } else { pos = end }
-  while lead < end && text.byte_at(lead) == 32u8 { lead += 1usize }
-  let line = text.view(lead, end)
-  let pfx_len = if line.starts_with(PREFIX) {
-    PREFIX.len()
-  } else if line.starts_with("str_lit(") {
-    "str_lit(".len()
-  } else {
-    return Option.some((line.trim(), false))
-  }
-  let raw = lead + pfx_len
-  if !text.starts_with_at("r#", raw) { return Option.some((line.trim(), false)) }
-  var quote = raw + 2usize
-  while quote < end && text.byte_at(quote) == 35u8 { quote += 1usize }
-  if quote == end || text.byte_at(quote) != 34u8 { return Option.some((line.trim(), false)) }
-  let close = "\"" + text.slice(raw + 1usize, quote) + ")"
-  let start = quote + 1usize
-  let stop = text.index_of_from(close, start) else { return Option.none }
-  let nl = text.find_byte(10u8, stop + close.len()).unwrap_or(text.len())
-  if nl < text.len() { pos = nl + 1usize } else { pos = nl }
-  Option.some((text.view(start, stop), true))
-}
-
-// Evaluate a simple builder function whose only branches are `if <cond_name> { ... } else { ... }`.
-fn extract_cond_helper(ref text: String, fn_header: String, cond_name: String, cond_val: Bool) fails String -> String {
-  let start = text.index_of(fn_header) else { fail "missing helper " + fn_header }
-  var pos = start
-  let _ = next_piece(text, inout pos)
-  var out = Bytes.empty()
-  // branch_state: 0 = unconditional, 1 = inside if-true, 2 = inside else
-  var branch_state = 0
-  let if_line = "if " + cond_name + " {"
-  while pos < text.len() {
-    let (line, raw) = next_piece(text, inout pos) else { fail "unterminated raw string in " + fn_header }
-    if raw {
-      let take = branch_state == 0 || (branch_state == 1 && cond_val) || (branch_state == 2 && !cond_val)
-      if take { out.extend(line.to_string()) }
-      continue
-    }
-    let s = line.to_string()
-    if s == "}" {
-      if branch_state != 0 {
-        branch_state = 0
-      } else {
-        break
-      }
-    } else if s == if_line {
-      branch_state = 1
-    } else if s == "} else {" {
-      branch_state = 2
-    } else if s.starts_with(PREFIX) {
-      let take = branch_state == 0 || (branch_state == 1 && cond_val) || (branch_state == 2 && !cond_val)
-      if take { decode_quoted_lit(s, PREFIX.len(), inout out)? }
-    }
-  }
-  String.from_bytes(out)
-}
-
-fn extract_core_src(ref src_text: String) fails String -> String {
-  let sb_true = extract_cond_helper(src_text, "fn stdlib_sort_by(", "predicate", true)?
-  let sb_false = extract_cond_helper(src_text, "fn stdlib_sort_by(", "predicate", false)?
-  let start = src_text.index_of("pub fn stdlib_core_src(") else { fail "missing stdlib_core_src" }
-  var pos = start
-  let _ = next_piece(src_text, inout pos)
-  var out = Bytes.empty()
-  while pos < src_text.len() {
-    let (line, raw) = next_piece(src_text, inout pos) else { fail "unterminated raw string in stdlib_core_src" }
-    if raw {
-      out.extend(line.to_string())
-      continue
-    }
-    let s = line.to_string()
-    if s == "}" { break }
-    if s == "stdlib_sort_by(inout a, inout b, true)" {
-      out.extend(sb_true)
-    } else if s == "stdlib_sort_by(inout a, inout b, false)" {
-      out.extend(sb_false)
-    } else if s.starts_with(PREFIX) {
-      decode_quoted_lit(s, PREFIX.len(), inout out)?
-    }
-  }
-  String.from_bytes(out)
-}
-
-fn extract_env_src(ref src_text: String) fails String -> String {
-  let start = src_text.index_of("pub fn stdlib_env_src(") else { fail "missing stdlib_env_src" }
-  var pos = start
-  let _ = next_piece(src_text, inout pos)
-  var out = Bytes.empty()
-  while pos < src_text.len() {
-    let (line, raw) = next_piece(src_text, inout pos) else { fail "unterminated raw string in stdlib_env_src" }
-    if raw {
-      out.extend(line.to_string())
-      continue
-    }
-    let s = line.to_string()
-    if s == "}" { break }
-    if s.starts_with(PREFIX) {
-      decode_quoted_lit(s, PREFIX.len(), inout out)?
-    }
-  }
-  String.from_bytes(out)
-}
-
-fn extract_io_src(ref extra_text: String) fails String -> String {
-  let wm_false = extract_cond_helper(extra_text, "fn stdlib_writer_methods(", "fixed", false)?
-  let wm_true = extract_cond_helper(extra_text, "fn stdlib_writer_methods(", "fixed", true)?
-  let start = extra_text.index_of("pub fn stdlib_io_src(") else { fail "missing stdlib_io_src" }
-  var pos = start
-  let _ = next_piece(extra_text, inout pos)
-  var out = Bytes.empty()
-  while pos < extra_text.len() {
-    let (line, raw) = next_piece(extra_text, inout pos) else { fail "unterminated raw string in stdlib_io_src" }
-    if raw {
-      out.extend(line.to_string())
-      continue
-    }
-    let s = line.to_string()
-    if s == "}" { break }
-    if s == "stdlib_writer_methods(inout a, inout b, false)" {
-      out.extend(wm_false)
-    } else if s == "stdlib_writer_methods(inout a, inout b, true)" {
-      out.extend(wm_true)
-    } else if s.starts_with(PREFIX) {
-      decode_quoted_lit(s, PREFIX.len(), inout out)?
-    }
-  }
-  String.from_bytes(out)
-}
-
-// =========================================================================
-// Exact scanner / unit splitter matching compiler/src/query.swt std_slice_one
-// =========================================================================
 
 fn is_ident_start(c: U8) -> Bool {
   c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
@@ -274,6 +121,35 @@ fn skip_str_or_char(ref src: String, start: USize, limit: USize) -> USize {
     }
   }
   limit
+}
+
+// Scan one numeric literal without consuming the `..` range operator.
+fn scan_number_end(ref txt: String, start: USize, limit: USize) -> USize {
+  var j = start
+  if j + 1usize < limit && txt.byte_at(j) == 48u8 &&
+     (txt.byte_at(j + 1usize) == 120u8 || txt.byte_at(j + 1usize) == 88u8 ||
+      txt.byte_at(j + 1usize) == 98u8 || txt.byte_at(j + 1usize) == 66u8 ||
+      txt.byte_at(j + 1usize) == 111u8 || txt.byte_at(j + 1usize) == 79u8) {
+    j += 2usize
+    while j < limit && (is_ident_cont(txt.byte_at(j)) || txt.byte_at(j) == 95u8) { j += 1usize }
+    return j
+  }
+  while j < limit && ((txt.byte_at(j) >= 48u8 && txt.byte_at(j) <= 57u8) || txt.byte_at(j) == 95u8) { j += 1usize }
+  if j + 1usize < limit && txt.byte_at(j) == 46u8 && txt.byte_at(j + 1usize) != 46u8 &&
+     txt.byte_at(j + 1usize) >= 48u8 && txt.byte_at(j + 1usize) <= 57u8 {
+    j += 1usize
+    while j < limit && ((txt.byte_at(j) >= 48u8 && txt.byte_at(j) <= 57u8) || txt.byte_at(j) == 95u8) { j += 1usize }
+  }
+  if j < limit && (txt.byte_at(j) == 101u8 || txt.byte_at(j) == 69u8) {
+    var k = j + 1usize
+    if k < limit && (txt.byte_at(k) == 43u8 || txt.byte_at(k) == 45u8) { k += 1usize }
+    if k < limit && txt.byte_at(k) >= 48u8 && txt.byte_at(k) <= 57u8 {
+      j = k
+      while j < limit && ((txt.byte_at(j) >= 48u8 && txt.byte_at(j) <= 57u8) || txt.byte_at(j) == 95u8) { j += 1usize }
+    }
+  }
+  while j < limit && is_ident_cont(txt.byte_at(j)) { j += 1usize }
+  j
 }
 
 fn skip_ws_comments(ref src: String, start: USize, limit: USize) -> USize {
@@ -364,37 +240,57 @@ fn skip_attrs_docs(ref src: String, start: USize, limit: USize) -> USize {
   i
 }
 
-fn parse_use_select(ref text: String) fails String -> (String, List[String]) {
-  var lp = 0usize
-  while lp < text.len() && text.byte_at(lp) != 40u8 { lp += 1usize }
-  if lp >= text.len() { fail "use select missing `(`: " + text }
-  var rp = text.len()
-  while rp > lp {
-    rp -= 1usize
-    if text.byte_at(rp) == 41u8 { break }
-  }
-  if rp <= lp { fail "use select missing `)`: " + text }
-  let prefix = text.slice(0usize, lp + 1usize)
-  var names: List[String] = List.empty()
-  var k = lp + 1usize
-  while k < rp {
-    if is_ident_start(text.byte_at(k)) {
-      let (nm, nxt) = read_ident(text, k, rp)
-      names.push(nm)
-      k = nxt
-    } else {
-      k += 1usize
-    }
-  }
-  (prefix, names)
+fn skip_use_space(ref text: String, start: USize, limit: USize) -> USize {
+  var k = skip_ws_comments(text, start, limit)
+  while k < limit && text.byte_at(k) == 44u8 { k = skip_ws_comments(text, k + 1usize, limit) }
+  k
 }
 
-fn make_unit(mod_id: U32, kind: U32, name: String, tgt: String, impl_id: USize, src: String) -> UnitRec {
+fn parse_use_select(ref text: String) fails String -> (String, List[UseEntry]) {
+  var lp = text.len()
+  while lp > 0usize {
+    lp -= 1usize
+    if text.byte_at(lp) == 40u8 { break }
+  }
+  if lp >= text.len() || text.byte_at(lp) != 40u8 { fail "use select missing `(`: " + text }
+  let (ok_bal, rp) = scan_balanced(text, lp, text.len(), 40u8, 41u8)
+  if !ok_bal || rp <= lp { fail "use select missing `)`: " + text }
+  let close = rp - 1usize
+  let prefix = text.slice(0usize, lp + 1usize)
+  var entries: List[UseEntry] = List.empty()
+  var k = lp + 1usize
+  while k < close {
+    k = skip_use_space(text, k, close)
+    if k >= close { break }
+    if !is_ident_start(text.byte_at(k)) {
+      k += 1usize
+      continue
+    }
+    let (target, nxt) = read_ident(text, k, close)
+    k = skip_use_space(text, nxt, close)
+    var alias = target
+    if k < close && is_ident_start(text.byte_at(k)) {
+      let (maybe_as, nxt2) = read_ident(text, k, close)
+      if maybe_as == "as" {
+        k = skip_use_space(text, nxt2, close)
+        let (a, nxt3) = read_ident(text, k, close)
+        if a.is_empty() { fail "use alias missing name after `as`: " + text }
+        alias = a
+        k = nxt3
+      }
+    }
+    entries.push(UseEntry(target: target, alias: alias))
+  }
+  (prefix, entries)
+}
+
+fn make_unit(mod_id: U32, kind: U32, name: String, tgt: String, impl_id: USize, src: String, src_off: USize, src_len: USize) -> UnitRec {
   UnitRec(
     mod_id: mod_id, kind: kind, name: name, tgt: tgt, impl_id: impl_id, src: src,
-    use_prefix: "", use_names: List.empty(), name_sym: 0usize, tgt_sym: 0usize,
+    use_prefix: "", use_entries: List.empty(), name_sym: 0usize, tgt_sym: 0usize,
     use_start: 0usize, use_end: 0usize, deps: List.empty(), dep_start: 0usize,
-    hot: false, blob_off_raw: 0usize, blob_len: 0usize
+    hot: false, blob_off_raw: 0usize, blob_len: 0usize,
+    src_off: src_off, src_len: src_len, slim_off: 0usize, slim_len: 0usize
   )
 }
 
@@ -417,7 +313,7 @@ fn parse_module_units(
     var j = j0
     loop {
       let is_pub = kw == "pub"
-      let is_mod = is_pub || kw == "unsafe" || kw == "resource" || kw == "comptime"
+      let is_mod = is_pub || kw == "unsafe" || kw == "resource" || kw == "linear" || kw == "comptime"
       if !is_mod { break }
       i = j
       if is_pub && i < n && src.byte_at(i) == 40u8 {
@@ -434,7 +330,7 @@ fn parse_module_units(
       var k = j
       while k < n && src.byte_at(k) != 10u8 { k += 1usize }
       if k < n { k += 1usize }
-      units.push(make_unit(mod_id, STDU_HEADER, "", "", 0usize, src.slice(attr_start, k)))
+      units.push(make_unit(mod_id, STDU_HEADER, "", "", 0usize, src.slice(attr_start, k), attr_start, k - attr_start))
       i = k
     } else if kw == "use" {
       var k = j
@@ -444,18 +340,27 @@ fn parse_module_units(
         let c = src.byte_at(k)
         if c == 40u8 { depth += 1; has_paren = true; k += 1usize }
         else if c == 41u8 { depth -= 1; k += 1usize }
+        else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 47u8 {
+          k += 2usize
+          while k < n && src.byte_at(k) != 10u8 { k += 1usize }
+          if k < n && depth <= 0 { k += 1usize; break }
+        } else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 42u8 {
+          k += 2usize
+          while k + 1usize < n && !(src.byte_at(k) == 42u8 && src.byte_at(k + 1usize) == 47u8) { k += 1usize }
+          if k + 1usize < n { k += 2usize } else { k = n }
+        }
         else if c == 10u8 && depth <= 0 { k += 1usize; break }
         else { k += 1usize }
       }
       let txt = src.slice(attr_start, k)
       if has_paren {
-        let (pfx, unames) = parse_use_select(txt)?
-        var u = make_unit(mod_id, STDU_USE_SELECT, "", "", 0usize, txt)
+        let (pfx, entries) = parse_use_select(txt)?
+        var u = make_unit(mod_id, STDU_USE_SELECT, "", "", 0usize, txt, attr_start, pfx.len())
         u.use_prefix = pfx
-        u.use_names = unames
+        u.use_entries = entries
         units.push(u)
       } else {
-        units.push(make_unit(mod_id, STDU_HEADER, "", "", 0usize, txt))
+        units.push(make_unit(mod_id, STDU_HEADER, "", "", 0usize, txt, attr_start, k - attr_start))
       }
       i = k
     } else if kw == "const" || kw == "type" {
@@ -469,12 +374,16 @@ fn parse_module_units(
         if c == 34u8 || c == 39u8 { k = skip_str_or_char(src, k, n) }
         else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 47u8 {
           while k < n && src.byte_at(k) != 10u8 { k += 1usize }
+        } else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 42u8 {
+          k += 2usize
+          while k + 1usize < n && !(src.byte_at(k) == 42u8 && src.byte_at(k + 1usize) == 47u8) { k += 1usize }
+          if k + 1usize < n { k += 2usize } else { k = n }
         } else if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1; k += 1usize }
         else if c == 41u8 || c == 93u8 || c == 125u8 { depth -= 1; k += 1usize }
         else if c == 10u8 && depth <= 0 { k += 1usize; break }
         else { k += 1usize }
       }
-      units.push(make_unit(mod_id, STDU_ITEM, nm, "", 0usize, src.slice(attr_start, k)))
+      units.push(make_unit(mod_id, STDU_ITEM, nm, "", 0usize, src.slice(attr_start, k), attr_start, k - attr_start))
       i = k
     } else if kw == "fn" || kw == "struct" || kw == "enum" || kw == "effect" || kw == "trait" || kw == "macro" {
       let nstart = skip_ws_comments(src, j, n)
@@ -494,13 +403,17 @@ fn parse_module_units(
           k = nb
         } else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 47u8 {
           while k < n && src.byte_at(k) != 10u8 { k += 1usize }
+        } else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 42u8 {
+          k += 2usize
+          while k + 1usize < n && !(src.byte_at(k) == 42u8 && src.byte_at(k + 1usize) == 47u8) { k += 1usize }
+          if k + 1usize < n { k += 2usize } else { k = n }
         } else {
           k += 1usize
         }
       }
       let (ok_body, end_body) = scan_balanced(src, k, n, 123u8, 125u8)
       if !ok_body { fail "unbalanced {} in item " + nm }
-      units.push(make_unit(mod_id, STDU_ITEM, nm, "", 0usize, src.slice(attr_start, end_body)))
+      units.push(make_unit(mod_id, STDU_ITEM, nm, "", 0usize, src.slice(attr_start, end_body), attr_start, end_body - attr_start))
       i = end_body
     } else if kw == "impl" {
       var k = skip_ws_comments(src, j, n)
@@ -541,13 +454,14 @@ fn parse_module_units(
       if is_trait {
         let (ok_imp, end_imp) = scan_balanced(src, brace, n, 123u8, 125u8)
         if !ok_imp { fail "unbalanced trait impl for " + tgt }
-        units.push(make_unit(mod_id, STDU_TRAIT_IMPL, "", tgt, 0usize, src.slice(attr_start, end_imp)))
+        units.push(make_unit(mod_id, STDU_TRAIT_IMPL, "", tgt, 0usize, src.slice(attr_start, end_imp), attr_start, end_imp - attr_start))
         i = end_imp
       } else {
         let impl_id = impls.len()
         impls.push(ImplRec(
           mod_id: mod_id, hdr: src.slice(attr_start, brace + 1usize),
-          deps: List.empty(), dep_start: 0usize, hot: false, blob_off_raw: 0usize, blob_len: 0usize
+          deps: List.empty(), dep_start: 0usize, hot: false, blob_off_raw: 0usize, blob_len: 0usize,
+          src_off: attr_start, src_len: brace + 1usize - attr_start, slim_off: 0usize, slim_len: 0usize
         ))
         var mi = brace + 1usize
         while mi < n {
@@ -563,7 +477,7 @@ fn parse_module_units(
           var mj = mj0
           loop {
             let is_pub = mkw == "pub"
-            let is_mod = is_pub || mkw == "unsafe" || mkw == "comptime"
+            let is_mod = is_pub || mkw == "unsafe" || mkw == "resource" || mkw == "linear" || mkw == "comptime"
             if !is_mod { break }
             mi = mj
             if is_pub && mi < n && src.byte_at(mi) == 40u8 {
@@ -594,16 +508,69 @@ fn parse_module_units(
               mk = nm
             } else if mc == 47u8 && mk + 1usize < n && src.byte_at(mk + 1usize) == 47u8 {
               while mk < n && src.byte_at(mk) != 10u8 { mk += 1usize }
+            } else if mc == 47u8 && mk + 1usize < n && src.byte_at(mk + 1usize) == 42u8 {
+              mk += 2usize
+              while mk + 1usize < n && !(src.byte_at(mk) == 42u8 && src.byte_at(mk + 1usize) == 47u8) { mk += 1usize }
+              if mk + 1usize < n { mk += 2usize } else { mk = n }
             } else {
               mk += 1usize
             }
           }
           let (ok_mb, end_mb) = scan_balanced(src, mk, n, 123u8, 125u8)
           if !ok_mb { fail "unbalanced {} in method " + mnm }
-          units.push(make_unit(mod_id, STDU_METHOD, mnm, tgt, impl_id, src.slice(m_start, end_mb)))
+          units.push(make_unit(mod_id, STDU_METHOD, mnm, tgt, impl_id, src.slice(m_start, end_mb), m_start, end_mb - m_start))
           mi = end_mb
         }
         i = mi
+      }
+    } else if kw == "var" {
+      let nstart = skip_ws_comments(src, j, n)
+      let (nm, nk) = read_ident(src, nstart, n)
+      if nm.is_empty() { fail "var missing name" }
+      var k = nk
+      var depth = 0
+      while k < n {
+        let c = src.byte_at(k)
+        if c == 34u8 || c == 39u8 { k = skip_str_or_char(src, k, n) }
+        else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 47u8 {
+          while k < n && src.byte_at(k) != 10u8 { k += 1usize }
+        } else if c == 47u8 && k + 1usize < n && src.byte_at(k + 1usize) == 42u8 {
+          k += 2usize
+          while k + 1usize < n && !(src.byte_at(k) == 42u8 && src.byte_at(k + 1usize) == 47u8) { k += 1usize }
+          if k + 1usize < n { k += 2usize } else { k = n }
+        } else if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1; k += 1usize }
+        else if c == 41u8 || c == 93u8 || c == 125u8 { depth -= 1; k += 1usize }
+        else if c == 10u8 && depth <= 0 { k += 1usize; break }
+        else { k += 1usize }
+      }
+      units.push(make_unit(mod_id, STDU_ITEM, nm, "", 0usize, src.slice(attr_start, k), attr_start, k - attr_start))
+      i = k
+    } else if kw == "extern" {
+      var k = j
+      var found = false
+      while k < n && src.byte_at(k) != 10u8 {
+        let c = src.byte_at(k)
+        if c == 34u8 || c == 39u8 { k = skip_str_or_char(src, k, n) }
+        else if c == 123u8 { found = true; break }
+        else { k += 1usize }
+      }
+      if found {
+        let (ok_e, end_e) = scan_balanced(src, k, n, 123u8, 125u8)
+        if !ok_e { fail "unbalanced extern block" }
+        units.push(make_unit(mod_id, STDU_HEADER, "", "", 0usize, src.slice(attr_start, end_e), attr_start, end_e - attr_start))
+        i = end_e
+      } else {
+        var depth = 0
+        while k < n {
+          let c = src.byte_at(k)
+          if c == 34u8 || c == 39u8 { k = skip_str_or_char(src, k, n) }
+          else if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1; k += 1usize }
+          else if c == 41u8 || c == 93u8 || c == 125u8 { depth -= 1; k += 1usize }
+          else if c == 10u8 && depth <= 0 { k += 1usize; break }
+          else { k += 1usize }
+        }
+        units.push(make_unit(mod_id, STDU_HEADER, "", "", 0usize, src.slice(attr_start, k), attr_start, k - attr_start))
+        i = k
       }
     } else {
       fail "unexpected top-level token in stdlib: " + kw
@@ -706,52 +673,179 @@ fn sym_intern(inout syms: List[String], inout map: Map[String, USize], name: Str
   id
 }
 
-fn scan_text_deps(ref txt: String, ref sym_map: Map[String, USize]) -> List[USize] {
-  var seen: Map[USize, Bool] = Map.empty()
-  var out: List[USize] = List.empty()
-  let n = txt.len()
+fn indexed_source(ref pack: String, ref modules: Map[String, USize], name: String) fails String -> String {
+  let id = modules.get(name) else { fail "missing std." + name }
+  String.from_bytes(module_source(pack, id, name)?)
+}
+
+fn register_names(inout syms: List[String], inout ids: Map[String, USize], inout units: List[UnitRec]) {
+  for i in 0usize..units.len() {
+    var u = units[i]
+    if !u.name.is_empty() { u.name_sym = sym_intern(inout syms, inout ids, u.name) }
+    if !u.tgt.is_empty() { u.tgt_sym = sym_intern(inout syms, inout ids, u.tgt) }
+    for entry in u.use_entries {
+      let _ = sym_intern(inout syms, inout ids, entry.target)
+      let _ = sym_intern(inout syms, inout ids, entry.alias)
+    }
+    units[i] = u
+  }
+}
+
+fn include_id(inout ids: List[USize], id: USize) {
+  for seen in ids { if seen == id { return } }
+  ids.push(id)
+}
+
+fn dep(inout deps: List[USize], ref names: Map[String, USize], name: String) {
+  if let id = names.get(name) { include_id(inout deps, id) }
+}
+
+// The implicit receiver of a method may come from a literal or an intrinsic.
+// Keep dependencies conservative, including implicit formatting and iteration.
+fn implicit_name(inout deps: List[USize], ref names: Map[String, USize], ref word: String) {
+  if word == "for" {
+    dep(inout deps, names, "next")
+    dep(inout deps, names, "len")
+    dep(inout deps, names, "size")
+    dep(inout deps, names, "byte_at")
+  } else if word == "with" { dep(inout deps, names, "enter") }
+  else if word == "try" { dep(inout deps, names, "from") }
+  else if word == "to_int" || word == "syscall" || word == "int_from_ptr" || word == "f64_to_int" { dep(inout deps, names, "Int") }
+  else if word == "c_call_i8" { dep(inout deps, names, "I8") }
+  else if word == "to_i16" || word == "c_call_i16" { dep(inout deps, names, "I16") }
+  else if word == "to_i32" || word == "c_call_i32" { dep(inout deps, names, "I32") }
+  else if word == "to_u8" || word == "load_u8" || word == "volatile_read_u8" { dep(inout deps, names, "U8") }
+  else if word == "to_u16" || word == "load_u16" || word == "volatile_read_u16" { dep(inout deps, names, "U16") }
+  else if (word == "to_u32" || word == "load_u32" || word == "volatile_read_u32" ||
+           word == "crc32_hw" || word == "crc32c_hw") { dep(inout deps, names, "U32") }
+  else if (word == "to_u64" || word == "load_u64" || word == "volatile_read_u64" || word == "hash_val" ||
+           word == "f64_bits" || word == "bswap" || word == "rotl" || word == "rotr" ||
+           word == "clz" || word == "ctz" || word == "popcnt") { dep(inout deps, names, "U64") }
+  else if (word == "argc" || word == "str_len" || word == "to_usize" ||
+           word == "mem_find_byte" || word == "mem_first_diff") { dep(inout deps, names, "USize") }
+  else if word == "to_isize" { dep(inout deps, names, "ISize") }
+  else if word == "F32" || word == "F64" || word == "parse_f64" || word == "to_f64" || word == "f64_from_bits" {
+    dep(inout deps, names, "F32")
+    dep(inout deps, names, "F64")
+  }
+}
+
+fn number_type(ref token: String) -> String {
+  if token.ends_with("usize") { return "USize" }
+  if token.ends_with("isize") { return "ISize" }
+  if token.ends_with("u64") { return "U64" }
+  if token.ends_with("u32") { return "U32" }
+  if token.ends_with("u16") { return "U16" }
+  if token.ends_with("u8") { return "U8" }
+  if token.ends_with("i32") { return "I32" }
+  if token.ends_with("i16") { return "I16" }
+  if token.ends_with("i8") { return "I8" }
+  if token.starts_with("0x") || token.starts_with("0X") { return "Int" }
+  if token.ends_with("f32") { return "F32" }
+  if token.ends_with("f64") || token.contains(".") || token.contains("e") || token.contains("E") { return "F64" }
+  "Int"
+}
+
+fn skip_comment(ref text: String, start: USize, n: USize) -> USize {
+  var i = start + 2usize
+  if text.byte_at(start + 1usize) == 47u8 {
+    while i < n && text.byte_at(i) != 10u8 { i += 1usize }
+    return i
+  }
+  var depth = 1
+  while i + 1usize < n {
+    if text.starts_with_at("/*", i) { depth += 1; i += 2usize }
+    else if text.starts_with_at("*/", i) {
+      i += 2usize
+      depth -= 1
+      if depth == 0 { return i }
+    } else { i += 1usize }
+  }
+  n
+}
+
+// Collect declaration and module edges in the same pass. Imports and
+// references inside interpolations are live; literal text and comments aren't.
+fn dependencies(
+  ref text: String, ref names: Map[String, USize], ref modules: Map[String, USize],
+  inout imports: List[USize], extended: Bool
+) -> List[USize] {
+  var deps: List[USize] = List.empty()
+  let n = text.len()
   var i = 0usize
   while i < n {
-    let c = txt.byte_at(i)
+    let c = text.byte_at(i)
     if is_ident_start(c) {
-      var j = i + 1usize
-      while j < n && is_ident_cont(txt.byte_at(j)) { j += 1usize }
-      let wlen = j - i
-      if wlen >= 2usize {
-        let w = txt.slice(i, j)
-        if !is_skip_kw(w) {
-          if let sid = sym_map.get(w) {
-            if !seen.contains(sid) {
-              let _ = seen.insert(sid, true)
-              out.push(sid)
+      let (word, end) = read_ident(text, i, n)
+      i = end
+      if !is_skip_kw(word) { dep(inout deps, names, word) }
+      if !extended { continue }
+      implicit_name(inout deps, names, word)
+      if word == "std" {
+        let dot = skip_ws_comments(text, i, n)
+        if dot < n && text.byte_at(dot) == 46u8 {
+          let (seg, _) = read_ident(text, skip_ws_comments(text, dot + 1usize, n), n)
+          if let id = modules.get(seg) { include_id(inout imports, id) }
+        }
+      } else if word == "b" && i < n && text.byte_at(i) == 34u8 {
+        dep(inout deps, names, "Bytes")
+        dep(inout deps, names, "List")
+        dep(inout deps, names, "U8")
+      }
+    } else if c >= 48u8 && c <= 57u8 {
+      let end = scan_number_end(text, i, n)
+      if extended { dep(inout deps, names, number_type(text.slice(i, end))) }
+      i = end
+    } else if c == 47u8 && (text.starts_with_at("//", i) || text.starts_with_at("/*", i)) {
+      i = skip_comment(text, i, n)
+    } else if c == 39u8 || (c == 34u8 && !extended) {
+      i = skip_str_or_char(text, i, n)
+    } else if c == 34u8 {
+      dep(inout deps, names, "String")
+      i += 1usize
+      while i < n {
+        let ch = text.byte_at(i)
+        if ch == 34u8 { i += 1usize; break }
+        if text.starts_with_at("\\u{", i) {
+          i += 3usize
+          while i < n && text.byte_at(i) != 125u8 { i += 1usize }
+        } else if ch == 92u8 || text.starts_with_at("{{", i) {
+          i += 2usize
+          continue
+        } else if ch == 123u8 && i + 1usize < n && (is_ident_start(text.byte_at(i + 1usize)) || text.byte_at(i + 1usize) == 35u8) {
+          let (ok, end) = scan_balanced(text, i, n, 123u8, 125u8)
+          if ok {
+            dep(inout deps, names, "from_int")
+            dep(inout deps, names, "from_u64")
+            dep(inout deps, names, "from_bool")
+            dep(inout deps, names, "from_byte")
+            dep(inout deps, names, "from_bytes_hex")
+            dep(inout deps, names, "from_f64")
+            let inner = text.slice(i + 1usize, end - 1usize)
+            for d in dependencies(inner, names, modules, inout imports, true) {
+              include_id(inout deps, d)
             }
+            i = end
+            continue
           }
         }
-      }
-      i = j
-    } else if c >= 48u8 && c <= 57u8 {
-      i += 1usize
-      while i < n && is_ident_cont(txt.byte_at(i)) { i += 1usize }
-    } else if c == 34u8 || c == 39u8 {
-      i = skip_str_or_char(txt, i, n)
-    } else if c == 47u8 && i + 1usize < n {
-      let c2 = txt.byte_at(i + 1usize)
-      if c2 == 47u8 {
-        i += 2usize
-        while i < n && txt.byte_at(i) != 10u8 { i += 1usize }
-        if i < n { i += 1usize }
-      } else if c2 == 42u8 {
-        i += 2usize
-        while i + 1usize < n && !(txt.byte_at(i) == 42u8 && txt.byte_at(i + 1usize) == 47u8) { i += 1usize }
-        if i + 1usize < n { i += 2usize } else { i = n }
-      } else {
         i += 1usize
       }
     } else {
+      if extended {
+        if c == 91u8 { dep(inout deps, names, "index"); dep(inout deps, names, "List") }
+        else if c == 35u8 { dep(inout deps, names, "len"); dep(inout deps, names, "size") }
+        else if c == 63u8 { dep(inout deps, names, "from") }
+        else if c == 45u8 { dep(inout deps, names, "neg") }
+        else if c == 46u8 && text.starts_with_at("..", i) {
+          dep(inout deps, names, "slice")
+          dep(inout deps, names, "Slice")
+        }
+      }
       i += 1usize
     }
   }
-  out
+  deps
 }
 
 fn special_names() -> List[String] {
@@ -867,10 +961,16 @@ fn mark_hot_units(
   }
 }
 
-fn generate_stdlib_data(ref src_text: String, ref extra_text: String) fails String -> (String, String) {
-  let env_src = extract_env_src(src_text)?
-  let io_src = extract_io_src(extra_text)?
-  let core_src = extract_core_src(src_text)?
+fn generate_stdlib_data(ref pack: String) fails String -> (String, String) {
+  let names = module_names(pack)?
+  var modules: Map[String, USize] = Map.empty()
+  for id in 0usize..names.len() {
+    if modules.contains(names[id]) { fail "duplicate module " + names[id] }
+    let _ = modules.insert(names[id], id)
+  }
+  let env_src = indexed_source(pack, modules, "env")?
+  let io_src = indexed_source(pack, modules, "io")?
+  let core_src = indexed_source(pack, modules, "core")?
 
   if !core_src.starts_with("module std.core") { fail "bad core_src header" }
   if !env_src.starts_with("module std.env") { fail "bad env_src header" }
@@ -903,43 +1003,20 @@ fn generate_stdlib_data(ref src_text: String, ref extra_text: String) fails Stri
     let _ = sym_intern(inout syms, inout sym_map, sp)
   }
 
-  // Register all unit names, targets, and use_select entries
-  for ui in 0usize..units.len() {
-    var u = units[ui]
-    if !u.name.is_empty() {
-      u.name_sym = sym_intern(inout syms, inout sym_map, u.name)
-    }
-    if !u.tgt.is_empty() {
-      u.tgt_sym = sym_intern(inout syms, inout sym_map, u.tgt)
-    }
-    for un in u.use_names {
-      let _ = sym_intern(inout syms, inout sym_map, un)
-    }
-    units[ui] = u
-  }
-
+  register_names(inout syms, inout sym_map, inout units)
   let sym_count = syms.len()
-  if sym_count >= 1024usize {
-    fail "symbol table exceeded 1024 cap: {sym_count}"
-  }
-  if env_u1 - env_u0 >= 512usize || io_u1 - io_u0 >= 512usize || core_u1 - core_u0 >= 512usize {
-    fail "module unit count exceeded 512 cap"
-  }
-  if impls.len() >= 128usize {
-    fail "impl count exceeded 128 cap"
-  }
-
-  // Compute per-unit and per-impl-header dependencies
+  if sym_count >= 4096usize || impls.len() >= 4096usize { fail "core index exceeds 12-bit field" }
+  var ignored: List[USize] = List.empty()
   for ui in 0usize..units.len() {
     var u = units[ui]
-    if u.kind == STDU_ITEM || u.kind == STDU_TRAIT_IMPL || u.kind == STDU_METHOD {
-      u.deps = scan_text_deps(u.src, sym_map)
+    if u.kind >= STDU_ITEM {
+      u.deps = dependencies(u.src, sym_map, modules, inout ignored, false)
+      units[ui] = u
     }
-    units[ui] = u
   }
   for ii in 0usize..impls.len() {
     var imp = impls[ii]
-    imp.deps = scan_text_deps(imp.hdr, sym_map)
+    imp.deps = dependencies(imp.hdr, sym_map, modules, inout ignored, false)
     impls[ii] = imp
   }
 
@@ -957,8 +1034,9 @@ fn generate_stdlib_data(ref src_text: String, ref extra_text: String) fails Stri
     for d in u.deps { dep_entries.push(d) }
     if u.kind == STDU_USE_SELECT {
       u.use_start = use_entries.len()
-      for un in u.use_names {
-        let sid = sym_map.get(un) else { fail "missing use sym " + un }
+      for ue in u.use_entries {
+        if ue.target != ue.alias { fail "core index requires unaliased imports" }
+        let sid = sym_map.get(ue.target) else { fail "missing use sym " + ue.target }
         use_entries.push(sid)
       }
       u.use_end = use_entries.len()
@@ -1001,7 +1079,8 @@ fn generate_stdlib_data(ref src_text: String, ref extra_text: String) fails Stri
   let total_dep_end = dep_entries.len()
 
   // Build open-addressed hash table (tag24: 4B, sym_id: 2B -> 6B/slot)
-  let hash_cap = if sym_count <= 512usize { 1024usize } else { 2048usize }
+  var hash_cap = 16usize
+  while hash_cap < 2usize * sym_count { hash_cap *= 2usize }
   let hash_mask = hash_cap - 1usize
   var slot_sym: List[USize] = List.empty()
   var slot_tag: List[USize] = List.empty()
@@ -1110,13 +1189,13 @@ fn generate_stdlib_data(ref src_text: String, ref extra_text: String) fails Stri
 
   var out: List[String] = List.empty()
   out.push("module sweatc.stdlib_data\n\n")
-  out.push("/* Generated by tools/gen-tables/gen_stdlib_index.swt from\n")
-  out.push("   compiler/src/stdlib_src.swt and compiler/src/stdlib_extra.swt.\n")
-  out.push("   Do not edit by hand; rerun build/gen-stdlib-index to regenerate. */\n\n")
+  out.push("/* Generated by tools/gen-tables from stdlib_pack.swt.\n")
+  out.push("   Do not edit by hand; run `make pack-stdlib` to regenerate. */\n\n")
   out.push("use sweatc.mem (Str, str_lit)\n\n")
 
   out.push("pub const STD_SYM_COUNT: USize = {sym_count}usize\n")
-  out.push("pub const STD_SYM_CAP: USize = 1024usize\n")
+  out.push("pub const STD_SYM_CAP: USize = {syms.len()}usize\n")
+  out.push("pub const STD_UNIT_COUNT: USize = {units.len()}usize\n")
   out.push("pub const STD_HASH_MASK: USize = {hash_mask}usize\n")
   out.push("pub const STD_HASH_STRIDE: USize = 6usize\n")
   out.push("pub const STD_UNIT_STRIDE: USize = 17usize\n")
@@ -1171,9 +1250,8 @@ fn generate_stdlib_data(ref src_text: String, ref extra_text: String) fails Stri
   out.push("@inline(never)\npub fn std_data_cold_blob() -> Str {\n  str_lit(r{cold_h}\"")
   out.push(cold_s)
   out.push("\"{cold_h})\n}\n")
-
   let meta_bytes = hash_b.len() + sym_offs_b.len() + sym_names_b.len() + units_b.len() + deps_b.len() + impls_b.len() + uses_b.len()
-  let summary = "syms={sym_count} units={units.len()} (env={env_u1 - env_u0} io={io_u1 - io_u0} core={core_u1 - core_u0}) impls={impls.len()} deps={total_dep_end} hash_cap={hash_cap} max_probe={max_probe} meta={meta_bytes}B hot_blob={hot_s.len()}B cold_blob={cold_s.len()}B"
+  let summary = "syms={sym_count}/{syms.len()} units={units.len()} (env={env_u1 - env_u0} io={io_u1 - io_u0} core={core_u1 - core_u0}) impls={impls.len()} deps={total_dep_end} hash_cap={hash_cap} max_probe={max_probe} meta={meta_bytes}B hot_blob={hot_s.len()}B cold_blob={cold_s.len()}B"
   (out.join(""), summary)
 }
 
@@ -1194,9 +1272,8 @@ fn run(ref argv: List[String]) io fails String -> Unit {
       fail "usage: gen-stdlib-index [--out FILE] [--check]"
     }
   }
-  let src_text = read_file("compiler/src/stdlib_src.swt")?
-  let extra_text = read_file("compiler/src/stdlib_extra.swt")?
-  let (generated, summary) = generate_stdlib_data(src_text, extra_text)?
+  let pack = read_file("compiler/src/stdlib_pack.swt")?
+  let (generated, summary) = generate_stdlib_data(pack)?
   if check {
     let current = read_file(out_path) else { fail "{out_path} is missing, rerun build/gen-stdlib-index" }
     if current != generated { fail "{out_path} is stale, rerun build/gen-stdlib-index" }

@@ -46,11 +46,18 @@ def find_symbol(binary, substr):
     r = run_cmd([NM, binary])
     if r.returncode != 0:
         return None
+    # Prefer a symbol whose function name is exactly `substr` (the trailing
+    # `_<8 hex>` is the mangling hash) over a longer name sharing a prefix.
+    exact = re.compile(rf"(?:^|[_0-9]){re.escape(substr)}_[0-9a-f]{{8}}$")
+    fallback = None
     for line in r.stdout.splitlines():
         parts = line.split()
         if len(parts) >= 3 and substr in parts[2]:
-            return parts[2]
-    return None
+            if fallback is None:
+                fallback = parts[2]
+            if exact.search(parts[2]):
+                return parts[2]
+    return fallback
 
 
 def disasm_symbol(binary, substr):
@@ -388,8 +395,12 @@ fn main() io {
                                   [[str(i), str(k)] for i, k in pairs])
         if rel:
             body = disasm_symbol(rel, "product_search")
-            check("jno" in body and body.count("jbe") >= 4,
-                  "product search: four quotient tests and guarded increment", body)
+            guarded = re.search(r"shr\s+\$0x1f", body) is not None
+            quotient_path = "jno" in body and body.count("jbe") >= 4
+            euclid_path = (len(re.findall(r"\bdiv\b", body)) >= 2 and
+                           "cmovs" in body and re.search(r"\bjo\b", body) is not None)
+            check(guarded and (quotient_path or euclid_path),
+                  "product search: guarded modular-inverse fast path with checked scalar fallback", body)
             for i, k in [(2**63 - 1, 1), (2**63 - 1, 2), (1, 2**63 - 1),
                          (-2**63, -1)]:
                 check_trap(rel, plain, "product search overflow", [str(i), str(k)], "overflow")
@@ -494,7 +505,10 @@ fn main() io -> Unit {
             asm = disasm_symbol(rel, "max_degree_signed")
             check("xmm15" not in asm, "max_degree_signed: zero xmm15 ArgView copy", asm[:600])
             check("shl" not in asm, "max_degree_signed: direct SIB update (no shl+spill address calc)", asm[:600])
-            check(re.search(r"inc\s+%rdx", asm) is not None, "max_degree_signed: direct inc on loaded element", asm[:600])
+            direct_inc = (re.search(r"\bincq\s+[^\n]*\(%rbp,%rax,8\)", asm) is not None or
+                          re.search(r"\binc\s+%rdx\b", asm) is not None)
+            check(direct_inc and re.search(r"\bjo\b", asm) is not None,
+                  "max_degree_signed: direct checked inc on array element", asm[:600])
 
         # A byte minus 48 can address 208 entries. With just 207 entries
         # the byte 255 still needs an upper-bound check. Exercise the
@@ -664,7 +678,7 @@ fn main() io -> Unit {
             if base:
                 address = rf"(?:{address}|\({base[1]})"
             check(
-                re.search(rf"add\s+{address},%r8,8\),%rax", asm) is not None,
+                re.search(rf"add\s+{address},%r\w+,[48]\),%[er]\w+", asm) is not None,
                 "partition_sum: folds table[j] directly into add memory operand (zero stack spill)",
                 asm[:1200],
             )

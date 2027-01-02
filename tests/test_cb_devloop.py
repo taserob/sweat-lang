@@ -15,8 +15,9 @@ Verifies:
      and corrupt/truncated `dev/*.bin` snapshots.
   5. Test output format parity (`--json`, `--format junit`, `--format tap`) across cold,
      warm, and still incremental test runs.
-  6. AArch64 cross-target incremental build (`--target aarch64-linux --no-opt --incremental`)
-     produces valid zero-libc PIE ELF binaries across edits.
+   6. AArch64 cross-target incremental build (`--target aarch64-linux --no-opt --incremental`)
+      produces valid zero-libc PIE ELF binaries across edits.
+   7. Sparse relinks share a single verified base across edits and cache eviction.
 
 Usage:
   python3 tests/test_cb_devloop.py --compiler ./build/sweat-stage2
@@ -36,6 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from elf_checks import assert_zero_libc_pie  # noqa: E402
+from test_cas_vcs import ref_blake3_hex  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -161,6 +163,78 @@ def expected_total(magics: list[int], mask: int = 0x7FFFFFFF) -> int:
     return total
 
 
+def check_relink_records(compiler: str, pkg: Path) -> None:
+    """Retain and replay ordinary edits, then verify recovery from damaged cache files."""
+    src = pkg / "src"
+    src.mkdir(parents=True)
+    (pkg / "sweat.json").write_text('{"name":"sample","version":"0.0.1"}\n')
+    (src / "main.swt").write_text(
+        "module sample.main\nuse sample.a (add)\nuse sample.b (value)\nuse std.io (println)\n"
+        'fn main() io { let v = add(value()); println("{v}") }\n'
+    )
+    cache, out = pkg / "cache", pkg / "sample"
+    cmd = [compiler, "build", ".", "--no-opt", "--incremental", "--cache-dir", str(cache), "-o", str(out)]
+
+    def build(x: int, y: int, label: str, hit: bool = False) -> bytes:
+        (src / "a.swt").write_text(f"module sample.a\npub fn add(n: Int) -> Int {{ n + {x} }}\n")
+        (src / "b.swt").write_text(f"module sample.b\npub fn value() -> Int {{ {y} }}\n")
+        out.unlink(missing_ok=True)
+        r = subprocess.run(cmd, cwd=pkg, env={**os.environ, "SWEAT_CACHE_TRACE": "1"},
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode or not out.is_file():
+            check(False, label, r.stderr)
+            return b""
+        result, _ = run_cmd([out], cwd=pkg)
+        raw_hit = "cache hit " in r.stderr and "cache hit ast " not in r.stderr
+        check(raw_hit == hit and result.returncode == 0 and result.stdout.strip() == str(x + y),
+              label, r.stderr + result.stdout + result.stderr)
+        return out.read_bytes()
+
+    base_bytes = build(123, 332, "cold relink fixture")
+    objects = cache / "obj"
+    base, = objects.glob("*.bin")
+    first = build(124, 332, "edit in first module")
+    old, = set(objects.glob("*.bin")) - {base}
+    second = build(124, 333, "edit in second module retains the first edit")
+    latest, = set(objects.glob("*.bin")) - {base, old}
+    header = b"SWDELTA1" + base.stem.encode() + base.with_suffix(".b3").read_bytes()
+    delta = latest.read_bytes()
+    check(all(p.stat().st_size < len(base_bytes) // 2 and p.read_bytes().startswith(header)
+              for p in (old, latest)), "two compact deltas reference the original complete ELF")
+    check(build(124, 332, "historical edit raw hit", True) == first, "historical ELF restored byte for byte")
+    old.unlink()
+    old.with_suffix(".b3").unlink()
+    check(build(124, 333, "raw hit after earlier edit eviction", True) == second,
+          "single-hop reconstruction is byte exact")
+
+    # Recompute the ordinary record checksum for malformed records too: these
+    # must fail in the decoder, independently of the outer integrity check.
+    def replace(path: Path, data: bytes) -> None:
+        path.write_bytes(data)
+        path.with_suffix(".b3").write_text(ref_blake3_hex((path.stem + ref_blake3_hex(data)).encode()))
+
+    saved = pkg / "saved"
+    shutil.copytree(cache, saved)
+    for label, damage in [
+        ("missing base", lambda: base.unlink()),
+        ("corrupt base", lambda: base.write_bytes(base_bytes[:-1])),
+        ("replaced base with valid checksum", lambda: replace(base, first)),
+        ("base replaced with another delta", lambda: replace(base, delta)),
+        ("corrupt delta", lambda: latest.write_bytes(delta[:-1])),
+        ("short header", lambda: replace(latest, header[:-1])),
+        ("partial offset", lambda: replace(latest, header + b"\0")),
+        ("partial block", lambda: replace(latest, delta[:-1])),
+        ("unaligned offset", lambda: replace(latest, header + b"\1\0\0\0" + bytes(512))),
+        ("out-of-range offset", lambda: replace(latest, header + b"\0\xfe\xff\xff" + bytes(512))),
+        ("duplicate block", lambda: replace(latest, delta + delta[len(header):])),
+        ("invalid base key", lambda: replace(latest, delta[:8] + b"/" + delta[9:])),
+    ]:
+        shutil.rmtree(cache)
+        shutil.copytree(saved, cache)
+        damage()
+        build(124, 333, f"{label} triggers a correct rebuild")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "sweat-stage2"))
@@ -170,6 +244,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="sweat_cb_devloop_") as td:
         tmp = Path(td)
+        check_relink_records(compiler, tmp / "relink")
         n_jobs = 12
         pkg, magics = make_devloop_package(tmp, n_jobs=n_jobs)
         cache_dir = pkg / "build" / "cache"
@@ -503,6 +578,101 @@ def main() -> int:
             p_cb_cor.returncode == 0 and p_ct_cor.returncode == 0 and p_cr_cor.stdout.strip() == str(expected_total(magics)),
             "corrupt dev/*.bin snapshots cleanly ignored with full fallback",
         )
+
+        # 4g. Module-private inherent impl on non-local concrete type (e.g. `impl Bytes`)
+        #     must allow dev snapshots + incremental relink, while `pub` or colliding
+        #     methods on non-local types must fall back cleanly.
+        nl_cache = pkg / "build" / "nl-cache"
+        nl_bcmd = [
+            compiler, "build", ".", "--no-opt", "--incremental",
+            "--cache-dir", str(nl_cache), "-o", str(out_bin),
+        ]
+        nl_tcmd = [
+            compiler, "test", ".", "--no-opt", "--incremental",
+            "--cache-dir", str(nl_cache),
+        ]
+        j03_nl_base = (
+            "module benchpkg.jobs.j03\n"
+            "use std.rt (to_int)\n"
+            "use benchpkg.kit (MASK)\n"
+            "impl Bytes {\n"
+            "  fn bump_val(self, k: Int) -> Int {\n"
+            "    (to_int(self.len()) + k + 17) & MASK\n"
+            "  }\n"
+            "}\n"
+            "pub fn helper(v: Int) -> Int { (v ^ 46) & MASK }\n"
+            "pub fn run(seed: Int, steps: Int) -> Int {\n"
+            "  let b: Bytes = [1u8, 2u8, 3u8]\n"
+            "  b.bump_val(seed + steps)\n"
+            "}\n"
+        )
+        j03_path.write_text(j03_nl_base)
+        p_nl1, _ = run_cmd(nl_bcmd, cwd=pkg)
+        p_nlr1, _ = run_cmd([str(out_bin)], cwd=pkg)
+        x_nl1 = (3 + 12345 + 32 + 17) & 0x7FFFFFFF
+        want_nl1 = (expected_total(magics) - expected_job(3, 12345, 32, magics[3]) + x_nl1) & 0x7FFFFFFF
+        nl_snaps = list((nl_cache / "dev").glob("b-*.bin")) if (nl_cache / "dev").is_dir() else []
+        check(
+            p_nl1.returncode == 0 and p_nlr1.returncode == 0 and p_nlr1.stdout.strip() == str(want_nl1) and len(nl_snaps) >= 1,
+            "private non-local `impl Bytes` saves dev build snapshot and runs cleanly",
+            f"rc={p_nl1.returncode} err={p_nl1.stderr!r} got={p_nlr1.stdout!r} want={want_nl1} snaps={len(nl_snaps)}",
+        )
+        # Editing a regular fn in the same file (while private non-local `impl Bytes` is present)
+        # must hit incremental SWDELTA1 relink!
+        j03_path.write_text(j03_nl_base.replace("v ^ 46", "v ^ 47"))
+        p_nl_fn, _ = run_cmd(nl_bcmd, cwd=pkg)
+        p_nl_fnr, _ = run_cmd([str(out_bin)], cwd=pkg)
+        want_nl_fn = (want_nl1 - (3 ^ 46) + (3 ^ 47)) & 0x7FFFFFFF
+        deltas = [p for p in (nl_cache / "obj").glob("*.bin") if p.read_bytes().startswith(b"SWDELTA1")]
+        check(
+            p_nl_fn.returncode == 0 and p_nl_fnr.returncode == 0 and p_nl_fnr.stdout.strip() == str(want_nl_fn) and len(deltas) >= 1,
+            "editing fn alongside private non-local `impl Bytes` hits incremental SWDELTA1 relink",
+            f"rc={p_nl_fn.returncode} err={p_nl_fn.stderr!r} got={p_nl_fnr.stdout!r} want={want_nl_fn} deltas={len(deltas)}",
+        )
+        # Body edit to the private non-local impl method itself must invalidate and produce exact updated output
+        j03_path.write_text(j03_nl_base.replace("+ 17)", "+ 29)"))
+        p_nl2, _ = run_cmd(nl_bcmd, cwd=pkg)
+        p_nlr2, _ = run_cmd([str(out_bin)], cwd=pkg)
+        x_nl2 = (3 + 12345 + 32 + 29) & 0x7FFFFFFF
+        want_nl2 = (expected_total(magics) - expected_job(3, 12345, 32, magics[3]) + x_nl2) & 0x7FFFFFFF
+        check(
+            p_nl2.returncode == 0 and p_nlr2.returncode == 0 and p_nlr2.stdout.strip() == str(want_nl2),
+            "editing private non-local `impl Bytes` method body invalidates cleanly and produces exact output",
+            f"rc={p_nl2.returncode} err={p_nl2.stderr!r} got={p_nlr2.stdout!r} want={want_nl2}",
+        )
+        # Promoting the non-local impl method to `pub` must decline snapshot & fall back cleanly
+        nl_pub_cache = pkg / "build" / "nl-pub-cache"
+        nl_pub_bcmd = [
+            compiler, "build", ".", "--no-opt", "--incremental",
+            "--cache-dir", str(nl_pub_cache), "-o", str(out_bin),
+        ]
+        j03_path.write_text(j03_nl_base.replace("  fn bump_val(", "  pub fn bump_val(").replace("+ 17)", "+ 41)"))
+        p_nlp, _ = run_cmd(nl_pub_bcmd, cwd=pkg)
+        p_nlpr, _ = run_cmd([str(out_bin)], cwd=pkg)
+        x_nlp = (3 + 12345 + 32 + 41) & 0x7FFFFFFF
+        want_nlp = (expected_total(magics) - expected_job(3, 12345, 32, magics[3]) + x_nlp) & 0x7FFFFFFF
+        pub_snaps = list((nl_pub_cache / "dev").glob("b-*.bin")) if (nl_pub_cache / "dev").is_dir() else []
+        check(
+            p_nlp.returncode == 0 and p_nlpr.returncode == 0 and p_nlpr.stdout.strip() == str(want_nlp) and len(pub_snaps) == 0,
+            "`pub` non-local `impl Bytes` declines dev snapshot and falls back cleanly",
+            f"rc={p_nlp.returncode} err={p_nlp.stderr!r} got={p_nlpr.stdout!r} want={want_nlp} snaps={len(pub_snaps)}",
+        )
+        # Reserved/colliding method name (`len`) on non-local `impl Bytes` must decline snapshot cleanly
+        nl_col_cache = pkg / "build" / "nl-col-cache"
+        nl_col_bcmd = [
+            compiler, "build", ".", "--no-opt", "--incremental",
+            "--cache-dir", str(nl_col_cache), "-o", str(out_bin),
+        ]
+        j03_path.write_text(j03_nl_base.replace("bump_val", "to_string").replace("self.len()", "1usize"))
+        p_nlc, _ = run_cmd(nl_col_bcmd, cwd=pkg)
+        col_snaps = list((nl_col_cache / "dev").glob("b-*.bin")) if (nl_col_cache / "dev").is_dir() else []
+        check(
+            len(col_snaps) == 0,
+            "reserved/colliding non-local `impl Bytes` method never saves a dev snapshot",
+            f"rc={p_nlc.returncode} snaps={len(col_snaps)}",
+        )
+        j03_path.write_text(j03_orig)
+        check(run_cmd(bcmd, cwd=pkg)[0].returncode == 0 and run_cmd(tcmd, cwd=pkg)[0].returncode == 0, "restore after 4g non-local impl checks clean")
 
         print("\n=== 5. Test Output Format Parity (JSON, JUnit, TAP) ===")
         for fmt_label, extra_flags in [
@@ -914,6 +1084,143 @@ def main() -> int:
         p_ps3, _ = run_cmd(pure_tcmd, cwd=pure_pkg)
         check(p_ps3.returncode != 0, "mutated pure_ops.swt invalidates Tier-1 cache and fails test")
         po_path.write_text(po_orig)
+
+        # 7m. Ambient-test truncation regression: >= 16 ambient tests after `build --incremental`
+        # must all run and appear in the summary (never truncated by pretest snapshot commit).
+        amb_pkg = tmp / "ambmanypkg"
+        (amb_pkg / "src").mkdir(parents=True, exist_ok=True)
+        (amb_pkg / "sweat.json").write_text('{"name":"ambmanypkg","version":"0.1.0","entry":"src/main.swt"}\n')
+        (amb_pkg / "src" / "main.swt").write_text(
+            "module ambmanypkg.main\n"
+            "use std.env (var_opt)\n"
+            "fn main() io { let _ = var_opt(\"AMB_MANY_FLAG\") }\n"
+            "pub fn check_env() io -> Bool {\n"
+            "  match var_opt(\"AMB_MANY_FLAG\") { .some(v) { v == \"ok\" } .none { false } }\n"
+            "}\n"
+        )
+        amb_tests = ["module ambmanypkg.amb_test\nuse ambmanypkg.main (check_env)\n"]
+        for ti in range(18):
+            amb_tests.append(f'test "amb_{ti:02d}" {{ assert(check_env()) }}\n')
+        amb_tests.append('test "pure_00" { assert(1 + 1 == 2) }\n')
+        amb_tests.append('test "pure_01" { assert(2 + 2 == 4) }\n')
+        (amb_pkg / "src" / "amb_test.swt").write_text("".join(amb_tests))
+        amb_out = amb_pkg / "build" / "dev" / "app"
+        amb_out.parent.mkdir(parents=True, exist_ok=True)
+        amb_bcmd = [compiler, "build", ".", "--no-opt", "--incremental", "--cache-dir", str(amb_pkg / "build" / "cache"), "-o", str(amb_out)]
+        amb_tcmd = [compiler, "test", ".", "--no-opt", "--incremental", "--cache-dir", str(amb_pkg / "build" / "cache")]
+        p_ab = subprocess.run([str(c) for c in amb_bcmd], cwd=str(amb_pkg), env=dict(os.environ, AMB_MANY_FLAG="ok"), capture_output=True, text=True)
+        check(p_ab.returncode == 0, "20-test package (18 ambient + 2 pure) cold incremental build passes", p_ab.stdout + p_ab.stderr)
+        p_at1 = subprocess.run([str(c) for c in amb_tcmd], cwd=str(amb_pkg), env=dict(os.environ, AMB_MANY_FLAG="ok"), capture_output=True, text=True)
+        check(
+            p_at1.returncode == 0 and "20 passed; 0 failed" in p_at1.stdout,
+            "all 20 tests (18 ambient + 2 pure) execute after build --incremental (no ambient truncation)",
+            f"rc={p_at1.returncode} stdout={p_at1.stdout!r} stderr={p_at1.stderr!r}",
+        )
+        p_at2 = subprocess.run([str(c) for c in amb_tcmd], cwd=str(amb_pkg), env=dict(os.environ, AMB_MANY_FLAG="fail"), capture_output=True, text=True)
+        check(
+            p_at2.returncode != 0 and "2 passed; 18 failed" in p_at2.stdout,
+            "all 18 ambient tests re-execute and fail when env changes (2 pure cached pass)",
+            f"rc={p_at2.returncode} stdout={p_at2.stdout!r} stderr={p_at2.stderr!r}",
+        )
+
+        # 7n. Auto mkdir -p on `sweat-native build -o <missing/nested/dir/app>` (cold, raw hit, release)
+        if "native" in Path(compiler).name:
+            mk_pkg = tmp / "automkdirpkg"
+            (mk_pkg / "src").mkdir(parents=True, exist_ok=True)
+            (mk_pkg / "sweat.json").write_text('{"name":"automkdirpkg","version":"0.1.0","entry":"src/main.swt"}\n')
+            (mk_pkg / "src" / "main.swt").write_text(
+                "module automkdirpkg.main\n"
+                "use std.io (println)\n"
+                "fn main() io { println(\"mkdir-ok\") }\n"
+            )
+            mk_out = mk_pkg / "build" / "dev" / "deep" / "nested" / "app"
+            mk_bcmd = [compiler, "build", ".", "--no-opt", "--incremental", "--cache-dir", str(mk_pkg / "build" / "cache"), "-o", str(mk_out)]
+            p_mk1, _ = run_cmd(mk_bcmd, cwd=mk_pkg)
+            check(p_mk1.returncode == 0 and mk_out.exists(), "sweat-native build -o auto-creates missing parent dirs on cold build", p_mk1.stdout + p_mk1.stderr)
+            p_mk1_run, _ = run_cmd([str(mk_out)], cwd=mk_pkg)
+            check(p_mk1_run.returncode == 0 and "mkdir-ok" in p_mk1_run.stdout, "auto-mkdir cold binary executes cleanly")
+            shutil.rmtree(mk_pkg / "build" / "dev")
+            p_mk2, _ = run_cmd(mk_bcmd, cwd=mk_pkg)
+            check(p_mk2.returncode == 0 and mk_out.exists(), "sweat-native build -o auto-creates missing parent dirs on Tier-1 raw cache hit", p_mk2.stdout + p_mk2.stderr)
+            p_mk2_run, _ = run_cmd([str(mk_out)], cwd=mk_pkg)
+            check(p_mk2_run.returncode == 0 and "mkdir-ok" in p_mk2_run.stdout, "auto-mkdir raw-hit binary executes cleanly")
+            mk_rel = mk_pkg / "build" / "rel" / "deep" / "app"
+            p_mkr, _ = run_cmd([compiler, "build", ".", "--release", "--strip", "-o", str(mk_rel)], cwd=mk_pkg)
+            check(p_mkr.returncode == 0 and mk_rel.exists(), "sweat-native build --release -o auto-creates missing parent dirs", p_mkr.stdout + p_mkr.stderr)
+
+        # 7o. Pure std.strings allowlist vs ambient count_file_mapped
+        pstr_pkg = tmp / "purestrpkg"
+        (pstr_pkg / "src").mkdir(parents=True, exist_ok=True)
+        (pstr_pkg / "sweat.json").write_text('{"name":"purestrpkg","version":"0.1.0","entry":"src/main.swt"}\n')
+        (pstr_pkg / "src" / "ops.swt").write_text(
+            "module purestrpkg.ops\n"
+            "use std.strings (Builder, lines, trim_ascii, split_ascii_whitespace, count_ascii_words)\n\n"
+            "pub fn check_str() -> Int {\n"
+            "  var b = Builder.new()\n"
+            "  b.push_str(\"  hello world  \")\n"
+            "  let t = trim_ascii(b.as_string())\n"
+            "  var ws = split_ascii_whitespace(t)\n"
+            "  let w = ws.count()\n"
+            "  var ls = lines(\"a\\nb\\nc\")\n"
+            "  var lc: USize = 0usize\n"
+            "  loop {\n"
+            "    match ls.next_range() { .some(_) { lc += 1usize } .none { break } }\n"
+            "  }\n"
+            "  let cw = count_ascii_words(t.as_bytes(), t.len(), false).unwrap_or(0usize)\n"
+            "  if w == 2usize && lc == 3usize && cw == 2usize { 1 } else { 0 }\n"
+            "}\n"
+            'test "pure_std_strings" { assert(check_str() == 1) }\n'
+        )
+        (pstr_pkg / "src" / "main.swt").write_text(
+            "module purestrpkg.main\n"
+            "use purestrpkg.ops (check_str)\n"
+            "fn main() { let _ = check_str() }\n"
+        )
+        pstr_tcmd = [compiler, "test", ".", "--no-opt", "--incremental", "--cache-dir", str(pstr_pkg / "build" / "cache")]
+        p_st1, _ = run_cmd(pstr_tcmd, cwd=pstr_pkg)
+        check(p_st1.returncode == 0, "pure std.strings allowlist cold test passes", p_st1.stdout + p_st1.stderr)
+        p_st2 = subprocess.run(
+            [str(c) for c in pstr_tcmd],
+            cwd=str(pstr_pkg),
+            env=dict(os.environ, SWEAT_CACHE_TRACE="1"),
+            capture_output=True,
+            text=True,
+        )
+        check(
+            p_st2.returncode == 0 and "cache hit test" in p_st2.stderr,
+            "pure std.strings items hit Tier-1 test cache",
+            f"rc={p_st2.returncode} stderr={p_st2.stderr!r}",
+        )
+        st_path = pstr_pkg / "src" / "ops.swt"
+        st_orig = st_path.read_text()
+        st_path.write_text(st_orig.replace("{ 1 } else { 0 }", "{ 2 } else { 0 }"))
+        p_st3, _ = run_cmd(pstr_tcmd, cwd=pstr_pkg)
+        check(p_st3.returncode != 0, "mutated std.strings caller invalidates Tier-1 test cache")
+        st_path.write_text(st_orig)
+
+        # Ambient std.strings item (count_file_mapped) must NOT hit Tier-1 test cache
+        astr_pkg = tmp / "ambstrpkg"
+        (astr_pkg / "src").mkdir(parents=True, exist_ok=True)
+        (astr_pkg / "sweat.json").write_text('{"name":"ambstrpkg","version":"0.1.0","entry":"src/main.swt"}\n')
+        data_file = astr_pkg / "data.txt"
+        data_file.write_text("one two\n")
+        (astr_pkg / "src" / "main.swt").write_text(
+            "module ambstrpkg.main\n"
+            "use std.strings (count_file_mapped)\n"
+            "fn main() io { let _ = count_file_mapped(\"data.txt\", true, true) }\n"
+            'test "amb_count_file_mapped" {\n'
+            '  match count_file_mapped("data.txt", true, true) {\n'
+            '    .some((lines, words, _)) { assert(lines == 1usize && words == 2usize) }\n'
+            '    .none { assert(false) }\n'
+            '  }\n'
+            '}\n'
+        )
+        astr_tcmd = [compiler, "test", ".", "--no-opt", "--incremental", "--cache-dir", str(astr_pkg / "build" / "cache")]
+        p_as1, _ = run_cmd(astr_tcmd, cwd=astr_pkg)
+        check(p_as1.returncode == 0, "ambient std.strings count_file_mapped test passes on matching file", p_as1.stdout + p_as1.stderr)
+        data_file.write_text("one two three\nfour\n")
+        p_as2, _ = run_cmd(astr_tcmd, cwd=astr_pkg)
+        check(p_as2.returncode != 0, "ambient std.strings count_file_mapped re-executes and catches changed disk file", p_as2.stdout + p_as2.stderr)
 
     print(f"\nSummary: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

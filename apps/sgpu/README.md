@@ -1,6 +1,6 @@
 # `sgpu` (`apps/sgpu`)
 
-Native Sweat GPU shader reflection, codegen, module bundling, deterministic mock & live Vulkan 1.3 headless renderer, and PNG diffing CLI (`sgpu 1.3.2`).
+Native Sweat GPU shader reflection, codegen, module bundling, deterministic mock & live Vulkan 1.3 headless renderer, and PNG diffing CLI (`sgpu 1.3.3`).
 
 ## Build
 

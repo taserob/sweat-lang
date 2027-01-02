@@ -156,7 +156,20 @@ def check_intrinsics(runtime: dict) -> None:
             params, args = "", "callback"
         target = "wasm32" if name.startswith("wasi_") else "x86_64-linux"
         by_target[target].append(f"fn check_{name}({params}){effects} -> {result} {{ std.rt.{name}({args}) }}")
-    registered = re.findall(r'add_intr\([^\n]*p\.mod_std_rt, "(\w+)"', (ROOT / "compiler/src/types.swt").read_text())
+    registered = []
+    for raw_line in (ROOT / "compiler/src/types.swt").read_text().splitlines():
+        m_lit = re.search(r'add_intr\([^\n]*p\.mod_std_rt, "(\w+)"', raw_line)
+        if m_lit:
+            registered.append(m_lit.group(1))
+            continue
+        m_tbl = re.search(r'let tbl = str_lit\("([^"]+)"\)', raw_line)
+        if m_tbl:
+            for entry in m_tbl.group(1).split(";"):
+                if not entry:
+                    continue
+                fl = ord(entry[0]) - 48 if ord(entry[0]) <= 57 else ord(entry[0]) - 55
+                if (fl >> 2) == 0:
+                    registered.append(entry[3:])
     check("dictionary runtime matches public compiler registrations",
           names == [item for item in registered if item != "envp_base"]
           and len(set(names)) == len(names) and runtime["symbol_count"] == len(names) + 1

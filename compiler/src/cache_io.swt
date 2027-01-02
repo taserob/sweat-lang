@@ -1,26 +1,51 @@
 module sweatc.cache_io
 
 use std.rt (
-  syscall, argc, argv, load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  syscall, argc, argv, str_ptr, str_len, load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
   ptr_from_int, int_from_ptr, to_int, to_u8, to_u32, to_u64, to_usize, addr_of, copy_bytes,
   wrapping_add, wrapping_sub, rotr, blake3_hash8_avx2
 )
 use sweatc.host (
   HOST_MACOS, HOST_WINDOWS, SYS_OPENAT, SYS_GETDENTS64, SYS_NEWFSTATAT,
-  SYS_LSEEK, SYS_READLINKAT, STAT_MODE_OFFSET, O_NOFOLLOW, O_DIRECTORY
+  SYS_LSEEK, SYS_READLINKAT, SYS_RENAMEAT, SYS_GETPID, STAT_MODE_OFFSET, STAT_UID_OFFSET, O_NOFOLLOW, O_DIRECTORY
 )
 use sweatc.sys (
-  AT_FDCWD, O_RDONLY, O_CLOEXEC, FILE_DATA, FILE_EXECUTABLE, S_IFMT, S_IFREG, S_IFDIR, EINTR,
+  AT_FDCWD, O_RDONLY, O_CLOEXEC, FILE_DATA, FILE_EXECUTABLE, S_IFMT, S_IFREG, S_IFDIR, EINTR, EEXIST,
   ptr_add, null_ptr, is_null, file_size, close_fd, read_exact,
-  stat_path, unlink_at, load_u16_le, open_dir_nofollow
+  stat_path, stat_fd, unlink_at, unlink_from, load_u16_le, open_dir_nofollow, mkdir_p_cstr,
+  effective_uid, mkdir_private, create_exclusive, finish_file, rename_from, fill_random
 )
 use sweatc.mem (
-  Arena, Str, ByteBuf, arena_alloc, arena_calloc, arena_join_path, memcpy_raw, mem_getenv,
+  Arena, Str, ByteBuf, arena_alloc, arena_calloc, arena_join_path, memcpy_raw, mem_getenv, ensure_parent_dir,
+  U32Vec, u32vec_new, u32vec_get, u32vec_push, record_name,
   str_empty, str_lit, str_eq, str_eq_lit, str_starts_with, str_from_cstr, str_parse_u64, str_find_range, publish_bytes, arena_strdup,
-  bbuf_new, bbuf_str, bbuf_push, bbuf_lit, bbuf_append, bbuf_u32_le, bbuf_u64_le, write_str
+  bbuf_new, bbuf_str, bbuf_push, bbuf_lit, bbuf_append, bbuf_u32_le, bbuf_u64_le, bbuf_u64_dec, bbuf_as_cstr, write_str
 )
 
+// Direct O(N) environment lookups via `mem_getenv`'s cached `envp` snapshot
+// (zero heap allocations and compatible with the pinned v1.0.0 seed).
+@inline(never)
+pub(pkg) fn cio_getenv_eq_lit(ref key: String, ref want: String) unsafe io -> Bool {
+  str_eq_lit(mem_getenv(key), want)
+}
+
+@inline(never)
+pub(pkg) fn cio_getenv_nonempty(ref key: String) unsafe io -> Bool {
+  mem_getenv(key).len != 0usize
+}
+
+@inline(never)
+pub(pkg) fn cio_getenv_arena(inout _a: Arena, ref key: String) unsafe io -> Str {
+  mem_getenv(key)
+}
+
+@inline(never)
+fn cio_getenv_u64(ref key: String) unsafe io -> (Bool, U64) {
+  str_parse_u64(mem_getenv(key))
+}
+
 // Buffer the entire hit line before writing to stderr.
+@inline(never)
 pub(pkg) fn trace_hit(inout a: Arena, ref tier: String, detail: Str) unsafe io {
   var line = bbuf_new(inout a, 32usize + detail.len)
   bbuf_lit(inout a, inout line, "sweat: cache hit ")
@@ -55,7 +80,7 @@ fn stat_self_exe(inout a: Arena, st_buf: RawPtr) unsafe io -> Bool {
   if has_slash {
     return stat_path(raw.ptr, st_buf, 0) == 0
   }
-  let path_env = mem_getenv("PATH")
+  let path_env = cio_getenv_arena(inout a, "PATH")
   if path_env.len == 0usize { return false }
   var start: USize = 0usize
   while start <= path_env.len {
@@ -84,6 +109,11 @@ const CIO_SYS_MMAP: Int = 9
 const CIO_SYS_MUNMAP: Int = 215
 @cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
 const CIO_SYS_MUNMAP: Int = 11
+
+@cfg(target_arch = "aarch64")
+const CIO_SYS_LINKAT: Int = 37
+@cfg(not(target_arch = "aarch64"))
+const CIO_SYS_LINKAT: Int = 265
 
 const CIO_B3_CHUNK_START: U32 = 1u32
 const CIO_B3_CHUNK_END: U32 = 2u32
@@ -245,6 +275,43 @@ fn cio_b3_compress_cv(cv: RawPtr, blk: RawPtr, counter: U64, blen: U32, flags: U
   store_u32(out8, 28usize, s7 ^ s15)
 }
 
+/* Hash one chunk of 1..1024 bytes (or the empty message) with the vector
+   helper in single-chunk mode: flags bit 31 selects the mode, bits 16..20
+   hold the block count, bits 8..14 the final block length, bit 15 requests
+   ROOT on the last block, and bits 0..7 carry the base flags. The input is
+   copied to a zero-padded buffer so the final partial block is defined. */
+@cold @inline(never)
+fn cio_b3_chunk_fast(
+  dp: RawPtr, len: USize, key_ptr: RawPtr, counter: U64, root: Bool, out32: RawPtr
+) unsafe -> Bool {
+  var tmp: [U8; 1024] = [0u8; 1024]
+  var in_p = dp
+  if len < 1024usize {
+    let tp = addr_of(tmp[0usize])
+    if len > 0usize { copy_bytes(tp, dp, len) }
+    in_p = tp
+  }
+  var out_cvs: [U32; 64] = [0u32; 64]
+  let nb = if len == 0usize { 1usize } else { (len + 63usize) / 64usize }
+  let last_len = if len == 0usize { 0usize } else { len - (nb - 1usize) * 64usize }
+  var fl = 0x80000000u32 | (to_u32(nb) << 16u32) | (to_u32(last_len) << 8u32)
+  if root { fl = fl | 0x8000u32 }
+  let op = addr_of(out_cvs[0usize])
+  if !blake3_hash8_avx2(in_p, key_ptr, counter, fl, op) { return false }
+  store_u64(out32, 0usize, load_u64(op, 0usize))
+  store_u64(out32, 8usize, load_u64(op, 8usize))
+  store_u64(out32, 16usize, load_u64(op, 16usize))
+  store_u64(out32, 24usize, load_u64(op, 24usize))
+  true
+}
+
+/* Scalar single-block parent compression avoids 4-lane NEON transpose and
+   256 B output-buffer setup overhead on every tree node (600+ per dev ELF). */
+@inline(always)
+fn cio_b3_parent(cv: RawPtr, blk: RawPtr, flags: U32, out32: RawPtr) unsafe -> Unit {
+  cio_b3_compress_cv(cv, blk, 0u64, 64u32, flags, out32)
+}
+
 /* Zero-allocation stack-only BLAKE3-256 with AVX2/NEON 8-chunk batching. */
 @cold @inline(never)
 fn cio_b3_hash_raw(dp: RawPtr, len: USize, out32: RawPtr) unsafe -> Unit {
@@ -254,6 +321,7 @@ fn cio_b3_hash_raw(dp: RawPtr, len: USize, out32: RawPtr) unsafe -> Unit {
   ]
   let key_ptr = addr_of(iv[0usize])
   if len <= 64usize {
+    if cio_b3_chunk_fast(dp, len, key_ptr, 0u64, true, out32) { return }
     let fl = CIO_B3_CHUNK_START | CIO_B3_CHUNK_END | CIO_B3_ROOT
     if len == 64usize {
       cio_b3_compress_cv(key_ptr, dp, 0u64, 64u32, fl, out32)
@@ -266,6 +334,7 @@ fn cio_b3_hash_raw(dp: RawPtr, len: USize, out32: RawPtr) unsafe -> Unit {
     return
   }
   if len <= 1024usize {
+    if cio_b3_chunk_fast(dp, len, key_ptr, 0u64, true, out32) { return }
     var cv: [U32; 8] = [0u32; 8]
     let cvp = addr_of(cv[0usize])
     cio_b3_compress_cv(key_ptr, dp, 0u64, 64u32, CIO_B3_CHUNK_START, cvp)
@@ -295,13 +364,13 @@ fn cio_b3_hash_raw(dp: RawPtr, len: USize, out32: RawPtr) unsafe -> Unit {
   var pos: USize = 0usize
   while len - pos > 8192usize {
     if !blake3_hash8_avx2(ptr_add(dp, pos), key_ptr, chunk_ctr, 0u32, out_cvs_p) { break }
-    cio_b3_compress_cv(key_ptr, out_cvs_p, 0u64, 64u32, CIO_B3_PARENT, out_cvs_p)
-    cio_b3_compress_cv(key_ptr, ptr_add(out_cvs_p, 64usize), 0u64, 64u32, CIO_B3_PARENT, ptr_add(out_cvs_p, 32usize))
-    cio_b3_compress_cv(key_ptr, ptr_add(out_cvs_p, 128usize), 0u64, 64u32, CIO_B3_PARENT, ptr_add(out_cvs_p, 64usize))
-    cio_b3_compress_cv(key_ptr, ptr_add(out_cvs_p, 192usize), 0u64, 64u32, CIO_B3_PARENT, ptr_add(out_cvs_p, 96usize))
-    cio_b3_compress_cv(key_ptr, out_cvs_p, 0u64, 64u32, CIO_B3_PARENT, out_cvs_p)
-    cio_b3_compress_cv(key_ptr, ptr_add(out_cvs_p, 64usize), 0u64, 64u32, CIO_B3_PARENT, ptr_add(out_cvs_p, 32usize))
-    cio_b3_compress_cv(key_ptr, out_cvs_p, 0u64, 64u32, CIO_B3_PARENT, ptr_add(stack_p, sp * 32usize))
+    cio_b3_parent(key_ptr, out_cvs_p, CIO_B3_PARENT, out_cvs_p)
+    cio_b3_parent(key_ptr, ptr_add(out_cvs_p, 64usize), CIO_B3_PARENT, ptr_add(out_cvs_p, 32usize))
+    cio_b3_parent(key_ptr, ptr_add(out_cvs_p, 128usize), CIO_B3_PARENT, ptr_add(out_cvs_p, 64usize))
+    cio_b3_parent(key_ptr, ptr_add(out_cvs_p, 192usize), CIO_B3_PARENT, ptr_add(out_cvs_p, 96usize))
+    cio_b3_parent(key_ptr, out_cvs_p, CIO_B3_PARENT, out_cvs_p)
+    cio_b3_parent(key_ptr, ptr_add(out_cvs_p, 64usize), CIO_B3_PARENT, ptr_add(out_cvs_p, 32usize))
+    cio_b3_parent(key_ptr, out_cvs_p, CIO_B3_PARENT, ptr_add(stack_p, sp * 32usize))
     sp = wrapping_add(sp, 1usize)
     chunk_ctr = wrapping_add(chunk_ctr, 8u64)
     pos = wrapping_add(pos, 8192usize)
@@ -309,20 +378,50 @@ fn cio_b3_hash_raw(dp: RawPtr, len: USize, out32: RawPtr) unsafe -> Unit {
     while (total & 1u64) == 0u64 {
       sp = wrapping_sub(sp, 1usize)
       let pair_p = ptr_add(stack_p, wrapping_sub(sp, 1usize) * 32usize)
-      cio_b3_compress_cv(key_ptr, pair_p, 0u64, 64u32, CIO_B3_PARENT, pair_p)
+      cio_b3_parent(key_ptr, pair_p, CIO_B3_PARENT, pair_p)
       total = total >> 1u64
+    }
+  }
+  // Remaining full 1024-byte chunks (leaving the final chunk for the
+  // root-bearing tail below) can use the parallel helper instead of the
+  // scalar per-chunk path. Pad to its 8-chunk input; unused CVs are ignored.
+  var tail_chunks = (len - pos - 1usize) / 1024usize
+  if tail_chunks >= 2usize {
+    var tmp8: [U8; 8192] = [0u8; 8192]
+    let tp = addr_of(tmp8[0usize])
+    let tail_bytes = tail_chunks * 1024usize
+    memcpy_raw(tp, ptr_add(dp, pos), tail_bytes)
+    if blake3_hash8_avx2(tp, key_ptr, chunk_ctr, 0u32, out_cvs_p) {
+      var ci: USize = 0usize
+      while ci < tail_chunks {
+        let dst = ptr_add(stack_p, sp * 32usize)
+        memcpy_raw(dst, ptr_add(out_cvs_p, ci * 32usize), 32usize)
+        sp = wrapping_add(sp, 1usize)
+        chunk_ctr = wrapping_add(chunk_ctr, 1u64)
+        ci += 1usize
+        var total = chunk_ctr
+        while (total & 1u64) == 0u64 {
+          sp = wrapping_sub(sp, 1usize)
+          let pair_p = ptr_add(stack_p, wrapping_sub(sp, 1usize) * 32usize)
+          cio_b3_parent(key_ptr, pair_p, CIO_B3_PARENT, pair_p)
+          total = total >> 1u64
+        }
+      }
+      pos = wrapping_add(pos, tail_bytes)
     }
   }
   while len - pos > 1024usize {
     let dst = ptr_add(stack_p, sp * 32usize)
     let cbase = ptr_add(dp, pos)
-    cio_b3_compress_cv(key_ptr, cbase, chunk_ctr, 64u32, CIO_B3_CHUNK_START, dst)
-    var boff: USize = 64usize
-    while boff < 960usize {
-      cio_b3_compress_cv(dst, ptr_add(cbase, boff), chunk_ctr, 64u32, 0u32, dst)
-      boff = wrapping_add(boff, 64usize)
+    if !cio_b3_chunk_fast(cbase, 1024usize, key_ptr, chunk_ctr, false, dst) {
+      cio_b3_compress_cv(key_ptr, cbase, chunk_ctr, 64u32, CIO_B3_CHUNK_START, dst)
+      var boff: USize = 64usize
+      while boff < 960usize {
+        cio_b3_compress_cv(dst, ptr_add(cbase, boff), chunk_ctr, 64u32, 0u32, dst)
+        boff = wrapping_add(boff, 64usize)
+      }
+      cio_b3_compress_cv(dst, ptr_add(cbase, 960usize), chunk_ctr, 64u32, CIO_B3_CHUNK_END, dst)
     }
-    cio_b3_compress_cv(dst, ptr_add(cbase, 960usize), chunk_ctr, 64u32, CIO_B3_CHUNK_END, dst)
     sp = wrapping_add(sp, 1usize)
     chunk_ctr = wrapping_add(chunk_ctr, 1u64)
     pos = wrapping_add(pos, 1024usize)
@@ -330,39 +429,41 @@ fn cio_b3_hash_raw(dp: RawPtr, len: USize, out32: RawPtr) unsafe -> Unit {
     while (total & 1u64) == 0u64 {
       sp = wrapping_sub(sp, 1usize)
       let pair_p = ptr_add(stack_p, wrapping_sub(sp, 1usize) * 32usize)
-      cio_b3_compress_cv(key_ptr, pair_p, 0u64, 64u32, CIO_B3_PARENT, pair_p)
+      cio_b3_parent(key_ptr, pair_p, CIO_B3_PARENT, pair_p)
       total = total >> 1u64
     }
   }
   let fin_cv = ptr_add(stack_p, sp * 32usize)
-  var first = true
-  while pos + 64usize < len {
-    if first {
-      cio_b3_compress_cv(key_ptr, ptr_add(dp, pos), chunk_ctr, 64u32, CIO_B3_CHUNK_START, fin_cv)
-      first = false
-    } else {
-      cio_b3_compress_cv(fin_cv, ptr_add(dp, pos), chunk_ctr, 64u32, 0u32, fin_cv)
+  if !cio_b3_chunk_fast(ptr_add(dp, pos), len - pos, key_ptr, chunk_ctr, false, fin_cv) {
+    var first = true
+    while pos + 64usize < len {
+      if first {
+        cio_b3_compress_cv(key_ptr, ptr_add(dp, pos), chunk_ctr, 64u32, CIO_B3_CHUNK_START, fin_cv)
+        first = false
+      } else {
+        cio_b3_compress_cv(fin_cv, ptr_add(dp, pos), chunk_ctr, 64u32, 0u32, fin_cv)
+      }
+      pos = wrapping_add(pos, 64usize)
     }
-    pos = wrapping_add(pos, 64usize)
-  }
-  let rem = len - pos
-  let last_in = if first { key_ptr } else { fin_cv }
-  let start_bit = if first { CIO_B3_CHUNK_START } else { 0u32 }
-  let last_fl = CIO_B3_CHUNK_END | start_bit
-  if rem == 64usize {
-    cio_b3_compress_cv(last_in, ptr_add(dp, pos), chunk_ctr, 64u32, last_fl, fin_cv)
-  } else {
-    var blk: [U64; 8] = [0u64; 8]
-    let bp = addr_of(blk[0usize])
-    copy_bytes(bp, ptr_add(dp, pos), rem)
-    cio_b3_compress_cv(last_in, bp, chunk_ctr, to_u32(rem), last_fl, fin_cv)
+    let rem = len - pos
+    let last_in = if first { key_ptr } else { fin_cv }
+    let start_bit = if first { CIO_B3_CHUNK_START } else { 0u32 }
+    let last_fl = CIO_B3_CHUNK_END | start_bit
+    if rem == 64usize {
+      cio_b3_compress_cv(last_in, ptr_add(dp, pos), chunk_ctr, 64u32, last_fl, fin_cv)
+    } else {
+      var blk: [U64; 8] = [0u64; 8]
+      let bp = addr_of(blk[0usize])
+      copy_bytes(bp, ptr_add(dp, pos), rem)
+      cio_b3_compress_cv(last_in, bp, chunk_ctr, to_u32(rem), last_fl, fin_cv)
+    }
   }
   while sp > 1usize {
     sp = wrapping_sub(sp, 1usize)
     let pair_p = ptr_add(stack_p, sp * 32usize)
-    cio_b3_compress_cv(key_ptr, pair_p, 0u64, 64u32, CIO_B3_PARENT, pair_p)
+    cio_b3_parent(key_ptr, pair_p, CIO_B3_PARENT, pair_p)
   }
-  cio_b3_compress_cv(key_ptr, stack_p, 0u64, 64u32, CIO_B3_PARENT | CIO_B3_ROOT, out32)
+  cio_b3_parent(key_ptr, stack_p, CIO_B3_PARENT | CIO_B3_ROOT, out32)
 }
 
 @cold @inline(never)
@@ -371,7 +472,7 @@ fn cio_hex_nibble(v: U8) -> U8 {
 }
 
 @cold @inline(never)
-fn cio_b3_to_hex(inout a: Arena, raw32: RawPtr) unsafe -> Str {
+pub(pkg) fn cio_b3_to_hex(inout a: Arena, raw32: RawPtr) unsafe -> Str {
   let dst = arena_alloc(inout a, 65usize)
   var i: USize = 0usize
   while i < 32usize {
@@ -385,6 +486,7 @@ fn cio_b3_to_hex(inout a: Arena, raw32: RawPtr) unsafe -> Str {
 }
 
 /* Rewind the open compiler binary for hashing or seek to its final sample. */
+@inline(never)
 fn cio_lseek(fd: Int, off: Int) unsafe io -> Bool {
   var r = syscall(SYS_LSEEK, fd, off, 0)
   while r == -EINTR {
@@ -406,10 +508,23 @@ fn cio_exe_full_hash_read(inout a: Arena, fd: Int, size: USize) unsafe io -> Str
   cio_b3_to_hex(inout a, addr_of(dig[0usize]))
 }
 
+/* Process-lifetime cache for `build_exe_key` (inherited across fork() COW so
+   speculative pretest children skip re-reading/hashing `/proc/self/exe`). */
+var CIO_EXE_KEY_BUF: [U8; 128] = [0u8; 128]
+var CIO_EXE_KEY_LEN: U32 = 0u32
+
+@cold @inline(never)
+pub(pkg) fn cio_seed_exe_key(ptr: RawPtr, len: USize) unsafe -> Unit {
+  if len == 128usize && !is_null(ptr) {
+    memcpy_raw(addr_of(CIO_EXE_KEY_BUF[0usize]), ptr, 128usize)
+    CIO_EXE_KEY_LEN = 128u32
+  }
+}
+
 /* Compute exe guard directly from memory pointers (zero syscalls when mmapped). */
 @cold @inline(never)
 fn cio_exe_guard_from_mem(inout a: Arena, mp: RawPtr, size: USize, key: Str) unsafe -> Str {
-  let cap = 65536usize
+  let cap = 4096usize
   let first = if size < cap { size } else { cap }
   let has_tail = size > cap
   let tail_len = if has_tail { cap } else { 0usize }
@@ -429,11 +544,11 @@ fn cio_exe_guard_from_mem(inout a: Arena, mp: RawPtr, size: USize, key: Str) uns
   cio_b3_to_hex(inout a, addr_of(dig[0usize]))
 }
 
-/* Checksum the memo itself as well as the first and last 64 KiB. Sampling
+/* Checksum the memo itself as well as the first and last 4 KiB. Sampling
    cannot detect an edit in the middle: invalidate on inode change time too. */
 @cold @inline(never)
 fn cio_exe_guard(inout a: Arena, fd: Int, size: USize, key: Str) unsafe io -> Str {
-  let cap = 65536usize
+  let cap = 4096usize
   if key.len > cap { return str_empty() }
   let first = if size < cap { size } else { cap }
   let has_tail = size > cap
@@ -459,6 +574,7 @@ fn cio_exe_guard(inout a: Arena, fd: Int, size: USize, key: Str) unsafe io -> St
 // Linux x86-64 and AArch64 share these stat offsets. A user can restore
 // mtime after an in-place edit, but utimensat also changes ctime. The
 // desktop stat adapters only provide the first five fields.
+@inline(never)
 fn exe_stamp(inout a: Arena, st: RawPtr) unsafe -> Str {
   var stamp = bbuf_new(inout a, 64usize)
   bbuf_lit(inout a, inout stamp, "SWEATEX2")
@@ -488,6 +604,12 @@ pub(pkg) fn analysis_exe_key(inout a: Arena, cache_dir: Str, st: RawPtr) unsafe 
 // 64-byte guard hex. Old, truncated and corrupt records cause a full rehash.
 // Desktop adapters have no /proc/self/exe, so retain their stat-based key.
 pub(pkg) fn build_exe_key(inout a: Arena, cache_dir: Str, st: RawPtr) unsafe io -> Str {
+  if CIO_EXE_KEY_LEN > 0u32 {
+    let n_c = to_usize(CIO_EXE_KEY_LEN)
+    let dst = arena_alloc(inout a, n_c)
+    memcpy_raw(dst, addr_of(CIO_EXE_KEY_BUF[0usize]), n_c)
+    return Str(ptr: dst, len: n_c)
+  }
   if HOST_MACOS || HOST_WINDOWS {
     if !stat_self_exe(inout a, st) { return str_empty() }
     return exe_stamp(inout a, st)
@@ -510,6 +632,8 @@ pub(pkg) fn build_exe_key(inout a: Arena, cache_dir: Str, st: RawPtr) unsafe io 
       let guard = cio_exe_guard(inout a, fd, n, key)
       if str_eq(guard, Str(ptr: ptr_add(old.ptr, 128usize), len: 64usize)) {
         close_fd(fd)
+        memcpy_raw(addr_of(CIO_EXE_KEY_BUF[0usize]), key.ptr, 128usize)
+        CIO_EXE_KEY_LEN = 128u32
         return key
       }
     }
@@ -539,6 +663,10 @@ pub(pkg) fn build_exe_key(inout a: Arena, cache_dir: Str, st: RawPtr) unsafe io 
     }
     let _ = syscall(CIO_SYS_MUNMAP, mp, n, 0, 0, 0, 0)
     close_fd(fd)
+    if key.len == 128usize {
+      memcpy_raw(addr_of(CIO_EXE_KEY_BUF[0usize]), key.ptr, 128usize)
+      CIO_EXE_KEY_LEN = 128u32
+    }
     return key
   }
   let full = cio_exe_full_hash_read(inout a, fd, n)
@@ -556,40 +684,62 @@ pub(pkg) fn build_exe_key(inout a: Arena, cache_dir: Str, st: RawPtr) unsafe io 
     }
   }
   close_fd(fd)
+  if key.len == 128usize {
+    memcpy_raw(addr_of(CIO_EXE_KEY_BUF[0usize]), key.ptr, 128usize)
+    CIO_EXE_KEY_LEN = 128u32
+  }
   key
 }
 
 const CIO_STAT_SIZE_OFF: USize = 48usize
 const CIO_STAT_MTIME_OFF: USize = 88usize
 
-// Cache entries are optional, length-delimited binary data. Inspect the same
-// open descriptor we read, and never wait for a writer on a stale FIFO.
-pub fn cache_read(inout a: Arena, path: Str, limit: USize, st: RawPtr) unsafe io -> Str {
+// Keep the descriptor open on success so a verified executable can be run
+// even if a concurrent publisher replaces the directory entry. The caller
+// owns the returned descriptor. Never block on a stale FIFO.
+pub(pkg) fn cache_read_open(inout a: Arena, path: Str, limit: USize, st: RawPtr) unsafe io -> (Int, Str) {
   let nonblock = 2048
   let fd = syscall(SYS_OPENAT, AT_FDCWD, path.ptr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | nonblock, 0)
-  if fd < 0 { return str_empty() }
+  if fd < 0 { return (-1, str_empty()) }
   let size = file_size(fd, st)
-  if size <= 0 || to_usize(size) > limit || (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) != S_IFREG {
-    close_fd(fd)
-    return str_empty()
+  if size > 0 && to_usize(size) <= limit && (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) == S_IFREG {
+    let data = arena_alloc(inout a, to_usize(size))
+    if read_exact(fd, data, to_usize(size)) {
+      return (fd, Str(ptr: data, len: to_usize(size)))
+    }
   }
-  let data = arena_alloc(inout a, to_usize(size))
-  let ok = read_exact(fd, data, to_usize(size))
   close_fd(fd)
-  if !ok { return str_empty() }
-  Str(ptr: data, len: to_usize(size))
+  (-1, str_empty())
+}
+
+@inline(never)
+pub fn cache_read(inout a: Arena, path: Str, limit: USize, st: RawPtr) unsafe io -> Str {
+  let (fd, data) = cache_read_open(inout a, path, limit, st)
+  close_fd(fd)
+  data
 }
 
 // A competing reader must see either the old complete entry or the new one.
 // Replacing a regular file also leaves any other hard links to its inode alone.
+@inline(never)
 pub fn cache_write(inout a: Arena, path: Str, data: Str, st: RawPtr, scratch: RawPtr) unsafe io -> Bool {
   publish_bytes(inout a, path, data, FILE_DATA, st, scratch)
 }
 
-fn cio_getenv_u64(key: String, def_val: U64) unsafe -> U64 {
-  let raw = mem_getenv(key)
-  let (ok, v) = str_parse_u64(raw)
-  if ok { v } else { def_val }
+var CIO_MAX_MB_STATE: U8 = 0u8 // 0=unchecked, 1=unset, 2=explicit
+var CIO_MAX_MB_VAL: U64 = 0u64
+
+fn cio_cache_max_mb(def_val: U64) unsafe io -> (Bool, U64) {
+  if CIO_MAX_MB_STATE == 0u8 {
+    let (ok, v) = cio_getenv_u64("SWEAT_CACHE_MAX_MB")
+    if ok {
+      CIO_MAX_MB_VAL = v
+      CIO_MAX_MB_STATE = 2u8
+    } else {
+      CIO_MAX_MB_STATE = 1u8
+    }
+  }
+  if CIO_MAX_MB_STATE == 2u8 { (true, CIO_MAX_MB_VAL) } else { (false, def_val) }
 }
 
 struct CioEntryVec {
@@ -668,6 +818,7 @@ fn cio_walk_fd(inout a: Arena, dirfd: Int, dir: Str, st_buf: RawPtr, inout out: 
   }
 }
 
+@inline(never)
 fn cio_walk(inout a: Arena, dir: Str, st_buf: RawPtr, inout out: CioEntryVec, inout total: U64, remaining: USize) unsafe io -> Unit {
   let fd = open_dir_nofollow(AT_FDCWD, dir.ptr)
   if fd < 0 { return }
@@ -691,7 +842,7 @@ pub fn cache_evict_if_needed(inout a: Arena, cache_dir: Str, default_max_mb: U64
 
 pub(pkg) fn cache_evict_depth(inout a: Arena, cache_dir: Str, default_max_mb: U64, st_buf: RawPtr, depth: USize) unsafe io -> USize {
   if cache_dir.len == 0usize { return 0usize }
-  let max_mb = cio_getenv_u64("SWEAT_CACHE_MAX_MB", default_max_mb)
+  let (_, max_mb) = cio_cache_max_mb(default_max_mb)
   if max_mb == 0u64 { return 0usize }
   // A wrapped MiB limit would evict the entire cache on the next build.
   let limit_bytes = if max_mb > 17592186044415u64 { 0xffffffffffffffffu64 } else { max_mb * 1048576u64 }
@@ -738,14 +889,14 @@ pub(pkg) fn cache_evict_depth(inout a: Arena, cache_dir: Str, default_max_mb: U6
 }
 
 /* =========================================================================
-   Incremental Dev-Loop Snapshot (SWDV1) & Verified ELF64 Function Relinker
+   Incremental Dev-Loop Snapshot (SWDV) & Verified ELF64 Function Relinker
    All helpers below are @cold @inline(never) so hot single-file builds never
    fault these pages or grow LOAD0.
    ========================================================================= */
 
 pub(pkg) const SWDV_KIND_TEST: U32 = 1u32
 pub(pkg) const SWDV_KIND_BUILD: U32 = 2u32
-pub(pkg) const SWDV_VER: U32 = 2u32
+pub(pkg) const SWDV_VER: U32 = 3u32
 pub(pkg) const SWDV_HDR_LEN: USize = 128usize
 pub(pkg) const SWDV_FILE_STRIDE: USize = 112usize
 
@@ -818,6 +969,7 @@ pub(pkg) struct DevSnapView {
   pub files_off: USize
   pub edges_off: USize
   pub tail_off: USize
+  pub fn_offsets: RawPtr
 }
 
 @cold @inline(never)
@@ -825,8 +977,22 @@ pub(pkg) fn dev_snap_empty() unsafe -> DevSnapView {
   DevSnapView(
     valid: false, pkg_safe: false, kind: 0u32,
     n_files: 0usize, n_edges: 0usize, n_tests: 0usize, n_fns: 0usize,
-    raw: str_empty(), files_off: 0usize, edges_off: 0usize, tail_off: 0usize
+    raw: str_empty(), files_off: 0usize, edges_off: 0usize, tail_off: 0usize, fn_offsets: null_ptr()
   )
+}
+
+// Both dependency snapshots and cached test manifests carry a checksum
+// covering the lookup key and the complete record, including test flags.
+pub(pkg) fn dev_payload_read(
+  inout a: Arena, path: Str, scope_key: Str, limit: USize, st_buf: RawPtr
+) unsafe io -> Str {
+  let data = cache_read(inout a, path, limit, st_buf)
+  if data.len <= 32usize { return str_empty() }
+  let payload = Str(ptr: data.ptr, len: data.len - 32usize)
+  let check_buf = arena_alloc(inout a, 32usize)
+  cio_blake3_bind_raw(inout a, scope_key, payload, check_buf)
+  if !cio_hash32_eq(check_buf, ptr_add(data.ptr, payload.len)) { return str_empty() }
+  payload
 }
 
 @cold @inline(never)
@@ -838,15 +1004,20 @@ pub(pkg) fn dev_snap_read(
   want_n_files: USize,
   st_buf: RawPtr
 ) unsafe io -> DevSnapView {
+  let payload = dev_payload_read(inout a, path, scope_key, 67108864usize, st_buf)
+  dev_snap_view(inout a, payload, want_kind, want_n_files)
+}
+
+// Decode either a verified cache entry or the exact bytes just produced by
+// this compiler. A concurrent publisher can replace the path after a write.
+@cold @inline(never)
+pub(pkg) fn dev_snap_view(
+  inout a: Arena, payload: Str, want_kind: U32, want_n_files: USize
+) unsafe -> DevSnapView {
   let empty = dev_snap_empty()
-  let data = cache_read(inout a, path, 67108864usize, st_buf)
-  if data.len < SWDV_HDR_LEN + 32usize { return empty }
-  let pay_len = data.len - 32usize
-  let payload = Str(ptr: data.ptr, len: pay_len)
-  let check_buf = arena_alloc(inout a, 32usize)
-  cio_blake3_bind_raw(inout a, scope_key, payload, check_buf)
-  if !cio_hash32_eq(check_buf, ptr_add(data.ptr, pay_len)) { return empty }
-  let p = data.ptr
+  let pay_len = payload.len
+  if pay_len < SWDV_HDR_LEN { return empty }
+  let p = payload.ptr
   if load_u8(p, 0usize) != 83u8 || load_u8(p, 1usize) != 87u8 || load_u8(p, 2usize) != 68u8 || load_u8(p, 3usize) != 86u8 {
     return empty
   }
@@ -865,15 +1036,19 @@ pub(pkg) fn dev_snap_read(
   let edges_off = files_off + n_files * SWDV_FILE_STRIDE
   let tail_off = edges_off + n_edges * 4usize
   if tail_off > pay_len { return empty }
-  /* Validate per-file edge spans */
+  // File spans must partition the edge array. The reverse graph allocates
+  // one entry per edge, even when several files import the same module.
   var i: USize = 0usize
+  var next_edge = 0usize
   while i < n_files {
     let foff = files_off + i * SWDV_FILE_STRIDE
     let es = to_usize(load_u32(p, foff + 100usize))
     let ec = to_usize(load_u32(p, foff + 104usize))
-    if es > n_edges || ec > n_edges - es { return empty }
+    if es != next_edge || ec > n_edges - es { return empty }
+    next_edge += ec
     i += 1usize
   }
+  if next_edge != n_edges { return empty }
   /* Validate all edges point to valid file indices */
   i = 0usize
   while i < n_edges {
@@ -882,26 +1057,39 @@ pub(pkg) fn dev_snap_read(
   }
   /* Validate variable-length tail records */
   var cur = tail_off
+  var fn_offsets = null_ptr()
   if kind == SWDV_KIND_TEST {
+    if n_fns != 0usize { return empty }
     var ti: USize = 0usize
     while ti < n_tests {
       if cur + 12usize > pay_len { return empty }
       let fidx = to_usize(load_u32(p, cur + 0usize))
       let nlen = to_usize(load_u32(p, cur + 8usize))
-      if fidx >= n_files || nlen > pay_len - (cur + 12usize) { return empty }
+      if fidx >= n_files || load_u32(p, cur + 4usize) > 1u32 || nlen > pay_len - (cur + 12usize) { return empty }
+      if (load_u32(p, files_off + fidx * SWDV_FILE_STRIDE + 96usize) & DF_HAS_TESTS) == 0u32 { return empty }
       cur = cur + 12usize + nlen
       ti += 1usize
     }
   } else if kind == SWDV_KIND_BUILD {
-    var fi: USize = 0usize
-    while fi < n_fns {
-      if cur + 80usize > pay_len { return empty }
-      let fidx = to_usize(load_u32(p, cur + 0usize))
-      let slen = to_usize(load_u32(p, cur + 76usize))
-      if fidx >= n_files || slen > pay_len - (cur + 80usize) { return empty }
-      cur = cur + 80usize + slen
-      fi += 1usize
+    if n_tests != 0usize { return empty }
+    // Relinking indexes this variable-length tail by file and ordinal.
+    // Validate both, including the declared count for files with no functions.
+    fn_offsets = arena_alloc(inout a, n_files * 4usize)
+    var remaining = n_fns
+    for file in 0usize..n_files {
+      store_u32(fn_offsets, file * 4usize, to_u32(cur))
+      let count = to_usize(load_u32(p, files_off + file * SWDV_FILE_STRIDE + 108usize))
+      if count > remaining { return empty }
+      for ord in 0usize..count {
+        if (cur + 80usize > pay_len || to_usize(load_u32(p, cur)) != file ||
+            to_usize(load_u32(p, cur + 4usize)) != ord) { return empty }
+        let slen = to_usize(load_u32(p, cur + 76usize))
+        if slen > pay_len - (cur + 80usize) { return empty }
+        cur = cur + 80usize + slen
+      }
+      remaining -= count
     }
+    if remaining != 0usize { return empty }
   } else {
     return empty
   }
@@ -917,8 +1105,36 @@ pub(pkg) fn dev_snap_read(
     raw: payload,
     files_off: files_off,
     edges_off: edges_off,
-    tail_off: tail_off
+    tail_off: tail_off,
+    fn_offsets: fn_offsets
   )
+}
+
+// SWDV and SWAT both store two words followed by a framed test name.
+// The caller has validated the complete tail before decoding any results.
+@inline(never)
+pub(pkg) fn dev_test_record(data: RawPtr, inout pos: USize) unsafe -> (USize, U32, Str) {
+  let index = to_usize(load_u32(data, pos))
+  let flags = load_u32(data, pos + 4usize)
+  let size = to_usize(load_u32(data, pos + 8usize))
+  let name = Str(ptr: ptr_add(data, pos + 12usize), len: size)
+  pos += 12usize + size
+  (index, flags, name)
+}
+
+// Only a successful, warning-free test run may advance the cached hashes.
+pub(pkg) fn dev_updated_tests(
+  inout a: Arena, ref snap: DevSnapView, suite: RawPtr, dirty: RawPtr, hashes: RawPtr
+) unsafe -> Str {
+  let updated = arena_alloc(inout a, snap.raw.len)
+  memcpy_raw(updated, snap.raw.ptr, snap.raw.len)
+  memcpy_raw(ptr_add(updated, 32usize), suite, 32usize)
+  for i in 0usize..snap.n_files {
+    if load_u8(dirty, i) != 0u8 {
+      memcpy_raw(ptr_add(updated, snap.files_off + i * SWDV_FILE_STRIDE), ptr_add(hashes, i * 32usize), 32usize)
+    }
+  }
+  Str(ptr: updated, len: snap.raw.len)
 }
 
 @cold @inline(never)
@@ -938,94 +1154,75 @@ pub(pkg) fn dev_snap_write(
   bbuf_append(inout a, inout out, mac, 32usize)
   let ok = cache_write(inout a, path, Str(ptr: out.ptr, len: out.len), st_buf, scratch)
   if ok {
-    let _ = cache_evict_if_needed(inout a, cache_dir, 512u64, st_buf)
+    let (explicit, _) = cio_cache_max_mb(512u64)
+    if explicit { let _ = cache_evict_if_needed(inout a, cache_dir, 512u64, st_buf) }
   }
   ok
 }
 
-/* Reverse-BFS from all DF_AMBIENT_IO files over import edges to mark every test file
-   that directly or transitively depends on ambient I/O (std.fs/env/net/time/etc.).
-   Such tests MUST always run live and never be satisfied from cached test results. */
+// Walk imports backwards from the edited files, or from all ambient I/O
+// when there is no edit mask. Both paths need the same transitive users.
 @cold @inline(never)
-pub(pkg) fn dev_graph_ambient_tests(
-  inout a: Arena,
-  ref snap: DevSnapView,
-  out_amb_tests: RawPtr
-) unsafe -> USize {
+fn dev_graph_users(inout a: Arena, ref snap: DevSnapView, dirty: RawPtr, seen: RawPtr) unsafe {
   let n = snap.n_files
   let p = snap.raw.ptr
-  var seed_cnt: USize = 0usize
-  var i: USize = 0usize
-  while i < n {
-    let fflags = load_u32(p, snap.files_off + i * SWDV_FILE_STRIDE + 96usize)
-    if (fflags & DF_AMBIENT_IO) != 0u32 { seed_cnt += 1usize }
-    i += 1usize
-  }
-  if seed_cnt == 0usize { return 0usize }
-  let rev_head = arena_alloc(inout a, n * 4usize)
-  i = 0usize
-  while i < n {
-    store_u32(rev_head, i * 4usize, 0xffffffffu32)
-    i += 1usize
-  }
-  let rev_src = arena_alloc(inout a, (snap.n_edges + 1usize) * 4usize)
-  let rev_nxt = arena_alloc(inout a, (snap.n_edges + 1usize) * 4usize)
-  var ec: USize = 0usize
-  i = 0usize
-  while i < n {
-    let foff = snap.files_off + i * SWDV_FILE_STRIDE
-    let es = to_usize(load_u32(p, foff + 100usize))
-    let cnt = to_usize(load_u32(p, foff + 104usize))
-    var k: USize = 0usize
-    while k < cnt {
-      let dst = to_usize(load_u32(p, snap.edges_off + (es + k) * 4usize))
-      store_u32(rev_src, ec * 4usize, to_u32(i))
-      store_u32(rev_nxt, ec * 4usize, load_u32(rev_head, dst * 4usize))
-      store_u32(rev_head, dst * 4usize, to_u32(ec))
-      ec += 1usize
-      k += 1usize
+  var queue = u32vec_new(inout a, n)
+  for i in 0usize..n {
+    let seed = if is_null(dirty) {
+      (load_u32(p, snap.files_off + i * SWDV_FILE_STRIDE + 96usize) & DF_AMBIENT_IO) != 0u32
+    } else {
+      load_u8(dirty, i) != 0u8
     }
-    i += 1usize
-  }
-  let rev_seen = arena_calloc(inout a, n)
-  let queue = arena_alloc(inout a, (n + 1usize) * 4usize)
-  var qh: USize = 0usize
-  var qt: USize = 0usize
-  i = 0usize
-  while i < n {
-    let fflags = load_u32(p, snap.files_off + i * SWDV_FILE_STRIDE + 96usize)
-    if (fflags & DF_AMBIENT_IO) != 0u32 {
-      store_u8(rev_seen, i, 1u8)
-      store_u32(queue, qt * 4usize, to_u32(i))
-      qt += 1usize
+    if seed {
+      store_u8(seen, i, 1u8)
+      u32vec_push(inout a, inout queue, to_u32(i))
     }
-    i += 1usize
   }
-  while qh < qt {
-    let cur = to_usize(load_u32(queue, qh * 4usize))
-    qh += 1usize
-    var e = load_u32(rev_head, cur * 4usize)
-    while e != 0xffffffffu32 {
-      let src = to_usize(load_u32(rev_src, to_usize(e) * 4usize))
-      if load_u8(rev_seen, src) == 0u8 {
-        store_u8(rev_seen, src, 1u8)
-        store_u32(queue, qt * 4usize, to_u32(src))
-        qt += 1usize
+  if queue.len == 0usize || snap.n_edges == 0usize { return }
+
+  // One-based linked lists of [importer, next edge], zero terminates a list.
+  let heads = arena_calloc(inout a, n * 4usize)
+  let edges = arena_alloc(inout a, snap.n_edges * 8usize)
+  for i in 0usize..n {
+    let file = snap.files_off + i * SWDV_FILE_STRIDE
+    let first = to_usize(load_u32(p, file + 100usize))
+    let count = to_usize(load_u32(p, file + 104usize))
+    for e in first..(first + count) {
+      let dst = to_usize(load_u32(p, snap.edges_off + e * 4usize))
+      store_u32(edges, e * 8usize, to_u32(i))
+      store_u32(edges, e * 8usize + 4usize, load_u32(heads, dst * 4usize))
+      store_u32(heads, dst * 4usize, to_u32(e + 1usize))
+    }
+  }
+  var cursor = 0usize
+  while cursor < queue.len {
+    let cur = to_usize(u32vec_get(queue, cursor))
+    cursor += 1usize
+    var link = load_u32(heads, cur * 4usize)
+    while link != 0u32 {
+      let off = (to_usize(link) - 1usize) * 8usize
+      let src = load_u32(edges, off)
+      if load_u8(seen, to_usize(src)) == 0u8 {
+        store_u8(seen, to_usize(src), 1u8)
+        u32vec_push(inout a, inout queue, src)
       }
-      e = load_u32(rev_nxt, to_usize(e) * 4usize)
+      link = load_u32(edges, off + 4usize)
     }
   }
-  var amb_t_cnt: USize = 0usize
-  i = 0usize
-  while i < n {
-    let fflags = load_u32(p, snap.files_off + i * SWDV_FILE_STRIDE + 96usize)
-    if load_u8(rev_seen, i) != 0u8 && (fflags & DF_HAS_TESTS) != 0u32 {
-      store_u8(out_amb_tests, i, 1u8)
-      amb_t_cnt += 1usize
-    }
-    i += 1usize
+}
+
+// Tests depending on ambient I/O always run live, even without source edits.
+@cold @inline(never)
+pub(pkg) fn dev_graph_ambient_tests(inout a: Arena, ref snap: DevSnapView, tests: RawPtr) unsafe -> USize {
+  dev_graph_users(inout a, snap, null_ptr(), tests)
+  var count = 0usize
+  for i in 0usize..snap.n_files {
+    if load_u8(tests, i) == 0u8 { continue }
+    let flags = load_u32(snap.raw.ptr, snap.files_off + i * SWDV_FILE_STRIDE + 96usize)
+    if (flags & DF_HAS_TESTS) == 0u32 { store_u8(tests, i, 0u8) }
+    else { count += 1usize }
   }
-  amb_t_cnt
+  count
 }
 
 /* Reverse-BFS from dirty_mask over import edges to find affected test files,
@@ -1039,105 +1236,18 @@ pub(pkg) fn dev_graph_test_closure(
   amb_tests: RawPtr,
   affected_tests: RawPtr,
   subset_mask: RawPtr
-) unsafe -> (USize, USize) {
-  let n = snap.n_files
-  let p = snap.raw.ptr
-  /* Build reverse adjacency list */
-  let rev_head = arena_alloc(inout a, n * 4usize)
-  var i: USize = 0usize
-  while i < n {
-    store_u32(rev_head, i * 4usize, 0xffffffffu32)
-    i += 1usize
-  }
-  let rev_src = arena_alloc(inout a, (snap.n_edges + 1usize) * 4usize)
-  let rev_nxt = arena_alloc(inout a, (snap.n_edges + 1usize) * 4usize)
-  var ec: USize = 0usize
-  i = 0usize
-  while i < n {
-    let foff = snap.files_off + i * SWDV_FILE_STRIDE
-    let es = to_usize(load_u32(p, foff + 100usize))
-    let cnt = to_usize(load_u32(p, foff + 104usize))
-    var k: USize = 0usize
-    while k < cnt {
-      let dst = to_usize(load_u32(p, snap.edges_off + (es + k) * 4usize))
-      store_u32(rev_src, ec * 4usize, to_u32(i))
-      store_u32(rev_nxt, ec * 4usize, load_u32(rev_head, dst * 4usize))
-      store_u32(rev_head, dst * 4usize, to_u32(ec))
-      ec += 1usize
-      k += 1usize
-    }
-    i += 1usize
-  }
-  /* Reverse-BFS from dirty_mask */
-  let rev_seen = arena_calloc(inout a, n)
-  let queue = arena_alloc(inout a, (n + 1usize) * 4usize)
-  var qh: USize = 0usize
-  var qt: USize = 0usize
-  i = 0usize
-  while i < n {
-    if load_u8(dirty_mask, i) != 0u8 {
-      store_u8(rev_seen, i, 1u8)
-      store_u32(queue, qt * 4usize, to_u32(i))
-      qt += 1usize
-    }
-    i += 1usize
-  }
-  while qh < qt {
-    let cur = to_usize(load_u32(queue, qh * 4usize))
-    qh += 1usize
-    var e = load_u32(rev_head, cur * 4usize)
-    while e != 0xffffffffu32 {
-      let src = to_usize(load_u32(rev_src, to_usize(e) * 4usize))
-      if load_u8(rev_seen, src) == 0u8 {
-        store_u8(rev_seen, src, 1u8)
-        store_u32(queue, qt * 4usize, to_u32(src))
-        qt += 1usize
-      }
-      e = load_u32(rev_nxt, to_usize(e) * 4usize)
-    }
-  }
-  /* Seed forward-BFS with dirty_mask U amb_tests U {j | rev_seen[j] && has_tests(j)} */
-  var aff_test_files: USize = 0usize
-  var sub_cnt: USize = 0usize
-  qh = 0usize
-  qt = 0usize
-  i = 0usize
-  while i < n {
-    let fflags = load_u32(p, snap.files_off + i * SWDV_FILE_STRIDE + 96usize)
+) unsafe -> USize {
+  dev_graph_users(inout a, snap, dirty_mask, affected_tests)
+  for i in 0usize..snap.n_files {
+    let fflags = load_u32(snap.raw.ptr, snap.files_off + i * SWDV_FILE_STRIDE + 96usize)
     let is_amb = !is_null(amb_tests) && load_u8(amb_tests, i) != 0u8
-    let is_aff_test = is_amb || (load_u8(rev_seen, i) != 0u8 && (fflags & DF_HAS_TESTS) != 0u32)
-    if is_aff_test {
-      store_u8(affected_tests, i, 1u8)
-      aff_test_files += 1usize
-    }
+    let is_aff_test = is_amb || (load_u8(affected_tests, i) != 0u8 && (fflags & DF_HAS_TESTS) != 0u32)
+    store_u8(affected_tests, i, to_u8(is_aff_test))
     if load_u8(dirty_mask, i) != 0u8 || is_aff_test {
       store_u8(subset_mask, i, 1u8)
-      store_u32(queue, qt * 4usize, to_u32(i))
-      qt += 1usize
-      sub_cnt += 1usize
-    }
-    i += 1usize
-  }
-  /* Forward-BFS over snap.edges */
-  while qh < qt {
-    let cur = to_usize(load_u32(queue, qh * 4usize))
-    qh += 1usize
-    let foff = snap.files_off + cur * SWDV_FILE_STRIDE
-    let es = to_usize(load_u32(p, foff + 100usize))
-    let cnt = to_usize(load_u32(p, foff + 104usize))
-    var k: USize = 0usize
-    while k < cnt {
-      let dst = to_usize(load_u32(p, snap.edges_off + (es + k) * 4usize))
-      if load_u8(subset_mask, dst) == 0u8 {
-        store_u8(subset_mask, dst, 1u8)
-        store_u32(queue, qt * 4usize, to_u32(dst))
-        qt += 1usize
-        sub_cnt += 1usize
-      }
-      k += 1usize
     }
   }
-  (aff_test_files, sub_cnt)
+  dev_graph_forward_closure(inout a, snap, subset_mask, subset_mask)
 }
 
 @cold @inline(never)
@@ -1182,6 +1292,87 @@ pub(pkg) fn dev_graph_forward_closure(
 }
 
 /* ---- Verified In-Place ELF64 Function Relinker (x86-64 & AArch64) ---- */
+
+// Keep one list of offsets into the validated snapshot and its private
+// copy. A successful edit must update the ELF and the next lookup's symbol
+// name together. No metadata from a rejected attempt reaches the cache.
+pub(pkg) struct DevRelink {
+  original: Str
+  pub updated: Str
+  pub records: U32Vec
+}
+
+impl DevRelink {
+  @inline(never)
+  pub fn new(inout a: Arena, ref snap: DevSnapView) unsafe -> DevRelink {
+    if snap.kind != SWDV_KIND_BUILD {
+      return DevRelink(original: snap.raw, updated: str_empty(), records: u32vec_new(inout a, 0usize))
+    }
+    let buf = arena_alloc(inout a, snap.raw.len)
+    memcpy_raw(buf, snap.raw.ptr, snap.raw.len)
+    DevRelink(original: snap.raw, updated: Str(ptr: buf, len: snap.raw.len), records: u32vec_new(inout a, 8usize))
+  }
+
+  @inline(never)
+  pub fn collect(inout self, inout a: Arena, ref snap: DevSnapView, file: USize, hashes: RawPtr, ref fns: ByteBuf) unsafe -> Bool {
+    let foff = snap.files_off + file * SWDV_FILE_STRIDE
+    let count = to_usize(load_u32(self.original.ptr, foff + 108usize))
+    if fns.len != count * 72usize { return false }
+    memcpy_raw(ptr_add(self.updated.ptr, foff), ptr_add(hashes, file * 32usize), 32usize)
+    var off = to_usize(load_u32(snap.fn_offsets, file * 4usize))
+    for i in 0usize..count {
+      let old = ptr_add(self.original.ptr, off)
+      let fresh = ptr_add(fns.ptr, i * 72usize)
+      let len = to_usize(load_u32(old, 76usize))
+      // Even a stripped ELF retains rodata, the symbol table and often
+      // SWLN. A changed string, call graph or source line can affect bytes
+      // outside the edited function, including those of its neighbours.
+      if !cio_hash32_eq(ptr_add(old, 44usize), ptr_add(fresh, 40usize)) { return false }
+      if !cio_hash32_eq(ptr_add(old, 12usize), ptr_add(fresh, 8usize)) {
+        let flags = load_u32(old, 8usize) | load_u32(fresh, 4usize)
+        if (flags & (FN_REC_INLINE_ALWAYS | FN_REC_NO_RELINK)) != 0u32 || len == 0usize { return false }
+        u32vec_push(inout a, inout self.records, to_u32(off))
+        memcpy_raw(ptr_add(self.updated.ptr, off + 12usize), ptr_add(fresh, 8usize), 32usize)
+      }
+      off += 80usize + len
+    }
+    true
+  }
+
+  @inline(never)
+  pub fn location(ref self, i: USize) unsafe -> (USize, USize) {
+    let off = to_usize(u32vec_get(self.records, i))
+    (to_usize(load_u32(self.original.ptr, off)), to_usize(load_u32(self.original.ptr, off + 4usize)))
+  }
+
+  @inline(never)
+  pub fn set_symbol(ref self, i: USize, name: Str) unsafe -> Bool {
+    let off = to_usize(u32vec_get(self.records, i))
+    let old = rel_symbol(self.original, off)
+    // Only the eight-digit source hash may change. Subset-local ordinal
+    // suffixes (methods, closures, instantiations) require a full build.
+    if old.len != name.len || !rel_sym_is_order_independent(old) || !rel_sym_is_order_independent(name) { return false }
+    let prefix = old.len - 8usize
+    if !str_eq(Str(ptr: old.ptr, len: prefix), Str(ptr: name.ptr, len: prefix)) { return false }
+    memcpy_raw(ptr_add(self.updated.ptr, off + 80usize), name.ptr, name.len)
+    true
+  }
+
+  @inline(never)
+  fn base_callee(ref self, name: Str) unsafe -> Str {
+    if !rel_sym_is_order_independent(name) { return str_empty() }
+    for i in 0usize..self.records.len {
+      let off = to_usize(u32vec_get(self.records, i))
+      if str_eq(rel_symbol(self.updated, off), name) { return rel_symbol(self.original, off) }
+    }
+    name
+  }
+}
+
+@inline(never)
+fn rel_symbol(snapshot: Str, off: USize) unsafe -> Str {
+  Str(ptr: ptr_add(snapshot.ptr, off + 80usize), len: to_usize(load_u32(snapshot.ptr, off + 76usize)))
+}
 
 @cold @inline(never)
 fn rel_sext8(b: U8) -> Int {
@@ -1239,6 +1430,8 @@ fn rel_a64_rt_name(id: U32) unsafe -> Str {
 }
 
 @cold @inline(never)
+// The first result is the file offset of the name in .strtab, or zero on miss.
+@inline(never)
 fn rel_find_elf_sym(
   elf: Str,
   sym_off: USize,
@@ -1246,8 +1439,8 @@ fn rel_find_elf_sym(
   str_off: USize,
   str_sz: USize,
   name: Str
-) unsafe -> (Bool, U64, U64) {
-  if name.len == 0usize { return (false, 0u64, 0u64) }
+) unsafe -> (USize, U64, U64) {
+  if name.len == 0usize { return (0usize, 0u64, 0u64) }
   var i: USize = 0usize
   while i < sym_cnt {
     let eoff = sym_off + i * 24usize
@@ -1259,12 +1452,12 @@ fn rel_find_elf_sym(
       if load_u8(sp, name.len) == 0u8 && str_eq(Str(ptr: sp, len: name.len), name) {
         let va = load_u64(elf.ptr, eoff + 8usize)
         let sz = load_u64(elf.ptr, eoff + 16usize)
-        return (true, va, sz)
+        return (str_off + st_name, va, sz)
       }
     }
     i += 1usize
   }
-  (false, 0u64, 0u64)
+  (0usize, 0u64, 0u64)
 }
 
 /* Verify and parse _SW_panic_bt reason trampolines on x86-64. */
@@ -1509,7 +1702,7 @@ fn rel_find_swln_ro(ro: Str, text_sz: USize) unsafe -> (Bool, USize, U32) {
 }
 
 /* Decode one ULEB128 u32 from `p[cur..end)`. Returns (ok, val, next_cur). */
-@cold @inline(never)
+@inline(always)
 fn rel_read_uleb32(p: RawPtr, cur_in: USize, end: USize) unsafe -> (Bool, U32, USize) {
   var cur = cur_in
   var val: U32 = 0u32
@@ -1517,6 +1710,7 @@ fn rel_read_uleb32(p: RawPtr, cur_in: USize, end: USize) unsafe -> (Bool, U32, U
   while cur < end && sh < 35u32 {
     let b = load_u8(p, cur)
     cur += 1usize
+    if sh == 28u32 && b > 15u8 { return (false, 0u32, cur) }
     val = val | (to_u32(b & 0x7fu8) << sh)
     if (b & 0x80u8) == 0u8 { return (true, val, cur) }
     sh += 7u32
@@ -1526,15 +1720,11 @@ fn rel_read_uleb32(p: RawPtr, cur_in: USize, end: USize) unsafe -> (Bool, U32, U
 
 /* Verify that `base_elf`'s compact delta-ULEB128 SWLN line table entries inside
    `[fn_code_off, fn_code_off + fn_sz)` match the relinked function's `bt` array
-   `(pc_rel, line, par)` (unified format on both x86-64 & AArch64).
-   When `!has_dwarf` (stripped base), SWLN contains only trap/call records so we require an
-   exact 1-to-1 match. When `has_dwarf` (default --no-opt base), SWLN also includes per-statement
-   records (already verified by `dwarf_sig` + `code_len == old_sz`), so we verify that every
-   `bt` entry matches an exact `(pc, line, par=0)` entry in SWLN in order. */
+   `(pc_rel, line, par)` exactly. Partial emission uses the full build's debug
+   settings, including per-statement records when signal handlers are active. */
 @cold @inline(never)
 fn rel_verify_swln_fn(
   ro: Str,
-  has_dwarf: Bool,
   has_swln: Bool,
   swln_at: USize,
   swln_lval: U32,
@@ -1571,6 +1761,8 @@ fn rel_verify_swln_fn(
       }
     }
     pc += dpc
+    // PCs are monotone; all remaining records belong to later code.
+    if pc >= fn_end { break }
     if (tag & 1u8) != 0u8 {
       let (ok_f, fv, nc) = rel_read_uleb32(ro.ptr, cur, stream_end)
       if !ok_f { return false }
@@ -1596,46 +1788,59 @@ fn rel_verify_swln_fn(
       par = pv
       cur = nc
     }
-    if fni != 0xffffu32 && pc >= fn_code_off && pc < fn_end {
-      if par != 0u32 { return false }
-      if !has_dwarf {
-        if matched >= bt_cnt { return false }
-        let p_rel = to_usize(load_u32(bt_ptr, matched * 12usize + 0usize))
-        let p_ln = load_u32(bt_ptr, matched * 12usize + 4usize)
-        let p_par = load_u32(bt_ptr, matched * 12usize + 8usize)
-        if pc != fn_code_off + p_rel || ln != p_ln || p_par != 0u32 {
-          return false
-        }
-        matched += 1usize
-      } else if matched < bt_cnt {
-        let p_rel = to_usize(load_u32(bt_ptr, matched * 12usize + 0usize))
-        let p_ln = load_u32(bt_ptr, matched * 12usize + 4usize)
-        let p_par = load_u32(bt_ptr, matched * 12usize + 8usize)
-        if p_par != 0u32 { return false }
-        if pc == fn_code_off + p_rel && ln == p_ln {
-          matched += 1usize
-        }
-      }
+    if fni != 0xffffu32 && pc >= fn_code_off {
+      if par != 0u32 || matched >= bt_cnt { return false }
+      let p_rel = to_usize(load_u32(bt_ptr, matched * 12usize))
+      let p_ln = load_u32(bt_ptr, matched * 12usize + 4usize)
+      let p_par = load_u32(bt_ptr, matched * 12usize + 8usize)
+      if pc != fn_code_off + p_rel || ln != p_ln || p_par != 0u32 { return false }
+      matched += 1usize
     }
   }
   matched == bt_cnt
 }
 
-/* Relink `fn_count` newly compiled fn_cache payloads in-place into `base_elf`.
-   `fn_names_ptr` and `fn_payloads_ptr` are arrays of Str pairs (16 B each: ptr@0, len@8).
-   `fn_dwarf_ok_ptr` has 1 byte per function (1 = AST DWARF-line/var/width sig unchanged).
-   Returns empty Str on ANY mismatch, size overflow, SWLN/DWARF drift, or unverified relocation. */
+fn cas_block_add(inout a: Arena, inout blocks: U32Vec, off: U32) unsafe {
+  var i: USize = 0usize
+  let n = blocks.len
+  while i < n {
+    let cur = u32vec_get(blocks, i)
+    if cur == off { return }
+    if cur > off { break }
+    i += 1usize
+  }
+  u32vec_push(inout a, inout blocks, 0u32)
+  var j = blocks.len - 1usize
+  while j > i {
+    store_u32(blocks.ptr, j * 4usize, load_u32(blocks.ptr, (j - 1usize) * 4usize))
+    j -= 1usize
+  }
+  store_u32(blocks.ptr, i * 4usize, off)
+}
+
+fn cas_blocks_mark_range(inout a: Arena, inout blocks: U32Vec, start: USize, len: USize, limit: USize) unsafe {
+  if len == 0usize || start >= limit { return }
+  let end = if len > limit - start { limit } else { start + len }
+  var off = (start / DELTA_BLOCK) * DELTA_BLOCK
+  while off < end {
+    cas_block_add(inout a, inout blocks, to_u32(off))
+    off += DELTA_BLOCK
+  }
+}
+
+// The captured function payloads are private to this relink attempt. Patch
+// them first, so all lookups and rodata checks see the original ELF. Once
+// validated we can reuse a reconstructed image without copying it again.
 @cold @inline(never)
 pub(pkg) fn dev_elf_relink_fns(
   inout a: Arena,
-  base_elf: Str,
+  inout image: CasImage,
   target_a64: Bool,
-  fn_names_ptr: RawPtr,
-  fn_new_names_ptr: RawPtr,
-  fn_payloads_ptr: RawPtr,
-  fn_dwarf_ok_ptr: RawPtr,
-  fn_count: USize
+  ref edits: DevRelink,
+  fn_payloads_ptr: RawPtr
 ) unsafe -> Str {
+  let base_elf = image.bytes
+  let fn_count = edits.records.len
   if base_elf.len < 64usize || fn_count == 0usize { return str_empty() }
   let p = base_elf.ptr
   if load_u8(p, 0usize) != 0x7fu8 || load_u8(p, 1usize) != 69u8 || load_u8(p, 2usize) != 76u8 || load_u8(p, 3usize) != 70u8 {
@@ -1651,33 +1856,9 @@ pub(pkg) fn dev_elf_relink_fns(
   let phnum = to_usize(load_u16_le(p, 56usize))
   let shent = to_usize(load_u16_le(p, 58usize))
   let shnum = to_usize(load_u16_le(p, 60usize))
-  let shstrndx = to_usize(load_u16_le(p, 62usize))
   if phent != 56usize || shent != 64usize || phnum == 0usize || shnum < 4usize { return str_empty() }
-  if phoff + phnum * 56usize > base_elf.len || shoff + shnum * 64usize > base_elf.len { return str_empty() }
-  /* Detect whether base_elf contains any `.debug_*` DWARF sections */
-  var has_dwarf = false
-  if shstrndx == 0usize || shstrndx >= shnum {
-    has_dwarf = true
-  } else {
-    let shstr_sh = shoff + shstrndx * 64usize
-    let shstr_off = to_usize(load_u64(p, shstr_sh + 24usize))
-    let shstr_sz = to_usize(load_u64(p, shstr_sh + 32usize))
-    if load_u32(p, shstr_sh + 4usize) != 3u32 || shstr_off + shstr_sz > base_elf.len {
-      has_dwarf = true
-    } else {
-      var dsi: USize = 0usize
-      while dsi < shnum {
-        let nm_off = to_usize(load_u32(p, shoff + dsi * 64usize))
-        if nm_off < shstr_sz {
-          var nend = nm_off
-          while nend < shstr_sz && load_u8(p, shstr_off + nend) != 0u8 { nend += 1usize }
-          let sname = Str(ptr: ptr_add(p, shstr_off + nm_off), len: nend - nm_off)
-          if str_starts_with(sname, ".debug_") { has_dwarf = true; break }
-        }
-        dsi += 1usize
-      }
-    }
-  }
+  if (phoff > base_elf.len || phnum * 56usize > base_elf.len - phoff ||
+      shoff > base_elf.len || shnum * 64usize > base_elf.len - shoff) { return str_empty() }
   /* Verify LOAD0 starts at file offset 0, vaddr 0, R-X */
   var load0_ok = false
   var pi: USize = 0usize
@@ -1687,7 +1868,7 @@ pub(pkg) fn dev_elf_relink_fns(
       let pf = load_u32(p, po + 4usize)
       let p_off = load_u64(p, po + 8usize)
       let p_va = load_u64(p, po + 16usize)
-      if p_off == 0u64 && p_va == 0u64 && (pf & 5u32) == 5u32 { load0_ok = true }
+      if p_off == 0u64 && p_va == 0u64 && pf == 5u32 { load0_ok = true }
       break
     }
     pi += 1usize
@@ -1711,16 +1892,16 @@ pub(pkg) fn dev_elf_relink_fns(
     let sfo = to_usize(load_u64(p, so + 24usize))
     let ssz = to_usize(load_u64(p, so + 32usize))
     if stype == 1u32 && sflags == 6u64 && text_sz == 0usize {
-      if sva != sfo || sfo + ssz > base_elf.len { return str_empty() }
+      if sva != sfo || sfo > base_elf.len || ssz > base_elf.len - sfo { return str_empty() }
       text_va = sva
       text_sz = ssz
     } else if stype == 1u32 && sflags == 2u64 && ro_sz == 0usize {
-      if sfo + ssz > base_elf.len || sva < sfo { return str_empty() }
+      if sfo > base_elf.len || ssz > base_elf.len - sfo || sva < sfo { return str_empty() }
       ro_va = sva
       ro_off = sfo
       ro_sz = ssz
     } else if stype == 2u32 && sym_sz == 0usize {
-      if load_u64(p, so + 56usize) != 24u64 || sfo + ssz > base_elf.len { return str_empty() }
+      if load_u64(p, so + 56usize) != 24u64 || sfo > base_elf.len || ssz > base_elf.len - sfo || ssz % 24usize != 0usize { return str_empty() }
       sym_off = sfo
       sym_sz = ssz
       sym_link = to_usize(load_u32(p, so + 40usize))
@@ -1732,14 +1913,16 @@ pub(pkg) fn dev_elf_relink_fns(
   if load_u32(p, str_sh + 4usize) != 3u32 { return str_empty() }
   let str_off = to_usize(load_u64(p, str_sh + 24usize))
   let str_sz = to_usize(load_u64(p, str_sh + 32usize))
-  if str_off + str_sz > base_elf.len { return str_empty() }
+  if (str_off < sym_off + sym_sz || str_off > base_elf.len || str_sz > base_elf.len - str_off ||
+      str_off < text_va + text_sz || str_off < ro_off + ro_sz) { return str_empty() }
   let sym_cnt = sym_sz / 24usize
 
   /* Parse and string-verify _SW_panic_bt reason trampolines */
   let reason_va = arena_calloc(inout a, 10usize * 8usize)
   let leaf_va = arena_calloc(inout a, 10usize * 8usize)
-  let (has_bt, bt_va64, bt_sz64) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, str_lit("_SW_panic_bt"))
-  if has_bt && to_usize(bt_va64) >= text_va && to_usize(bt_va64) + to_usize(bt_sz64) <= text_va + text_sz && ro_sz > 0usize {
+  let (bt_name, bt_va64, bt_sz64) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, str_lit("_SW_panic_bt"))
+  if (bt_name != 0usize && to_usize(bt_va64) >= text_va && to_usize(bt_va64) <= text_va + text_sz &&
+      to_usize(bt_sz64) <= text_va + text_sz - to_usize(bt_va64) && ro_sz > 0usize) {
     if target_a64 {
       rel_parse_bt_a64(base_elf, to_usize(bt_va64), to_usize(bt_sz64), ro_va, ro_off, ro_sz, reason_va)
     } else {
@@ -1751,27 +1934,20 @@ pub(pkg) fn dev_elf_relink_fns(
   let ro_slice = if ro_sz > 0usize { Str(ptr: ptr_add(base_elf.ptr, ro_off), len: ro_sz) } else { str_empty() }
   let (has_swln, swln_at, swln_lval) = rel_find_swln_ro(ro_slice, text_sz)
 
-  /* Copy base_elf into mutable arena buffer */
-  let out_ptr = arena_alloc(inout a, base_elf.len)
-  memcpy_raw(out_ptr, base_elf.ptr, base_elf.len)
-
-  /* Relink each dirty function payload in-place */
+  let destinations = arena_alloc(inout a, fn_count * 16usize)
   var fi: USize = 0usize
   while fi < fn_count {
-    let fname = Str(
-      ptr: ptr_from_int(to_usize(load_u64(fn_names_ptr, fi * 16usize + 0usize))),
-      len: to_usize(load_u64(fn_names_ptr, fi * 16usize + 8usize))
-    )
-    let pay = Str(
-      ptr: ptr_from_int(to_usize(load_u64(fn_payloads_ptr, fi * 16usize + 0usize))),
-      len: to_usize(load_u64(fn_payloads_ptr, fi * 16usize + 8usize))
-    )
+    let rec = to_usize(u32vec_get(edits.records, fi))
+    let fname = rel_symbol(edits.original, rec)
+    let pay = record_name(ptr_add(fn_payloads_ptr, fi * 16usize))
     if pay.len < 32usize { return str_empty() }
-    let (found, old_va64, old_sz64) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, fname)
-    if !found { return str_empty() }
+    let (name_off, old_va64, old_sz64) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, fname)
+    if name_off == 0usize { return str_empty() }
     let old_va = to_usize(old_va64)
     let old_sz = to_usize(old_sz64)
-    if old_va < text_va || old_va + old_sz > text_va + text_sz { return str_empty() }
+    if old_va < text_va || old_va > text_va + text_sz || old_sz > text_va + text_sz - old_va { return str_empty() }
+    store_u64(destinations, fi * 16usize, old_va64)
+    store_u64(destinations, fi * 16usize + 8usize, to_u64(name_off))
     let code_len = to_usize(load_u32(pay.ptr, 0usize))
     let ro_len = to_usize(load_u32(pay.ptr, 4usize))
     let fx_cnt = to_usize(load_u32(pay.ptr, 8usize))
@@ -1780,13 +1956,10 @@ pub(pkg) fn dev_elf_relink_fns(
     let ro_poff = code_off + code_len
     let bt_poff = ro_poff + ro_len
     let fx_poff = bt_poff + bt_cnt * 12usize
-    if code_len == 0usize || code_len > old_sz || fx_poff > pay.len { return str_empty() }
-    if has_dwarf {
-      if is_null(fn_dwarf_ok_ptr) || load_u8(fn_dwarf_ok_ptr, fi) == 0u8 || code_len != old_sz {
-        return str_empty()
-      }
-    }
-    if !rel_verify_swln_fn(ro_slice, has_dwarf, has_swln, swln_at, swln_lval, old_va - text_va, old_sz, ptr_add(pay.ptr, bt_poff), bt_cnt) {
+    // A shrink would leave stale offsets in later code. In particular, an
+    // AArch64 subset can use short branches where the complete image cannot.
+    if code_len == 0usize || code_len != old_sz || fx_poff > pay.len { return str_empty() }
+    if !rel_verify_swln_fn(ro_slice, has_swln, swln_at, swln_lval, old_va - text_va, old_sz, ptr_add(pay.ptr, bt_poff), bt_cnt) {
       return str_empty()
     }
     if target_a64 && ((code_len & 3usize) != 0usize || (old_va & 3usize) != 0usize || (old_sz & 3usize) != 0usize) {
@@ -1795,28 +1968,12 @@ pub(pkg) fn dev_elf_relink_fns(
     var ro_match_va: USize = 0usize
     if ro_len > 0usize {
       if ro_sz < ro_len { return str_empty() }
-      let hay = Str(ptr: ptr_add(base_elf.ptr, ro_off), len: ro_sz)
       let needle = Str(ptr: ptr_add(pay.ptr, ro_poff), len: ro_len)
-      let at = str_find_range(hay, 0usize, hay.len, needle)
-      if at == hay.len { return str_empty() }
+      let at = str_find_range(ro_slice, 0usize, ro_sz, needle)
+      if at == ro_sz { return str_empty() }
       ro_match_va = ro_va + at
     }
-    /* Copy machine code and pad unused tail with arch NOP */
-    let dst = ptr_add(out_ptr, old_va)
-    memcpy_raw(dst, ptr_add(pay.ptr, code_off), code_len)
-    if target_a64 {
-      var pad = code_len
-      while pad < old_sz {
-        store_u32(dst, pad, 0xd503201fu32)
-        pad += 4usize
-      }
-    } else {
-      var pad = code_len
-      while pad < old_sz {
-        store_u8(dst, pad, 0x90u8)
-        pad += 1usize
-      }
-    }
+    let dst = ptr_add(pay.ptr, code_off)
     /* Apply every fixup with full bounds and range validation */
     var pos = fx_poff
     var vi: USize = 0usize
@@ -1838,32 +1995,14 @@ pub(pkg) fn dev_elf_relink_fns(
           let disp = to_int(ro_match_va + tv) - to_int(old_va + nr)
           if disp < -2147483648 || disp > 2147483647 { return str_empty() }
           store_u32(dst, pr, to_u32(to_u64(disp) & 0xffffffffu64))
+          if load_u32(dst, pr) != load_u32(p, old_va + pr) { return str_empty() }
         } else if kind == 1u8 || kind == 7u8 {
           /* CACHE_CALL / CACHE_COLD_CALL */
           if tv == 0usize || pos + tv > pay.len { return str_empty() }
-          let cname_raw = Str(ptr: ptr_add(pay.ptr, pos), len: tv)
+          let cname = edits.base_callee(Str(ptr: ptr_add(pay.ptr, pos), len: tv))
           pos += tv
-          var cname = cname_raw
-          var remapped = false
-          var rm: USize = 0usize
-          while rm < fn_count {
-            let nn = Str(
-              ptr: ptr_from_int(to_usize(load_u64(fn_new_names_ptr, rm * 16usize + 0usize))),
-              len: to_usize(load_u64(fn_new_names_ptr, rm * 16usize + 8usize))
-            )
-            if str_eq(cname_raw, nn) {
-              cname = Str(
-                ptr: ptr_from_int(to_usize(load_u64(fn_names_ptr, rm * 16usize + 0usize))),
-                len: to_usize(load_u64(fn_names_ptr, rm * 16usize + 8usize))
-              )
-              remapped = true
-              break
-            }
-            rm += 1usize
-          }
-          if !remapped && !rel_sym_is_order_independent(cname) { return str_empty() }
           let (cf, cva, _) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, cname)
-          if !cf { return str_empty() }
+          if cf == 0usize { return str_empty() }
           let disp = to_int(cva) - to_int(old_va + nr)
           if disp < -2147483648 || disp > 2147483647 { return str_empty() }
           store_u32(dst, pr, to_u32(to_u64(disp) & 0xffffffffu64))
@@ -1898,29 +2037,10 @@ pub(pkg) fn dev_elf_relink_fns(
           tgt_va = to_u64(ro_match_va + tv)
         } else if kind == 1u8 {
           if tv == 0usize || pos + tv > pay.len { return str_empty() }
-          let cname_raw = Str(ptr: ptr_add(pay.ptr, pos), len: tv)
+          let cname = edits.base_callee(Str(ptr: ptr_add(pay.ptr, pos), len: tv))
           pos += tv
-          var cname = cname_raw
-          var remapped = false
-          var rm: USize = 0usize
-          while rm < fn_count {
-            let nn = Str(
-              ptr: ptr_from_int(to_usize(load_u64(fn_new_names_ptr, rm * 16usize + 0usize))),
-              len: to_usize(load_u64(fn_new_names_ptr, rm * 16usize + 8usize))
-            )
-            if str_eq(cname_raw, nn) {
-              cname = Str(
-                ptr: ptr_from_int(to_usize(load_u64(fn_names_ptr, rm * 16usize + 0usize))),
-                len: to_usize(load_u64(fn_names_ptr, rm * 16usize + 8usize))
-              )
-              remapped = true
-              break
-            }
-            rm += 1usize
-          }
-          if !remapped && !rel_sym_is_order_independent(cname) { return str_empty() }
           let (cf, cva, _) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, cname)
-          if !cf { return str_empty() }
+          if cf == 0usize { return str_empty() }
           tgt_va = cva
         } else if kind == 3u8 {
           if tv >= 200usize && tv < 210usize {
@@ -1931,66 +2051,251 @@ pub(pkg) fn dev_elf_relink_fns(
             let rtn = rel_a64_rt_name(to_u32(tv))
             if rtn.len == 0usize { return str_empty() }
             let (rf, rva, _) = rel_find_elf_sym(base_elf, sym_off, sym_cnt, str_off, str_sz, rtn)
-            if !rf { return str_empty() }
+            if rf == 0usize { return str_empty() }
             tgt_va = rva
           }
         } else {
           return str_empty()
         }
         if !rel_apply_a64_fixup(dst, pr, fkind, to_u64(old_va + pr), tgt_va) { return str_empty() }
+        // Reject an accidental match elsewhere in .rodata. Checking the
+        // patched word works for ADR and both halves of ADRP + ADD.
+        if kind == 2u8 && load_u32(dst, pr) != load_u32(p, old_va + pr) { return str_empty() }
         vi += 1usize
       }
     }
     if pos != pay.len { return str_empty() }
     fi += 1usize
   }
+  // Patch the verified buffer in place. Record the 512-byte blocks that the
+  // patch will touch so publishing can emit a one-hop delta without copying
+  // or rescanning the complete image.
+  for i in 0usize..fn_count {
+    let addr = to_usize(load_u64(destinations, i * 16usize))
+    let name_off = to_usize(load_u64(destinations, i * 16usize + 8usize))
+    let name = rel_symbol(edits.updated, to_usize(u32vec_get(edits.records, i)))
+    let pay = record_name(ptr_add(fn_payloads_ptr, i * 16usize))
+    cas_blocks_mark_range(inout a, inout image.blocks, addr, to_usize(load_u32(pay.ptr, 0usize)), base_elf.len)
+    cas_blocks_mark_range(inout a, inout image.blocks, name_off, name.len, base_elf.len)
+  }
+  let out_ptr = base_elf.ptr
+  for i in 0usize..fn_count {
+    let addr = to_usize(load_u64(destinations, i * 16usize))
+    let name_off = to_usize(load_u64(destinations, i * 16usize + 8usize))
+    let name = rel_symbol(edits.updated, to_usize(u32vec_get(edits.records, i)))
+    let pay = record_name(ptr_add(fn_payloads_ptr, i * 16usize))
+    memcpy_raw(ptr_add(out_ptr, addr), ptr_add(pay.ptr, 32usize), to_usize(load_u32(pay.ptr, 0usize)))
+    memcpy_raw(ptr_add(out_ptr, name_off), name.ptr, name.len)
+  }
   Str(ptr: out_ptr, len: base_elf.len)
 }
 
-/* Read & verify a CAS object from <cache_dir>/obj/<key>.bin + .b3 */
+/* Every record, including a sparse relink, is bound to its own cache key.
+   Validate keys here as well as at the raw reference boundary: a snapshot
+   or a delta may supply a second key used to construct a path. */
 @cold @inline(never)
-pub(pkg) fn dev_cas_read_obj(inout a: Arena, cache_dir: Str, obj_key: Str, st_buf: RawPtr) unsafe io -> Str {
-  if obj_key.len != 64usize { return str_empty() }
+fn cas_read_record(inout a: Arena, cache_dir: Str, obj_key: Str, st_buf: RawPtr) unsafe io -> (Str, Str) {
+  if obj_key.len != 64usize { return (str_empty(), str_empty()) }
+  for i in 0usize..64usize {
+    let b = load_u8(obj_key.ptr, i)
+    if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return (str_empty(), str_empty()) }
+  }
   let obj_path = cio_cas_path(inout a, cache_dir, "obj", obj_key, ".bin")
   let sum_path = cio_cas_path(inout a, cache_dir, "obj", obj_key, ".b3")
   let expected = cache_read(inout a, sum_path, 64usize, st_buf)
-  if expected.len != 64usize { return str_empty() }
+  if expected.len != 64usize { return (str_empty(), str_empty()) }
   let obj_bytes = cache_read(inout a, obj_path, 268435456usize, st_buf)
-  if obj_bytes.len == 0usize { return str_empty() }
+  if obj_bytes.len == 0usize { return (str_empty(), str_empty()) }
   let actual = cio_blake3_hex(inout a, obj_bytes.ptr, obj_bytes.len)
   var bb = bbuf_new(inout a, 128usize)
   bbuf_str(inout a, inout bb, obj_key)
   bbuf_str(inout a, inout bb, actual)
   let bind = cio_blake3_hex(inout a, bb.ptr, bb.len)
-  if !str_eq(bind, expected) { return str_empty() }
-  obj_bytes
+  if !str_eq(bind, expected) { return (str_empty(), str_empty()) }
+  (obj_bytes, bind)
 }
 
-/* Publish a newly relinked ELF binary to `final_out` and CAS (`obj/` + `raw/`). */
+// Keep relinks one hop from an ordinary, complete object. A later edit
+// compares against that same object, so old edits can be evicted in any
+// order. A missing or replaced base produces a normal cache miss.
+pub(pkg) struct CasImage {
+  pub bytes: Str
+  pub key: Str
+  pub binding: Str
+  /* 512-byte block offsets that differ from the immutable base object. */
+  pub blocks: U32Vec
+}
+
+const DELTA_BLOCK: USize = 512usize
+const DELTA_HEADER: USize = 136usize // "SWDELTA1", base key, base binding
+
 @cold @inline(never)
-pub(pkg) fn dev_cas_publish_patched(
+pub(pkg) fn dev_cas_read_obj(inout a: Arena, cache_dir: Str, obj_key: Str, st_buf: RawPtr) unsafe io -> CasImage {
+  let (data, sum) = cas_read_record(inout a, cache_dir, obj_key, st_buf)
+  var blocks = u32vec_new(inout a, 4usize)
+  if !str_starts_with(data, "SWDELTA1") {
+    return CasImage(bytes: data, key: obj_key, binding: sum, blocks: blocks)
+  }
+  let miss = CasImage(bytes: str_empty(), key: str_empty(), binding: str_empty(), blocks: blocks)
+  if data.len < DELTA_HEADER { return miss }
+  let key = Str(ptr: ptr_add(data.ptr, 8usize), len: 64usize)
+  let expected = Str(ptr: ptr_add(data.ptr, 72usize), len: 64usize)
+  let (base, binding) = cas_read_record(inout a, cache_dir, key, st_buf)
+  if base.len == 0usize || str_starts_with(base, "SWDELTA1") || !str_eq(expected, binding) { return miss }
+  // The verified base buffer is private to this invocation. Apply the delta
+  // blocks in place; the caller patches it in place and publishes a new
+  // one-hop delta against the same immutable base key and binding.
+  var pos = DELTA_HEADER
+  var next = 0usize
+  while pos < data.len {
+    if data.len - pos < 4usize { return miss }
+    let off = to_usize(load_u32(data.ptr, pos))
+    pos += 4usize
+    if off < next || off >= base.len || off % DELTA_BLOCK != 0usize { return miss }
+    let size = if base.len - off < DELTA_BLOCK { base.len - off } else { DELTA_BLOCK }
+    if size > data.len - pos { return miss }
+    memcpy_raw(ptr_add(base.ptr, off), ptr_add(data.ptr, pos), size)
+    u32vec_push(inout a, inout blocks, to_u32(off))
+    next = off + size
+    pos += size
+  }
+  CasImage(bytes: base, key: key, binding: binding, blocks: blocks)
+}
+
+@cold @inline(never)
+fn cas_relink_record(inout a: Arena, ref image: CasImage, patched: Str) unsafe -> Str {
+  if patched.len != image.bytes.len || patched.len <= DELTA_HEADER || image.blocks.len == 0usize {
+    return patched
+  }
+  var delta = bbuf_new(inout a, DELTA_HEADER + image.blocks.len * (DELTA_BLOCK + 4usize))
+  bbuf_lit(inout a, inout delta, "SWDELTA1")
+  bbuf_str(inout a, inout delta, image.key)
+  bbuf_str(inout a, inout delta, image.binding)
+  var prev = 0usize
+  for i in 0usize..image.blocks.len {
+    let off = to_usize(u32vec_get(image.blocks, i))
+    if off < prev || off >= patched.len || off % DELTA_BLOCK != 0usize { return patched }
+    let size = if patched.len - off < DELTA_BLOCK { patched.len - off } else { DELTA_BLOCK }
+    // Bound temporary memory for dense edits; a full object is a new base.
+    if delta.len + 4usize + size > patched.len / 2usize { return patched }
+    bbuf_u32_le(inout a, inout delta, to_u32(off))
+    bbuf_append(inout a, inout delta, ptr_add(patched.ptr, off), size)
+    prev = off + size
+  }
+  Str(ptr: delta.ptr, len: delta.len)
+}
+
+/* Private 0700 staging directory under `cache_dir` shared across a multi-file
+   atomic publish (same UID/mode/O_EXCL/lstat/renameat guarantees as
+   `publish_bytes`, eliminating redundant mkdir/rmdir pairs on warm edits). */
+struct CasBatchStage {
+  dir: Str
+  dir_fd: Int
+}
+
+@cold @inline(never)
+fn cas_batch_open(inout a: Arena, cache_dir: Str, st_buf: RawPtr, scratch: RawPtr) unsafe io -> CasBatchStage {
+  let bad = CasBatchStage(dir: str_empty(), dir_fd: -1)
+  if HOST_MACOS || HOST_WINDOWS || cache_dir.len == 0usize { return bad }
+  let rbytes = arena_alloc(inout a, 16usize)
+  var ensured = false
+  var attempt: Int = 0
+  while attempt < 8 {
+    if !fill_random(rbytes, 16usize) { return bad }
+    var pb = bbuf_new(inout a, cache_dir.len + 64usize)
+    bbuf_str(inout a, inout pb, cache_dir)
+    if load_u8(cache_dir.ptr, cache_dir.len - 1usize) != 47u8 { bbuf_push(inout a, inout pb, 47u8) }
+    bbuf_lit(inout a, inout pb, ".sweat-build-")
+    bbuf_u64_dec(inout a, inout pb, load_u64(rbytes, 0usize))
+    bbuf_push(inout a, inout pb, 45u8)
+    bbuf_u64_dec(inout a, inout pb, load_u64(rbytes, 8usize))
+    let dir = bbuf_as_cstr(inout a, inout pb)
+    let r = mkdir_private(dir.ptr)
+    if r == 0 {
+      let fd = open_dir_nofollow(AT_FDCWD, dir.ptr)
+      if fd < 0 {
+        let _ = unlink_at(dir.ptr, 512)
+        return bad
+      }
+      let uid = to_u32(effective_uid())
+      if stat_fd(fd, st_buf) == 0 && load_u32(st_buf, STAT_UID_OFFSET) == uid && (load_u32(st_buf, STAT_MODE_OFFSET) & 511u32) == 448u32 {
+        return CasBatchStage(dir: dir, dir_fd: fd)
+      }
+      close_fd(fd)
+      let _ = unlink_at(dir.ptr, 512)
+      return bad
+    }
+    if r == -EEXIST { attempt += 1; continue }
+    if !ensured && !is_null(scratch) {
+      ensured = true
+      if mkdir_p_cstr(cache_dir.ptr, cache_dir.len, scratch) { attempt += 1; continue }
+    }
+    return bad
+  }
+  bad
+}
+
+@cold @inline(never)
+fn cas_batch_put(
+  ref stg: CasBatchStage, name: Str, target: Str, data: Str, mode: Int, st_buf: RawPtr, scratch: RawPtr
+) unsafe io -> Bool {
+  if stg.dir_fd < 0 { return false }
+  let fd = create_exclusive(stg.dir_fd, name.ptr, FILE_DATA)
+  if fd < 0 { return false }
+  if !finish_file(fd, data.ptr, data.len, mode) {
+    let _ = unlink_from(stg.dir_fd, name.ptr, 0)
+    return false
+  }
+  var st = stat_path(target.ptr, st_buf, 256)
+  var ok = (st == -2 || (st == 0 && (load_u32(st_buf, STAT_MODE_OFFSET) & S_IFMT) == S_IFREG))
+  if ok && rename_from(stg.dir_fd, name.ptr, target.ptr) == 0 { return true }
+  if ok && !is_null(scratch) {
+    ensure_parent_dir(target, scratch)
+    st = stat_path(target.ptr, st_buf, 256)
+    ok = (st == -2 || (st == 0 && (load_u32(st_buf, STAT_MODE_OFFSET) & S_IFMT) == S_IFREG))
+    if ok && rename_from(stg.dir_fd, name.ptr, target.ptr) == 0 { return true }
+  }
+  let _ = unlink_from(stg.dir_fd, name.ptr, 0)
+  false
+}
+
+@cold @inline(never)
+fn cas_batch_close(ref stg: CasBatchStage) unsafe io -> Unit {
+  if stg.dir_fd < 0 { return }
+  close_fd(stg.dir_fd)
+  let _ = unlink_at(stg.dir.ptr, 512)
+}
+
+/* Publish a newly relinked ELF binary to `final_out` and CAS (`obj/` + `raw/`),
+   optionally also publishing an updated `b-*.bin` snapshot inside the same
+   private staging directory. */
+@cold @inline(never)
+pub(pkg) fn dev_cas_publish_patched_batch(
   inout a: Arena,
   cache_dir: Str,
   raw_key: Str,
+  ref image: CasImage,
   patched_elf: Str,
   final_out: Str,
+  snap_path: Str,
+  snap_scope: Str,
+  snap_payload: Str,
   st_buf: RawPtr,
   scratch: RawPtr
 ) unsafe io -> Str {
   if raw_key.len != 64usize || patched_elf.len == 0usize { return str_empty() }
   var kb = bbuf_new(inout a, 96usize)
-  bbuf_lit(inout a, inout kb, "swdv-relink-v1|")
+  bbuf_lit(inout a, inout kb, "swdv-relink-v2|")
   bbuf_str(inout a, inout kb, raw_key)
   let obj_key = cio_blake3_hex(inout a, kb.ptr, kb.len)
-  let obj_b3 = cio_blake3_hex(inout a, patched_elf.ptr, patched_elf.len)
+  let record = cas_relink_record(inout a, image, patched_elf)
+  let obj_b3 = cio_blake3_hex(inout a, record.ptr, record.len)
   var bb = bbuf_new(inout a, 128usize)
   bbuf_str(inout a, inout bb, obj_key)
   bbuf_str(inout a, inout bb, obj_b3)
   let obj_sum = cio_blake3_hex(inout a, bb.ptr, bb.len)
   let obj_path = cio_cas_path(inout a, cache_dir, "obj", obj_key, ".bin")
   let sum_path = cio_cas_path(inout a, cache_dir, "obj", obj_key, ".b3")
-  if !cache_write(inout a, obj_path, patched_elf, st_buf, scratch) { return str_empty() }
-  if !cache_write(inout a, sum_path, obj_sum, st_buf, scratch) { return str_empty() }
   var rb = bbuf_new(inout a, 128usize)
   bbuf_str(inout a, inout rb, raw_key)
   bbuf_str(inout a, inout rb, obj_key)
@@ -1999,9 +2304,313 @@ pub(pkg) fn dev_cas_publish_patched(
   bbuf_str(inout a, inout rrec, obj_key)
   bbuf_str(inout a, inout rrec, ref_sum)
   let ref_path = cio_cas_path(inout a, cache_dir, "raw", raw_key, ".ref")
+
+  let stg = cas_batch_open(inout a, cache_dir, st_buf, scratch)
+  if stg.dir_fd >= 0 {
+    var ok = cas_batch_put(stg, str_lit("obj"), obj_path, record, FILE_DATA, st_buf, scratch)
+    if ok { ok = cas_batch_put(stg, str_lit("sum"), sum_path, obj_sum, FILE_DATA, st_buf, scratch) }
+    if !ok {
+      cas_batch_close(stg)
+      return str_empty()
+    }
+    let _ = cas_batch_put(stg, str_lit("ref"), ref_path, Str(ptr: rrec.ptr, len: rrec.len), FILE_DATA, st_buf, scratch)
+    let out_ok = cas_batch_put(stg, str_lit("out"), final_out, patched_elf, FILE_EXECUTABLE, st_buf, scratch)
+    if out_ok && snap_path.len > 0usize && snap_payload.len >= 128usize {
+      memcpy_raw(ptr_add(snap_payload.ptr, 64usize), obj_key.ptr, 64usize)
+      var sout = bbuf_new(inout a, snap_payload.len + 32usize)
+      bbuf_append(inout a, inout sout, snap_payload.ptr, snap_payload.len)
+      let mac = arena_alloc(inout a, 32usize)
+      cio_blake3_bind_raw(inout a, snap_scope, snap_payload, mac)
+      bbuf_append(inout a, inout sout, mac, 32usize)
+      let _ = cas_batch_put(stg, str_lit("snp"), snap_path, Str(ptr: sout.ptr, len: sout.len), FILE_DATA, st_buf, scratch)
+    }
+    cas_batch_close(stg)
+    if !out_ok {
+      if !publish_bytes(inout a, final_out, patched_elf, FILE_EXECUTABLE, st_buf, scratch) {
+        ensure_parent_dir(final_out, scratch)
+        if !publish_bytes(inout a, final_out, patched_elf, FILE_EXECUTABLE, st_buf, scratch) {
+          return str_empty()
+        }
+      }
+      if snap_path.len > 0usize && snap_payload.len >= 128usize {
+        memcpy_raw(ptr_add(snap_payload.ptr, 64usize), obj_key.ptr, 64usize)
+        let _ = dev_snap_write(inout a, snap_path, snap_scope, snap_payload, cache_dir, st_buf, scratch)
+      }
+    } else if snap_path.len > 0usize {
+      let (explicit, _) = cio_cache_max_mb(512u64)
+      if explicit { let _ = cache_evict_if_needed(inout a, cache_dir, 512u64, st_buf) }
+    }
+    return obj_key
+  }
+  if !cache_write(inout a, obj_path, record, st_buf, scratch) { return str_empty() }
+  if !cache_write(inout a, sum_path, obj_sum, st_buf, scratch) { return str_empty() }
   let _ = cache_write(inout a, ref_path, Str(ptr: rrec.ptr, len: rrec.len), st_buf, scratch)
   if !publish_bytes(inout a, final_out, patched_elf, FILE_EXECUTABLE, st_buf, scratch) {
-    return str_empty()
+    ensure_parent_dir(final_out, scratch)
+    if !publish_bytes(inout a, final_out, patched_elf, FILE_EXECUTABLE, st_buf, scratch) {
+      return str_empty()
+    }
+  }
+  if snap_path.len > 0usize && snap_payload.len >= 128usize {
+    memcpy_raw(ptr_add(snap_payload.ptr, 64usize), obj_key.ptr, 64usize)
+    let _ = dev_snap_write(inout a, snap_path, snap_scope, snap_payload, cache_dir, st_buf, scratch)
   }
   obj_key
+}
+
+/* Publish a newly relinked ELF binary to `final_out` and CAS (`obj/` + `raw/`). */
+@cold @inline(never)
+pub(pkg) fn dev_cas_publish_patched(
+  inout a: Arena,
+  cache_dir: Str,
+  raw_key: Str,
+  ref image: CasImage,
+  patched_elf: Str,
+  final_out: Str,
+  st_buf: RawPtr,
+  scratch: RawPtr
+) unsafe io -> Str {
+  dev_cas_publish_patched_batch(
+    inout a, cache_dir, raw_key, image, patched_elf, final_out,
+    str_empty(), str_empty(), str_empty(), st_buf, scratch
+  )
+}
+
+/* Fast Tier-1 raw hit for `sweat-native`: performs full BLAKE3 verification
+   of `raw.ref` and `obj.bin` (identical security to `inc_cache_try_raw_hit`),
+   but avoids rewriting `final_out` when `final_out` already refers to the
+   verified regular executable inode (or identical bytes), and prefers an
+   atomic hardlink over copying a full base image. */
+@cold @inline(never)
+pub(pkg) fn dev_cas_try_raw_hit_fast(
+  inout a: Arena,
+  cache_dir: Str,
+  raw_key: Str,
+  raw_ref_path: Str,
+  final_out: Str,
+  is_exec: Bool,
+  st_buf: RawPtr,
+  scratch: RawPtr
+) unsafe io -> (Bool, Str) {
+  if raw_key.len != 64usize { return (false, str_empty()) }
+  let ref_data = cache_read(inout a, raw_ref_path, 128usize, st_buf)
+  if ref_data.len != 128usize { return (false, str_empty()) }
+  let ak = Str(ptr: ref_data.ptr, len: 64usize)
+  let expected = Str(ptr: ptr_add(ref_data.ptr, 64usize), len: 64usize)
+  var rb = bbuf_new(inout a, 128usize)
+  bbuf_str(inout a, inout rb, raw_key)
+  bbuf_str(inout a, inout rb, ak)
+  if !str_eq(cio_blake3_hex(inout a, rb.ptr, rb.len), expected) { return (false, str_empty()) }
+  let image = dev_cas_read_obj(inout a, cache_dir, ak, st_buf)
+  if image.bytes.len == 0usize { return (false, str_empty()) }
+  let st_out = arena_calloc(inout a, 256usize)
+  let out_rc = stat_path(final_out.ptr, st_out, 256)
+  let out_mode = if out_rc == 0 { load_u32(st_out, STAT_MODE_OFFSET) } else { 0u32 }
+  let out_reg = out_rc == 0 && (out_mode & S_IFMT) == S_IFREG
+  let out_exec_ok = !is_exec || (out_mode & 64u32) != 0u32
+  if !HOST_MACOS && !HOST_WINDOWS && image.blocks.len == 0usize {
+    let obj_path = cio_cas_path(inout a, cache_dir, "obj", ak, ".bin")
+    let obj_rc = stat_path(obj_path.ptr, st_buf, 256)
+    let obj_mode = if obj_rc == 0 { load_u32(st_buf, STAT_MODE_OFFSET) } else { 0u32 }
+    if obj_rc == 0 && (obj_mode & S_IFMT) == S_IFREG {
+      if (out_reg && out_exec_ok &&
+          load_u64(st_out, 0usize) == load_u64(st_buf, 0usize) &&
+          load_u64(st_out, 8usize) == load_u64(st_buf, 8usize)) {
+        return (true, ak)
+      }
+      if (!is_exec || (obj_mode & 64u32) != 0u32) && (out_rc == -2 || out_reg) {
+        var tb = bbuf_new(inout a, final_out.len + 32usize)
+        bbuf_str(inout a, inout tb, final_out)
+        bbuf_lit(inout a, inout tb, ".lk-")
+        bbuf_u64_dec(inout a, inout tb, to_u64(syscall(SYS_GETPID)))
+        let tmp_lk = bbuf_as_cstr(inout a, inout tb)
+        let _ = unlink_at(tmp_lk.ptr, 0)
+        var lk_rc = syscall(CIO_SYS_LINKAT, AT_FDCWD, obj_path.ptr, AT_FDCWD, tmp_lk.ptr, 0)
+        if lk_rc != 0 && out_rc == -2 {
+          ensure_parent_dir(final_out, scratch)
+          lk_rc = syscall(CIO_SYS_LINKAT, AT_FDCWD, obj_path.ptr, AT_FDCWD, tmp_lk.ptr, 0)
+        }
+        if lk_rc == 0 {
+          if syscall(SYS_RENAMEAT, AT_FDCWD, tmp_lk.ptr, AT_FDCWD, final_out.ptr) == 0 {
+            return (true, ak)
+          }
+          let _ = unlink_at(tmp_lk.ptr, 0)
+        }
+      }
+    }
+  }
+  if out_reg && out_exec_ok && load_u64(st_out, 48usize) == to_u64(image.bytes.len) {
+    let cur = cache_read(inout a, final_out, image.bytes.len, st_buf)
+    if cur.len == image.bytes.len && str_eq(cur, image.bytes) {
+      return (true, ak)
+    }
+  }
+  let mode = if is_exec { FILE_EXECUTABLE } else { FILE_DATA }
+  if publish_bytes(inout a, final_out, image.bytes, mode, st_buf, scratch) {
+    return (true, ak)
+  }
+  ensure_parent_dir(final_out, scratch)
+  if publish_bytes(inout a, final_out, image.bytes, mode, st_buf, scratch) {
+    return (true, ak)
+  }
+  (false, str_empty())
+}
+
+/* Publish a freshly-built staged artifact into CAS `obj/` + `raw/` (and
+   optionally a dev build snapshot `b-*.bin`) using a same-filesystem atomic
+   hardlink + a single private staging directory, avoiding duplicate disk
+   blocks, a full file copy, and redundant mkdir/rmdir pairs. */
+@cold @inline(never)
+pub(pkg) fn cio_store_linked_obj_and_snap(
+  inout a: Arena,
+  cache_dir: Str,
+  raw_key: Str,
+  ast_key: Str,
+  raw_ref_path: Str,
+  stage_file: Str,
+  snap_path: Str,
+  snap_scope: Str,
+  snap_payload: Str,
+  st_buf: RawPtr,
+  scratch: RawPtr
+) unsafe io -> Unit {
+  if ast_key.len != 64usize || raw_key.len != 64usize { return }
+  let out_bytes = cache_read(inout a, stage_file, 268435456usize, st_buf)
+  if is_null(out_bytes.ptr) || out_bytes.len == 0usize { return }
+  let obj_b3 = cio_blake3_hex(inout a, out_bytes.ptr, out_bytes.len)
+  let obj_dir = arena_join_path(inout a, cache_dir, str_lit("obj"))
+  let obj_path = cio_cas_path(inout a, cache_dir, "obj", ast_key, ".bin")
+  let sum_path = cio_cas_path(inout a, cache_dir, "obj", ast_key, ".b3")
+  var linked = false
+  if !HOST_MACOS && !HOST_WINDOWS && mkdir_p_cstr(obj_dir.ptr, obj_dir.len, scratch) {
+    let st_rc = stat_path(obj_path.ptr, st_buf, 256)
+    let target_ok = st_rc == -2 || (st_rc == 0 && (load_u32(st_buf, STAT_MODE_OFFSET) & S_IFMT) == S_IFREG)
+    if target_ok {
+      var tb = bbuf_new(inout a, obj_path.len + 32usize)
+      bbuf_str(inout a, inout tb, obj_path)
+      bbuf_lit(inout a, inout tb, ".lk-")
+      bbuf_u64_dec(inout a, inout tb, to_u64(syscall(SYS_GETPID)))
+      let tmp_lk = bbuf_as_cstr(inout a, inout tb)
+      let _ = unlink_at(tmp_lk.ptr, 0)
+      if syscall(CIO_SYS_LINKAT, AT_FDCWD, stage_file.ptr, AT_FDCWD, tmp_lk.ptr, 0) == 0 {
+        if syscall(SYS_RENAMEAT, AT_FDCWD, tmp_lk.ptr, AT_FDCWD, obj_path.ptr) == 0 {
+          linked = true
+        } else {
+          let _ = unlink_at(tmp_lk.ptr, 0)
+        }
+      }
+    }
+  }
+  if !linked && !cache_write(inout a, obj_path, out_bytes, st_buf, scratch) { return }
+  var bb = bbuf_new(inout a, 128usize)
+  bbuf_str(inout a, inout bb, ast_key)
+  bbuf_str(inout a, inout bb, obj_b3)
+  let sum = cio_blake3_hex(inout a, bb.ptr, bb.len)
+  var rb = bbuf_new(inout a, 128usize)
+  bbuf_str(inout a, inout rb, raw_key)
+  bbuf_str(inout a, inout rb, ast_key)
+  let rsum = cio_blake3_hex(inout a, rb.ptr, rb.len)
+  var rrec = bbuf_new(inout a, 128usize)
+  bbuf_str(inout a, inout rrec, ast_key)
+  bbuf_str(inout a, inout rrec, rsum)
+  let want_snap = snap_path.len > 0usize && snap_scope.len == 64usize && snap_payload.len >= 128usize
+  var snap_framed = str_empty()
+  if want_snap {
+    var sout = bbuf_new(inout a, snap_payload.len + 32usize)
+    bbuf_append(inout a, inout sout, snap_payload.ptr, snap_payload.len)
+    let mac = arena_alloc(inout a, 32usize)
+    cio_blake3_bind_raw(inout a, snap_scope, snap_payload, mac)
+    bbuf_append(inout a, inout sout, mac, 32usize)
+    snap_framed = Str(ptr: sout.ptr, len: sout.len)
+  }
+  let stg = cas_batch_open(inout a, cache_dir, st_buf, scratch)
+  var sum_ok = false
+  if stg.dir_fd >= 0 {
+    sum_ok = cas_batch_put(stg, str_lit("sum"), sum_path, sum, FILE_DATA, st_buf, scratch)
+    if sum_ok {
+      let _ = cas_batch_put(stg, str_lit("ref"), raw_ref_path, Str(ptr: rrec.ptr, len: rrec.len), FILE_DATA, st_buf, scratch)
+      if want_snap {
+        let _ = cas_batch_put(stg, str_lit("snp"), snap_path, snap_framed, FILE_DATA, st_buf, scratch)
+      }
+    }
+    cas_batch_close(stg)
+  } else {
+    sum_ok = cache_write(inout a, sum_path, sum, st_buf, scratch)
+    if sum_ok {
+      let _ = cache_write(inout a, raw_ref_path, Str(ptr: rrec.ptr, len: rrec.len), st_buf, scratch)
+      if want_snap { let _ = dev_snap_write(inout a, snap_path, snap_scope, snap_payload, cache_dir, st_buf, scratch) }
+    }
+  }
+  if sum_ok {
+    let (explicit, _) = cio_cache_max_mb(512u64)
+    if explicit { let _ = cache_evict_if_needed(inout a, cache_dir, 512u64, st_buf) }
+  }
+}
+
+@cold @inline(never)
+pub(pkg) fn dev_snap_commit_amb_batch(
+  inout a: Arena,
+  cache_dir: Str,
+  snap_path: Str,
+  snap_scope: Str,
+  snap_pay: Str,
+  elf_path: Str,
+  elf_bytes: Str,
+  meta_path: Str,
+  amb_key: Str,
+  meta_pay: Str,
+  st_buf: RawPtr,
+  scratch: RawPtr
+) unsafe io -> Bool {
+  if snap_path.len == 0usize || snap_scope.len != 64usize || snap_pay.len == 0usize { return false }
+  let has_amb = elf_path.len > 0usize && elf_bytes.len > 0usize && meta_path.len > 0usize && amb_key.len == 64usize && meta_pay.len > 0usize
+  let stg = cas_batch_open(inout a, cache_dir, st_buf, scratch)
+  if stg.dir_fd >= 0 {
+    var sout = bbuf_new(inout a, snap_pay.len + 32usize)
+    bbuf_append(inout a, inout sout, snap_pay.ptr, snap_pay.len)
+    let mac = arena_alloc(inout a, 32usize)
+    cio_blake3_bind_raw(inout a, snap_scope, snap_pay, mac)
+    bbuf_append(inout a, inout sout, mac, 32usize)
+    let ok = cas_batch_put(stg, str_lit("snp"), snap_path, Str(ptr: sout.ptr, len: sout.len), FILE_DATA, st_buf, scratch)
+    if ok && has_amb {
+      if cas_batch_put(stg, str_lit("elf"), elf_path, elf_bytes, FILE_EXECUTABLE, st_buf, scratch) {
+        var mout = bbuf_new(inout a, meta_pay.len + 32usize)
+        bbuf_append(inout a, inout mout, meta_pay.ptr, meta_pay.len)
+        let mmac = arena_alloc(inout a, 32usize)
+        cio_blake3_bind_raw(inout a, amb_key, meta_pay, mmac)
+        bbuf_append(inout a, inout mout, mmac, 32usize)
+        let _ = cas_batch_put(stg, str_lit("met"), meta_path, Str(ptr: mout.ptr, len: mout.len), FILE_DATA, st_buf, scratch)
+      }
+    }
+    cas_batch_close(stg)
+    if ok {
+      let (explicit, _) = cio_cache_max_mb(512u64)
+      if explicit { let _ = cache_evict_if_needed(inout a, cache_dir, 512u64, st_buf) }
+    }
+    return ok
+  }
+  let wrote = dev_snap_write(inout a, snap_path, snap_scope, snap_pay, cache_dir, st_buf, scratch)
+  if wrote && has_amb {
+    if publish_bytes(inout a, elf_path, elf_bytes, FILE_EXECUTABLE, st_buf, scratch) {
+      let _ = dev_snap_write(inout a, meta_path, amb_key, meta_pay, cache_dir, st_buf, scratch)
+    }
+  }
+  wrote
+}
+
+@cold @inline(never)
+pub(pkg) fn cio_store_linked_obj(
+  inout a: Arena,
+  cache_dir: Str,
+  raw_key: Str,
+  ast_key: Str,
+  raw_ref_path: Str,
+  stage_file: Str,
+  st_buf: RawPtr,
+  scratch: RawPtr
+) unsafe io -> Unit {
+  cio_store_linked_obj_and_snap(
+    inout a, cache_dir, raw_key, ast_key, raw_ref_path, stage_file,
+    str_empty(), str_empty(), str_empty(), st_buf, scratch
+  )
 }

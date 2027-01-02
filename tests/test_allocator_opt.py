@@ -321,7 +321,7 @@ test "refill after popping past a split keeps live blocks out of later transfers
     check_slab_sizes()
     check_neighbor_blocks()
     var slots = [0usize; 768]
-    for width in [16usize, 32usize, 64usize, 128usize, 256usize, 512usize, 1024usize, 2048usize] {
+    for width in [16usize, 24usize, 32usize, 64usize, 128usize, 256usize, 512usize, 1024usize, 2048usize] {
       refill_slots(inout slots, 0usize, 768usize, width)
       // Keep the old split live, fill past the cap with different
       // blocks and request enough to take back several entire batches.
@@ -395,18 +395,21 @@ test "multi-threaded fresh-carved 0xdeadf00e and dirty TLS zeroing" {
 }
 
 fn run_spliced_global() -> Int {
-  // Thread 1 allocates 1 block per class so emit_tls_carve_run leaves (128 >> c) - 1
-  // untouched 0xdeadf00e blocks in TLS, then exits so emit_tls_release splices them
-  // onto BSS_SLAB_FREE[c].
+  // Exhaust the first one-block run and use only half the second.
+  // Thread exit must transfer both dirty and untouched blocks.
   let t1 = Thread.start(fn() -> Int {
     let classes: [USize; 7] = [16usize, 32usize, 64usize, 128usize, 256usize, 512usize, 1024usize]
     for c in 0usize..7usize {
       let sz = classes[c]
       unsafe {
         let p = heap_alloc(sz)
+        let q = heap_alloc(sz)
         check_all_zero(p, sz)
+        check_all_zero(q, sz)
         poison_all(p, sz, c + 19usize)
+        poison_all(q, sz, c + 29usize)
         heap_free(p)
+        heap_free(q)
       }
     }
     1
@@ -420,7 +423,7 @@ fn run_spliced_global() -> Int {
     var count = 0
     for c in 0usize..7usize {
       let sz = classes[c]
-      let run_n = 128usize >> c
+      let run_n = (128usize >> c) + 1usize
       var ptrs: List[USize] = List.empty()
       for _ in 0usize..run_n {
         unsafe {
@@ -443,7 +446,7 @@ fn run_spliced_global() -> Int {
 test "fresh-carved 0xdeadf00e spliced to global freelist at thread exit" {
   let base_live = heap_live_count()
   let popped = run_spliced_global()
-  assert popped == 128 + 64 + 32 + 16 + 8 + 4 + 2
+  assert popped == 128 + 64 + 32 + 16 + 8 + 4 + 2 + 7
   assert heap_live_count() == base_live
   assert heap_alloc_count() == heap_free_count()
 }

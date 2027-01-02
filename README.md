@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.3 · 1.3.2.** [Build your first program](#quick-start) ·
+**Alpha 1.3 · 1.3.3.** [Build your first program](#quick-start) ·
 [Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -43,7 +43,7 @@ includes a configuration example and a check you can run without a client.
 
 ### One input, several operations
 
-In Sweat 1.3.2, `dispatch` selects one operation by integer key. This example
+In Sweat 1.3.3, `dispatch` selects one operation by integer key. This example
 counts rising readings, finds the position of the first maximum, or totals
 the readings. Save it as `readings.swt` and run `sweat run readings.swt`.
 
@@ -393,7 +393,7 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [1.3.2 library reference](docs/agent/llms-full.txt) covers 80 modules and
+The [1.3.3 library reference](docs/agent/llms-full.txt) covers 80 modules and
 8,399 symbols, including compiler intrinsics in `std.rt`, explicit allocators
 and composable effect-based dependency injection in [`std.alloc` and `std.caps`](docs/ALLOCATORS_AND_DI.md). Use `std.mem.replace`
 to take ownership of a field or list element while keeping the slot initialized

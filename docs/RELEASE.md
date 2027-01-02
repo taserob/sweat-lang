@@ -11,7 +11,7 @@ and base later snapshots on the preceding public release. Never merge a
 development branch into the public repository or mirror its tags.
 
 Alpha 1.0 (`v1.0.0`) is the versioning baseline. This checklist covers
-`1.3.2`, tag `v1.3.2`. Verify the tag, manifest and signature against
+`1.3.3`, tag `v1.3.3`. Verify the tag, manifest and signature against
 the [public releases](https://github.com/taserob/sweat-lang/releases).
 The Alpha label indicates that language and library compatibility may change.
 For each subsequent release, increment the version and publish a new tag,
@@ -77,14 +77,14 @@ behavior separately.
    Run `make check-release` with
    GNU tar, gzip, Python 3.10+, GNU readelf, QEMU user mode and OpenSSH.
    The release check builds the Linux x86-64 and ARM64 *preview* archives
-   (`sweat-1.3.2-linux-<arch>.tar.gz`: compiler, installer and bundled
+   (`sweat-1.3.3-linux-<arch>.tar.gz`: compiler, installer and bundled
    packages only — it does not build the SDK archives). It checks
    CLI, LSP, MCP and debug versions, type-checks each bundled package,
    exercises the installer, and rebuilds each compiler with itself.
    The signature rehearsal uses temporary copies and disposable keys.
    For one host, use `make check-preview` or
    `make check-preview PREVIEW_ARCH=aarch64`.
-5. In `build/`, run `sha256sum -c sweat-1.3.2-linux.sha256`.
+5. In `build/`, run `sha256sum -c sweat-1.3.3-linux.sha256`.
    That unsigned rehearsal manifest, written by `check-release`, covers
    only the two preview tarballs; the signed seven-archive manifest is
    created later (see *Signing a reviewed build*). Compare each preview
@@ -184,18 +184,18 @@ native host, including both Linux architectures. Use Python 3.11 or newer.
 
 The macOS binaries from `sdk-binaries` (or from a draft
 `make sdk-package SDK_TARGET=macos-aarch64`) are unsigned: extract the
-source archive into a fresh directory named `sweat-1.3.2-macos-aarch64`,
+source archive into a fresh directory named `sweat-1.3.3-macos-aarch64`,
 add `build/sdk-macos-aarch64/bin`, sign each executable on Apple silicon
 with `codesign --force --sign -`, verify each signature with
 `codesign --verify`, and only then create the final tarball, with the
 same normalizing flags `sdk-package` uses:
 
 ```sh
-cd <staging-parent>   # containing the signed sweat-1.3.2-macos-aarch64/ tree
+cd <staging-parent>   # containing the signed sweat-1.3.3-macos-aarch64/ tree
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  --mode='u+rwX,go+rX,go-w' -cf sweat-1.3.2-macos-aarch64.tar sweat-1.3.2-macos-aarch64
-gzip -n -9 sweat-1.3.2-macos-aarch64.tar
-# move sweat-1.3.2-macos-aarch64.tar.gz into build/ under exactly this name
+  --mode='u+rwX,go+rX,go-w' -cf sweat-1.3.3-macos-aarch64.tar sweat-1.3.3-macos-aarch64
+gzip -n -9 sweat-1.3.3-macos-aarch64.tar
+# move sweat-1.3.3-macos-aarch64.tar.gz into build/ under exactly this name
 ```
 
 Extract each final archive on its target host and run
@@ -215,12 +215,12 @@ Review all seven archives and compare reproducible outputs with an independent b
 Only the maintainer authorizes signing.
 
 The signed manifest covers exactly seven archives, all in `build/`:
-`sweat-1.3.2-linux-x86_64.tar.gz` and `sweat-1.3.2-linux-aarch64.tar.gz`
+`sweat-1.3.3-linux-x86_64.tar.gz` and `sweat-1.3.3-linux-aarch64.tar.gz`
 (the previews left by `make check-release` in the same build directory —
 re-run it in this directory if they are absent),
-`sweat-1.3.2-source.tar.gz`, `sweat-1.3.2-linux-x86_64-sdk.tar.gz`,
-`sweat-1.3.2-linux-aarch64-sdk.tar.gz`, the repacked signed
-`sweat-1.3.2-macos-aarch64.tar.gz`, and `sweat-1.3.2-windows-x64.zip`.
+`sweat-1.3.3-source.tar.gz`, `sweat-1.3.3-linux-x86_64-sdk.tar.gz`,
+`sweat-1.3.3-linux-aarch64-sdk.tar.gz`, the repacked signed
+`sweat-1.3.3-macos-aarch64.tar.gz`, and `sweat-1.3.3-windows-x64.zip`.
 `make release-manifest WITH_SOURCE=1 WITH_SDK=1` first runs
 `make check-sdk-parity WITH_SDK=1`. All seven archives must be present.
 Each Linux preview must contain exactly the compiler and installer from
@@ -228,7 +228,7 @@ the matching SDK in its `bin/` directory. The parity checks run again
 before signing and after signature and checksum verification.
 There is no Linux-only signed manifest: omitting
 both flags when generating a manifest selects the local two-preview
-rehearsal (`sweat-1.3.2-linux.sha256`). Signing and verification require both flags.
+rehearsal (`sweat-1.3.3-linux.sha256`). Signing and verification require both flags.
 Only `tests/test_release.py` should set `REHEARSAL=1` to exercise
 smaller manifests with disposable keys.
 After building both previews and all SDKs, run
@@ -238,12 +238,12 @@ archives with disposable keys in an isolated directory.
 ```sh
 make release-source
 make release-manifest WITH_SOURCE=1 WITH_SDK=1
-(cd build && sha256sum -c sweat-1.3.2.sha256)
+(cd build && sha256sum -c sweat-1.3.3.sha256)
 make sign-release WITH_SOURCE=1 WITH_SDK=1 SIGNING_KEY=/absolute/path/to/release-key
 make verify-release WITH_SOURCE=1 WITH_SDK=1 ALLOWED_SIGNERS=/absolute/path/to/trusted-signers
 ```
 
-The detached signature covers `sweat-1.3.2.sha256`. Verify before
+The detached signature covers `sweat-1.3.3.sha256`. Verify before
 extracting any files. For a downloaded set, supply `RELEASE_DIR=/absolute/path/to/downloads`
 to `make verify-release WITH_SOURCE=1 WITH_SDK=1` along with `ALLOWED_SIGNERS`.
 The directory must hold all seven archives, the manifest and its signature.
@@ -257,26 +257,26 @@ archives, the manifest, the signature and the public signer file together.
 
 ### Additional signatures and Windows verification
 
-Keep the seven reviewed archives above intact. Use a separate copy of
-the Windows SDK to sign all 71 executables with SHA-256 Authenticode and
-RFC 3161 timestamps. Compare the signed payloads with the original binaries,
-verify the certificate and timestamp on every command, and repeat the native
-Windows SDK tests on the extracted `sweat-1.3.2-windows-x64-authenticode.zip`.
-The Sweat certificate is self-signed. A timestamp confirms the signing time;
-Windows may still report an untrusted publisher. Keep system trust settings
-unchanged.
+Keep the seven reviewed archives above intact. When signing on a Windows
+host with a code-signing certificate, use a separate copy of the Windows SDK
+to sign all 71 executables with SHA-256 Authenticode and RFC 3161 timestamps,
+compare the signed payloads with the original binaries, verify the certificate
+and timestamp on every command, and repeat the native Windows SDK tests on
+`sweat-1.3.3-windows-x64-authenticode.zip`. Linux-only release passes ship
+the OpenSSH-signed `sweat-1.3.3-windows-x64.zip` directly without an
+Authenticode bundle.
 
-Publish both ZIPs, the public certificate, a detached OpenSSH signature for
-each archive and a `sweat-1.3.2-signatures.zip` bundle with signed file
-inventories and individual signatures. Sign the public snapshot commit and
-annotated tag. Create `sweat-1.3.2-all.sha256` last, covering every download
-except that manifest and its own signature. Verify it against an independently
-trusted release key before using its contents:
+Publish a detached OpenSSH signature for each archive and a
+`sweat-1.3.3-signatures.zip` bundle with signed file inventories and
+individual signatures. Sign the public snapshot commit and annotated tag.
+Create `sweat-1.3.3-all.sha256` last, covering every download except that
+manifest, its own signature, and `sweat-allowed-signers.txt`. Verify it
+against an independently trusted release key before using its contents:
 
 ```sh
 ssh-keygen -Y verify -f sweat-allowed-signers.txt -I taserob \
-  -n sweat-release -s sweat-1.3.2-all.sha256.sig < sweat-1.3.2-all.sha256
-sha256sum -c --strict sweat-1.3.2-all.sha256
+  -n sweat-release -s sweat-1.3.3-all.sha256.sig < sweat-1.3.3-all.sha256
+sha256sum -c --strict sweat-1.3.3-all.sha256
 ```
 
 The checksum command expects the full download set. For a single archive,

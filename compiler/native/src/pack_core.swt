@@ -1,0 +1,1771 @@
+@forbid(unsafe)
+module pack_native_stdlib.pack_core
+
+/* Build a compact raw binary core stdlib archive (`core_pack.bin`, format SWNP v7)
+   for `sweat-native` directly from `compiler/src/stdlib_pack.swt` and
+   `compiler/src/stdlib_data.swt`.
+
+   SWNP v7 uses:
+   - Zero Base122 overhead (embedded directly via `@embed_bytes`).
+   - Safe token-preserving comment + outside-string leading/trailing whitespace
+     stripping (preserving exact line numbers and verbatim string/char literals).
+   - Strict non-Linux `@cfg(...)` item pruning (unless `--all`).
+   - Compact SoA count-encoded dependency index (pub-only symbol table, 31
+     always-active core symbols omitted, no stored per-item chunk offsets).
+   - Single-stream Zstandard-19 for most modules, with coarse ~120 KiB chunks
+     only for very large modules (>= 400 KiB raw, e.g. `std.pqc`) to minimize
+     both embedded binary size and runtime decompression work.
+*/
+
+use stdpack.base122 (bytes_eq)
+use stdpack.sources (
+  module_names, module_source, strip_sweat_comments, is_slicer_mod,
+  is_excluded_desktop_or_non_linux, find_substring_from
+)
+use std.compress (zstd_compress, zstd_decompress)
+use std.env (args)
+use std.fs (atomic_write_mode, read_bounded)
+use std.io (eprintln, println)
+use std.pqc (sha512_bytes)
+use std.proc (exit)
+use std.rt (to_int, to_u8, to_u16, to_u32, to_u64, to_usize, wrapping_mul)
+
+const LIMIT: USize = 33554432usize
+const INDEX_MIN_BYTES: USize = 2048usize
+const CHUNK_MIN_BYTES: USize = 524288usize
+const CHUNK_TARGET_BYTES: USize = 32768usize
+const BKT_NONE: U32 = 0xffffffffu32
+const NUM_BUCKETS: USize = 5usize
+const EXT_MOD_ENV: U32 = 0xfffeu32
+const EXT_MOD_IO: U32 = 0xffffu32
+const USAGE: String = "usage: pack-native-stdlib [--root DIR] [--out FILE] [--all]"
+
+fn bucket_for_mod(ref name: String) -> USize {
+  if name == "collections" || name == "fs" || name == "proc" { return 1usize }
+  if name == "json" || name == "regex" || name == "strings" || name == "csv" || name == "base64" || name == "mem" { return 2usize }
+  if name == "datetime" || name == "simd" || name == "math" || name == "bigint" { return 3usize }
+  if name == "pqc" { return 4usize }
+  0usize
+}
+
+fn push_u16_le(inout out: Bytes, v: U32) -> Unit {
+  out.push(to_u8(v & 255u32))
+  out.push(to_u8((v >> 8u32) & 255u32))
+}
+
+fn push_u32_le(inout out: Bytes, v: U32) -> Unit {
+  out.push(to_u8(v & 255u32))
+  out.push(to_u8((v >> 8u32) & 255u32))
+  out.push(to_u8((v >> 16u32) & 255u32))
+  out.push(to_u8((v >> 24u32) & 255u32))
+}
+
+fn push_u64_le(inout out: Bytes, v: U64) -> Unit {
+  push_u32_le(inout out, to_u32(v & 0xffffffffu64))
+  push_u32_le(inout out, to_u32(v >> 32u64))
+}
+
+fn fast_hash64_slice(ref b: Bytes, start: USize, end: USize) -> U64 {
+  let len = end - start
+  var h: U64 = wrapping_mul(to_u64(len) ^ 0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9u64)
+  var i: USize = 0usize
+  while i + 8usize <= len {
+    let p = start + i
+    let w = (to_u64(b[p]) | (to_u64(b[p + 1usize]) << 8u64) |
+             (to_u64(b[p + 2usize]) << 16u64) | (to_u64(b[p + 3usize]) << 24u64) |
+             (to_u64(b[p + 4usize]) << 32u64) | (to_u64(b[p + 5usize]) << 40u64) |
+             (to_u64(b[p + 6usize]) << 48u64) | (to_u64(b[p + 7usize]) << 56u64))
+    h = h ^ w
+    h = wrapping_mul(h, 0x94d049bb133111ebu64)
+    h = h ^ (h >> 31u64)
+    i += 8usize
+  }
+  if i + 4usize <= len {
+    let p = start + i
+    let w4 = (to_u64(b[p]) | (to_u64(b[p + 1usize]) << 8u64) |
+              (to_u64(b[p + 2usize]) << 16u64) | (to_u64(b[p + 3usize]) << 24u64))
+    h = h ^ w4
+    h = wrapping_mul(h, 0x94d049bb133111ebu64)
+    i += 4usize
+  }
+  while i < len {
+    h = h ^ to_u64(b[start + i])
+    h = wrapping_mul(h, 1099511628211u64)
+    i += 1usize
+  }
+  h ^ (h >> 32u64)
+}
+
+struct ShaEntry {
+  key: U64
+  hi32: U32
+}
+
+fn sha512_hi32_slice(ref b: Bytes, start: USize, end: USize) -> U32 {
+  var sub = Bytes.with_capacity(end - start)
+  append_slice(inout sub, b, start, end)
+  let dig = sha512_bytes(sub)
+  (to_u32(dig[0usize]) << 24u32) | (to_u32(dig[1usize]) << 16u32) | (to_u32(dig[2usize]) << 8u32) | to_u32(dig[3usize])
+}
+
+fn skip_ws_and_comments(ref b: Bytes, pos: USize, end: USize) -> USize {
+  var i = pos
+  while i < end {
+    let c = b[i]
+    if is_ws(c) {
+      i += 1usize
+    } else if c == 47u8 && i + 1usize < end && b[i + 1usize] == 47u8 {
+      i += 2usize
+      while i < end && b[i] != 10u8 { i += 1usize }
+    } else if c == 47u8 && i + 1usize < end && b[i + 1usize] == 42u8 {
+      var d: USize = 1usize
+      i += 2usize
+      while i < end && d > 0usize {
+        if b[i] == 47u8 && i + 1usize < end && b[i + 1usize] == 42u8 { d += 1usize; i += 2usize }
+        else if b[i] == 42u8 && i + 1usize < end && b[i + 1usize] == 47u8 { d -= 1usize; i += 2usize }
+        else { i += 1usize }
+      }
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn skip_balanced_braces(ref b: Bytes, open_pos: USize, end: USize) -> USize {
+  var i = open_pos + 1usize
+  var d: USize = 1usize
+  while i < end && d > 0usize {
+    let c = b[i]
+    if c == 47u8 && i + 1usize < end && (b[i + 1usize] == 47u8 || b[i + 1usize] == 42u8) {
+      i = skip_ws_and_comments(b, i, end)
+    } else if (c == 114u8 || c == 35u8) && i + 1usize < end && (b[i + 1usize] == 35u8 || b[i + 1usize] == 34u8) {
+      match try_skip_raw_str(b, i, end) {
+        .some(ni) { i = ni }
+        .none { i += 1usize }
+      }
+    } else if c == 34u8 {
+      i = skip_string_lit(b, i, end)
+    } else if c == 98u8 && i + 1usize < end && b[i + 1usize] == 34u8 {
+      i = skip_string_lit(b, i + 1usize, end)
+    } else if c == 39u8 {
+      i = skip_char_lit(b, i, end)
+    } else if c == 123u8 {
+      d += 1usize
+      i += 1usize
+    } else if c == 125u8 {
+      d -= 1usize
+      i += 1usize
+    } else {
+      i += 1usize
+    }
+  }
+  i
+}
+
+fn scan_ident_word(ref b: Bytes, pos: USize, end: USize) -> (String, USize) {
+  var i = pos
+  if i < end && is_ident_start(b[i]) {
+    i += 1usize
+    while i < end && is_ident_cont(b[i]) { i += 1usize }
+  }
+  if i == pos { return ("", pos) }
+  (bytes_slice_str(b, pos, i), i)
+}
+
+fn skip_attrs_with_comments(ref b: Bytes, pos: USize, end: USize) -> USize {
+  var i = pos
+  while i < end {
+    i = skip_ws_and_comments(b, i, end)
+    if i >= end || b[i] != 64u8 { break }
+    i += 1usize
+    while i < end && is_ident_cont(b[i]) { i += 1usize }
+    if i < end && b[i] == 40u8 {
+      var d: USize = 1usize
+      i += 1usize
+      while i < end && d > 0usize {
+        let c = b[i]
+        if c == 34u8 { i = skip_string_lit(b, i, end) }
+        else if c == 39u8 { i = skip_char_lit(b, i, end) }
+        else if c == 40u8 { d += 1usize; i += 1usize }
+        else if c == 41u8 { d -= 1usize; i += 1usize }
+        else { i += 1usize }
+      }
+    }
+  }
+  skip_ws_and_comments(b, i, end)
+}
+
+fn collect_fn_sha_entries(ref b: Bytes, start: USize, end: USize, inout out: List[ShaEntry]) -> Unit {
+  var pos = start
+  while pos < end {
+    pos = skip_ws_and_comments(b, pos, end)
+    if pos >= end { break }
+    if b[pos] == 125u8 || b[pos] == 59u8 { pos += 1usize; continue }
+    let item_start = pos
+    var cur = skip_attrs_with_comments(b, pos, end)
+    if cur >= end { break }
+    let p0 = scan_ident_word(b, cur, end)
+    var kw = p0.0
+    var nxt = p0.1
+    if kw == "pub" {
+      cur = skip_ws_and_comments(b, nxt, end)
+      if cur < end && b[cur] == 40u8 {
+        var pd: USize = 1usize
+        cur += 1usize
+        while cur < end && pd > 0usize {
+          if b[cur] == 40u8 { pd += 1usize } else if b[cur] == 41u8 { pd -= 1usize }
+          cur += 1usize
+        }
+        cur = skip_ws_and_comments(b, cur, end)
+      }
+      if cur < end && b[cur] == 64u8 { cur = skip_attrs_with_comments(b, cur, end) }
+      let p2 = scan_ident_word(b, cur, end)
+      kw = p2.0
+      nxt = p2.1
+    }
+    if kw == "unsafe" || kw == "comptime" {
+      cur = skip_ws_and_comments(b, nxt, end)
+      let p3 = scan_ident_word(b, cur, end)
+      kw = p3.0
+      nxt = p3.1
+    }
+    if kw == "fn" {
+      // Find opening `{` of function body, skipping `(..)`, `[..]`, and `fails {..}`.
+      var p = nxt
+      var pdepth: USize = 0usize
+      var prev_was_fails = false
+      var body_open: USize = end
+      while p < end {
+        let c = b[p]
+        if c == 47u8 && p + 1usize < end && (b[p + 1usize] == 47u8 || b[p + 1usize] == 42u8) {
+          p = skip_ws_and_comments(b, p, end)
+        } else if (c == 114u8 || c == 35u8) && p + 1usize < end && (b[p + 1usize] == 35u8 || b[p + 1usize] == 34u8) {
+          match try_skip_raw_str(b, p, end) { .some(ni) { p = ni } .none { p += 1usize } }
+        } else if c == 34u8 {
+          p = skip_string_lit(b, p, end)
+        } else if c == 39u8 {
+          p = skip_char_lit(b, p, end)
+        } else if c == 40u8 || c == 91u8 {
+          pdepth += 1usize
+          p += 1usize
+          prev_was_fails = false
+        } else if c == 41u8 || c == 93u8 {
+          if pdepth > 0usize { pdepth -= 1usize }
+          p += 1usize
+        } else if pdepth == 0usize && c == 123u8 {
+          if prev_was_fails {
+            p = skip_balanced_braces(b, p, end)
+            prev_was_fails = false
+          } else {
+            body_open = p
+            break
+          }
+        } else if pdepth == 0usize && (c == 59u8 || c == 125u8) {
+          break
+        } else if pdepth == 0usize && is_ident_start(c) {
+          let (w, wn) = scan_ident_word(b, p, end)
+          prev_was_fails = w == "fails"
+          p = wn
+        } else {
+          if !is_ws(c) { prev_was_fails = false }
+          p += 1usize
+        }
+      }
+      if body_open < end {
+        let item_end = skip_balanced_braces(b, body_open, end)
+        if item_end > item_start && item_end <= end {
+          let slen = item_end - item_start
+          if slen >= 1usize {
+            let key = fast_hash64_slice(b, item_start, item_end) ^ (to_u64(slen) << 40u64)
+            let hi32 = sha512_hi32_slice(b, item_start, item_end)
+            out.push(ShaEntry(key: key, hi32: hi32))
+          }
+        }
+        pos = item_end
+        continue
+      }
+      pos = p
+      continue
+    }
+    if kw == "impl" || kw == "trait" || kw == "struct" {
+      // Advance to opening `{` and let the outer loop scan inner methods cleanly.
+      var p = nxt
+      var pdepth: USize = 0usize
+      while p < end {
+        let c = b[p]
+        if c == 47u8 && p + 1usize < end && (b[p + 1usize] == 47u8 || b[p + 1usize] == 42u8) {
+          p = skip_ws_and_comments(b, p, end)
+        } else if c == 34u8 {
+          p = skip_string_lit(b, p, end)
+        } else if c == 39u8 {
+          p = skip_char_lit(b, p, end)
+        } else if c == 40u8 || c == 91u8 {
+          pdepth += 1usize
+          p += 1usize
+        } else if c == 41u8 || c == 93u8 {
+          if pdepth > 0usize { pdepth -= 1usize }
+          p += 1usize
+        } else if pdepth == 0usize && c == 123u8 {
+          p += 1usize
+          break
+        } else if pdepth == 0usize && (c == 10u8 || c == 59u8 || c == 125u8) {
+          break
+        } else {
+          p += 1usize
+        }
+      }
+      pos = p
+      continue
+    }
+    if kw == "enum" || kw == "extern" || kw == "effect" {
+      var p = nxt
+      while p < end && b[p] != 123u8 && b[p] != 10u8 && b[p] != 125u8 { p += 1usize }
+      if p < end && b[p] == 123u8 { pos = skip_balanced_braces(b, p, end) } else { pos = p + 1usize }
+      continue
+    }
+    // Skip any other line/declaration (use, module, const, type, struct field, etc.)
+    var p = if nxt > pos { nxt } else { pos + 1usize }
+    var d: USize = 0usize
+    while p < end {
+      let c = b[p]
+      if c == 47u8 && p + 1usize < end && (b[p + 1usize] == 47u8 || b[p + 1usize] == 42u8) {
+        p = skip_ws_and_comments(b, p, end)
+      } else if (c == 114u8 || c == 35u8) && p + 1usize < end && (b[p + 1usize] == 35u8 || b[p + 1usize] == 34u8) {
+        match try_skip_raw_str(b, p, end) { .some(ni) { p = ni } .none { p += 1usize } }
+      } else if c == 34u8 {
+        p = skip_string_lit(b, p, end)
+      } else if c == 39u8 {
+        p = skip_char_lit(b, p, end)
+      } else if c == 40u8 || c == 91u8 || c == 123u8 {
+        d += 1usize
+        p += 1usize
+      } else if c == 41u8 || c == 93u8 || c == 125u8 {
+        if d == 0usize { break }
+        d -= 1usize
+        p += 1usize
+      } else if d == 0usize && (c == 10u8 || c == 59u8) {
+        p += 1usize
+        break
+      } else {
+        p += 1usize
+      }
+    }
+    pos = p
+  }
+}
+
+fn build_sha512_table(inout raw_entries: List[ShaEntry]) -> (Bytes, USize, USize) {
+  let n = raw_entries.len()
+  if n == 0usize { return (Bytes.empty(), 0usize, 0usize) }
+  // Shellsort ascending by U64 key
+  var gap = n / 2usize
+  while gap > 0usize {
+    var i = gap
+    while i < n {
+      let cur = raw_entries[i]
+      var j = i
+      while j >= gap && raw_entries[j - gap].key > cur.key {
+        raw_entries[j] = raw_entries[j - gap]
+        j -= gap
+      }
+      raw_entries[j] = cur
+      i += 1usize
+    }
+    gap = gap / 2usize
+  }
+  var unique: List[ShaEntry] = List.empty()
+  var collisions: USize = 0usize
+  var i: USize = 0usize
+  while i < n {
+    let k = raw_entries[i].key
+    let h = raw_entries[i].hi32
+    var j = i + 1usize
+    var collide = false
+    while j < n && raw_entries[j].key == k {
+      if raw_entries[j].hi32 != h { collide = true }
+      j += 1usize
+    }
+    if collide {
+      collisions += 1usize
+    } else {
+      unique.push(ShaEntry(key: k, hi32: h))
+    }
+    i = j
+  }
+  var out = Bytes.with_capacity(unique.len() * 12usize + 8usize)
+  var ui: USize = 0usize
+  while ui < unique.len() {
+    push_u64_le(inout out, unique[ui].key)
+    push_u32_le(inout out, unique[ui].hi32)
+    ui += 1usize
+  }
+  push_u32_le(inout out, to_u32(unique.len()))
+  push_u32_le(inout out, 0x31354853u32) // "SH51"
+  (out, unique.len(), collisions)
+}
+
+fn append_bytes(inout dst: Bytes, ref src: Bytes) -> Unit {
+  var i: USize = 0usize
+  let n = src.len()
+  while i < n {
+    dst.push(src[i])
+    i += 1usize
+  }
+}
+
+fn append_slice(inout dst: Bytes, ref src: Bytes, start: USize, end: USize) -> Unit {
+  var i = start
+  while i < end {
+    dst.push(src[i])
+    i += 1usize
+  }
+}
+
+fn append_str(inout dst: Bytes, ref s: String) -> Unit {
+  var i: USize = 0usize
+  let n = s.len()
+  while i < n {
+    dst.push(s.byte_at(i))
+    i += 1usize
+  }
+}
+
+fn is_ident_start(c: U8) -> Bool {
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn is_ident_cont(c: U8) -> Bool {
+  is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+fn is_ws(c: U8) -> Bool {
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn bytes_slice_str(ref b: Bytes, s: USize, e: USize) -> String {
+  var out = Bytes.with_capacity(e - s)
+  append_slice(inout out, b, s, e)
+  String.from_bytes(out)
+}
+
+fn zstd_compress_checked(ref raw: Bytes, tag: String, max_out: USize) fails String -> Bytes {
+  if raw.len() == 0usize { return Bytes.empty() }
+  let z = zstd_compress(raw, 19)
+  let dec = zstd_decompress(z, max_out)?
+  if !bytes_eq(dec, raw) { fail "zstd round-trip mismatch for " + tag }
+  z
+}
+
+fn skip_ws_bytes(ref b: Bytes, pos: USize, end: USize) -> USize {
+  var i = pos
+  while i < end && is_ws(b[i]) { i += 1usize }
+  i
+}
+
+fn skip_string_lit(ref b: Bytes, pos: USize, end: USize) -> USize {
+  if pos + 2usize < end && b[pos + 1usize] == 34u8 && b[pos + 2usize] == 34u8 {
+    var i = pos + 3usize
+    while i < end {
+      if b[i] == 92u8 && i + 1usize < end { i += 2usize }
+      else if b[i] == 34u8 && i + 2usize < end && b[i + 1usize] == 34u8 && b[i + 2usize] == 34u8 { return i + 3usize }
+      else { i += 1usize }
+    }
+    return end
+  }
+  var i = pos + 1usize
+  while i < end {
+    let c = b[i]
+    if c == 92u8 && i + 1usize < end { i += 2usize }
+    else if c == 34u8 { return i + 1usize }
+    else { i += 1usize }
+  }
+  end
+}
+
+fn skip_char_lit(ref b: Bytes, pos: USize, end: USize) -> USize {
+  var i = pos + 1usize
+  while i < end {
+    let c = b[i]
+    if c == 92u8 && i + 1usize < end { i += 2usize }
+    else if c == 39u8 { return i + 1usize }
+    else if c == 10u8 { return i }
+    else { i += 1usize }
+  }
+  end
+}
+
+fn try_skip_raw_str(ref b: Bytes, pos: USize, end: USize) -> Option[USize] {
+  var p = pos
+  if p >= end { return Option.none }
+  let is_r = b[p] == 114u8
+  if is_r { p += 1usize }
+  var hashes: USize = 0usize
+  while p < end && b[p] == 35u8 { hashes += 1usize; p += 1usize }
+  if !is_r && hashes == 0usize { return Option.none }
+  if p >= end || b[p] != 34u8 { return Option.none }
+  var quotes: USize = 1usize
+  if p + 2usize < end && b[p + 1usize] == 34u8 && b[p + 2usize] == 34u8 { quotes = 3usize }
+  var i = p + quotes
+  while i < end {
+    if b[i] == 34u8 {
+      var q: USize = 0usize
+      while q < quotes && i + q < end && b[i + q] == 34u8 { q += 1usize }
+      if q == quotes {
+        var h: USize = 0usize
+        while h < hashes && i + quotes + h < end && b[i + quotes + h] == 35u8 { h += 1usize }
+        if h == hashes { return Option.some(i + quotes + hashes) }
+      }
+    }
+    i += 1usize
+  }
+  Option.some(end)
+}
+
+// Strip leading/trailing horizontal whitespace outside string and char literals
+// while preserving exact newline counts (so line numbers never shift).
+fn strip_outside_indent(ref raw: Bytes) -> Bytes {
+  let n = raw.len()
+  var out = Bytes.with_capacity(n)
+  var i: USize = 0usize
+  var line_start = true
+  while i < n {
+    let c = raw[i]
+    if line_start && (c == 32u8 || c == 9u8) {
+      i += 1usize
+      continue
+    }
+    if (c == 114u8 || c == 35u8) && i + 1usize < n && (raw[i + 1usize] == 35u8 || raw[i + 1usize] == 34u8) {
+      match try_skip_raw_str(raw, i, n) {
+        .some(ni) {
+          append_slice(inout out, raw, i, ni)
+          i = ni
+          line_start = false
+          continue
+        }
+        .none {}
+      }
+    }
+    if c == 34u8 {
+      let ni = skip_string_lit(raw, i, n)
+      append_slice(inout out, raw, i, ni)
+      i = ni
+      line_start = false
+      continue
+    }
+    if c == 98u8 && i + 1usize < n && raw[i + 1usize] == 34u8 {
+      out.push(98u8)
+      let ni = skip_string_lit(raw, i + 1usize, n)
+      append_slice(inout out, raw, i + 1usize, ni)
+      i = ni
+      line_start = false
+      continue
+    }
+    if c == 39u8 {
+      let ni = skip_char_lit(raw, i, n)
+      append_slice(inout out, raw, i, ni)
+      i = ni
+      line_start = false
+      continue
+    }
+    if c == 10u8 {
+      while out.len() > 0usize && (out[out.len() - 1usize] == 32u8 || out[out.len() - 1usize] == 9u8) {
+        let _ = out.pop()
+      }
+      out.push(10u8)
+      i += 1usize
+      line_start = true
+      continue
+    }
+    if c == 32u8 {
+      var j = i + 1usize
+      while j < n && raw[j] == 32u8 { j += 1usize }
+      let prev = if out.len() > 0usize { out[out.len() - 1usize] } else { 10u8 }
+      let nxt = if j < n { raw[j] } else { 10u8 }
+      let drop = (prev == 44u8 || prev == 59u8 || prev == 40u8 || prev == 91u8 || prev == 123u8 ||
+                  nxt == 44u8 || nxt == 59u8 || nxt == 41u8 || nxt == 93u8 || nxt == 125u8 || nxt == 123u8 ||
+                  (prev == 58u8 && nxt != 58u8 && nxt != 61u8))
+      if !drop { out.push(32u8) }
+      i = j
+      continue
+    }
+    out.push(c)
+    i += 1usize
+    line_start = false
+  }
+  out
+}
+
+// The compiler and packer use the same generated index. Keep cold source
+// compressed until the first reference to an item outside the hot set.
+fn extract_raw_blob(ref text: String, sig: String) fails String -> Bytes {
+  let token = "str_lit(r###\""
+  let f = find_substring_from(text, sig, 0usize) else { fail "missing " + sig }
+  let pos = find_substring_from(text, token, f) else { fail "missing blob for " + sig }
+  let start = pos + token.len()
+  let end = find_substring_from(text, "\"###)", start) else { fail "unterminated blob for " + sig }
+  text.slice(start, end).as_bytes()
+}
+
+fn pack_cold_source(ref text: String) fails String -> (Bytes, Bytes) {
+  let raw = extract_raw_blob(text, "pub fn std_data_cold_blob()")?
+  let z = zstd_compress_checked(raw, "cold source", 4194304usize)?
+  (raw, z)
+}
+
+fn dec18_str(ref s: String, i: USize) -> USize {
+  (to_usize(s.byte_at(i) - 48u8) |
+   (to_usize(s.byte_at(i + 1usize) - 48u8) << 6usize) |
+   (to_usize(s.byte_at(i + 2usize) - 48u8) << 12usize))
+}
+
+fn parse_core_sym_map(ref text: String) fails String -> Map[String, Int] {
+  let tok = "str_lit(r###\""
+  let f1 = find_substring_from(text, "pub fn std_data_sym_offs()", 0usize) else { fail "missing std_data_sym_offs" }
+  let p1 = find_substring_from(text, tok, f1) else { fail "missing sym_offs lit" }
+  let s1 = p1 + tok.len()
+  let e1 = find_substring_from(text, "\"###)", s1) else { fail "unterminated sym_offs" }
+  let offs = text.slice(s1, e1)
+
+  let f2 = find_substring_from(text, "pub fn std_data_sym_names()", e1) else { fail "missing std_data_sym_names" }
+  let p2 = find_substring_from(text, tok, f2) else { fail "missing sym_names lit" }
+  let s2 = p2 + tok.len()
+  let e2 = find_substring_from(text, "\"###)", s2) else { fail "unterminated sym_names" }
+  let names = text.slice(s2, e2)
+
+  var m = Map.empty.[String, Int]()
+  let n_entries = offs.len() / 3usize
+  var sid: USize = 1usize
+  while sid + 1usize < n_entries {
+    let o0 = dec18_str(offs, sid * 3usize)
+    let o1 = dec18_str(offs, (sid + 1usize) * 3usize)
+    if o1 > o0 && o1 <= names.len() {
+      let _ = m.insert(names.slice(o0, o1), to_int(sid))
+    }
+    sid += 1usize
+  }
+  m
+}
+
+struct ModEntry {
+  name: String
+  raw: Bytes
+}
+
+fn parse_stdlib_pack(ref text: String, include_all: Bool) fails String -> List[ModEntry] {
+  let id_names = module_names(text)?
+  var entries: List[ModEntry] = List.empty()
+  var cur: USize = 0usize
+  while cur < id_names.len() {
+    let name = id_names[cur]
+    if !name.is_empty() && !is_slicer_mod(name) && (include_all || !is_excluded_desktop_or_non_linux(name)) {
+      let raw = module_source(text, cur, name)?
+      let slim = strip_outside_indent(strip_sweat_comments(raw))
+      entries.push(ModEntry(name: name, raw: slim))
+    }
+    cur += 1usize
+  }
+  entries
+}
+
+/* =========================================================================
+   Top-Level Item Splitter & Dependency Index Builder
+   ========================================================================= */
+
+fn skip_leading_attrs(ref b: Bytes, pos: USize, end: USize) -> USize {
+  var i = pos
+  while i < end {
+    i = skip_ws_bytes(b, i, end)
+    if i >= end || b[i] != 64u8 { break }
+    i += 1usize
+    while i < end && is_ident_cont(b[i]) { i += 1usize }
+    if i < end && b[i] == 40u8 {
+      var d: USize = 1usize
+      i += 1usize
+      while i < end && d > 0usize {
+        let c = b[i]
+        if c == 34u8 { i = skip_string_lit(b, i, end) }
+        else if c == 39u8 { i = skip_char_lit(b, i, end) }
+        else if c == 40u8 { d += 1usize; i += 1usize }
+        else if c == 41u8 { d -= 1usize; i += 1usize }
+        else { i += 1usize }
+      }
+    }
+  }
+  skip_ws_bytes(b, i, end)
+}
+
+struct ItemSpan {
+  start: USize
+  end: USize
+  chunk_idx: USize = 0usize
+  mandatory: Bool = false
+  is_use: Bool = false
+  is_extern: Bool = false
+  is_impl: Bool = false
+  is_pub: Bool = false
+  decl_names: List[String]
+  ext_mods: List[U32]
+  ext_syms: List[String]
+  idents: List[String]
+}
+
+fn is_always_active_core_sym(ref s: String) -> Bool {
+  (s == "String" || s == "Bytes" || s == "List" || s == "Slice" ||
+   s == "Int" || s == "I8" || s == "I16" || s == "I32" || s == "ISize" ||
+   s == "U8" || s == "U16" || s == "U32" || s == "U64" || s == "USize" ||
+   s == "F32" || s == "F64" ||
+   s == "from_int" || s == "from_u64" || s == "from_f64" || s == "from_bool" ||
+   s == "from_byte" || s == "from_bytes_hex" ||
+   s == "next" || s == "len" || s == "size" || s == "byte_at" ||
+   s == "index" || s == "slice" || s == "neg" || s == "enter" || s == "from")
+}
+
+// Return true ONLY when a leading `@cfg(...)` attribute is strictly false on Linux.
+fn is_strictly_non_linux_attr(ref raw: Bytes, start: USize, body_pos: USize) -> Bool {
+  if body_pos <= start { return false }
+  let hdr = bytes_slice_str(raw, start, body_pos)
+  var pos: USize = 0usize
+  while pos < hdr.len() {
+    let at_cfg = find_substring_from(hdr, "@cfg(", pos) else { break }
+    var d: USize = 1usize
+    var p = at_cfg + 5usize
+    while p < hdr.len() && d > 0usize {
+      let c = hdr.byte_at(p)
+      if c == 40u8 { d += 1usize }
+      else if c == 41u8 { d -= 1usize }
+      p += 1usize
+    }
+    if d == 0usize {
+      let pred = hdr.slice(at_cfg + 5usize, p - 1usize)
+      if (pred == "target_os = \"windows\"" ||
+          pred == "target_os = \"macos\"" ||
+          pred == "target_os = \"ios\"" ||
+          pred == "target_os = \"freebsd\"" ||
+          pred == "target_os = \"android\"" ||
+          pred == "not(target_os = \"linux\")" ||
+          pred == "any(target_os = \"macos\", target_os = \"ios\")" ||
+          pred == "any(target_os = \"ios\", target_os = \"macos\")" ||
+          pred == "any(target_os = \"macos\", target_os = \"windows\")" ||
+          pred == "any(target_os = \"windows\", target_os = \"macos\")") {
+        return true
+      }
+    }
+    pos = p
+  }
+  false
+}
+
+fn split_top_items(ref raw: Bytes) -> List[(USize, USize)] {
+  let n = raw.len()
+  var out: List[(USize, USize)] = List.empty()
+  var i: USize = 0usize
+  var depth: USize = 0usize
+  var has_cur = false
+  var cur_start: USize = 0usize
+  while i < n {
+    if !has_cur {
+      cur_start = i
+      has_cur = true
+    }
+    while i < n {
+      let c = raw[i]
+      if (c == 114u8 || c == 35u8) && i + 1usize < n && (raw[i + 1usize] == 35u8 || raw[i + 1usize] == 34u8) {
+        match try_skip_raw_str(raw, i, n) {
+          .some(ni) { i = ni; continue }
+          .none {}
+        }
+      }
+      if c == 34u8 {
+        i = skip_string_lit(raw, i, n)
+        continue
+      }
+      if c == 98u8 && i + 1usize < n && raw[i + 1usize] == 34u8 {
+        i = skip_string_lit(raw, i + 1usize, n)
+        continue
+      }
+      if c == 39u8 {
+        i = skip_char_lit(raw, i, n)
+        continue
+      }
+      if c == 123u8 || c == 40u8 || c == 91u8 {
+        depth += 1usize
+        i += 1usize
+      } else if c == 125u8 || c == 41u8 || c == 93u8 {
+        if depth > 0usize { depth -= 1usize }
+        i += 1usize
+      } else if c == 10u8 && depth == 0usize {
+        i += 1usize
+        break
+      } else {
+        i += 1usize
+      }
+    }
+    if skip_leading_attrs(raw, cur_start, i) >= i { continue }
+    out.push((cur_start, i))
+    has_cur = false
+  }
+  if has_cur && cur_start < n {
+    out.push((cur_start, n))
+  }
+  out
+}
+
+fn read_ident(ref b: Bytes, pos: USize, end: USize) -> (String, USize) {
+  let p = skip_ws_bytes(b, pos, end)
+  if p >= end || !is_ident_start(b[p]) { return ("", p) }
+  var q = p + 1usize
+  while q < end && is_ident_cont(b[q]) { q += 1usize }
+  (bytes_slice_str(b, p, q), q)
+}
+
+fn lookup_ext_mod(ref name: String, ref mod_id_map: Map[String, Int]) -> Option[U32] {
+  if name == "rt" || name == "core" { return Option.none }
+  if name == "env" { return Option.some(EXT_MOD_ENV) }
+  if name == "io" { return Option.some(EXT_MOD_IO) }
+  let eff = if name == "crypto" { "pqc" } else { name }
+  match mod_id_map.get(eff) {
+    .some(mid) { Option.some(to_u32(mid)) }
+    .none { Option.none }
+  }
+}
+
+fn push_unique_str(inout xs: List[String], ref v: String) -> Unit {
+  if v.len() == 0usize { return }
+  var i: USize = 0usize
+  while i < xs.len() {
+    if xs[i] == v { return }
+    i += 1usize
+  }
+  xs.push(v)
+}
+
+fn push_ext_dep(inout mods: List[U32], inout syms: List[String], mid: U32, ref sym: String) -> Unit {
+  var i: USize = 0usize
+  while i < mods.len() {
+    if mods[i] == mid && syms[i] == sym { return }
+    i += 1usize
+  }
+  mods.push(mid)
+  syms.push(sym)
+}
+
+fn scan_code_idents_and_std(
+  ref raw: Bytes, start: USize, end: USize,
+  ref mod_id_map: Map[String, Int],
+  inout idents: List[String],
+  inout ext_mods: List[U32],
+  inout ext_syms: List[String]
+) -> Unit {
+  var seen = Map.empty.[String, Int]()
+  var i = start
+  var prev_dot = false
+  while i < end {
+    let c = raw[i]
+    if (c == 114u8 || c == 35u8) && i + 1usize < end && (raw[i + 1usize] == 35u8 || raw[i + 1usize] == 34u8) {
+      match try_skip_raw_str(raw, i, end) {
+        .some(ni) { i = ni; prev_dot = false; continue }
+        .none {}
+      }
+    }
+    if c == 98u8 && i + 1usize < end && raw[i + 1usize] == 34u8 {
+      i = skip_string_lit(raw, i + 1usize, end)
+      prev_dot = false
+      continue
+    }
+    if c == 34u8 {
+      let str_end = skip_string_lit(raw, i, end)
+      let is_triple = i + 2usize < end && raw[i + 1usize] == 34u8 && raw[i + 2usize] == 34u8
+      let open_w: USize = if is_triple { 3usize } else { 1usize }
+      let inner_end = if str_end > i + open_w { str_end - open_w } else { i + open_w }
+      var j = i + open_w
+      while j < inner_end {
+        let ch = raw[j]
+        if ch == 92u8 && j + 1usize < inner_end {
+          j += 2usize
+        } else if ch == 123u8 {
+          if j + 1usize < inner_end && raw[j + 1usize] == 123u8 {
+            j += 2usize
+          } else {
+            let is0 = j + 1usize
+            var d: USize = 1usize
+            j += 1usize
+            while j < inner_end && d > 0usize {
+              let ic = raw[j]
+              if ic == 92u8 && j + 1usize < inner_end { j += 2usize }
+              else if ic == 123u8 { d += 1usize; j += 1usize }
+              else if ic == 125u8 { d -= 1usize; j += 1usize }
+              else { j += 1usize }
+            }
+            if d == 0usize && j > is0 + 1usize {
+              scan_code_idents_and_std(raw, is0, j - 1usize, mod_id_map, inout idents, inout ext_mods, inout ext_syms)
+            }
+          }
+        } else {
+          j += 1usize
+        }
+      }
+      i = str_end
+      prev_dot = false
+      continue
+    }
+    if c == 39u8 {
+      i = skip_char_lit(raw, i, end)
+      prev_dot = false
+      continue
+    }
+    if is_ident_start(c) {
+      var q = i + 1usize
+      while q < end && is_ident_cont(raw[q]) { q += 1usize }
+      let tok = bytes_slice_str(raw, i, q)
+      if !seen.get(tok).is_some() {
+        let _ = seen.insert(tok, 1)
+        idents.push(tok)
+      }
+      if !prev_dot && tok == "std" && q < end && raw[q] == 46u8 {
+        let (mseg, q2) = read_ident(raw, q + 1usize, end)
+        match lookup_ext_mod(mseg, mod_id_map) {
+          .some(mid) {
+            if q2 < end && raw[q2] == 46u8 {
+              let (iseg, _) = read_ident(raw, q2 + 1usize, end)
+              push_ext_dep(inout ext_mods, inout ext_syms, mid, iseg)
+            } else {
+              push_ext_dep(inout ext_mods, inout ext_syms, mid, "")
+            }
+          }
+          .none {}
+        }
+      }
+      prev_dot = false
+      i = q
+      continue
+    }
+    if c == 46u8 {
+      prev_dot = true
+    } else if !is_ws(c) {
+      prev_dot = false
+    }
+    i += 1usize
+  }
+}
+
+fn check_derive_deps(ref raw: Bytes, start: USize, body_pos: USize, ref mod_id_map: Map[String, Int], inout ext_mods: List[U32], inout ext_syms: List[String]) -> Unit {
+  if body_pos <= start { return }
+  let hdr = bytes_slice_str(raw, start, body_pos)
+  if find_substring_from(hdr, "derive", 0usize).is_some() {
+    if find_substring_from(hdr, "Binary", 0usize).is_some() {
+      match lookup_ext_mod("bin", mod_id_map) {
+        .some(mid) { push_ext_dep(inout ext_mods, inout ext_syms, mid, "") }
+        .none {}
+      }
+    }
+    if find_substring_from(hdr, "Zeroize", 0usize).is_some() {
+      match lookup_ext_mod("zeroize", mod_id_map) {
+        .some(mid) { push_ext_dep(inout ext_mods, inout ext_syms, mid, "") }
+        .none {}
+      }
+    }
+  }
+}
+
+fn classify_items(ref raw: Bytes, ref spans: List[(USize, USize)], ref mod_id_map: Map[String, Int], include_all: Bool) -> List[ItemSpan] {
+  var items: List[ItemSpan] = List.empty()
+  var local_types = Map.empty.[String, Int]()
+
+  var idx: USize = 0usize
+  while idx < spans.len() {
+    let (s, e) = spans[idx]
+    var p = skip_leading_attrs(raw, s, e)
+    let body_pos = p
+    if !include_all && is_strictly_non_linux_attr(raw, s, body_pos) {
+      idx += 1usize
+      continue
+    }
+    var decl_names: List[String] = List.empty()
+    var ext_mods: List[U32] = List.empty()
+    var ext_syms: List[String] = List.empty()
+    var idents: List[String] = List.empty()
+    var mandatory = false
+    var is_use = false
+    var is_extern = false
+    var is_impl = false
+    var is_pub = false
+
+    check_derive_deps(raw, s, body_pos, mod_id_map, inout ext_mods, inout ext_syms)
+
+    loop {
+      let (w, np) = read_ident(raw, p, e)
+      if w == "pub" {
+        is_pub = true
+        p = skip_ws_bytes(raw, np, e)
+        if p < e && raw[p] == 40u8 {
+          var d: USize = 1usize
+          p += 1usize
+          while p < e && d > 0usize {
+            if raw[p] == 40u8 { d += 1usize } else if raw[p] == 41u8 { d -= 1usize }
+            p += 1usize
+          }
+        }
+      } else if w == "unsafe" || w == "comptime" || w == "async" || w == "linear" || w == "resource" {
+        p = np
+      } else {
+        break
+      }
+    }
+
+    let (kw, after_kw) = read_ident(raw, p, e)
+    if kw == "module" {
+      mandatory = true
+    } else if kw == "use" {
+      is_use = true
+      var up = skip_ws_bytes(raw, after_kw, e)
+      let (seg0, u1) = read_ident(raw, up, e)
+      if seg0 == "std" && u1 < e && raw[u1] == 46u8 {
+        let (seg1, u2) = read_ident(raw, u1 + 1usize, e)
+        var rest = skip_ws_bytes(raw, u2, e)
+        let opt_mid = lookup_ext_mod(seg1, mod_id_map)
+        if rest < e && raw[rest] == 40u8 {
+          let lpar = rest + 1usize
+          var rpar = lpar
+          while rpar < e && raw[rpar] != 41u8 { rpar += 1usize }
+          var is_star = false
+          var cp = lpar
+          while cp < rpar {
+            cp = skip_ws_bytes(raw, cp, rpar)
+            if cp >= rpar { break }
+            if raw[cp] == 42u8 {
+              is_star = true
+              break
+            }
+            let (orig_nm, cp1) = read_ident(raw, cp, rpar)
+            var local_nm = orig_nm
+            cp = skip_ws_bytes(raw, cp1, rpar)
+            if cp < rpar && raw[cp] != 44u8 {
+              let (as_kw, cp2) = read_ident(raw, cp, rpar)
+              if as_kw == "as" {
+                let (al_nm, cp3) = read_ident(raw, cp2, rpar)
+                if al_nm.len() > 0usize { local_nm = al_nm }
+                cp = skip_ws_bytes(raw, cp3, rpar)
+              }
+            }
+            if orig_nm.len() > 0usize {
+              push_unique_str(inout decl_names, local_nm)
+              match opt_mid {
+                .some(mid) { push_ext_dep(inout ext_mods, inout ext_syms, mid, orig_nm) }
+                .none {}
+              }
+            }
+            while cp < rpar && raw[cp] != 44u8 { cp += 1usize }
+            if cp < rpar && raw[cp] == 44u8 { cp += 1usize }
+          }
+          if is_star || decl_names.len() == 0usize {
+            mandatory = true
+            match opt_mid {
+              .some(mid) { push_ext_dep(inout ext_mods, inout ext_syms, mid, "") }
+              .none {}
+            }
+          }
+        } else {
+          let (akw, u3) = read_ident(raw, rest, e)
+          var local_nm = seg1
+          if akw == "as" {
+            let (al, _) = read_ident(raw, u3, e)
+            if al.len() > 0usize { local_nm = al }
+          }
+          push_unique_str(inout decl_names, local_nm)
+          match opt_mid {
+            .some(mid) { push_ext_dep(inout ext_mods, inout ext_syms, mid, "") }
+            .none {}
+          }
+        }
+      } else {
+        mandatory = true
+      }
+    } else if kw == "extern" {
+      is_extern = true
+      is_pub = true
+      var ep = after_kw
+      while ep < e && raw[ep] != 123u8 { ep += 1usize }
+      if ep < e { ep += 1usize }
+      var fn_set = Map.empty.[String, Int]()
+      while ep < e {
+        let c = raw[ep]
+        if c == 34u8 { ep = skip_string_lit(raw, ep, e); continue }
+        if c == 39u8 { ep = skip_char_lit(raw, ep, e); continue }
+        if is_ident_start(c) {
+          let (w, np) = read_ident(raw, ep, e)
+          if w == "fn" || w == "struct" {
+            let (enm, np2) = read_ident(raw, np, e)
+            if enm.len() > 0usize {
+              push_unique_str(inout decl_names, enm)
+              let _ = fn_set.insert(enm, 1)
+            }
+            ep = np2
+            continue
+          }
+          ep = np
+        } else {
+          ep += 1usize
+        }
+      }
+      if decl_names.len() == 0usize { mandatory = true }
+      var all_ids: List[String] = List.empty()
+      scan_code_idents_and_std(raw, s, e, mod_id_map, inout all_ids, inout ext_mods, inout ext_syms)
+      var k: USize = 0usize
+      while k < all_ids.len() {
+        if !fn_set.get(all_ids[k]).is_some() { idents.push(all_ids[k]) }
+        k += 1usize
+      }
+    } else if kw == "fn" || kw == "struct" || kw == "enum" || kw == "trait" || kw == "type" ||
+              kw == "const" || kw == "var" || kw == "global" || kw == "effect" || kw == "macro" {
+      let (nm, _) = read_ident(raw, after_kw, e)
+      if nm.len() > 0usize {
+        push_unique_str(inout decl_names, nm)
+        if kw == "struct" || kw == "enum" || kw == "type" || kw == "trait" {
+          let _ = local_types.insert(nm, 1)
+        }
+      } else {
+        mandatory = true
+      }
+      scan_code_idents_and_std(raw, s, e, mod_id_map, inout idents, inout ext_mods, inout ext_syms)
+    } else if kw == "impl" {
+      is_impl = true
+      is_pub = true
+      var hp = skip_ws_bytes(raw, after_kw, e)
+      if hp < e && raw[hp] == 91u8 {
+        var bd: USize = 1usize
+        hp += 1usize
+        while hp < e && bd > 0usize {
+          if raw[hp] == 91u8 { bd += 1usize } else if raw[hp] == 93u8 { bd -= 1usize }
+          hp += 1usize
+        }
+      }
+      var brace = hp
+      var bdepth: USize = 0usize
+      var for_after: USize = 0usize
+      var cur = hp
+      while cur < e {
+        let c = raw[cur]
+        if c == 123u8 && bdepth == 0usize { brace = cur; break }
+        if c == 91u8 || c == 40u8 { bdepth += 1usize; cur += 1usize }
+        else if c == 93u8 || c == 41u8 { if bdepth > 0usize { bdepth -= 1usize }; cur += 1usize }
+        else if bdepth == 0usize && is_ident_start(c) {
+          let (w, np) = read_ident(raw, cur, e)
+          if w == "for" { for_after = np }
+          cur = np
+        } else {
+          cur += 1usize
+        }
+      }
+      let tgt_start = if for_after > 0usize { for_after } else { hp }
+      let (tnm, _) = read_ident(raw, tgt_start, brace)
+      if tnm.len() > 0usize {
+        push_unique_str(inout decl_names, tnm)
+      } else {
+        mandatory = true
+      }
+      scan_code_idents_and_std(raw, s, e, mod_id_map, inout idents, inout ext_mods, inout ext_syms)
+    } else {
+      mandatory = true
+      scan_code_idents_and_std(raw, s, e, mod_id_map, inout idents, inout ext_mods, inout ext_syms)
+    }
+
+    items.push(ItemSpan(
+      start: s, end: e,
+      mandatory: mandatory, is_use: is_use, is_extern: is_extern, is_impl: is_impl,
+      is_pub: is_pub,
+      decl_names: decl_names, ext_mods: ext_mods, ext_syms: ext_syms, idents: idents
+    ))
+    idx += 1usize
+  }
+
+  idx = 0usize
+  while idx < items.len() {
+    if items[idx].is_impl && !items[idx].mandatory {
+      var found = false
+      var k: USize = 0usize
+      while k < items[idx].decl_names.len() {
+        if local_types.get(items[idx].decl_names[k]).is_some() { found = true; break }
+        k += 1usize
+      }
+      if !found { items[idx].mandatory = true }
+    }
+    idx += 1usize
+  }
+  items
+}
+
+struct ChunkRec {
+  z_rel_off: U32
+  z_len: U32
+  raw_len: U32
+}
+
+struct SymRec {
+  name: String
+  items: List[U32]
+}
+
+fn build_module_v8(
+  ref name: String,
+  ref raw: Bytes,
+  inout items: List[ItemSpan],
+  ref core_sym_map: Map[String, Int]
+) fails String -> (Bytes, Bool, Bytes, USize) {
+  var total_bytes: USize = 0usize
+  var i: USize = 0usize
+  while i < items.len() {
+    total_bytes += items[i].end - items[i].start
+    i += 1usize
+  }
+  let min_idx: USize = if bucket_for_mod(name) == 0usize { CHUNK_MIN_BYTES } else { INDEX_MIN_BYTES }
+  if total_bytes < min_idx || items.len() == 0usize || items.len() > 8192usize {
+    var flat = Bytes.with_capacity(total_bytes)
+    i = 0usize
+    while i < items.len() {
+      append_slice(inout flat, raw, items[i].start, items[i].end)
+      i += 1usize
+    }
+    return (flat, false, Bytes.empty(), flat.len())
+  }
+
+  var sym_map = Map.empty.[String, Int]()
+  var sym_item_lists: List[List[U32]] = List.empty()
+  var pub_map = Map.empty.[String, Int]()
+  var pub_names_unsorted: List[String] = List.empty()
+  var pub_item_lists: List[List[U32]] = List.empty()
+  i = 0usize
+  while i < items.len() {
+    var k: USize = 0usize
+    while k < items[i].decl_names.len() {
+      let nm = items[i].decl_names[k]
+      match sym_map.get(nm) {
+        .some(si) {
+          var lst = sym_item_lists[to_usize(si)]
+          lst.push(to_u32(i))
+          sym_item_lists[to_usize(si)] = lst
+        }
+        .none {
+          let si = sym_item_lists.len()
+          let _ = sym_map.insert(nm, to_int(si))
+          var lst: List[U32] = List.empty()
+          lst.push(to_u32(i))
+          sym_item_lists.push(lst)
+        }
+      }
+      if items[i].is_pub {
+        match pub_map.get(nm) {
+          .some(pi) {
+            var plst = pub_item_lists[to_usize(pi)]
+            plst.push(to_u32(i))
+            pub_item_lists[to_usize(pi)] = plst
+          }
+          .none {
+            let pi = pub_names_unsorted.len()
+            let _ = pub_map.insert(nm, to_int(pi))
+            pub_names_unsorted.push(nm)
+            var plst: List[U32] = List.empty()
+            plst.push(to_u32(i))
+            pub_item_lists.push(plst)
+          }
+        }
+      }
+      k += 1usize
+    }
+    i += 1usize
+  }
+
+  let sorted_names = pub_names_unsorted.sort()
+  var syms: List[SymRec] = List.empty()
+  i = 0usize
+  while i < sorted_names.len() {
+    let nm = sorted_names[i]
+    let pi = pub_map.get(nm) else { fail "missing pub sym" }
+    let lst = pub_item_lists[to_usize(pi)]
+    if nm.len() > 255usize || lst.len() > 255usize {
+      var flat = Bytes.with_capacity(total_bytes)
+      var fi: USize = 0usize
+      while fi < items.len() { append_slice(inout flat, raw, items[fi].start, items[fi].end); fi += 1usize }
+      return (flat, false, Bytes.empty(), flat.len())
+    }
+    syms.push(SymRec(name: nm, items: lst))
+    i += 1usize
+  }
+
+  var edge_cnts: List[U32] = List.empty()
+  var edges: List[U32] = List.empty()
+  var ext_cnts: List[U32] = List.empty()
+  var ext_mod_flat: List[U32] = List.empty()
+  var ext_sym_flat: List[String] = List.empty()
+  var core_cnts: List[U32] = List.empty()
+  var core_syms_flat: List[U32] = List.empty()
+  i = 0usize
+  while i < items.len() {
+    let e_start = edges.len()
+    let c_start = core_syms_flat.len()
+    let x_start = ext_mod_flat.len()
+    var core_seen = List.filled(1024usize, 0u8)
+    if !items[i].is_use {
+      var target_seen = List.filled(items.len(), 0u8)
+      target_seen[i] = 1u8
+      var k: USize = 0usize
+      while k < items[i].idents.len() {
+        let tok = items[i].idents[k]
+        match sym_map.get(tok) {
+          .some(si) {
+            let lst = sym_item_lists[to_usize(si)]
+            var j: USize = 0usize
+            while j < lst.len() {
+              let v = to_usize(lst[j])
+              if target_seen[v] == 0u8 {
+                target_seen[v] = 1u8
+                edges.push(to_u32(v))
+              }
+              j += 1usize
+            }
+          }
+          .none {}
+        }
+        if !is_always_active_core_sym(tok) {
+          match core_sym_map.get(tok) {
+            .some(csid) {
+              let u = to_usize(csid)
+              if u > 0usize && u < 1024usize && core_seen[u] == 0u8 {
+                core_seen[u] = 1u8
+                core_syms_flat.push(to_u32(u))
+              }
+            }
+            .none {}
+          }
+        }
+        k += 1usize
+      }
+    }
+    var ek: USize = 0usize
+    while ek < items[i].ext_mods.len() {
+      let em = items[i].ext_mods[ek]
+      let es = items[i].ext_syms[ek]
+      ext_mod_flat.push(em)
+      ext_sym_flat.push(es)
+      if (em == EXT_MOD_IO || em == EXT_MOD_ENV) && es.len() > 0usize && !is_always_active_core_sym(es) {
+        match core_sym_map.get(es) {
+          .some(csid) {
+            let u = to_usize(csid)
+            if u > 0usize && u < 1024usize && core_seen[u] == 0u8 {
+              core_seen[u] = 1u8
+              core_syms_flat.push(to_u32(u))
+            }
+          }
+          .none {}
+        }
+      }
+      ek += 1usize
+    }
+    edge_cnts.push(to_u32(edges.len() - e_start))
+    ext_cnts.push(to_u32(ext_mod_flat.len() - x_start))
+    core_cnts.push(to_u32(core_syms_flat.len() - c_start))
+    i += 1usize
+  }
+
+  // Group items sequentially: chunked modules (>= CHUNK_MIN_BYTES, e.g. pqc)
+  // compress ~120 KiB chunks individually; all other modules keep raw bytes to
+  // be solid-compressed in their domain bucket.
+  var out_data = Bytes.empty()
+  var chunk_recs: List[ChunkRec] = List.empty()
+  let do_chunk = total_bytes >= CHUNK_MIN_BYTES
+  if do_chunk {
+    var cur_raw = Bytes.empty()
+    var cur_idx: USize = 0usize
+    i = 0usize
+    while i < items.len() {
+      let ilen = items[i].end - items[i].start
+      if cur_raw.len() > 0usize && cur_raw.len() + ilen > CHUNK_TARGET_BYTES {
+        let cz = zstd_compress_checked(cur_raw, name + "#chunk", 8388608usize)?
+        let zoff = to_u32(out_data.len())
+        append_bytes(inout out_data, cz)
+        chunk_recs.push(ChunkRec(z_rel_off: zoff, z_len: to_u32(cz.len()), raw_len: to_u32(cur_raw.len())))
+        cur_raw = Bytes.empty()
+        cur_idx += 1usize
+      }
+      items[i].chunk_idx = cur_idx
+      append_slice(inout cur_raw, raw, items[i].start, items[i].end)
+      i += 1usize
+    }
+    if cur_raw.len() > 0usize {
+      let cz = zstd_compress_checked(cur_raw, name + "#chunk", 8388608usize)?
+      let zoff = to_u32(out_data.len())
+      append_bytes(inout out_data, cz)
+      chunk_recs.push(ChunkRec(z_rel_off: zoff, z_len: to_u32(cz.len()), raw_len: to_u32(cur_raw.len())))
+    }
+  } else {
+    out_data = Bytes.with_capacity(total_bytes)
+    i = 0usize
+    while i < items.len() {
+      items[i].chunk_idx = 0usize
+      append_slice(inout out_data, raw, items[i].start, items[i].end)
+      i += 1usize
+    }
+    chunk_recs.push(ChunkRec(z_rel_off: 0u32, z_len: 0u32, raw_len: to_u32(out_data.len())))
+  }
+
+  var str_map = Map.empty.[String, Int]()
+  var strtab = Bytes.empty()
+  i = 0usize
+  while i < syms.len() {
+    let nm = syms[i].name
+    let off = to_u32(strtab.len())
+    let _ = str_map.insert(nm, to_int(off))
+    append_str(inout strtab, nm)
+    i += 1usize
+  }
+  var ext_sym_off: List[U32] = List.empty()
+  var ext_sym_len: List[U32] = List.empty()
+  i = 0usize
+  while i < ext_sym_flat.len() {
+    let sn = ext_sym_flat[i]
+    if sn.len() == 0usize {
+      ext_sym_off.push(0u32)
+      ext_sym_len.push(0u32)
+    } else {
+      match str_map.get(sn) {
+        .some(so) {
+          ext_sym_off.push(to_u32(so))
+          ext_sym_len.push(to_u32(sn.len()))
+        }
+        .none {
+          let so = to_u32(strtab.len())
+          let _ = str_map.insert(sn, to_int(so))
+          append_str(inout strtab, sn)
+          ext_sym_off.push(so)
+          ext_sym_len.push(to_u32(sn.len()))
+        }
+      }
+    }
+    i += 1usize
+  }
+
+  if edges.len() >= 65535usize || ext_mod_flat.len() >= 65535usize || core_syms_flat.len() >= 65535usize || strtab.len() >= 65535usize {
+    var flat = Bytes.with_capacity(total_bytes)
+    i = 0usize
+    while i < items.len() { append_slice(inout flat, raw, items[i].start, items[i].end); i += 1usize }
+    return (flat, false, Bytes.empty(), flat.len())
+  }
+
+  var n_sym_items: USize = 0usize
+  i = 0usize
+  while i < syms.len() { n_sym_items += syms[i].items.len(); i += 1usize }
+
+  // Compact SoA SWNP v7 binary index:
+  // Header (32 B): n_chunks, n_items, n_syms, n_sym_items, n_edges, n_ext_deps, n_core_syms, strtab_len
+  // Chunks[n_chunks] (12 B): z_rel_off(u32), z_len(u32), raw_len(u32)
+  // item_ch_mand[n_items] (u16): chunk_idx | (mandatory << 15)
+  // item_len[n_items] (u32)
+  // edge_cnt[n_items] (u16)
+  // ext_cnt[n_items] (u16)
+  // core_cnt[n_items] (u16)
+  // edges[n_edges] (u16)
+  // ext_mod[n_ext_deps] (u16)
+  // ext_sym_len[n_ext_deps] (u16)
+  // ext_sym_off[n_ext_deps] (u16)
+  // core_syms[n_core_syms] (u16)
+  // sym_name_len[n_syms] (u8)
+  // sym_item_cnt[n_syms] (u8)
+  // sym_items[n_sym_items] (u16)
+  // strtab[strtab_len]
+  var idx_raw = Bytes.with_capacity(
+    32usize + chunk_recs.len() * 12usize + items.len() * 12usize +
+    edges.len() * 2usize + ext_mod_flat.len() * 6usize +
+    core_syms_flat.len() * 2usize + syms.len() * 2usize + n_sym_items * 2usize + strtab.len()
+  )
+  push_u32_le(inout idx_raw, to_u32(chunk_recs.len()))
+  push_u32_le(inout idx_raw, to_u32(items.len()))
+  push_u32_le(inout idx_raw, to_u32(syms.len()))
+  push_u32_le(inout idx_raw, to_u32(n_sym_items))
+  push_u32_le(inout idx_raw, to_u32(edges.len()))
+  push_u32_le(inout idx_raw, to_u32(ext_mod_flat.len()))
+  push_u32_le(inout idx_raw, to_u32(core_syms_flat.len()))
+  push_u32_le(inout idx_raw, to_u32(strtab.len()))
+
+  i = 0usize
+  while i < chunk_recs.len() {
+    let cr = chunk_recs[i]
+    push_u32_le(inout idx_raw, cr.z_rel_off)
+    push_u32_le(inout idx_raw, cr.z_len)
+    push_u32_le(inout idx_raw, cr.raw_len)
+    i += 1usize
+  }
+  i = 0usize
+  while i < items.len() {
+    let cm = to_u32(items[i].chunk_idx) | (if items[i].mandatory { 0x8000u32 } else { 0u32 })
+    push_u16_le(inout idx_raw, cm)
+    i += 1usize
+  }
+  i = 0usize
+  while i < items.len() {
+    push_u32_le(inout idx_raw, to_u32(items[i].end - items[i].start))
+    i += 1usize
+  }
+  i = 0usize
+  while i < edge_cnts.len() { push_u16_le(inout idx_raw, edge_cnts[i]); i += 1usize }
+  i = 0usize
+  while i < ext_cnts.len() { push_u16_le(inout idx_raw, ext_cnts[i]); i += 1usize }
+  i = 0usize
+  while i < core_cnts.len() { push_u16_le(inout idx_raw, core_cnts[i]); i += 1usize }
+  i = 0usize
+  while i < edges.len() { push_u16_le(inout idx_raw, edges[i]); i += 1usize }
+  i = 0usize
+  while i < ext_mod_flat.len() { push_u16_le(inout idx_raw, ext_mod_flat[i]); i += 1usize }
+  i = 0usize
+  while i < ext_sym_len.len() { push_u16_le(inout idx_raw, ext_sym_len[i]); i += 1usize }
+  i = 0usize
+  while i < ext_sym_off.len() { push_u16_le(inout idx_raw, ext_sym_off[i]); i += 1usize }
+  i = 0usize
+  while i < core_syms_flat.len() { push_u16_le(inout idx_raw, core_syms_flat[i]); i += 1usize }
+  i = 0usize
+  while i < syms.len() { idx_raw.push(to_u8(syms[i].name.len())); i += 1usize }
+  i = 0usize
+  while i < syms.len() { idx_raw.push(to_u8(syms[i].items.len())); i += 1usize }
+  i = 0usize
+  while i < syms.len() {
+    var k: USize = 0usize
+    while k < syms[i].items.len() {
+      push_u16_le(inout idx_raw, syms[i].items[k])
+      k += 1usize
+    }
+    i += 1usize
+  }
+  append_bytes(inout idx_raw, strtab)
+
+  (out_data, do_chunk, idx_raw, total_bytes)
+}
+
+struct PackedMeta {
+  name_off: U32
+  name_len: U32
+  bucket_id: U32
+  data_off: U32
+  data_len: U32
+  raw_len: U32
+  idx_off: U32
+  idx_raw_len: U32
+}
+
+struct BucketRec {
+  z_off: U32
+  z_len: U32
+  raw_len: U32
+}
+
+fn build_pack(ref root: String, include_all: Bool) io fails String -> (Bytes, USize, USize, USize, USize, USize) {
+  let pack_src = read_bounded(root + "/compiler/src/stdlib_pack.swt", LIMIT) else {
+    fail "cannot read compiler/src/stdlib_pack.swt"
+  }
+  let data_src = read_bounded(root + "/compiler/src/stdlib_data.swt", LIMIT) else {
+    fail "cannot read compiler/src/stdlib_data.swt"
+  }
+  let (cold_raw, cold_z) = pack_cold_source(data_src)?
+  let cold_len = cold_raw.len()
+  let hot_raw = extract_raw_blob(data_src, "pub fn std_data_hot_blob()")?
+  let core_sym_map = parse_core_sym_map(data_src)?
+  let entries = parse_stdlib_pack(pack_src, include_all)?
+
+  var sha_entries: List[ShaEntry] = List.empty()
+  collect_fn_sha_entries(hot_raw, 0usize, hot_raw.len(), inout sha_entries)
+  collect_fn_sha_entries(cold_raw, 0usize, cold_raw.len(), inout sha_entries)
+
+  var mod_id_map = Map.empty.[String, Int]()
+  var i: USize = 0usize
+  while i < entries.len() {
+    let _ = mod_id_map.insert(entries[i].name, to_int(i))
+    i += 1usize
+  }
+
+  var strtab = Bytes.empty()
+  var all_idx_raw = Bytes.empty()
+  var bkt_raws: List[Bytes] = List.empty()
+  var bi: USize = 0usize
+  while bi < NUM_BUCKETS { bkt_raws.push(Bytes.empty()); bi += 1usize }
+  var standalone_blob = Bytes.empty()
+  var metas: List[PackedMeta] = List.empty()
+  var total_raw: USize = 0usize
+
+  i = 0usize
+  while i < entries.len() {
+    let e = entries[i]
+    let spans = split_top_items(e.raw)
+    var items = classify_items(e.raw, spans, mod_id_map, include_all)
+    var si_s: USize = 0usize
+    while si_s < items.len() {
+      collect_fn_sha_entries(e.raw, items[si_s].start, items[si_s].end, inout sha_entries)
+      si_s += 1usize
+    }
+    let noff = to_u32(strtab.len())
+    let nlen = to_u32(e.name.len())
+    append_str(inout strtab, e.name)
+    strtab.push(0u8)
+    let (data_bytes, is_chunked, idx_raw, eff_raw_len) = build_module_v8(e.name, e.raw, inout items, core_sym_map)?
+    total_raw += eff_raw_len
+    let ioff = if idx_raw.len() > 0usize { to_u32(all_idx_raw.len()) } else { 0u32 }
+    if idx_raw.len() > 0usize { append_bytes(inout all_idx_raw, idx_raw) }
+    var bid: U32 = BKT_NONE
+    var doff: U32 = 0u32
+    var dlen: U32 = 0u32
+    if is_chunked {
+      doff = to_u32(standalone_blob.len())
+      dlen = to_u32(data_bytes.len())
+      append_bytes(inout standalone_blob, data_bytes)
+    } else {
+      let b = bucket_for_mod(e.name)
+      bid = to_u32(b)
+      var br = bkt_raws[b]
+      doff = to_u32(br.len())
+      append_bytes(inout br, data_bytes)
+      br.push(0u8)
+      bkt_raws[b] = br
+    }
+    metas.push(PackedMeta(
+      name_off: noff,
+      name_len: nlen,
+      bucket_id: bid,
+      data_off: doff,
+      data_len: dlen,
+      raw_len: to_u32(eff_raw_len),
+      idx_off: ioff,
+      idx_raw_len: to_u32(idx_raw.len())
+    ))
+    i += 1usize
+  }
+
+  let (sha_tbl, sha_cnt, sha_col) = build_sha512_table(inout sha_entries)
+  if sha_col != 0usize {
+    eprintln("pack-native-stdlib: warning: dropped {sha_col} colliding SHA-512 entries")
+  }
+  if sha_tbl.len() > 0usize {
+    append_bytes(inout all_idx_raw, sha_tbl)
+  }
+  let _ = sha_cnt
+
+  let all_idx_z = if all_idx_raw.len() > 0usize {
+    zstd_compress_checked(all_idx_raw, "all_idx", 8388608usize)?
+  } else {
+    Bytes.empty()
+  }
+
+  // Compress non-empty solid buckets and remap bucket_ids contiguously
+  var bkt_remap = List.filled(NUM_BUCKETS, BKT_NONE)
+  var bkt_recs: List[BucketRec] = List.empty()
+  var bkts_blob = Bytes.empty()
+  bi = 0usize
+  while bi < NUM_BUCKETS {
+    let br = bkt_raws[bi]
+    if br.len() > 0usize {
+      let bz = zstd_compress_checked(br, "bucket", 16777216usize)?
+      bkt_remap[bi] = to_u32(bkt_recs.len())
+      bkt_recs.push(BucketRec(z_off: to_u32(bkts_blob.len()), z_len: to_u32(bz.len()), raw_len: to_u32(br.len())))
+      append_bytes(inout bkts_blob, bz)
+    }
+    bi += 1usize
+  }
+
+  let hdr_len: USize = 48usize
+  let bkt_tbl_len: USize = bkt_recs.len() * 12usize
+  let mod_tbl_len: USize = metas.len() * 28usize
+  let strtab_off: USize = hdr_len + bkt_tbl_len + mod_tbl_len
+  let cold_off: USize = strtab_off + strtab.len()
+  let all_idx_off: USize = cold_off + cold_z.len()
+  let bkts_off: USize = all_idx_off + all_idx_z.len()
+  let standalone_off: USize = bkts_off + bkts_blob.len()
+
+  var out = Bytes.empty()
+  out.push(83u8)
+  out.push(87u8)
+  out.push(78u8)
+  out.push(80u8)
+  push_u32_le(inout out, 8u32)
+  push_u32_le(inout out, to_u32(metas.len()))
+  push_u32_le(inout out, to_u32(bkt_recs.len()))
+  push_u32_le(inout out, to_u32(strtab_off))
+  push_u32_le(inout out, to_u32(strtab.len()))
+  push_u32_le(inout out, to_u32(cold_off))
+  push_u32_le(inout out, to_u32(cold_z.len()))
+  push_u32_le(inout out, to_u32(cold_len))
+  push_u32_le(inout out, to_u32(all_idx_off))
+  push_u32_le(inout out, to_u32(all_idx_z.len()))
+  push_u32_le(inout out, to_u32(all_idx_raw.len()))
+
+  bi = 0usize
+  while bi < bkt_recs.len() {
+    let br = bkt_recs[bi]
+    push_u32_le(inout out, br.z_off + to_u32(bkts_off))
+    push_u32_le(inout out, br.z_len)
+    push_u32_le(inout out, br.raw_len)
+    bi += 1usize
+  }
+  i = 0usize
+  while i < metas.len() {
+    let m = metas[i]
+    let packed_nm = (m.name_off & 0xffffu32) | ((m.name_len & 0xffffu32) << 16u32)
+    push_u32_le(inout out, packed_nm)
+    if m.bucket_id == BKT_NONE {
+      push_u32_le(inout out, BKT_NONE)
+      push_u32_le(inout out, m.data_off + to_u32(standalone_off))
+      push_u32_le(inout out, m.data_len)
+    } else {
+      push_u32_le(inout out, bkt_remap[to_usize(m.bucket_id)])
+      push_u32_le(inout out, m.data_off)
+      push_u32_le(inout out, 0u32)
+    }
+    push_u32_le(inout out, m.raw_len)
+    push_u32_le(inout out, m.idx_off)
+    push_u32_le(inout out, m.idx_raw_len)
+    i += 1usize
+  }
+  append_bytes(inout out, strtab)
+  append_bytes(inout out, cold_z)
+  append_bytes(inout out, all_idx_z)
+  append_bytes(inout out, bkts_blob)
+  append_bytes(inout out, standalone_blob)
+
+  (out, metas.len(), total_raw, bkts_blob.len() + standalone_blob.len() + all_idx_z.len(), all_idx_z.len(), cold_z.len())
+}
+
+fn run(ref argv: List[String]) io fails String -> Unit {
+  var root = "."
+  var out_path = "build/sweat-native-pkg/src/core_pack.bin"
+  var include_all = false
+  var i: USize = 1usize
+  while i < argv.len() {
+    let arg = argv[i]
+    i += 1usize
+    if arg == "--root" {
+      if i >= argv.len() { fail USAGE }
+      root = argv[i]
+      i += 1usize
+    } else if arg == "--out" {
+      if i >= argv.len() { fail USAGE }
+      out_path = argv[i]
+      i += 1usize
+    } else if arg == "--all" {
+      include_all = true
+    } else if arg == "--help" || arg == "-h" {
+      println(USAGE)
+      return
+    } else {
+      fail USAGE
+    }
+  }
+  let (blob, nmods, total_raw, total_z, total_idx_z, cold_zlen) = build_pack(root, include_all)?
+  atomic_write_mode(out_path, blob, 420u32) else { fail "cannot write " + out_path }
+  println("wrote {out_path} (SWNP v8: {nmods} mods + 3 slicer mods, raw={total_raw} B, mods+idx_z={total_z} B [idx_z={total_idx_z} B], cold_z={cold_zlen} B, total={blob.len()} B)")
+}
+
+fn main() io -> Unit {
+  let argv = args()
+  match run(argv) {
+    .ok(_) {}
+    .err(msg) {
+      eprintln("pack-native-stdlib: " + msg)
+      exit(1)
+    }
+  }
+}

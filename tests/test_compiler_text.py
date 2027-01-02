@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = r'''module sweatc.main
 
 use std.env (args)
-use std.rt (buf_free, load_u8, store_u8, store_u64, to_u8, to_u32, to_u64, to_usize)
+use std.rt (buf_free, load_u8, load_u32, store_u8, store_u64, to_u8, to_u32, to_u64, to_usize)
 use sweatc.sys (is_null, null_ptr, ptr_add, write_all)
 use sweatc.mem (Arena, compiler_buffer, compiler_arena, arena_from_memory, arena_alloc, arena_calloc,
   name_record, u32vec_new, u32vec_push,
@@ -21,7 +21,7 @@ use sweatc.mem (Arena, compiler_buffer, compiler_arena, arena_from_memory, arena
   Str, interner_new, interner_get, bbuf_new, bbuf_append, bbuf_lit, bbuf_push, bbuf_u64_dec, bbuf_i64_dec, u64_dec_len, json_push_str,
   str_lit, str_contains, str_cmp, str_eq, str_eq_lit, str_find_range, str_starts_with, str_ends_with)
 use sweatc.json_scan (json_match_key, json_read_str, json_skip_str, json_skip_val, json_skip_ws)
-use sweatc.diag (diag_new, diag_register_source, diag_byte_to_line_col, span_empty)
+use sweatc.diag (diag_new, diag_register_source, diag_byte_to_line_col, span_empty, span_join)
 use sweatc.ast (PMODE_OWNED, PMODE_REF, PMODE_INOUT, NK_EX_INT, NK_EX_FIELD,
   ast_for_sources, ast_add_file, ast_add, ast_get, ast_set, ast_kind, node_empty, ast_clone_node,
   ast_make_list, ast_list_len, ast_list_item, ast_node_span, ast_set_field_span, ast_field_span)
@@ -29,9 +29,11 @@ use sweatc.types (sym_empty, sym_pmode_flags, sym_pmode, sym_decl_state, SF_MUTA
 use sweatc.elf (elf_pie_layout_demand, elf_seg_vaddr_of)
 use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc, x64_jmp, x64_relax_function, x64_loop_pad,
   x64_jtbl_dispatch, x64_begin_jtbl, x64_emit_jtbl_entry)
+use sweatc.a64 (a64_new, a64_new_label, a64_add_fixup, a64_branches_fit, a64_tbz, a64_cbz,
+  a64_ldr64, a64_str64, X0, X1, X16, X29, A64_FIX_B19, A64_FIX_B26)
 use sweatc.lexer (Tok, TokList, toklist_push, toklist_kind, toklist_sym, toklist_span, toklist_get,
-  toklist_set_span, toklist_payload, lex_file,
-  TK_FN, TK_IDENT, TK_ENSURES, TK_OLD, TK_DOT, TK_RESULT, TK_SEMI, TK_BANG, TK_DOLLAR, TK_PERCENT,
+  toklist_set_span, toklist_payload, lex_file, lex_std_declarations, lex_std_body, TK_PENDING_BODY,
+  TK_FN, TK_IDENT, TK_ENSURES, TK_OLD, TK_DOT, TK_RESULT, TK_SEMI, TK_BANG, TK_DOLLAR, TK_PERCENT, TK_FAILS,
   TK_AMP, TK_LPAR, TK_RPAR, TK_STAR, TK_PLUS, TK_COMMA, TK_MINUS, TK_SLASH, TK_COLON, TK_TYPESEMI,
   TK_LT, TK_EQ, TK_GT, TK_QMARK, TK_AT, TK_LSQB, TK_RSQB, TK_CARET, TK_LBRACE, TK_RBRACE, TK_PIPE,
   TK_EQEQ, TK_BANGEQ, TK_LE, TK_GE, TK_PLUSEQ, TK_MINUSEQ, TK_STAREQ, TK_SLASHEQ, TK_PERCENTEQ,
@@ -78,6 +80,76 @@ fn branch_limits(inout a: Arena) unsafe {
         assert load_u8(x.code.ptr, n) == 0xebu8 && load_u8(x.code.ptr, n + 1usize) == 0x80u8
       } else {
         assert x.code.len == old && x.fixup_len == 1usize
+      }
+      a.pos = mark
+    }
+  }
+}
+
+fn a64_limits(inout a: Arena) unsafe {
+  let mark = a.pos
+  // The range scan only reads label and fixup metadata. Model a 128 MiB
+  // span without allocating or writing the intervening instructions.
+  for kind in [A64_FIX_B19, A64_FIX_B26] {
+    let limit = if kind == A64_FIX_B19 { 1048576usize } else { 134217728usize }
+    for forward in [true, false] {
+      for distance in [limit - 4usize, limit, limit + 4usize] {
+        var x = a64_new(inout a)
+        let target = a64_new_label(inout a, inout x)
+        x.labels.bind(target, if forward { distance } else { 0usize })
+        a64_add_fixup(inout a, inout x, kind, if forward { 0usize } else { distance }, target)
+        x.code.len = distance + 4usize
+        assert a64_branches_fit(x, kind) == (distance < limit || (!forward && distance == limit))
+        a.pos = mark
+      }
+    }
+  }
+  for forward in [true, false] {
+    for distance in [32764usize, 32768usize, 32772usize] {
+      var x = a64_new(inout a)
+      let target = a64_new_label(inout a, inout x)
+      x.labels.bind(target, if forward { distance } else { 0usize })
+      x.code = bbuf_new(inout a, 33000usize)
+      let pc = if forward { 0usize } else { distance }
+      x.code.len = pc
+      a64_tbz(inout a, inout x, X0, 45u32, target)
+      let fits = distance < 32768usize || (!forward && distance == 32768usize)
+      assert x.code.len == pc + (if fits { 4usize } else { 8usize })
+      assert (x.fixup_len == 0usize) == fits
+      a.pos = mark
+    }
+  }
+  var branch = a64_new(inout a)
+  let target = a64_new_label(inout a, inout branch)
+  branch.wide_addresses = true
+  a64_cbz(inout a, inout branch, X0, target)
+  assert branch.code.len == 4usize
+  branch.wide_cond = true
+  a64_cbz(inout a, inout branch, X0, target)
+  assert branch.code.len == 12usize
+  a.pos = mark
+
+  // The second access is at the lower address. SUB + LDP/STP must
+  // reverse the register order and never consume X16 as data.
+  for load in [true, false] {
+    for alias in [false, true] {
+      var x = a64_new(inout a)
+      x.peep_enabled = true
+      let r = if alias { X16 } else { X1 }
+      if load {
+        a64_ldr64(inout a, inout x, X0, X29, -768i32)
+        a64_ldr64(inout a, inout x, r, X29, -776i32)
+      } else {
+        a64_str64(inout a, inout x, X0, X29, -768i32)
+        a64_str64(inout a, inout x, r, X29, -776i32)
+      }
+      if alias {
+        assert x.code.len > 8usize
+      } else {
+        assert x.code.len == 8usize
+        let pair = if load { 0xa9400000u32 } else { 0xa9000000u32 }
+        assert load_u32(x.code.ptr, 4usize) == (pair | (X16 << 5u32) | X1)
+        assert x.last_x16_page_end == 0usize
       }
       a.pos = mark
     }
@@ -364,6 +436,97 @@ fn lexical_tokens(inout arena: Arena) unsafe {
   assert number.s_line == 2u32 && number.int_val == 42u64 && number.e_byte == to_u32(source.len)
 }
 
+fn same_token(ref lhs: Tok, ref rhs: Tok) {
+  assert lhs.kind == rhs.kind && lhs.sym == rhs.sym
+  assert lhs.s_byte == rhs.s_byte && lhs.e_byte == rhs.e_byte
+  assert lhs.s_line == rhs.s_line && lhs.s_col == rhs.s_col
+  assert lhs.e_line == rhs.e_line && lhs.e_col == rhs.e_col
+  assert lhs.int_val == rhs.int_val && lhs.int_suf == rhs.int_suf && lhs.overflow == rhs.overflow
+}
+
+// Reinsert deferred bodies and compare the complete token stream, including
+// implicit semicolons and absolute positions after nested, multiline bodies.
+fn deferred_tokens(inout arena: Arena) unsafe {
+  var it = interner_new(inout arena)
+  var de = diag_new(inout arena, true)
+  let file = str_lit("<std>/fixture.swt")
+  let src = str_lit(r###"module std.fixture
+pub fn nested(x: Int) -> Int {
+var sum = x
+for i in 0..20 {
+if i > 1 { sum += i }
+}
+let constant = 18446744073709551615u64
+sum
+}
+fn single(x: Int) -> Int { let a = x + 21; let b = a * 2; let c = b + a; let d = c + b; d + c }
+fn short() -> Int { 0 }
+fn fallible(x: Int) fails { VeryLongErrorNameAlpha, VeryLongErrorNameBeta,
+VeryLongErrorNameGamma, VeryLongErrorNameDelta } -> Int { x }
+fn contract(n: Int) -> Int {
+requires n >= 0
+ensures result >= 0
+example contract(2) == 3
+let one = 1
+n + one
+}
+fn named(n: Int) -> total: Int = 1 { for i in 0..n { total += i }; for i in 0..n { total += i * 2 } }
+fn literal() -> String { let padding = 123456789; let text = "the } and { are quoted"; text }
+fn escaped() -> String { let padding = 123456789; let text = "a \" } quoted"; text }
+fn raw() -> String { let padding = 123456789; let text = r#"a " } raw " string"#; text }
+fn byte_string() -> Bytes { let padding = 123456789; let text = b"the } and { are bytes"; text }
+fn multiline(
+x: Int, y: Int
+) -> Int {
+let a = x + 21; let b = a * 2; let c = b + a; let d = c + b; d + c + y
+}
+trait Eager {
+fn run(ref self) -> Int { let a = 124; let b = a * 2; let c = b + a; let d = c + b; d + c }
+}
+impl Sample {
+fn risky(ref self) fails /* set */ { VeryLongErrorNameAlpha, VeryLongErrorNameBeta, VeryLongErrorNameGamma } -> Int { self.value }
+pub fn show(ref self) -> String { let v = self.value; let text = "a method with {v} in it"; text }
+fn contract(ref self) -> Int {
+requires self.value >= 0
+let a = self.value; let b = a * 2; let c = b + a; let d = c + b; d + c
+}
+}
+fn comments(x: Int) -> Int { /* } */ let double = x + x; let triple = x + double; triple + x }
+macro nested_fn(x) { fn inner() -> Int { let a = 1; let b = a + $x; let c = b + a; let d = c + b; d + c } }
+"###)
+  let lazy = lex_std_declarations(inout arena, inout it, inout de, file, src)
+  let full = lex_file(inout arena, inout it, inout de, file, src.ptr, src.len)
+  assert de.error_count == 0u32 && lazy.flags == full.flags
+  var j = 0usize
+  var count = 0usize
+  for i in 0usize..lazy.len {
+    if toklist_kind(lazy, i) != TK_PENDING_BODY {
+      same_token(toklist_get(lazy, i), toklist_get(full, j))
+      j += 1usize
+      continue
+    }
+    count += 1usize
+    assert toklist_kind(lazy, i - 1usize) == TK_LBRACE && toklist_kind(lazy, i + 1usize) == TK_RBRACE
+    assert toklist_kind(lazy, i - 2usize) != TK_FAILS
+    var sp = span_join(toklist_span(lazy, i - 1usize), toklist_span(lazy, i + 1usize))
+    sp.src_file = 7u32
+    let body = lex_std_body(inout arena, inout it, inout de, src, sp)
+    assert de.error_count == 0u32 && body.src_len == src.len && body.src_file == sp.src_file
+    same_token(toklist_get(body, 0usize), toklist_get(full, j - 1usize))
+    var k = 1usize
+    loop {
+      assert k < body.len && j < full.len
+      let tok = toklist_get(body, k)
+      same_token(tok, toklist_get(full, j))
+      if tok.kind == TK_RBRACE && tok.e_byte == sp.e_byte { break }
+      k += 1usize
+      j += 1usize
+    }
+  }
+  // nested, single, literal, multiline and Sample.show.
+  assert count == 5usize && j == full.len
+}
+
 fn packed_tokens(inout arena: Arena) unsafe {
   let file = str_lit("example.swt")
   var list = TokList(file: file, ptr: null_ptr(), len: 0usize, cap: 0usize,
@@ -405,6 +568,7 @@ fn main() io {
     var a = compiler_arena(buf)
     node_storage(inout a)
     branch_limits(inout a)
+    a64_limits(inout a)
     table_limits(inout a)
     island_limits(inout a)
     // Overlap two dirty ranges, an alignment gap and untouched pages.
@@ -502,6 +666,7 @@ fn main() io {
     native_tables(inout a)
     diagnostic_sources(inout a)
     lexical_tokens(inout a)
+    deferred_tokens(inout a)
     packed_tokens(inout a)
     buf_free(buf)
   }

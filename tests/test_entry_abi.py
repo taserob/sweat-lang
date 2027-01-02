@@ -369,6 +369,197 @@ def test_pair_home(compiler, work):
     assert exe.read_bytes() == fresh.read_bytes() and execute(exe).returncode == 0
 
 
+def test_aligned_params(compiler, work):
+    """Owned parameters, including handler payloads, must be aligned in the callee."""
+    src = write_source(work, "aligned.swt", """module aligned
+use std.rt (addr_of, int_from_ptr)
+@align(64) struct Pair { x: Int, y: Int }
+@align(128) struct Empty {}
+@align(4096) struct Page { n: Int }
+@align(32) struct Floats { a: F64, b: F64, c: F64, d: F64 }
+@align(64) struct Record { tag: Int }
+var drops: Int = 0
+impl Drop for Record {
+  fn drop(inout self) { drops += self.tag }
+}
+
+@inline(never) fn take(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int,
+                       pair: Pair, page: Page, empty: Empty, last: Int) -> Int {
+  unsafe {
+    assert int_from_ptr(addr_of(pair)) % 64usize == 0
+    assert int_from_ptr(addr_of(page)) % 4096usize == 0
+    assert int_from_ptr(addr_of(empty)) % 128usize == 0
+  }
+  a + b + c + d + e + f + g + h + pair.x + pair.y + page.n + last
+}
+@inline(never) fn nested(pair: Pair, depth: Int) -> Int {
+  unsafe { assert int_from_ptr(addr_of(pair)) % 64usize == 0 }
+  if depth == 0 return pair.x + pair.y
+  nested(pair, depth - 1)
+}
+@inline(always) fn consume(r: Record) -> Int {
+  unsafe { assert int_from_ptr(addr_of(r)) % 64usize == 0 }
+  r.tag
+}
+@inline(never) fn apply(f: fn(Pair) -> Int, pair: Pair) -> Int { f(pair) }
+@inline(never) fn generic[T](p: T) -> USize { unsafe { int_from_ptr(addr_of(p)) % 64usize } }
+@inline(never) export "C" fn float_sum(p: Floats) -> F64 {
+  unsafe { assert int_from_ptr(addr_of(p)) % 32usize == 0 }
+  p.a + p.b + p.c + p.d
+}
+effect Count { fn count(p: Pair) -> Int }
+fn request(p: Pair) Count -> Int { perform Count.count(p) }
+fn main() {
+  let pair = Pair(x: 11, y: 13)
+  assert take(1, 2, 3, 4, 5, 6, 7, 8, pair, Page(n: 17), Empty(), 19) == 96
+  assert nested(pair, 5) == 24 && generic(pair) == 0
+  assert consume(Record(tag: 7)) == 7 && drops == 7
+  assert float_sum(Floats(a: 1.0, b: 2.0, c: 3.0, d: 4.0)) == 10.0
+  let answer = apply(fn(p: Pair) -> Int {
+    unsafe { assert int_from_ptr(addr_of(p)) % 64usize == 0 }
+    p.x * p.y
+  }, pair)
+  assert answer == 143
+  let result = handle { request(pair) } with Count {
+    fn count(p: Pair) -> Int {
+      unsafe { assert int_from_ptr(addr_of(p)) % 64usize == 0 }
+      p.y - p.x
+    }
+  }
+  assert result == 2
+}
+""")
+    for target in ("x86_64-linux", "aarch64-linux"):
+        exe = work / f"aligned-{target}"
+        for flags in (REL, NOOPT, ["-g"]):
+            build(compiler, src, exe, [*flags, "--target", target, "--no-cache", "--verify-codegen"])
+            if "-g" in flags and shutil.which("readelf"):
+                info = run(["readelf", "--debug-dump=info", exe])
+                assert "DW_OP_deref; DW_OP_fbreg: 0; DW_OP_plus" in info.stdout, (target, info.stderr)
+            qemu = target == "aarch64-linux"
+            if not qemu or Path(QEMU).exists():
+                result = execute(exe, qemu=qemu)
+                assert result.returncode == 0, (target, flags, result)
+
+
+def test_aligned_bindings_and_captures(compiler, work):
+    """Destructuring, closure copies and their cleanup must agree on the address."""
+    src = write_source(work, "captures.swt", """module captures
+use std.rt (addr_of, int_from_ptr, heap_alloc, heap_free, heap_live_count, to_int)
+@align(16) struct Pair { a: Int, b: Int }
+@align(64) struct Entry { id: Int, name: String }
+@align(128) struct Empty {}
+@align(4096) struct Page { n: Int }
+@align(64) struct Record { id: Int }
+var drops: Int = 0
+impl Drop for Record {
+  fn drop(inout self) {
+    unsafe { assert int_from_ptr(addr_of(self)) % 64usize == 0 }
+    drops = drops * 10 + self.id
+  }
+}
+enum Choice {
+  left(Entry)
+  right(Entry)
+}
+
+@inline(never) fn read(ref e: Entry) -> Int {
+  unsafe { assert int_from_ptr(addr_of(e)) % 64usize == 0 }
+  e.id + to_int(e.name.len())
+}
+@inline(never) fn capture_pair(p: Pair) -> fn() -> Int {
+  fn() -> Int {
+    unsafe { assert int_from_ptr(addr_of(p)) % 16usize == 0 }
+    p.a + p.b
+  }
+}
+@inline(never) fn capture(ref e: Entry, pg: Page, empty: Empty) -> fn() -> Int {
+  let outer = fn() -> fn() -> Int {
+    assert read(e) == 10
+    fn() -> Int {
+      unsafe {
+        assert int_from_ptr(addr_of(pg)) % 4096usize == 0
+        assert int_from_ptr(addr_of(empty)) % 128usize == 0
+      }
+      read(e) + pg.n
+    }
+  }
+  outer()
+}
+@inline(never) fn bindings() {
+  let (entry, (pg, empty)) = (Entry(id: 7, name: String.from_u64(123)), (Page(n: 9), Empty()))
+  unsafe {
+    assert int_from_ptr(addr_of(pg)) % 4096usize == 0
+    assert int_from_ptr(addr_of(empty)) % 128usize == 0
+  }
+  let f = capture(entry, pg, empty)
+  let g = f
+  assert f() + g() == 38
+  let values = List.from([1, 2]).map(fn(i: Int) -> Int { i + read(entry) })
+  assert values[0] == 11 && values[1] == 12
+  let choice = Choice.right(entry)
+  let score = match ref choice {
+    .left(e) | .right(e) { read(e) }
+  }
+  assert score == 10
+  let items = List.from([entry, entry])
+  for e in items { assert read(e) == 10 }
+  match Option.some((entry, empty)) {
+    .some((e, z)) {
+      unsafe { assert int_from_ptr(addr_of(z)) % 128usize == 0 }
+      assert read(e) == 10
+    }
+    .none { assert false }
+  }
+  with Record(id: 1) as r { assert r.id == 1 }
+  var n = 1
+  while let .some(r) = if n < 4 { Option.some(Record(id: n + 1)) } else { Option.none } {
+    n += 1
+    assert r.id == n
+    if n == 2 { continue }
+    if n == 3 { break }
+  }
+  assert drops == 123
+}
+fn main() {
+  let live = unsafe { heap_live_count() }
+  bindings()
+  unsafe { assert heap_live_count() == live }
+  // A 24-byte slab allocation may leave the next block only word-aligned.
+  unsafe {
+    let a = heap_alloc(24)
+    let f = capture_pair(Pair(a: 2, b: 5))
+    let b = heap_alloc(24)
+    let g = capture_pair(Pair(a: 3, b: 5))
+    assert f() == 7 && g() == 8
+    heap_free(a)
+    heap_free(b)
+  }
+}
+""")
+    for target in ("x86_64-linux", "aarch64-linux"):
+        qemu = target == "aarch64-linux"
+        exe = work / f"captures-{target}"
+        for flags in (REL, NOOPT, ["-g"]):
+            build(compiler, src, exe, [*flags, "--target", target, "--no-cache",
+                                       "--verify-codegen", "--check-leaks"])
+            if "-g" in flags and shutil.which("readelf"):
+                info = run(["readelf", "--debug-dump=info", exe])
+                assert re.search(r"DW_AT_name.*: entry\n.*\n.*DW_OP_deref; DW_OP_fbreg: 0; DW_OP_plus",
+                                 info.stdout), (target, info.stderr)
+            if not qemu or Path(QEMU).exists():
+                result = execute(exe, qemu=qemu)
+                assert (result.returncode, result.stderr) == (0, ""), (target, flags, result)
+    if shutil.which("node"):
+        from test_backends import run_wasm_wasi
+
+        wasm = work / "captures.wasm"
+        for mode in ("--release", "--no-opt"):
+            build(compiler, src, wasm, [mode, "--target", "wasm32", "--no-cache", "--check-leaks"])
+            result = run_wasm_wasi(str(wasm))
+            assert (result.returncode, result.stderr) == (0, ""), (mode, result)
+
+
 def test_zeroed_result(compiler, work):
     src = write_source(work, "packet.swt", ZEROED_RESULT)
     for target in ("x86_64-linux", "aarch64-linux"):
@@ -977,6 +1168,8 @@ def main():
         test_library_entry(compiler, Path(td))
         test_drop_reentry(compiler, Path(td))
         test_pair_home(compiler, Path(td))
+        test_aligned_params(compiler, Path(td))
+        test_aligned_bindings_and_captures(compiler, Path(td))
         test_enum_returns(compiler, Path(td))
         test_c_results(compiler, Path(td))
         test_inline_copies(compiler, Path(td))

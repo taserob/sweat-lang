@@ -3,7 +3,7 @@
 
 Covers both x86-64 and AArch64 (--target aarch64-linux, executed via qemu-aarch64-static
 when installed, plus objdump/llvm-objdump zero-FMA, zero-SHA-NI, and codegen checks):
-  1. 4-column F64 GEMM / dot outer-loop unroll-and-jam (x64 SSE2 + AArch64 NEON 2D),
+  1. 8/4-column F64 GEMM / dot outer-loop unroll-and-jam (x64 SSE2 + AArch64 NEON 2D),
      strictly 0 FMA, --no-simd parity, NaN/Inf/-0.0 IEEE-754 exactness, OOB & overflow traps.
   2. AArch64 NEON 4-way BLAKE3 (_SW_a64_blake3_hash8) parity across 0..65536 B,
      --no-simd parity, and AAPCS64 D8..D15 callee-saved FPR preservation.
@@ -201,6 +201,23 @@ fn gemm_row_hash(ref a: List[F64], ref bt: List[F64], m: USize, klen: USize, str
 }
 
 @inline(never)
+fn gemm_bigframe(ref a: List[F64], ref bt: List[F64], m: USize, klen: USize) -> U64 {
+  var pad: [U64; 700] = [0u64; 700]
+  pad[0usize] = 1u64
+  pad[699usize] = 2u64
+  var h: U64 = 0xcbf29ce484222325u64
+  for c in 0usize..m {
+    let co = c * klen
+    var cell = 0.0
+    for k in 0usize..klen {
+      cell += a[k] * bt[co + k]
+    }
+    h = wrapping_mul(h ^ f64_bits(cell), 0x100000001b3u64)
+  }
+  h ^ pad[0usize] ^ pad[699usize]
+}
+
+@inline(never)
 fn make_case(m: USize, klen: USize, seed: Int) -> U64 {
   var a: List[F64] = []
   var bt: List[F64] = []
@@ -224,6 +241,45 @@ fn main() io {
   println("{make_case(5usize, 7usize, 4)}")
   println("{make_case(8usize, 17usize, 5)}")
   println("{make_case(16usize, 32usize, 6)}")
+  // Sweep every 8-column / 4-column / remainder boundary and odd/even k tails.
+  for mm in 4usize..25usize {
+    println("{make_case(mm, 7usize, 3)}")
+  }
+  println("{make_case(12usize, 1usize, 7)}")
+  println("{make_case(12usize, 2usize, 8)}")
+  println("{make_case(12usize, 3usize, 9)}")
+  println("{make_case(12usize, 5usize, 10)}")
+  println("{make_case(12usize, 9usize, 11)}")
+  println("{make_case(12usize, 16usize, 12)}")
+  println("{make_case(8usize, 0usize, 13)}")
+  // Non-contiguous stride, nonzero ro/init, and aliased a/bt input lists.
+  var pa: List[F64] = []
+  for i in 0usize..32usize {
+    pa.push(to_f64(to_int(i % 17usize) - 8) * 0.125)
+  }
+  var pbt: List[F64] = []
+  for i in 0usize..220usize {
+    pbt.push(to_f64(to_int((i * 7usize) % 23usize) - 11) * 0.0625)
+  }
+  println("{gemm_row_hash(pa, pbt, 9usize, 5usize, 13usize, 3usize, 1.5)}")
+  println("{gemm_row_hash(pa, pbt, 12usize, 5usize, 13usize, 1usize, -2.25)}")
+  var alias_l: List[F64] = []
+  for i in 0usize..80usize {
+    alias_l.push(to_f64(to_int((i * 5usize) % 19usize) - 9) * 0.25)
+  }
+  println("{gemm_row_hash(alias_l, alias_l, 10usize, 6usize, 7usize, 2usize, 0.0)}")
+  // Large frame (>4 KiB) regression: dot4 frame-slot loads must not clobber X16/X17 pointers.
+  var fa: List[F64] = []
+  var fbt: List[F64] = []
+  for i in 0usize..12usize {
+    fa.push(to_f64(to_int(i % 9usize) + 1) * 0.125)
+  }
+  for c in 0usize..12usize {
+    for k in 0usize..9usize {
+      fbt.push(to_f64(to_int((c * 3usize + k * 5usize) % 13usize) - 6) * 0.0625)
+    }
+  }
+  println("{gemm_bigframe(fa, fbt, 12usize, 9usize)}")
   // Special IEEE-754 values: -0.0, +Inf, -Inf, NaN, cancellation
   var sa: List[F64] = []
   sa.push(1.0e16); sa.push(1.0); sa.push(-1.0e16); sa.push(0.5)
@@ -239,6 +295,18 @@ fn main() io {
     }
   }
   println("{gemm_row_hash(sa, sbt, 5usize, 7usize, 7usize, 0usize, -0.0)}")
+  // Same special values through the 8-column + tail path.
+  var sbt2: List[F64] = []
+  for c in 0usize..9usize {
+    for k in 0usize..7usize {
+      if (c % 3usize) == 1usize && k == 4usize {
+        sbt2.push(0.0)
+      } else {
+        sbt2.push(to_f64(to_int(c) + 1) * 0.25 + to_f64(to_int(k)) * 0.125)
+      }
+    }
+  }
+  println("{gemm_row_hash(sa, sbt2, 9usize, 7usize, 7usize, 0usize, -0.0)}")
 }
 """
     def check_x64(asm: str) -> None:
@@ -285,6 +353,32 @@ fn main() io {
 """
     assert_traps(compiler, work, "t1_dot4_oob", oob_src)
 
+    oob8_src = """
+use std.io (println)
+use std.rt (to_f64)
+@inline(never)
+fn dot8_oob(ref a: List[F64], ref bt: List[F64], m: USize, klen: USize, stride: USize) -> F64 {
+  var total = 0.0
+  for c in 0usize..m {
+    let co = c * stride
+    var cell = 0.0
+    for k in 0usize..klen {
+      cell += a[k] * bt[co + k]
+    }
+    total += cell
+  }
+  total
+}
+fn main() io {
+  var a: List[F64] = []
+  for i in 1..5 { a.push(to_f64(i)) }
+  var bt: List[F64] = []
+  for i in 1..30 { bt.push(to_f64(i)) }
+  println("{dot8_oob(a, bt, 8usize, 4usize, 4usize)}")
+}
+"""
+    assert_traps(compiler, work, "t1_dot8_oob", oob8_src)
+
     ovf_src = """
 use std.io (println)
 use std.rt (to_f64)
@@ -310,7 +404,33 @@ fn main() io {
 }
 """
     assert_traps(compiler, work, "t1_dot4_ovf", ovf_src)
-    print("[PASS] 1. 4-col F64 GEMM/dot (x64 SSE2 + AArch64 NEON 2D, 0 FMA, IEEE-754 parity, traps)")
+
+    ovf8_src = """
+use std.io (println)
+use std.rt (to_f64)
+@inline(never)
+fn dot8_ovf(ref a: List[F64], ref bt: List[F64], m: USize, stride: USize) -> F64 {
+  var total = 0.0
+  for c in 0usize..m {
+    let co = c * stride
+    var cell = 0.0
+    for k in 0usize..2usize {
+      cell += a[k] * bt[co + k]
+    }
+    total += cell
+  }
+  total
+}
+fn main() io {
+  var a: List[F64] = []
+  a.push(1.0); a.push(2.0)
+  var bt: List[F64] = []
+  for i in 0..64 { bt.push(to_f64(i)) }
+  println("{dot8_ovf(a, bt, 8usize, 9223372036854775808usize)}")
+}
+"""
+    assert_traps(compiler, work, "t1_dot8_ovf", ovf8_src)
+    print("[PASS] 1. 8/4-col F64 GEMM/dot (x64 SSE2 + AArch64 NEON 2D, 0 FMA, IEEE-754 parity, traps)")
 
 
 def test_2_a64_blake3_neon(compiler: str, work: Path) -> None:
@@ -1004,7 +1124,7 @@ def test_9_cold_dev_loop_and_invariants(compiler: str, work: Path) -> None:
 
 
 def test_10_verifier_regressions(compiler: str, work: Path) -> None:
-    # 10a. Track 1 #800: x86-64 dot4 leaf GPR (R8/R9/RSI/RDI) & leaf XMM (XMM3..XMM6) preservation,
+    # 10a. Track 1 #800: x86-64 dot4 leaf GPR (R8/R9/RSI/RDI/RBX) & leaf XMM (XMM3..XMM6) preservation,
     #      pure-callee tail firing (matrix fold), and unsafe/mutating tail rejection.
     dot4_reg_src = """
 use std.io (println)

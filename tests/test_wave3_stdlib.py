@@ -555,7 +555,7 @@ fn test_std_simd() {
    ========================================================================= */
 fn test_std_collections() {
   // BitSet edge sizes & full algebra
-  for nbits in [0usize, 1usize, 63usize, 64usize, 65usize, 130usize] {
+  for nbits in [0usize, 1usize, 63usize, 64usize, 65usize, 130usize, 513usize, 8321usize] {
     var bs = BitSet.new(nbits)
     assert bs.len() == nbits
     assert bs.is_empty()
@@ -580,6 +580,22 @@ fn test_std_collections() {
     all_bs.set_all()
     assert all_bs.all()
     assert all_bs.count_ones() == nbits
+    for start in [0usize, 1usize, 63usize, 64usize, nbits, USize.max] {
+      for step in [1usize, 2usize, 7usize, 10usize, 63usize, 64usize, 65usize, 128usize, 192usize, USize.max] {
+        var marked = all_bs
+        marked.clear_stride(start, step)
+        marked.clear_stride(start, step)
+        var iter = marked.set_bits()
+        marked.clear_all()
+        for i in 0usize..nbits {
+          if i < start || (i - start) % step != 0usize {
+            assert iter.next().unwrap_or(USize.max) == i
+          }
+        }
+        assert iter.next().is_none() && iter.next().is_none()
+        assert all_bs.all() && marked.is_empty()
+      }
+    }
   }
 
   var b1 = BitSet.new(200usize)
@@ -601,6 +617,28 @@ fn test_std_collections() {
   }
   assert found.len() == 4usize
   assert found[0usize] == 0usize && found[1usize] == 63usize && found[2usize] == 64usize && found[3usize] == 199usize
+  var visited = 0usize
+  for index in b1.set_bits() {
+    assert index == found[visited]
+    visited += 1usize
+  }
+  assert visited == found.len()
+
+  var words = b1.to_words()
+  assert #words == 4usize && words[0] == 0x8000000000000001u64
+  assert words[1] == 1u64 && words[2] == 0u64 && words[3] == 128u64
+  words[1] = 0u64
+  assert b1.contains(64usize)
+  var striped = BitSet.with_ones(8193usize)
+  let snapshot = striped.to_words()
+  striped.clear_stride(61usize, 6usize)
+  striped.clear_stride(63usize, 10usize)
+  assert snapshot[0] == U64.max && snapshot[128] == 1u64
+  for i in 8193usize {
+    let strike = (i >= 61usize && (i - 61usize) % 6usize == 0usize) ||
+                 (i >= 63usize && (i - 63usize) % 10usize == 0usize)
+    assert striped.contains(i) != strike
+  }
 
   b1.toggle(64usize)
   assert !b1.contains(64usize)

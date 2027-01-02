@@ -16,9 +16,8 @@ Verifies:
      - multi-file package (testing `files[last]` -> `funcs[0]` and `funcs[last]` -> sentinel)
      - `wide_branches` (>1 MiB AArch64 binary) backtrace soundness
      - line-for-line stderr parity against native x86-64
-  3. AArch64 incremental `--incremental` relinking with compact SWLN verification
-     (in-place relink on unchanged lines, safe fallback on shifted panic lines in both
-     `--strip` and default `--no-opt` modes).
+   3. Incremental x86-64 and AArch64 SWLN verification: compact relinks,
+       clean binary parity and safe fallback on shifted lines, strings and layouts.
   4. Stripped AArch64 compiler size drop (`~22.59 MiB -> <= 20.3 MiB`, compact SWLN table)
      and exact `examples/hello` invariants (`840 B` x86-64, `792 B` AArch64, 0 SWLN).
 
@@ -228,6 +227,73 @@ def parse_swln_from_elf(exe: Path) -> dict | None:
                     }
         pos = at + 1
     return None
+
+
+def check_layout_edits(compiler: str, pkg: Path, target: str, runner: list[str]) -> None:
+    """Stripping debug information must not relax the clean-image contract."""
+    work = pkg / "src/work.swt"
+    main = pkg / "src/main.swt"
+    main.write_text(
+        "module incpkg.main\nuse incpkg.work (word, value, label, other)\n"
+        "use std.io (println)\nfn main() io {\n"
+        "  assert word() > 0u64\n"
+        '  println(label(5) + other() + ":{value(4)}")\n}\n'
+    )
+    cache = pkg / f"cache-layout-{target}"
+    cmd = [compiler, "build", str(pkg), "--target", target, "--no-opt", "--strip"]
+    exe, clean = pkg / "inc", pkg / "clean"
+    # Reusing an existing string must remove the dead bytes of the old one.
+    # Shortening a body also changes subsequent symbol addresses and offsets.
+    for edit, literal, expr, expected in [
+        ("maximum U64", "FIRST!", "n ^ 1 ^ 2 ^ 3 ^ 4 ^ 5 ^ 6 ^ 7", "FIRST!SECOND:4"),
+        ("smaller body", "FIRST!", "n ^ 1", "FIRST!SECOND:5"),
+        ("merged literals", "SECOND", "n ^ 1", "SECONDSECOND:5"),
+        ("interpolation", "id={n + 2}", "n ^ 1", "id=7SECOND:5"),
+        ("edited interpolation", "id={n * 2}", "n ^ 1", "id=10SECOND:5"),
+    ]:
+        work.write_text(
+            "module incpkg.work\n"
+            "pub fn word() -> U64 { 0xffffffffffffffffu64 }\n"
+            f"pub fn value(n: Int) -> Int {{ {expr} }}\n"
+            'pub fn other() -> String { "SECOND" }\n'
+            f'pub fn label(n: Int) -> String {{ "{literal}" }}\n'
+        )
+        inc = run_cmd([*cmd, "--incremental", "--cache-dir", cache, "-o", exe], cwd=pkg)
+        fresh = run_cmd([*cmd, "--no-cache", "-o", clean], cwd=pkg)
+        check(inc.returncode == fresh.returncode == 0 and exe.read_bytes() == clean.read_bytes(),
+              f"{target} {edit}: clean binary parity", inc.stderr + fresh.stderr)
+        if inc.returncode == 0:
+            result = run_cmd([*runner, exe])
+            check(result.returncode == 0 and result.stdout == expected + "\n",
+                  f"{target} {edit}: edited result", result.stdout + result.stderr)
+
+
+def check_wide_edit(compiler: str, pkg: Path) -> None:
+    """A small edited function can be compiled in a different branch mode in isolation."""
+    main = pkg / "src/main.swt"
+    main.write_text(
+        "module incpkg.main\nuse incpkg.work (small, large)\nuse std.io (println)\n"
+        'fn main() io { println("{small(6)} {large(0)}") }\n'
+    )
+    body = "".join(f"    x = x ^ {i % 7 + 1}\n" for i in range(30000))
+    cmd = [compiler, "build", pkg, "--target", "aarch64", "--no-opt", "--strip"]
+    exe, clean = pkg / "inc", pkg / "clean"
+    for limit in (5, 6):
+        (pkg / "src/work.swt").write_text(
+            "module incpkg.work\n@inline(never)\n"
+            f"pub fn small(n: Int) -> Int {{ if n > {limit} {{ n ^ 3 }} else {{ n ^ 6 }} }}\n"
+            "@inline(never)\npub fn large(n: Int) -> Int {\n  if n > 5 {\n"
+            "    var x = n\n" + body + "    x\n  } else { 0 }\n}\n"
+        )
+        inc = run_cmd([*cmd, "--incremental", "--cache-dir", pkg / "cache-wide", "-o", exe], cwd=pkg)
+        fresh = run_cmd([*cmd, "--no-cache", "-o", clean], cwd=pkg)
+        check(inc.returncode == fresh.returncode == 0 and exe.stat().st_size > 1048576
+              and exe.read_bytes() == clean.read_bytes(),
+              f"AArch64 wide conditional branch layout {limit}: clean binary parity", inc.stderr + fresh.stderr)
+        if inc.returncode == 0:
+            result = run_a64(exe)
+            check(result.returncode == 0 and result.stdout == ("5 0\n" if limit == 5 else "0 0\n"),
+                  f"AArch64 wide conditional branch layout {limit}: edited result", result.stdout + result.stderr)
 
 
 def main() -> int:
@@ -532,9 +598,9 @@ fn main() io -> Unit {
         )
 
         # ------------------------------------------------------------------
-        # 4. AArch64 Incremental Relink SWLN Parity (in-place + line-shift fallback)
+        # 4. Incremental SWLN parity, including the actual cache representation
         # ------------------------------------------------------------------
-        print("\n=== 4. AArch64 Incremental SWLN Relink Parity ===")
+        print("\n=== 4. Incremental SWLN Relink Parity ===")
         ipkg = td / "incpkg"
         (ipkg / "src").mkdir(parents=True)
         (ipkg / "sweat.json").write_text('{"name":"incpkg","version":"0.1.0","src":"src"}\n')
@@ -551,71 +617,58 @@ fn main() io -> Unit {
             "  println(\"{compute(v)}\")\n"
             "}\n"
         )
-        work_v1 = (
-            "module incpkg.work\n"
-            "@inline(never)\n"
-            "pub fn compute(n: Int) -> Int {\n"
-            "  if n < 0 {\n"
-            "    assert false\n"
-            "  }\n"
-            "  n + 100\n"
-            "}\n"
-        )
-        work_v2_same_line = (
-            "module incpkg.work\n"
-            "@inline(never)\n"
-            "pub fn compute(n: Int) -> Int {\n"
-            "  if n < 0 {\n"
-            "    assert false\n"
-            "  }\n"
-            "  n + 200\n"
-            "}\n"
-        )
-        work_v3_shifted = (
-            "module incpkg.work\n"
-            + ("\n" * 15)
-            + "@inline(never)\n"
-            "pub fn compute(n: Int) -> Int {\n"
-            "  if n < 0 {\n"
-            "    assert false\n"
-            "  }\n"
-            "  n + 300\n"
-            "}\n"
-        )
-        for label, extra in [("strip", ["--strip"]), ("default_noopt", [])]:
-            inc_exe = td / f"inc_a64_{label}"
-            # Reset cache between modes
-            cache_dir = ipkg / ".sweat"
-            if cache_dir.exists():
-                shutil.rmtree(cache_dir)
-            cmd_inc = [compiler, "build", str(ipkg), "--target", "aarch64-linux", "--no-opt", "--incremental", *extra, "-o", str(inc_exe)]
+        # Change a call-free body, a trapping caller and finally both. The
+        # second change to each body must find the *updated* mangled name.
+        edits = [
+            ("cold", 121, 221, 0, b"\x7fELF"),
+            ("leaf", 121, 222, 0, b"SWDELTA1"),
+            ("caller", 122, 222, 0, b"SWDELTA1"),
+            ("both", 123, 223, 0, b"SWDELTA1"),
+            ("shift", 124, 223, 15, b"\x7fELF"),
+            ("restore", 121, 222, 0, None),
+        ]
+        for target, runner in [("aarch64", [QEMU_A64]), ("x86_64", [])]:
+            for mode, extra in [("strip", ["--strip"]), ("debug", [])]:
+                cache = td / f"cache-{target}-{mode}"
+                cmd = [compiler, "build", str(ipkg), "--target", target, "--no-opt", *extra]
+                inc_exe, clean = td / "inc", td / "clean"
+                for edit, add, mask, shift, magic in edits:
+                    label = f"{target} {mode} {edit}"
+                    f_work.write_text(
+                        "module incpkg.work\n" + "\n" * shift +
+                        "@inline(never)\npub fn compute(n: Int) -> Int {\n"
+                        "  if n < 0 {\n    assert false\n  }\n"
+                        # Parallel initialization creates a hygienic temporary.
+                        # The partial parse omits main.swt, so its package-wide
+                        # node numbers differ from a clean build.
+                        f"  var a, b = helper(n), {add}; a + b\n}}\n"
+                        # An intervening method has a function ordinal of its own.
+                        # Its body flag shares a bit with top-level dispatch arms.
+                        "pub struct Local { pub n: Int }\n"
+                        "impl Local { pub fn value(ref self) -> Int { self.n } }\n"
+                        f"fn helper(n: Int) -> Int {{ n ^ {mask} }}\n"
+                    )
+                    objects = cache / "obj"
+                    before = set(objects.glob("*.bin"))
+                    inc_exe.unlink(missing_ok=True)
+                    inc = run_cmd([*cmd, "--incremental", "--cache-dir", str(cache), "-o", str(inc_exe)], cwd=ipkg)
+                    fresh = run_cmd([*cmd, "--no-cache", "-o", str(clean)], cwd=ipkg)
+                    check(inc.returncode == fresh.returncode == 0 and inc_exe.read_bytes() == clean.read_bytes(),
+                          f"{label}: clean binary parity", inc.stderr + fresh.stderr)
+                    new = [p.read_bytes() for p in set(objects.glob("*.bin")) - before]
+                    correct = not new if magic is None else len(new) == 1 and new[0].startswith(magic)
+                    check(correct, f"{label}: expected cache object {magic or 'already present'}",
+                          repr([data[:8] for data in new]))
+                    r = run_cmd([*runner, str(inc_exe), "7"])
+                    p = run_cmd([*runner, str(inc_exe), "-1"])
+                    check(r.returncode == 0 and r.stdout.strip() == str((7 ^ mask) + add),
+                          f"{label}: edited value", r.stdout + r.stderr)
+                    check(p.returncode == 101 and f"{f_work}:{5 + shift} in compute" in p.stderr,
+                          f"{label}: panic location", p.stderr)
 
-            f_work.write_text(work_v1)
-            check(run_cmd(cmd_inc, cwd=ipkg).returncode == 0, f"AArch64 inc ({label}) cold build succeeds")
-            r1 = run_a64(inc_exe, ["7"])
-            p1 = run_a64(inc_exe, ["-1"])
-            check(r1.returncode == 0 and r1.stdout.strip() == "107", f"AArch64 inc ({label}) cold value == 107", r1.stdout)
-            check(p1.returncode == 101 and f"{f_work}:5" in p1.stderr, f"AArch64 inc ({label}) cold panic at :5", p1.stderr)
-
-            # Same-line constant edit -> exercises in-place relinker with new delta-ULEB128 rel_verify_swln_fn!
-            f_work.write_text(work_v2_same_line)
-            check(run_cmd(cmd_inc, cwd=ipkg).returncode == 0, f"AArch64 inc ({label}) warm same-line edit succeeds")
-            r2 = run_a64(inc_exe, ["7"])
-            p2 = run_a64(inc_exe, ["-1"])
-            check(r2.returncode == 0 and r2.stdout.strip() == "207", f"AArch64 inc ({label}) warm value == 207", r2.stdout)
-            check(p2.returncode == 101 and f"{f_work}:5" in p2.stderr, f"AArch64 inc ({label}) warm panic stays at :5", p2.stderr)
-
-            # Line-shift edit -> rel_verify_swln_fn must reject stale SWLN and force clean relink to :20!
-            f_work.write_text(work_v3_shifted)
-            check(run_cmd(cmd_inc, cwd=ipkg).returncode == 0, f"AArch64 inc ({label}) warm shifted edit succeeds")
-            r3 = run_a64(inc_exe, ["7"])
-            p3 = run_a64(inc_exe, ["-1"])
-            check(r3.returncode == 0 and r3.stdout.strip() == "307", f"AArch64 inc ({label}) shifted value == 307", r3.stdout)
-            check(
-                p3.returncode == 101 and f"{f_work}:20" in p3.stderr and f"{f_work}:5" not in p3.stderr,
-                f"AArch64 inc ({label}) shifted panic reports exact :20 (not stale :5)",
-                p3.stderr,
-            )
+        check_layout_edits(compiler, ipkg, "x86_64", [])
+        check_layout_edits(compiler, ipkg, "aarch64", [QEMU_A64])
+        check_wide_edit(compiler, ipkg)
 
         # ------------------------------------------------------------------
         # 5. Stripped AArch64 Compiler Size Drop & examples/hello Invariants
